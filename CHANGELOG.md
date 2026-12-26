@@ -7,6 +7,16 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A second staged message survives the first one's delivery.** If the first sends, the second stays staged. If the first fails, they retry together in order, with the newer answer on a card you picked twice. Before clearing a draft, both interfaces read what is still staged. A restart restores the words together. It loses staged picks and can repeat a message if the app stopped between sending it and clearing it.
+
+**Fewer unnecessary Driver turns.** A card must still be pending after five seconds to wake a Driver. Urgent alerts remain immediate. A worker's countdown stays quiet unless the halt still stands two minutes past its deadline. Plain halts, provider limits and dead runtimes still wake the Driver. When a countdown ends more than a minute late, the notice gives both times and the delay.
+
+**A Driver can see what is waiting.** Message receipts explain a wait and whether a session needs a start or a resume. Both session views distinguish time since a runtime signal from time since visible work. The session and gate status flag an overdue command with no result and say whether bot-hq still holds the run guard. Its outcome is unknown. Do not run it again on that evidence. Restart checks report required and available disk space, and the brief machine read gives the requirement in bytes.
+
+**Cards say more about what happened.** New withdrawal records give the time, actor and reason. A late answer tells you what happened instead. One outside message can bring each waiting gate back to its reviewer once, even if the next turn is interrupted at a provider limit. When review is skipped and the published text cannot be determined, the card says why approval binds no text. Run-window guidance now calls for a fresh time check before a later step with a deadline.
+
+**A late finding still counts.** A Driver's summary includes findings whose journal events arrived after the last read even when the underlying writes happened earlier. Participants also get a reason on their next page when a session restart, replacement of a stale runtime or a failed Codex gate hook interrupted their work.
+
 **A Driver's hold keeps a session still, also across a start.** A session that a Driver holds could be dealt a turn after it was started or bot-hq was restarted, and a message sent "now" could release a hold that another Driver had placed in the same moment. The hold is read when a session starts, and a message releases only the halt that was checked for it. A hold on a session that does not run is refused while a message of yours is staged there, as it was for a running one. When a "now" message was stored and a later step fails, the answer says what was done.
 
 **A restart waits for the readers a message was sent to.** A Driver can let a restart wait until its message was read. When the reader had left the session meanwhile, bot-hq counted the message as read, and a participant added later counted as a reader. Whom a message calls is now kept with it. A message that calls nobody, or whose reader is gone, is named instead of counted as read, and so is one older than 89 days, whose receipts may be gone.

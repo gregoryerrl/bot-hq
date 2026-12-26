@@ -421,6 +421,27 @@ outcome reaches its command queue. A watch wake during that handoff is withheld
 under the watch's existing claim and receipt rules. Its notice can travel on
 the user's deal.
 
+**A second stage during delivery** (#307). `AppState` keeps the editable slot
+and the response taken for delivery under one mutex. Each change writes the
+remaining text to `sessions.staged_message` under the same lock. The send runs
+outside it. The earlier message comes first, with a blank line between the two
+when both have text. The paste limit applies to that combination. Taking back
+the second leaves the first in storage. Success removes only what was sent.
+Failure restores the first with its original id if it stands alone. Otherwise
+the two become one stage with a new id. The newer pick wins for a card named
+twice. Editing the second stage does not replenish the first one's retry budget.
+
+The delivery event carries the session and stage ids. One listener for both
+shells (`StageDeliverySync`) reads the slot in order with changes to it, even
+when the session page is closed. A newer stage stays in view. A failed read
+clears nothing. An empty slot clears the delivered draft, files and picks and
+advances the composer's delivery tick, preserving a draft taken back during the
+wait and picks held for the user's own press. A merge asks for another read.
+A restart restores the stored words as one response. **It loses the staged
+picks. A crash after posting but before clearing the stored text can deliver
+that text twice.** Only a pending card accepts an answer. A failed pick can
+leave its card open even if the message went through.
+
 An interrupted completion carries the host's interrupt epoch even when the
 model produced no earlier event. Both connectors preserve their explicit abort
 reason; a completion cannot claim a newer deal just because it arrived after
@@ -896,9 +917,13 @@ mechanical (feedback #54 / #63 / #67 / #74 / #81):
   above, and the next dealt page opens with one sentence, before the digest.
   A halt that bot-hq declares under a participant's name (`HaltAcked` with
   `own: false`) follows a turn that has ended, so it notes a reason only where
-  it cuts a generation the runtime had started itself. A runtime that is
-  stopped whole (its session's agents restarted, a stale handle replaced)
-  notes nothing.
+  it cuts a generation the runtime had started itself. A restart for a
+  configuration change or replacement of a stale session handle notes the
+  reason for live turns it stops, skipping a participant already gone or
+  interrupted in that epoch. Codex notes its request to interrupt an active
+  turn when the tool gate hook failed to run. An ordinary refusal by the hook
+  is not such a failure. The file keeps one entry per reason, so repeated
+  stops of the same kind before delivery can count as one.
   The note goes once the page has landed, and with a new conversation. A stop
   of bot-hq is noted at the next boot, only for the turn holder the ring left
   in the record of a session last seen working.
@@ -979,9 +1004,9 @@ the user's is answered under its row with the same box; while a turn runs the
 words, or a question's answer, are staged with `stage_user_response` instead,
 added to what the slot holds (one message, one answer a card; a change names
 what it `read`, and is refused when the slot was delivered or changed since:
-each staging has an id, so the same words staged again are another one; a failed
-delivery keeps it, and so does a start of the session that finds the message as
-it was; a reading without an id is compared by its content)
+each staging has an id, so the same words staged again are another one.
+A failed delivery keeps the id unless it merges with a newer stage.
+A reading without an id is compared by its content)
 and never while
 the session's own composer keeps an unsent draft; over the stations, what is
 critical (`relay/critical.ts`, from the tray, `get_session_runtime` — a runtime
@@ -1370,6 +1395,12 @@ in the `detail` of its audit row (`{"message_id", "called"}`, participant ids); 
 retry writes no second list. A restart that waits for the message waits for these.
 It neither preempts a live turn nor clears Pause/halts nor overwrites human staging;
 a dormant target stays dormant. `message_status` reads actual delivery receipts.
+For a controller's send it also reports `state` as `delivered`, `unread`,
+`no_reader`, `session_closed` or `unknown` for old evidence. An unread send
+gets the restart preview's `waits_behind`, `start_needed` and `resume_needed`
+from the same reader. The wait describes what holds now. The saved recipient
+list governs, falling back to the text and current roster for older sends.
+The peer relay's `session_message_status` still reads receipts alone.
 Retry tombstones survive message retention and refuse to recreate deleted content
 implicitly. `start` uses the native spawn/install path and rechecks authority after
 its startup/lifecycle locks; it never opens a closed session. `resume` is an
@@ -1547,7 +1578,7 @@ only when named), `wake`, a
 `cursor` moved only by the explicit per-watch `ack` (forward, clamped to the
 journal's end; a read never acknowledges; a retry of `watch` keeps it, and one that
 changes nothing answers `unchanged` with where the watch stands), and a
-`pending_since` armed once with the first unacknowledged match. The journal
+`pending_since` armed once with the first eligible unacknowledged match. The journal
 task hands every row it writes to the wake engine; a wake is
 `fire_temporary_halt`'s discipline, not a `Summon` (a summons queues behind a
 declared halt): a system row in the controller's session naming the watch and
@@ -1603,6 +1634,23 @@ start, however long that takes; the temporary halts' respawn does not wait for
 it. One wake per watch per `WAKE_MIN_GAP` (60 s) rate-limits, without ending,
 the loop two controllers can build by naming each other's sessions with
 `message`/`activity`.
+
+**What still warrants a wake** (#284, #290). For waking watches, including
+ones that name their kinds, a `decision_pending` card must still be pending
+and at least five seconds old. `gate_urgent` stays immediate. A `halt_declared`
+must still be the halt in the slot. A countdown, including one linked to a
+restart or held for a watch, qualifies only if it still stands two minutes
+past its deadline. A provider limit's halt qualifies immediately. A dead
+runtime still has its own health event. A missing reference or an unreadable
+observation leaves the usual filter in force for that kind.
+
+Live arm, replay from the cursor and the check before a claim or its resumption
+apply this rule. Replay passes over a wait to reach later work. The ten-second
+tick looks again. A delivered wake keeps its receipt. Nothing here advances
+the cursor or filters history, inbox, counts or passive watches. A card can
+still disappear after the last check. A timer that actually releases its
+halt over a minute late names the scheduled and actual times and delay in
+the same notice, including on Resume. It gives no cause (#183).
 
 **A line for the Driver** (`tell_driver {text}`, feedback #261;
 `signaling::bridge::tell_driver`). A participant that may halt can say one
@@ -1750,9 +1798,11 @@ such row, then those whose own time is the mark's or later;
 ones left out, and an archived version is neither listed nor counted. The time
 alone finds a document whose row is an older build's or was lost in a journal
 gap, so a document can be told twice) and `findings {opened, changed, open}`
-(by their times, from the mark's time on: no id orders them against the
-journal, so one filed in the mark's own millisecond is told and can be told
-twice, and one touched since counts as `opened` and as `changed`),
+(each `findings_changed` in range names its finding in `ref_id` and its
+operation in `detail`. A filing counts as opened, a re-raise, disposition or
+approval as changed. The timestamp check still covers missing events, old
+rows and ties at the mark. Each id counts once per category in a read, even
+if the event arrived late. `open` is the current count),
 `phase {current, votes [{agent, target}]}`,
 `cut`. Native: `events`, `markers` and `tasks [{task, status, run, sight,
 last_said (300 B), report {state, revision, bytes}, messages_waiting}]` — at
@@ -1789,11 +1839,20 @@ watch is looked up before the first cursor moves, so an unknown id
 acknowledges nothing, and either form of `ack` answers `watches [{request_id,
 cursor, removed, pending {event, kind} | null}]`, never the watch itself. The
 wake row says its own event the same way (`wake_line`): a card's id, kind and
-`review_state`, or that it was withdrawn, replaced or is no longer open (such a
-wake is written all the same: only the caller's `ack` moves a watch past its
-event); whether a halt stands and when it wakes; then the same text, in JSON quotes it cannot close (at most 600 B, which
+`review_state`, or that it was withdrawn, replaced or is no longer open if it
+changed after the wake check. It says whether a halt stands and when it wakes,
+then gives the same text in JSON quotes it cannot close (at most 600 B, which
 only a halt's reason and the end of the caller's own condition can pass). It carries the `ack` for that one event as
 the call to send, and names `inbox` for the rest.
+
+**Why a card went away** (#284). A withdrawal records time, actor and cause
+with the status change. `choice.explained.decision` gives the `withdrawal`
+when known and keeps `withdrawn_reason` for the stored reason. A window
+discard identifies the control used, without attributing a human answer.
+A replacement stays `superseded`, with a `replacement` receipt when a new
+card retired it. A different command by itself does not withdraw another
+card. A late controller answer reports the withdrawal, replacement or
+earlier answer and its decider where known. Older rows can lack these facts.
 
 **A card that a finding withdrew**, read with `choice` (`explain_tray_row`): the
 line that the withdrawal left in the channel says which finding did it, also one
@@ -1810,6 +1869,22 @@ the journal goes, and a reason longer than 16 KiB says there that it was cut
 (`may_be_cut` marks a row of the length earlier builds cut at). `session
 {brief: true}` is the session's state, runtime, halt with its reason, `held_by`,
 phase and number of open cards, without the roster.
+
+Both forms of `session` include `runtime.progress` for a live runtime (#241).
+For each slug, `signal_age_ms` measures time since the pump last heard from
+the runtime. `visible_age_ms` measures time since the last nonblank text,
+tool call or result that reached storage. Both use the event's arrival time.
+An unavailable or unseen reading is null. A replacement pump starts afresh.
+Silent work can be healthy. These readings change no watchdog or wake.
+
+**Overdue gates** (#186). `gate_status` and both `session` reads flag a claimed
+command past its bound with no recorded result or refusal. `overdue_gates`
+lists up to five by descending card id with `choice_id`, `since`, `elapsed_ms`,
+`limit_secs` and `guard_held`. `overdue_more` counts the rest. With the run
+guard held, elapsed time uses its monotonic clock. Otherwise it uses wall
+time since the stored claim. The guard also covers preparation and readback.
+Neither reading establishes process liveness or outcome. Do not repeat the
+command on this evidence. No release, retry or reconciliation follows the read.
 
 **No account's address reaches a controller** (`signaling::bridge::account_mask`).
 Every address bot-hq knows of is masked in each `app_control` reply,
@@ -2243,6 +2318,8 @@ every redacting function (`redact`, `redact_with`, `redact_string`,
 `find_secrets` alone: prose about passwords is everywhere in a library, and a
 refusal that fired on it would be bypassed. Both choices are pinned by tests
 (`every_redaction_door_is_named_here`, `the_refusals_read_the_shape_finder_alone`).
+The first counts both calls and functions passed as arguments, including
+`.map(redact)`, using Rust tokens so strings and comments do not count.
 
 **Decoded strings, never serialized text** (EYES `8eea5190`): scanning a JSON row
 lets a cut-short key swallow the rest of the line and lets an escape hide a
@@ -2934,10 +3011,12 @@ three stays refused, and so does every form the check does not know.
   queued gate keeps the text it has. Only a regular file is read
   (`read_regular_file`), never a pipe or a device: up to 256 KiB for a review,
   and up to 64 MiB where a card without a reviewer only ties itself to the hash.
-  Anything else is as a file that cannot be read. A card is made only with files
-  that can be read, also where nobody reviews it (`park_reviewed_command`): it
-  would hold no hash, and an Approve would send whatever stood there by then. The
-  note that a card has no hash is for one from before 0084. An automatic
+  A recognized body file that cannot be read prevents a fresh card even
+  when review is skipped. If extraction itself fails, for example because
+  the shell or standard input supplies the text, a required review refuses
+  the line. Where a skipped review permits a card, the card warns why
+  approval binds no publication text for the whole line. That includes
+  any file beside the unknown part. The command itself remains fixed. An automatic
   publish (`auto_allow`) has no approval: it keeps the checks it had, which are
   weaker than a card's for a file or a live text that changes after the read.
 
@@ -3312,8 +3391,8 @@ an ending of the old text that comes late counts nothing for it. The same text
 issued again keeps its count while it is still being shown; a gate that had
 stopped begins anew.
 
-A turn that met the provider's limit (`TurnEnd::AtLimit`) is neither: the gate
-waits, unshown, until a turn of that participant ends without one.
+A turn that met the provider's limit (`TurnEnd::AtLimit`) consumes no showing.
+The gate waits for recovery or a new request as described below.
 
 A gate that is shown no more does not rest on that row. bot-hq parks an ordinary
 question in the name of the gate's asker, so the journal records
@@ -3328,6 +3407,10 @@ also shows it again, unless the card was answered with the second. "After" is a
 later row of the channel, not a later stamp, so a message in the same
 millisecond counts (#277); it is counted from the end of the reviewer's turn,
 read before that ending is recorded, so none is missed while the stop is written.
+One outside message can show each waiting gate again once (#281). The
+gate remembers the triggering message id when its new notice is linked.
+An interrupted turn at the limit cannot reuse that message. A sibling gate
+can use it, and a later message counts again.
 If the asker
 then withdraws nothing, the gate stays queued and unshown: an identical request
 or a relaunch shows it again. The card's first words say that bot-hq wrote it,
@@ -3765,7 +3848,11 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   options_json, command_text, status, supersedes_id, asked_at,
   answered_at, picked_option) — durable awaiting-input tray
   (choices/approvals/gated commands). Survives app restart. Renamed from
-  `session_questions`/`questions` in migration 0010. An approved gate's run
+  `session_questions`/`questions` in migration 0010. On a withdrawn row,
+  `picked_option` holds a reason, never an answer. Where the exact queued
+  reason must stand, `decision_actor_json` holds the dated `withdrawal`.
+  A superseded row can carry a tagged `replacement` there. Only an answered
+  row has a decider. An approved gate's run
   is linked back (0087): `result_row_id` is the `messages` row that carries
   its output, with `exit_code` and `ran_ms`. `gate_status` reads the output
   from that row — redacted when it was written — instead of from a second
@@ -4411,6 +4498,15 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   and flushed.
 
 ## Restarting the local installation from a controller
+
+The `space` check requires 20 GiB plus three times the combined sizes of
+the classic and planner databases. It compares bytes. On either measured
+outcome it reports required GiB rounded up and available GiB rounded down
+to hundredths. A passing check can therefore display a difference of 0.01 GiB.
+`machine_state {brief: true}` includes the same requirement as
+`app.restart_wants_bytes`, null on Windows or when sizes are unavailable.
+`free_disk_bytes` measures the data root. Preflight measures its `.local`
+directory, which may be on another volume.
 
 On macOS and Linux a controller in the source-built release GUI can call `app_control restart` with a full commit id, local branch and review statement. The statement records the controller’s acceptance of that revision. `dry_run: true` returns the installation checks and current quiet counts, and names three things beside the counts (`quiet_now`): `waiting_on` (each session that holds the restart back and why, with the approved command's id; the caller's own says `yours`), `would_cut` (per participant, how many commands it runs outside a turn, or `"unknown"`: Claude Code's own count, or for Codex the processes under its app-server while its participant is not working) and `undelivered` (the caller's `send`s of the last seven days, to open sessions, that not every participant they call has been dealt, with what each waits behind and whether only a `resume` lifts it). The last two hold nothing back and stop or start nothing. While a scheduled restart waits, the same goes into its record as repeated `waiting-for-quiet` steps, when it changed and at most once a minute, and always before a handover. `after_delivered` (up to eight request ids of the caller's `send`s) makes the restart wait until every participant each message calls has been dealt it, within `max_wait_secs`; the dry run and the scheduled answer say how each stands (`delivered`, `unread`, `session_closed`), a closed session's is not waited for, an id that is not the caller's is refused, and `gave-up` names what is still unread. The restart releases no halt for it. The option lives with the running coordinator and in the audit's detail, never in the request file, whose unknown fields an older build refuses. Quiet means no held turn, no busy session, no running or claimed gate command, no meeting, and no approval that bot-hq itself will still run unclaimed: in open sessions, a scheduled run whose window is open, reviewed automatic work, or an approval answered in the last 60 seconds whose run its answer is claiming. An approval answered earlier and never claimed is never run later, so it does not hold a restart: a push gate the hook carried out, a row from before run tracking, a row of a closed session. A paused session (#221, #199): its held turn does not count when its Pause is stored and either settled at rest or the session is dormant (no runtime can write); a live paused session not yet at rest (`turn_in_flight`, `stopping`, `exit_unconfirmed`) counts as busy; a live Pause with no stored row (`unstored_pauses`: a relaunch would bring it back unpaused) and a Pause row being written, deleted or put back (`pause_writes`) hold the restart. The dry run's `quiet_now.counts.paused_carried` names each paused session the restart carries across (`session`, `paused_by`, `controller`, `paused_at`, `state`). A wake recipient whose Pause is stored gets its restart wake on Resume, not at the window's end. The handover's ring drain at the last look applies the same rule (#232): a ring paused with its Pause settled at rest does not count the turn its Pause cut as work in flight; a ring whose Pause is still stopping does. Each retry of the last look is recorded as a `handover-retry` milestone with its reason (an admission still in progress, the ring drain's error, the quiet counts after the drain, or another process of the installed executable passing through), so `restart_status` says why a handover was aborted without the helpers' logs. A restart to the commit already running and at main's head is accepted: the fast-forward has nothing to move, so `fast_forward` reads `not_claimed` even after a `go`. An actual request returns a restart id; the controller ends its turn so the app can reach quiet. An optional caller-stable `request_id` identifies retries.
 
