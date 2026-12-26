@@ -467,6 +467,35 @@ describe("the last step on a card for the user alone, in both interfaces", () =>
     });
 
     it.each([
+      ["read", "get_staged_response"],
+      ["write", "stage_user_response"],
+    ])("is not taken along by a later pick when its own %s failed", async (_, failing) => {
+      queue();
+      compose({ working: true });
+      await screen.findByTestId("staged-caption");
+      const answer = mockInvoke.getMockImplementation()!;
+      let failed = false;
+      mockInvoke.mockImplementation(async (command, args) => {
+        if (failed || command !== failing) return answer(command, args);
+        failed = true;
+        throw new Error("no answer");
+      });
+      stage("c-1", "Yes", true);
+      // One that waits its turn meanwhile, and one made after it.
+      stage("c-2", "No", false);
+      await settled();
+      expect(slot).toEqual({ text: "later", picks: [{ choice_id: "c-2", picked: "No" }] });
+      stage("c-2", "Yes", false);
+      await settled();
+      expect(slot).toEqual({ text: "later", picks: [{ choice_id: "c-2", picked: "Yes" }] });
+      expect(useTrayStaging.getState()).toMatchObject({ staged: { "s-1": { "c-1": "Yes" } }, held: { "s-1": ["c-1"] } });
+      // Picked again, it joins by that press.
+      stage("c-1", "No", true);
+      await settled();
+      expect(slot).toMatchObject({ picks: [{ choice_id: "c-2" }, { choice_id: "c-1", picked: "No" }] });
+    });
+
+    it.each([
       ["before it is read again", "get_staged_response"],
       ["before it is written", "stage_user_response"],
     ])("does not stage a message anew that was delivered %s", async (_, at) => {

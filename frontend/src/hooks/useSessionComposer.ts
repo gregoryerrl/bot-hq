@@ -179,7 +179,9 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
   // and written only over what is still staged: a message delivered meanwhile
   // is not staged anew, and the pick stays.
   const stagedBeforeRef = useRef<Record<string, string>>({});
-  const joiningRef = useRef(new Set<string>());
+  // Each with the run of the effect that added it. They go with it, also where
+  // it failed: no later pick takes along one that was refused.
+  const joiningRef = useRef(new Map<string, symbol>());
   // The picks undone here that the staged response can still hold.
   const undoneRef = useRef(new Set<string>());
   // What stands when a session's page opens was not picked just now. The page
@@ -203,10 +205,11 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
     if (justDelivered || !stagedResp) joining.clear();
     if (justDelivered) return;
     if (!stagedResp) return;
-    for (const p of currentPicks()) if (before[p.choice_id] !== p.picked) joining.add(p.choice_id);
+    const run = Symbol();
+    for (const p of currentPicks()) if (before[p.choice_id] !== p.picked) joining.set(p.choice_id, run);
     // The picks are read when it is this change's turn: another page of the
     // session can have staged an answer or taken one back since.
-    void inTurn(sessionId, async () => {
+    const restage = async () => {
       const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
       if (!now) return;
       const { staged, held } = useTrayStaging.getState();
@@ -222,7 +225,11 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
         await invoke("stage_user_response", { sessionId, text: now.text, picks, read: { held: now } });
       }
       taken(joins);
-    })
+    };
+    const joined = () => {
+      for (const [id, by] of joining) if (by === run) joining.delete(id);
+    };
+    void inTurn(sessionId, () => restage().finally(joined))
       .catch(() => {})
       .then(() => refetchStaged());
     // eslint-disable-next-line react-hooks/exhaustive-deps
