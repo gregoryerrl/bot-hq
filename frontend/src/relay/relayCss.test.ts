@@ -134,6 +134,10 @@ describe("relay.css", () => {
     expect(all(".relay .rl-tmeta .rl-proj")).toMatch(/min-width: 0/);
   });
 
+  it("marks each option that was not picked with a bullet", () => {
+    expect(all(".relay .rl-offered ul")).toMatch(/list-style: disc/);
+  });
+
   it("draws what a station's cards ask in yellow, and a halt that wakes by itself in no colour of its own", () => {
     const yellow = rules.filter((r) => /color: var\(--warn\)/.test(r.body)).flatMap((r) => selectorsOf(r.prelude));
     expect(yellow).toContain(".relay .rl-tune .rl-linecards");
