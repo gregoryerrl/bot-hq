@@ -11455,7 +11455,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
     async fn a_card_without_a_reviewer_needs_files_it_can_read() {
         let mut said = Vec::new();
         for overridden in [false, true] {
-            for (name, why) in [("gone.md", "No such file"), ("folder", "not a regular file"), ("large.md", "is too large")] {
+            for (name, why) in [("gone.md", None), ("folder", Some("not a regular file")), ("large.md", Some("is too large"))] {
                 let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
                 let (bridge, storage, _eyes, path, _body) = outward_fixture(&data, &repo).await;
                 if overridden {
@@ -11466,11 +11466,13 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
                 }
                 std::fs::create_dir(repo.path().join("folder")).unwrap();
                 std::fs::File::create(repo.path().join("large.md")).unwrap().set_len(64 * 1024 * 1024 + 1).unwrap();
+                // What the system says of a file that is not there differs by platform.
+                let why = why.map_or_else(|| std::fs::metadata(repo.path().join(name)).unwrap_err().to_string(), str::to_string);
                 let file = posix_path(&repo.path().join(name));
                 // The second file: every one of them is read.
                 let command = format!("gh issue comment 5 --body-file {path}; gh issue comment 6 --body-file {file}");
                 let refused = bridge.park_gated_command("s1", "hands", &command).await.err().map(|e| e.to_string()).unwrap_or_default();
-                let told = refused.contains(&format!("outward publish held: cannot read {file}")) && refused.contains(why);
+                let told = refused.contains(&format!("outward publish held: cannot read {file}")) && refused.contains(&why);
                 let cards = storage.pending_gate_ids("s1").await.unwrap().len();
                 said.push((overridden, name, told && cards == 0, refused));
                 // One that can be read gets its card, tied to the text.
