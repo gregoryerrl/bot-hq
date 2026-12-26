@@ -39,9 +39,8 @@ export function Ticker() {
   const nameTasks = useTicker((s) => s.nameTasks);
   const before = useRef<Board[]>([]);
   useEffect(() => {
-    const changed = changedTasks(before.current, boards);
+    for (const board of boards) nameTasks(board.project.project, changedTasks(before.current, [board]));
     before.current = boards;
-    if (changed.length > 0) nameTasks(changed);
   }, [boards, nameTasks]);
   const { data: sessions } = useTauriQuery<SessionInfo[]>("list_sessions");
   const last = events[events.length - 1];

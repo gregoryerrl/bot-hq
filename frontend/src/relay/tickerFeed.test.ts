@@ -74,19 +74,24 @@ describe("the ticker store", () => {
     ]);
   });
 
-  it("names the planner's tasks on its last event alone, once, and not long after it", () => {
+  it("names the planner's tasks on the last event of their project alone, once, and not long after it", () => {
     const { push, nameTasks } = useTicker.getState();
     const lines = () => useTicker.getState().events.map((e) => [e.label, e.task]);
     const plain = ["something in the planner changed", null];
     push("native:changed", { project: "alpha" }, 1000);
     push("native:changed", { project: "alpha" }, 2000);
+    // Of another project, and of none that is known: neither names a task of alpha.
+    push("native:changed", { project: "beta" }, 2500);
+    push("native:changed", { project: null }, 2600);
     push("session:closed", { session_id: "s-a" }, 3000);
-    nameTasks([], 3000);
-    nameTasks([{ number: 7, title: "late" }], 2001 + NAMED_WITHIN_MS);
-    expect(lines()).toEqual([plain, plain, ["session closed", null]]);
-    nameTasks([{ number: 7, title: "the export" }, { number: 9, title: "b" }, { number: 4, title: "c" }], 3000);
-    nameTasks([{ number: 9, title: "b" }], 3000);
-    expect(lines()).toEqual([plain, ["planner task 7 and 2 more changed", "the export"], ["session closed", null]]);
+    nameTasks("alpha", [], 3000);
+    nameTasks("alpha", [{ number: 7, title: "late" }], 2001 + NAMED_WITHIN_MS);
+    nameTasks("gamma", [{ number: 7, title: "elsewhere" }], 3000);
+    const rest = [plain, plain, ["session closed", null]];
+    expect(lines()).toEqual([plain, plain, ...rest]);
+    nameTasks("alpha", [{ number: 7, title: "the export" }, { number: 9, title: "b" }, { number: 4, title: "c" }], 3000);
+    nameTasks("alpha", [{ number: 9, title: "b" }], 3000);
+    expect(lines()).toEqual([plain, ["planner task 7 and 2 more changed", "the export"], ...rest]);
   });
 
   it("follows what is written in the chats, the newest, once the line before has stood", () => {

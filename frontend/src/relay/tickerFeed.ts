@@ -142,9 +142,9 @@ export function changedTasks(before: readonly Board[], now: readonly Board[]): T
 interface TickerStore {
   events: TickerEvent[];
   push: (kind: string, payload: unknown, at?: number) => void;
-  /** Names the tasks whose records differ since the planner's last event, on
-   *  that event's line. */
-  nameTasks: (changed: Pick<TaskView, "number" | "title">[], now?: number) => void;
+  /** Names the tasks of `project` whose records differ since the planner's last
+   *  event of that project, on that event's line. */
+  nameTasks: (project: string, changed: Pick<TaskView, "number" | "title">[], now?: number) => void;
   reset: () => void;
 }
 
@@ -167,9 +167,9 @@ export const useTicker = create<TickerStore>((set) => ({
     };
     set((s) => ({ events: [...s.events, e].slice(-TICKER_KEEP) }));
   },
-  nameTasks: ([first, ...more], now = Date.now()) =>
+  nameTasks: (project, [first, ...more], now = Date.now()) =>
     set(({ events }) => {
-      const last = events.filter((e) => e.kind === PLANNER).at(-1);
+      const last = events.filter((e) => e.kind === PLANNER && e.project === project).at(-1);
       if (!first || !last || last.task !== null || now - last.at > NAMED_WITHIN_MS) return {};
       const label = `planner task ${first.number}${more.length > 0 ? ` and ${more.length} more` : ""} changed`;
       return { events: events.map((e) => (e === last ? { ...e, label, task: first.title } : e)) };

@@ -141,6 +141,34 @@ describe("the frame", () => {
     expect(await screen.findByText("planner task 7 changed · write the export")).toBeInTheDocument();
   });
 
+  it("gives a project's changed task to that project's event alone, whichever board is read first", async () => {
+    const status: Record<string, string> = { alpha: "agreed", beta: "agreed" };
+    const task: Record<string, object> = { alpha: { id: 31, number: 7, title: "write the export" }, beta: { id: 32, number: 4, title: "trim the log" } };
+    const plain = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (command, args) => {
+      if (command === "native_projects") return [{ project: "alpha" }, { project: "beta" }];
+      const project = (args as { project: string } | undefined)?.project ?? "";
+      if (command === "native_tasks")
+        return { project: { project }, tasks: [{ ...task[project], status: status[project], hold: false, archived_at: null, run: null, start_request: null }] };
+      return plain(command, args);
+    });
+    renderRelay();
+    await waitFor(() => expect(handlers.has("native:changed")).toBe(true));
+    await waitFor(() => expect(mockInvoke.mock.calls.filter(([c]) => c === "native_tasks").length).toBeGreaterThan(1));
+    await screen.findByRole("heading", { name: "Nothing waits on you" });
+    const reread = (project: string) => act(() => queryClient.invalidateQueries({ queryKey: ["native_tasks", { project }] }));
+    const line = () => screen.getByLabelText("Latest event").textContent?.replace(/^\d\d:\d\d/, "");
+    status["alpha"] = status["beta"] = "done";
+    act(() => handlers.get("native:changed")!({ project: "alpha" }));
+    act(() => handlers.get("native:changed")!({ project: "beta" }));
+    await reread("alpha");
+    expect(line()).toBe("something in the planner changed · beta");
+    await reread("beta");
+    expect(line()).toBe("planner task 4 changed · trim the log");
+    const said = useTicker.getState().events.map((e) => [e.project, e.task]);
+    expect(said).toEqual([["alpha", "write the export"], ["beta", "trim the log"]]);
+  });
+
   it("leads back from a session to the page it was opened from, and marks Settings", async () => {
     const router = renderRelay("/relay/agents");
     await screen.findByRole("navigation", { name: "Relay pages" });
