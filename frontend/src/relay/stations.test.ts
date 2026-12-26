@@ -353,4 +353,16 @@ describe("chatRows", () => {
     expect(placed.rows.map((r) => r.text)).toEqual(["driver 1", "Which one?", "driver 3", "Provider limit reached."]);
     expect(placed.standing).toBe(placed.rows[3]);
   });
+
+  it("takes no released halt for the one that stands, though both say the same", () => {
+    const rows = chatRows([], 10, all(row(1), row(3)), ["driver"]).rows;
+    const limit = (declared_at: string) => ({ declared_by: "bot-hq", reason: "Provider limit reached.", declared_at });
+    const [first, second] = [limit("2027-01-01T00:00:00Z"), limit("2027-01-01T05:00:00Z")];
+    const placed = withHalt(withReleased(rows, [first], false), second);
+    expect(placed.rows.map((r) => [r.text, r.at]).slice(2)).toEqual([
+      ["Provider limit reached.", first.declared_at],
+      ["Provider limit reached.", second.declared_at],
+    ]);
+    expect(placed.standing).toBe(placed.rows[3]);
+  });
 });

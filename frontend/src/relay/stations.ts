@@ -438,7 +438,8 @@ export function withReleased(
  * The chat with the halt that stands in it, and which row that is. A halt the
  * Driver declared is among the rows already, the last of them with its words;
  * another's (a provider limit's, a peer's), or one whose call is not read yet,
- * is put where it was declared.
+ * is put where it was declared. A released one that was put in
+ * (`withReleased`) is not it, whatever its words: a limit says the same twice.
  */
 export function withHalt(
   rows: ChatRow[],
@@ -446,7 +447,7 @@ export function withHalt(
 ): { rows: ChatRow[]; standing: ChatRow | null } {
   if (!halt) return { rows, standing: null };
   const last = [...rows].reverse().find((r) => r.halt);
-  if (last && last.slug === halt.declared_by && last.text === halt.reason.trim()) return { rows, standing: last };
+  if (last && last.id > 0 && last.slug === halt.declared_by && last.text === halt.reason.trim()) return { rows, standing: last };
   const at = parseUtcMs(halt.declared_at);
   const later = rows.findIndex((r) => parseUtcMs(r.at) > at);
   const place = later < 0 ? rows.length : later;
