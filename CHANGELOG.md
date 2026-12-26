@@ -77,7 +77,7 @@ and in `docs/rebuild-archive/`.
 
 **Relay: the ticker names a planner task on its own project's line.** When two projects changed at nearly the same time, the task of one could be named on the line of the other.
 
-**The question that closes a session belongs to that session.** In the classic interface you could ask to close one session and open another before its files were listed. The list and the button then stood on the other session's page, and the button would have closed that one. The question goes now when you open another session, and an answer that comes late is dropped.
+**The question that closes a session belongs to that session.** In the classic interface you could ask to close one session and open another before its files were listed. The list and the button then stood on the other session's page, and the button would have closed that one. The question goes now when you open another session, and an answer that comes late is dropped. The same holds for a title that you are typing and for the error of its rename: Enter could give the typed title to the session opened since.
 
 **Relay: a message and an answer staged right after each other both wait.** The second was refused as if somebody else had changed what waits, and had to be sent again. They are taken one after the other now. The message box on a session's page takes its turn with them too: a pick made there no longer drops an answer that you stage in the Driver radio at the same moment, and does not bring one back that you just took back.
 

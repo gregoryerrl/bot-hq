@@ -317,6 +317,9 @@ export function SessionView() {
     shownRef.current = sessionId;
     setCloseAsked(null);
     setCloseError(null);
+    // So does a title that is typed, and the error of its rename.
+    setEditingTitle(null);
+    setRenameError(null);
   }, [sessionId]);
   const atClose = closeAsked?.seen ?? null;
   const dirtyCount = atClose?.dirty_count ?? 0;
@@ -346,7 +349,7 @@ export function SessionView() {
       queryClient.invalidateQueries({ queryKey: ["get_session"] });
       queryClient.invalidateQueries({ queryKey: ["list_sessions"] });
     } catch (e) {
-      setRenameError(errorMessage(e));
+      if (shownRef.current === sessionId) setRenameError(errorMessage(e));
     }
   };
 

@@ -87,6 +87,9 @@ const APPROVAL_ROW = {
 // What the close dialog reads, and what the close was asked with.
 const closing = vi.hoisted(() => ({ of: {} as Record<string, unknown>, seen: null as unknown, changed: null as unknown, asked: [] as Record<string, unknown>[] }));
 
+// What `rename_session` was asked with, and how it answers.
+const renamed = vi.hoisted(() => ({ asked: [] as Record<string, unknown>[], answer: Promise.resolve() as Promise<unknown> }));
+
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn((cmd: string, args?: Record<string, unknown>) => {
     switch (cmd) {
@@ -119,6 +122,9 @@ vi.mock("@tauri-apps/api/core", () => ({
         return Promise.resolve(roster.rows);
       case "list_session_tray":
         return Promise.resolve(tray.rows);
+      case "rename_session":
+        renamed.asked.push(args ?? {});
+        return renamed.answer;
       case "check_session_dirty":
         return Promise.resolve(closing.of[args!["sessionId"] as string] ?? closing.seen);
       case "close_session":
@@ -733,6 +739,38 @@ describe("SessionView close", () => {
     });
     afterEach(() => {
       closing.of = {};
+    });
+
+    it("gives it neither the title typed for the one before nor the error of its rename", async () => {
+      renamed.asked = [];
+      let fail = () => {};
+      renamed.answer = new Promise((_, no) => (fail = () => no({ kind: "Internal", message: "busy" })));
+      const box = () => screen.queryByRole("textbox", { name: "Session title" });
+      const type = async (value: string) => {
+        fireEvent.click(await screen.findByRole("button", { name: "Rename session" }));
+        fireEvent.change(box()!, { target: { value } });
+      };
+      try {
+        renderSessionView();
+        await type("fix the lexer");
+        fireEvent.keyDown(box()!, { key: "Enter" });
+        await type("fix the parser");
+        act(() => goTo("/session/s2"));
+        expect(box()).toBeNull();
+        fail();
+        await settled();
+        expect(box()).toBeNull();
+        expect(screen.queryByText("Rename failed:")).toBeNull();
+        expect(renamed.asked).toEqual([{ sessionId: "s1", title: "fix the lexer" }]);
+        // One of its own is said, until another session is shown.
+        await type("fix the emitter");
+        fireEvent.keyDown(box()!, { key: "Enter" });
+        expect(await screen.findByText("Rename failed:")).toBeInTheDocument();
+        act(() => goTo("/session/s1"));
+        expect(screen.queryByText("Rename failed:")).toBeNull();
+      } finally {
+        renamed.answer = Promise.resolve();
+      }
     });
 
     it("drops the list of the one before that comes late", async () => {
