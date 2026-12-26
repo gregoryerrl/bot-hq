@@ -114,6 +114,9 @@ impl SignalingBridge {
                 (shown, text)
             }
         };
+        // Before it is cut: a page that ends inside an address shows a half of
+        // it that no mask knows, and the next page shows the other.
+        let text = super::account_mask::AccountMask::read(storage).await?.text(&text).unwrap_or(text);
         anyhow::ensure!(
             offset_bytes <= text.len() && text.is_char_boundary(offset_bytes),
             "offset_bytes must be a UTF-8 boundary in this halt's text"
@@ -285,6 +288,28 @@ mod tests {
         for request in &reads[..3] {
             let read = control(&r, request.clone()).await.unwrap();
             assert!(clean(&read), "released, {request}: {read}");
+        }
+    }
+
+    /// An address on a page's edge is in neither page, wherever the edge falls
+    /// in it: before, inside or behind its name, by the page's length or by the
+    /// caller's own offset.
+    #[tokio::test]
+    async fn an_address_on_a_pages_edge_is_in_no_page() {
+        let r = rig().await;
+        let address = "first.last@example.com";
+        let roster = r.storage.participants_for_session("t").await.unwrap();
+        r.storage.set_account_at_spawn(roster[0].id, "/accounts/two", Some(address), None).await.unwrap();
+        for before in [PAGE_BYTES - address.len() - 1, PAGE_BYTES - 11, PAGE_BYTES - 10, PAGE_BYTES - 5, PAGE_BYTES - 1] {
+            let reason = format!("{} {address} is signed in", "w".repeat(before - 1));
+            let id = halt(&r, &reason).await;
+            let (_, text) = whole(&r, Some(&id)).await;
+            assert_eq!(text, reason.replace(address, "[address]"), "{before}");
+        }
+        let id = halt(&r, &format!("As {address} .")).await;
+        for (offset, shown) in [(0, "As [address] ."), (3, "[address] ."), (4, "address] .")] {
+            let page = control(&r, json!({"action": "halt", "session_id": "t", "halt_id": id, "offset_bytes": offset})).await.unwrap();
+            assert_eq!((page["body"].as_str(), &page["total_bytes"]), (Some(shown), &json!(14)));
         }
     }
 
