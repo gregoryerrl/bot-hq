@@ -535,6 +535,51 @@ async fn a_file_written_anew_while_it_is_read_is_no_trouble() {
     panic!("it never came to an end");
 }
 
+/// The number that opens a file is of the same moment as the text that is shown:
+/// a file that takes its place under the same path never gives a hit its own.
+#[tokio::test]
+async fn a_hit_never_gets_the_number_of_the_file_that_took_its_place() {
+    let f = fixture().await;
+    f.db.upsert_project("alpha", "alpha", None, None, None).await.unwrap();
+    let (index, mut indexer) = f.indexed().await;
+    let zebra = question("zebra");
+    let mut listed = f.db.upsert_cl_index("alpha", "a.md", "", None).await.unwrap();
+    for waits in 1..60 {
+        f.file(waits, "alpha", "a.md", &[("A", "zebra")]).await;
+        while indexer.sweep_library().await.unwrap() {}
+        let row = ask(&index, &zebra).await[0];
+        let mut reading = Box::pin(index.whole(f.db.pool(), &zebra.words, row, true));
+        let mut read = None;
+        for _ in 0..waits {
+            if let std::task::Poll::Ready(whole) = futures::poll!(&mut reading) {
+                read = Some(whole);
+                break;
+            }
+            // What it waits for is there when it goes on.
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        f.db.delete_cl_index("alpha", "a.md").await.unwrap();
+        f.file(0, "alpha", "a.md", &[("A", "a lion")]).await;
+        let next = f.db.upsert_cl_index("alpha", "a.md", "", None).await.unwrap();
+        assert_ne!(next, listed);
+        let ended = read.is_some();
+        let whole = match read {
+            Some(whole) => whole,
+            None => reading.await,
+        };
+        if let Some(whole) = whole.unwrap() {
+            let Place::Library { file, .. } = whole.place else { panic!("{:?}", whole.place) };
+            assert_eq!(file, Some(listed), "stopped at wait {waits}");
+        }
+        if ended {
+            // Every wait had its turn.
+            return assert!(waits > 4, "{waits}");
+        }
+        listed = next;
+    }
+    panic!("it never came to an end");
+}
+
 /// A file of the Library is found by its text, its headings and its path, in no
 /// session, and follows what the Library's scan makes of it.
 #[tokio::test]

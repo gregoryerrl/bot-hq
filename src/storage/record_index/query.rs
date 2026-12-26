@@ -312,6 +312,8 @@ struct Source {
 #[derive(Default)]
 struct Pile {
     documents: HashMap<(Kind, i64), Arc<(String, Vec<parts::Part>)>>,
+    /// The number in the Library's own list of each file in `documents`.
+    files: HashMap<i64, Option<i64>>,
     /// The text that was read and masked.
     bytes: usize,
 }
@@ -476,7 +478,18 @@ impl RecordIndex {
                 let made = match pile.documents.get(&(Kind::Library, id)).cloned() {
                     Some(made) => made,
                     None => {
-                        let Some(sections) = sections_of(record, &project, &path, &state).await.record(reading)? else { return Ok(None) };
+                        // Its text and its number are of ONE moment: another
+                        // file can take its place under the same path.
+                        let mut moment = record.begin().await.record(reading)?;
+                        let Some(sections) = sections_of(&mut *moment, &project, &path, &state).await.record(reading)? else { return Ok(None) };
+                        let file: Option<i64> = sqlx::query_scalar("SELECT id FROM cl_index WHERE project_id = ? AND file_path = ?")
+                            .bind(&project)
+                            .bind(&path)
+                            .fetch_optional(&mut *moment)
+                            .await
+                            .record(reading)?;
+                        moment.rollback().await.record(reading)?;
+                        pile.files.insert(id, file);
                         let made = Arc::new(off_thread(move || parts::document(&parts::library(&sections), mask)).await?);
                         pile.bytes += made.0.len();
                         pile.documents.insert((Kind::Library, id), Arc::clone(&made));
@@ -486,12 +499,7 @@ impl RecordIndex {
                 let (body, cut) = &*made;
                 let Some((n, heading)) = usize::try_from(part).ok().and_then(|n| Some((n, cut.get(n)?.heading.clone()))) else { return Ok(None) };
                 let (own, text) = if all { parts::named(&path, body, mask) } else { parts::searched(&path, body, cut, n, mask) };
-                let file: Option<i64> = sqlx::query_scalar("SELECT id FROM cl_index WHERE project_id = ? AND file_path = ?")
-                    .bind(&project)
-                    .bind(&path)
-                    .fetch_optional(record)
-                    .await
-                    .record(reading)?;
+                let file = pile.files.get(&id).copied().flatten();
                 let place = Place::Library { file, project: project.clone(), path: mask(&path).into_owned(), part, parts: cut.len() as i64, heading };
                 Ok(Some(Source { row, session: project, at, who, place, sections: vec![(None, own..text.len())], text }))
             }
