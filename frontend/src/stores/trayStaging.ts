@@ -34,7 +34,10 @@ interface TrayStagingStore {
   handOver: (sessionId: string, choiceIds: readonly string[], over?: boolean) => void;
   /** Drop a session's staging, except what is held — called after a
    *  successful Send and after the delivery of a staged response. */
-  clear: (sessionId: string) => void;
+  clear: (sessionId: string, delivered?: boolean) => void;
+  delivered: Record<string, number>;
+  returned: Record<string, number>;
+  tookBack: (sessionId: string) => void;
 }
 
 const NO_PICKS: Record<string, string> = {};
@@ -43,6 +46,9 @@ const without = (held: readonly string[] | undefined, ids: readonly string[]) =>
   (held ?? []).filter((id) => !ids.includes(id));
 
 export const useTrayStaging = create<TrayStagingStore>((set) => ({
+  delivered: {},
+  returned: {},
+  tookBack: (id) => set((s) => ({ returned: { ...s.returned, [id]: (s.returned[id] ?? 0) + 1 } })),
   staged: {},
   held: {},
   stage: (sessionId, choiceId, picked, held = false) =>
@@ -68,14 +74,17 @@ export const useTrayStaging = create<TrayStagingStore>((set) => ({
     set((s) => ({
       held: { ...s.held, [sessionId]: [...without(s.held[sessionId], choiceIds), ...(over ? [] : choiceIds)] },
     })),
-  clear: (sessionId) =>
+  clear: (sessionId, delivered = false) =>
     set((s) => {
-      if (!s.staged[sessionId]) return s;
+      if (!s.staged[sessionId] && !delivered) return s;
       const staged = { ...s.staged };
-      const kept = Object.entries(s.staged[sessionId]).filter(([id]) => s.held[sessionId]?.includes(id));
+      const kept = Object.entries(s.staged[sessionId] ?? {}).filter(([id]) => s.held[sessionId]?.includes(id));
       if (kept.length > 0) staged[sessionId] = Object.fromEntries(kept);
       else delete staged[sessionId];
-      return { staged };
+      // Advance the live composer's tick together with clearing the picks.
+      return { staged, delivered: delivered
+        ? { ...s.delivered, [sessionId]: (s.delivered[sessionId] ?? 0) + 1 }
+        : s.delivered };
     }),
 }));
 

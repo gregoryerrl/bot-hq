@@ -17,6 +17,8 @@ import { useHealthStore, type AgentHealth } from "./stores/health";
 import { useContextStore } from "./stores/context";
 import { useChatStore } from "./stores/chat";
 import { useActivityStore, type PauseDetail, type SessionActivity } from "./stores/activity";
+import { inTurn } from "./lib/staging";
+import type { StagedResponseView } from "./lib/bindings";
 import { useTrayStaging } from "./stores/trayStaging";
 import {
   busyBySlot,
@@ -44,9 +46,36 @@ export function Providers({ children }: { children: ReactNode }) {
   return (
     <QueryClientProvider client={queryClient}>
       <GlobalEventSync />
+      <StageDeliverySync />
       {children}
     </QueryClientProvider>
   );
+}
+
+/** One listener for both shells, including sessions whose page is closed.
+ * Decide from the backend after earlier slot changes, never a cached id. */
+export function StageDeliverySync() {
+  const client = useQueryClient();
+  const refresh = (sessionId: string, delivered: boolean) => {
+    const draft = () => localStorage.getItem(draftKeyFor(sessionId));
+    const files = () => localStorage.getItem(draftFilesKeyFor(sessionId));
+    const returned = () => useTrayStaging.getState().returned[sessionId];
+    const words = draft(), attachments = files(), before = returned();
+    const key = ["get_staged_response", { sessionId }];
+    void inTurn(sessionId, async () => {
+      const slot = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
+      await client.cancelQueries({ queryKey: key });
+      client.setQueryData(key, slot);
+      if (!delivered || slot || before !== returned() || words !== draft() || attachments !== files()) return;
+      localStorage.removeItem(draftKeyFor(sessionId));
+      localStorage.removeItem(draftFilesKeyFor(sessionId));
+      useTrayStaging.getState().clear(sessionId, true);
+      void client.invalidateQueries({ queryKey: ["list_session_tray", { sessionId }] });
+    }).catch(() => {}); // A failed read authorizes no cleanup.
+  };
+  useTauriEvent<{ session_id: string }>("session:stage_delivered", (p) => refresh(p.session_id, true), [client]);
+  useTauriEvent<{ session_id: string }>("session:stage_merged", (p) => refresh(p.session_id, false), [client]);
+  return null;
 }
 
 // Per-event invalidation targets. Query keys are `[command, args]`
@@ -344,39 +373,6 @@ function GlobalEventSync() {
     invalidate(CONFIGURATION_KEYS);
   }, [invalidate]);
 
-  // A staged message DELIVERED clears that session's persisted composer draft
-  // — for ANY session, mounted or not. `SessionView` clears the live box and
-  // the key for the session on screen; a delivery to a session the user is not
-  // looking at (the dashboard, another session — they run several) reached no
-  // handler, the key kept the sent text, and the box refilled on return
-  // (issues.md #3). The composer also drops the key at stage time; this is the
-  // half that catches a stage made before that shipped, or from another view.
-  // …and (round 13, issues.md "still happening"): the localStorage half alone
-  // left THREE stale artifacts behind for an unmounted view — the non-null
-  // `get_staged_response` cache, the session's picks in the module-level
-  // trayStaging store, and the un-refreshed tray rows. On return, the cached
-  // response re-marked the box staged (rehydrating the DELIVERED text into
-  // it), and the re-stage effect could see answered rows + surviving picks and
-  // re-stage — i.e. resend — the message. Clearing all of it here, at the one
-  // handler that always hears the delivery, is the whole fix; the mounted
-  // SessionView handler stays as the fast path.
-  const onStageDelivered = useCallback(
-    (p: { session_id: string }) => {
-      localStorage.removeItem(draftKeyFor(p.session_id));
-      localStorage.removeItem(draftFilesKeyFor(p.session_id));
-      queryClient.setQueryData(
-        ["get_staged_response", { sessionId: p.session_id }],
-        null,
-      );
-      useTrayStaging.getState().clear(p.session_id);
-      void queryClient.invalidateQueries({
-        queryKey: ["list_session_tray", { sessionId: p.session_id }],
-      });
-    },
-    [queryClient],
-  );
-
-  useTauriEvent("session:stage_delivered", onStageDelivered, [onStageDelivered]);
   useTauriEvent("session:pending_choice", onTray, [onTray]);
   useTauriEvent("session:choice_resolved", onCardSettled, [onCardSettled]);
   useTauriEvent("session:card_noted", onTray, [onTray]);

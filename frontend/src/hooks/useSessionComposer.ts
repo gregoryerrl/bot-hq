@@ -3,7 +3,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery } from "./useInvoke";
 import { usePromptcodes } from "./usePromptcodes";
-import { useTauriEvent } from "./useTauriEvent";
 import { draftKeyFor } from "../components/ChatInput";
 import { isApproval, isTrayItem, type TrayRow } from "../components/HaltBanner";
 import { useTrayStaging, stagedFor } from "../stores/trayStaging";
@@ -107,51 +106,12 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
     handOver(sessionId, picks.filter((p) => mine[p.choice_id] === p.picked).map((p) => p.choice_id));
   };
 
-  // The Stage toggle (2026-08-15): the backend holds the staged response;
-  // this query is the toggle's source of truth (reload-safe). Delivery fires
-  // `session:stage_delivered` — bump the tick (clears the composer draft),
-  // drop the consumed tray picks, and refetch everything the delivery moved.
-  const { data: stagedResp = null, refetch: refetchStaged } = useTauriQuery<{
-    text: string;
-    picks: StagedPick[];
-  } | null>("get_staged_response", { sessionId });
-  const [deliveredTick, setDeliveredTick] = useState(0);
-  useTauriEvent<{ session_id: string }>(
-    "session:stage_delivered",
-    (payload) => {
-      if (payload.session_id !== sessionId) return;
-      setDeliveredTick((t) => t + 1);
-      // **Clear the PERSISTED draft too, not just the live box.**
-      //
-      // `deliveredTick` is a transient edge, and only a MOUNTED ChatInput can
-      // observe it. ChatInput is unmounted whenever an approval gate holds the
-      // input slot (`pendingApprovals.length > 0`), so a staged message
-      // delivered during a gate bumps the tick with nobody watching: on
-      // remount `prevTickRef` seeds to the current tick, sees no change, and
-      // the box re-seeds itself from this key — the delivered message, back in
-      // the box, needing a manual clear.
-      //
-      // Removing the key here makes the clear survive that, because it is
-      // durable state rather than an event nobody heard. The tick still does
-      // the in-memory clear for the common mounted case; this is the half that
-      // cannot be missed.
-      localStorage.removeItem(draftKeyFor(sessionId));
-      clearStaged(sessionId);
-      // Drop the delivered content NOW rather than waiting for the refetch.
-      // The refetch is async, so until it lands `stagedResp` still describes a
-      // message the backend has already sent — and a stale non-null staged
-      // response beside a freshly cleared box is what refilled the composer.
-      // ChatInput guards this too; closing the window here means the guard is
-      // a backstop rather than the only thing standing between the user and
-      // clearing the box by hand.
-      queryClient.setQueryData(["get_staged_response", { sessionId }], null);
-      void refetchStaged();
-      void queryClient.invalidateQueries({
-        queryKey: ["list_session_tray", { sessionId }],
-      });
-    },
-    [sessionId, clearStaged, refetchStaged, queryClient],
+  // StageDeliverySync reads the slot once for the entire window.
+  const { data: stagedResp = null, refetch: refetchStaged } = useTauriQuery<StagedResponseView | null>(
+    "get_staged_response", { sessionId },
   );
+  const [localTick, setDeliveredTick] = useState(0);
+  const deliveredTick = localTick + useTrayStaging((s) => s.delivered[sessionId] ?? 0);
   // Picks staged AFTER the message was staged must ride too: re-stage with
   // the same text whenever the pick set changes while staged, so the backend
   // snapshot always equals what the tray shows as staged.
@@ -293,6 +253,7 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
             setDeliveredTick((t) => t + 1);
             throw new Error("nothing is staged any more: it was delivered, or taken back elsewhere");
           }
+          useTrayStaging.getState().tookBack(sessionId);
           // Those another page staged meanwhile too.
           const mine = stagedFor(useTrayStaging.getState().staged, sessionId);
           handOver(sessionId, trayRows.filter((r) => r.user_only_reason && mine[r.choice_id]).map((r) => r.choice_id), false);

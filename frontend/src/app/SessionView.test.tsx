@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useLayoutEffect } from "react";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { StageDeliverySync } from "../Providers";
 import { SessionView } from "./SessionView";
 import { useActivityStore } from "../stores/activity";
 import { useHealthStore } from "../stores/health";
@@ -122,6 +123,8 @@ vi.mock("@tauri-apps/api/core", () => ({
         return Promise.resolve(null);
       case "list_session_participants":
         return Promise.resolve(roster.rows);
+      case "get_staged_response":
+        return Promise.resolve(null);
       case "list_session_tray":
         return Promise.resolve(tray.rows);
       case "rename_session":
@@ -183,6 +186,7 @@ const newClient = () => new QueryClient({ defaultOptions: { queries: { retry: fa
 function renderSessionView(qc = newClient()) {
   return render(
     <QueryClientProvider client={qc}>
+      <StageDeliverySync />
       <MemoryRouter initialEntries={["/session/s1"]}>
         <Elsewhere />
         <Routes>
@@ -625,7 +629,7 @@ describe("SessionView context readings (rc3 P7)", () => {
   /// **The wire: a staged delivery clears the PERSISTED draft.**
   ///
   /// Lives here rather than in `ChatInput.test.tsx` because the production line
-  /// is in `SessionView`'s `session:stage_delivered` handler, and that file
+  /// is in the window's `session:stage_delivered` handler, and that file
   /// imports only `ChatInput`. Two tests written there first could not execute
   /// it — one performed the `removeItem` itself and asserted the result — so
   /// deleting the production call left both green (round 6, EYES `98391847`).
@@ -655,8 +659,8 @@ describe("SessionView context readings (rc3 P7)", () => {
       __listeners: Map<string, (e: { payload: unknown }) => void>;
     };
     const deliver = events.__listeners.get("session:stage_delivered");
-    expect(deliver, "SessionView must subscribe to session:stage_delivered").toBeTruthy();
-    act(() => deliver!({ payload: { session_id: "s1" } }));
+    expect(deliver, "the window must subscribe to session:stage_delivered").toBeTruthy();
+    await act(async () => deliver!({ payload: { session_id: "s1" } }));
 
     expect(
       localStorage.getItem(draftKeyFor("s1")),
@@ -673,9 +677,9 @@ describe("SessionView context readings (rc3 P7)", () => {
     const events = (await import("@tauri-apps/api/event")) as unknown as {
       __listeners: Map<string, (e: { payload: unknown }) => void>;
     };
-    act(() =>
+    await act(async () =>
       events.__listeners.get("session:stage_delivered")!({
-        payload: { session_id: "s2" },
+        payload: { session_id: "s1" },
       }),
     );
     expect(localStorage.getItem(draftKeyFor("s2"))).toBe("someone else's draft");

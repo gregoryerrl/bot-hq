@@ -170,7 +170,16 @@ describe("useSessionComposer", () => {
     it("does not put back the answer that is taken back there", async () => {
       slot = { text: "later", picks: [] };
       const at = await both();
+      const answer = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation(async (cmd, args) => {
+        const out = await answer(cmd, args);
+        if (cmd === "stage_user_response" && slot?.picks.length === 1 && slot.picks[0].choice_id === "c-2") {
+          slot.id = "assigned";
+        }
+        return out;
+      });
       await act(() => at.current.radio.stage("", [pick("c-2")]));
+      await waitFor(() => expect(at.current.radio.staged?.id).toBe("assigned"));
       await settled();
       await act(async () => {
         const there = at.current.radio.takeBack("c-2");

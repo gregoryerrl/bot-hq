@@ -1,7 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { draftKeyFor } from "../components/ChatInput";
-import { useTauriEvent } from "../hooks/useTauriEvent";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { StagedPick, StagedRead, StagedResponseView } from "../lib/bindings";
 import { inTurn } from "../lib/staging";
@@ -49,13 +48,6 @@ export function useStaged(sessionId: string) {
     queryClient.setQueryData(key, slot);
     return new Promise<void>((done) => setTimeout(() => done(dropPicks()), 0));
   };
-  useTauriEvent<{ session_id: string }>(
-    "session:stage_delivered",
-    (payload) => {
-      if (payload.session_id === sessionId) void show(null, () => useTrayStaging.getState().clear(sessionId));
-    },
-    [sessionId, queryClient],
-  );
   // Each card and the message box has a hook of its own, over the one slot: two
   // changes asked for at the same moment go one after the other.
   return {
@@ -77,7 +69,7 @@ export function useStaged(sessionId: string) {
         const slot = { text: text || (now?.text ?? ""), picks: [...(now?.picks ?? []), ...picks] };
         await change("stage_user_response", { ...slot }, now);
         for (const p of picks) useTrayStaging.getState().stage(sessionId, p.choice_id, p.picked);
-        queryClient.setQueryData(key, slot);
+        await read.refetch();
       }),
     /** Takes one part out of the slot, a card's answer or (`null`) the message,
      *  and hands back its words; the rest stays staged. */
@@ -94,7 +86,9 @@ export function useStaged(sessionId: string) {
         const empty = !left.text.trim() && left.picks.length === 0;
         if (empty) await change("unstage_user_response", {}, now);
         else await change("stage_user_response", { text: left.text, picks: left.picks }, now);
-        await show(empty ? null : left, () => {
+        if (choiceId === null) useTrayStaging.getState().tookBack(sessionId);
+        const current = empty ? null : (await read.refetch()).data;
+        await show(current ?? null, () => {
           if (choiceId !== null) useTrayStaging.getState().unstage(sessionId, choiceId);
         });
         return words;

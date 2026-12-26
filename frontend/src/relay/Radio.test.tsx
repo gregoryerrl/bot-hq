@@ -759,6 +759,14 @@ describe("the Driver radio", () => {
     fireEvent.submit(box.closest("form")!);
     await radio().findByText("Staged: delivered when its turn ends.");
     expect(calls("stage_user_response")).toHaveLength(2);
+    // A failed send can merge the newer stage into a fresh slot.
+    slot = { id: "merged", text: "first and second", picks: [] };
+    act(() => fire("session:stage_merged", { session_id: "s-drv" }));
+    await radio().findByText("first and second");
+    const reads = calls("get_staged_response").length;
+    act(() => fire("session:stage_delivered", { session_id: "s-drv", id: "older" }));
+    await waitFor(() => expect(calls("get_staged_response").length).toBe(reads + 1));
+    expect(radio().getByText("first and second")).toBeInTheDocument();
     // Delivered: the note goes, and what was typed since stays.
     fireEvent.change(box, { target: { value: "One more." } });
     slot = null;

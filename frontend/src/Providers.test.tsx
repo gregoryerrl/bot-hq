@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
+import { inTurn } from "./lib/staging";
 import { Providers } from "./Providers";
 import { useActivityStore } from "./stores/activity";
 import { useHealthStore } from "./stores/health";
@@ -81,7 +82,7 @@ describe("Providers — the slot-shaped runtime wire", () => {
       },
     );
     // `get_session_runtime` is the only command Providers itself calls.
-    mockInvoke.mockResolvedValue([]);
+    mockInvoke.mockImplementation(async (cmd) => cmd === "get_staged_response" ? null : []);
     useActivityStore.setState({ bySession: {}, busyBySession: {} });
     useHealthStore.setState({
       bySession: {},
@@ -179,13 +180,54 @@ describe("Providers — the slot-shaped runtime wire", () => {
     expect(useContextStore.getState().bySession.s1?.hands).toBeUndefined();
   });
 
+  it.each(["newer", "failed", "taken back"])("decides once after the pending change (%s)", async (caseName) => {
+    const { useTrayStaging } = await import("./stores/trayStaging");
+    let client!: import("@tanstack/react-query").QueryClient;
+    function Probe() { client = useQueryClient(); return null; }
+    render(<Providers><Probe /></Providers>);
+    await waitFor(() => expect(handlers.has("session:stage_delivered")).toBe(true));
+    const key = ["get_staged_response", { sessionId: "s2" }];
+    const newer = { id: "B", text: "same words", picks: [] };
+    client.setQueryData(key, { ...newer, id: "A" });
+    localStorage.setItem("bothq:draft:s2", newer.text);
+    localStorage.setItem("bothq:draft:s2:files", "attached");
+    useTrayStaging.getState().stage("s2", "pick", "Yes");
+    let release!: () => void;
+    const pending = new Promise<void>((done) => { release = done; });
+    let reads = 0;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd !== "get_staged_response") return [];
+      reads++;
+      if (caseName === "failed") throw new Error("read failed");
+      return caseName === "newer" ? newer : null;
+    });
+    const change = inTurn("s2", async () => {
+      await pending;
+      if (caseName === "taken back") localStorage.setItem("bothq:draft:s2", "now mine");
+    });
+    emit("session:stage_delivered", { session_id: "s2", id: "A" });
+    await Promise.resolve();
+    expect(reads).toBe(0);
+    release();
+    await change;
+    await inTurn("s2", async () => {});
+    expect(reads).toBe(1);
+    if (caseName === "newer") expect(client.getQueryData(key)).toEqual(newer);
+    expect(localStorage.getItem("bothq:draft:s2")).toBe(caseName === "taken back" ? "now mine" : newer.text);
+    expect(localStorage.getItem("bothq:draft:s2:files")).toBe("attached");
+    expect(useTrayStaging.getState().staged.s2).toEqual({ pick: "Yes" });
+    localStorage.removeItem("bothq:draft:s2");
+    localStorage.removeItem("bothq:draft:s2:files");
+    useTrayStaging.getState().clear("s2");
+  });
+
   it("clears a delivered session's persisted draft even when no view for it is mounted", async () => {
     localStorage.setItem("bothq:draft:s2", "queued while they work");
     localStorage.setItem("bothq:draft:s1", "still being typed");
     renderProviders();
     await waitFor(() => expect(handlers.has("session:stage_delivered")).toBe(true));
     emit("session:stage_delivered", { session_id: "s2" });
-    expect(localStorage.getItem("bothq:draft:s2")).toBeNull();
+    await waitFor(() => expect(localStorage.getItem("bothq:draft:s2")).toBeNull());
     // Keyed on the payload: another session's draft is untouched.
     expect(localStorage.getItem("bothq:draft:s1")).toBe("still being typed");
     localStorage.removeItem("bothq:draft:s1");
@@ -220,6 +262,7 @@ describe("Providers — the slot-shaped runtime wire", () => {
 
     emit("session:stage_delivered", { session_id: "s2" });
 
+    await inTurn("s2", async () => {});
     // The stale response is nulled — nothing left to re-mark the box staged…
     expect(
       client!.getQueryData(["get_staged_response", { sessionId: "s2" }]),
