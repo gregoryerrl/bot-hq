@@ -86,7 +86,7 @@ describe("agentRow", () => {
 
   it("is the user's move on an ordinary halt, and has a temporary halt ahead stand apart, with its wake time", () => {
     const s = session("a");
-    expect(agentRow(s, inputs({ runtime: [live("a", "idle")], halts: [halt("a")] }))).toMatchObject({ state: "yours", note: "r" });
+    expect(agentRow(s, inputs({ runtime: [live("a", "idle")], halts: [halt("a")] }))).toMatchObject({ state: "yours", note: "halted — r" });
     const ahead = agentRow(s, inputs({ runtime: [live("a", "awaiting_user")], halts: [halt("a", LATER)] }));
     // Neither at rest nor the user's move: the group says that it wakes by itself.
     expect(ahead.state).toBe("waking");
@@ -104,21 +104,16 @@ describe("agentRow", () => {
   it("is the user's move on a live temporary halt whose wake time has passed", () => {
     expect(agentRow(session("a"), inputs({ runtime: [live("a", "idle")], halts: [halt("a", EARLIER)] }))).toMatchObject({
       state: "yours",
-      note: "r (its wake time has passed)",
+      note: "halted (its wake time has passed) — r",
     });
   });
 
   it("keeps a dormant session's recorded halt: ordinary and overdue are the user's, one ahead keeps its wake time", () => {
     const s = session("a");
-    expect(agentRow(s, inputs({ halts: [halt("a")] }))).toMatchObject({ state: "yours", note: "r; not running" });
-    // The reason's own full stop goes where the row goes on, and only there.
-    const says = (reason: string, over: Over = {}) => agentRow(s, inputs({ halts: [{ ...halt("a"), reason }], ...over })).note;
-    expect(says("All done.")).toBe("All done; not running");
-    expect(says("All done...")).toBe("All done...; not running");
-    expect(says("All done.", { runtime: [live("a", "idle")] })).toBe("All done.");
+    expect(agentRow(s, inputs({ halts: [halt("a")] }))).toMatchObject({ state: "yours", note: "halted; not running — r" });
     expect(agentRow(s, inputs({ halts: [halt("a", EARLIER)] }))).toMatchObject({
       state: "yours",
-      note: "r (its wake time has passed); not running",
+      note: "halted (its wake time has passed); not running — r",
     });
     const ahead = agentRow(s, inputs({ halts: [halt("a", LATER)] }));
     // Nothing wakes what does not run, so no wake is promised.
@@ -135,7 +130,7 @@ describe("agentRow", () => {
     expect(mine(live("a", "paused"), { asked: ["a"] })).toMatchObject({ state: "yours", note: "1 question; paused" });
     expect(mine(live("a", "idle", { slot0_health: "dead" }), { halts: [halt("a")] })).toMatchObject({
       state: "yours",
-      note: "r; a participant stopped after errors",
+      note: "halted; a participant stopped after errors — r",
     });
   });
 
@@ -144,17 +139,19 @@ describe("agentRow", () => {
     const driver = { session_id: "d", held: false, cannot_be_woken: null as string | null };
     const row = (over: Partial<typeof driver>, input: Over = {}, wake: string | null = null) =>
       agentRow(s, inputs({ runtime: [live("a", "awaiting_user")], halts: [{ ...halt("a", wake), driver: { ...driver, ...over } }], ...input }));
-    // In its tile's words; that it does not run is said after them.
-    expect(row({})).toMatchObject({ state: "held", note: "halted · its Driver's move — r", said: null });
+    // Whose move it is stands in its group's name; every word about its state before the reason.
+    expect(row({})).toMatchObject({ state: "held", note: "halted — r", said: null });
     expect(row({ held: true })).toMatchObject({ state: "held", note: "held at rest by its Driver — r" });
     expect(row({}, { runtime: [] }, EARLIER)).toMatchObject({
       state: "held",
-      note: "halted · its Driver's move (its wake time has passed) — r; not running",
+      note: "halted (its wake time has passed); not running — r",
     });
-    // Without a reason, whose move it is; a ring that stopped by itself is at rest, and tells its newest line.
+    // Under another group the row says it.
+    expect(row({}, { runtime: [live("a", "idle", { slot0_health: "dead" })] })).toMatchObject({ state: "dead", note: "halted · its Driver's move" });
+    // A ring that stopped by itself is at rest, and tells its newest line.
     const under = (over: object, runtime = [live("a", "idle")]) =>
       agentRow({ ...s, last_message: "All green." }, inputs({ runtime, halts: [{ ...halt("a"), driver, ...over }] }));
-    expect(under({ reason: "" })).toMatchObject({ state: "held", note: "halted · its Driver's move" });
+    expect(under({ reason: "" })).toMatchObject({ state: "held", note: "halted" });
     expect(under({ at_rest: true })).toMatchObject({ state: "idle", note: "its Driver's move", said: { text: "All green." } });
     expect(under({ at_rest: true }, [])).toMatchObject({ state: "idle", note: "its Driver's move; not running", said: { text: "All green." } });
     expect(row({}, { asked: ["a"] })).toMatchObject({ state: "yours", note: "1 question · halted" });

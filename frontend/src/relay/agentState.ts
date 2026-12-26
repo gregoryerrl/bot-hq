@@ -31,8 +31,10 @@ import { newestLine, type NewestLine } from "./model";
  *    it has stands on its row: nothing fires while it does not run;
  * 9. `idle` again — the rest.
  *
- * A row goes on from its group's name, so the two cannot say two things; that
- * a session does not run is an addition at the end.
+ * A row goes on from its group's name, so the two cannot say two things, and
+ * does not repeat it. Every word about its state, that it does not run among
+ * them, stands before the free text (a halt's reason, a newest line): a row is
+ * cut at its end, and nothing else may be lost there.
  */
 export type AgentState = "yours" | "dead" | "paused" | "busy" | "held" | "waking" | "dormant" | "idle";
 
@@ -112,25 +114,24 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   const make = (state: AgentState, ...notes: (string | null)[]): AgentRow => ({
     session,
     state,
-    note:
-      notes
-        .filter((n) => n !== null && n !== "")
-        // A reason is a sentence: its own full stop goes where the row goes on.
-        .map((n, i, all) => (i < all.length - 1 ? n!.replace(/([^.])\.$/, "$1") : n))
-        .join("; ") || null,
+    note: notes.filter(Boolean).join("; ") || null,
     said: null,
     driver,
   });
   const said = input.driverSaid?.[session.id] ?? newestLine(session);
   const reason = plainLine((needs?.halt ?? needs?.held)?.reason ?? "");
-  /** A halt that is the user's move, with no card beside it: its reason, or its
-   *  newest line where the ring stopped by itself; the group's name says whose
-   *  move it is. Why it is not its Driver's stands before either. */
+  /** A declared halt's row: every word about its state, then its reason. */
+  const halted = (state: AgentState, how: string | null): AgentRow => {
+    const row = make(state, how, runs);
+    return { ...row, note: [row.note, reason].filter(Boolean).join(" — ") };
+  };
+  // Whose move a halt is stands in its group's name.
+  const stopped = stoppedWord(needs?.halt?.atRest) + (needs?.halt?.overdue ? OVERDUE : "");
+  /** A halt that is the user's move, with no card beside it. Why it is not its
+   *  Driver's is said; one that stopped by itself tells its newest line. */
   const usersHalt = (): AgentRow => {
-    const stuck = needs?.halt?.driver?.cannot_be_woken;
-    if (needs?.halt?.atRest) return { ...make("yours", stuck ? words : stoppedWord(true), runs), said };
-    if (!reason) return make("yours", words, runs);
-    return make("yours", stuck ? `${words} — ${reason}` : reason + (needs?.halt?.overdue ? OVERDUE : ""), runs);
+    const how = needs?.halt?.driver?.cannot_be_woken ? words : stopped;
+    return needs?.halt?.atRest ? { ...make("yours", how, runs), said } : halted("yours", how);
   };
   if (usersMove(needs, driver)) return openCards(needs) > 0 ? make("yours", words, runs) : usersHalt();
   if (row && anyHealth(row, "dead")) return make("dead", standing === "resting" ? null : words);
@@ -145,7 +146,7 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
     const rests = standing === "driver" ? make("idle", "its Driver's move", runs) : make("idle", row ? null : "a message starts it");
     return { ...rests, said };
   }
-  if (standing === "driver" || standing === "held") return make("held", [words, reason].filter(Boolean).join(" — "), runs);
+  if (standing === "driver" || standing === "held") return halted("held", standing === "held" ? words : stopped);
   if (standing === "waking" && row) return make("waking", wakeTime(needs!.wakesAt!, input.now), runs);
   if (standing === "none" && row?.activity === "awaiting_user") {
     return make("idle", "it says it awaits you, with no card or halt on record");

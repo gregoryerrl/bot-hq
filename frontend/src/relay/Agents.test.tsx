@@ -149,8 +149,8 @@ describe("Agents", () => {
     renderAgents();
     const held = within(await main().findByRole("region", { name: "Its Driver's move" }));
     expect(held.getByText("review the cache")).toBeInTheDocument();
-    // In its tile's words, its halt's own after them.
-    expect(held.getByText("halted · its Driver's move — pick one")).toBeInTheDocument();
+    // Whose move it is stands in the heading alone; its halt's own words come last.
+    expect(held.getByText("halted — pick one")).toBeInTheDocument();
     expect(await main().findByText("Nothing waits on you")).toBeInTheDocument();
     expect(main().queryByRole("region", { name: "Your move" })).toBeNull();
   });
@@ -172,7 +172,7 @@ describe("Agents", () => {
     renderAgents();
     const group = async (name: string) => within(await main().findByRole("region", { name }));
     expect((await group("Your move")).getByText("review the cache")).toBeInTheDocument();
-    expect((await group("Your move")).getByText("pick one")).toBeInTheDocument();
+    expect((await group("Your move")).getByText("halted — pick one")).toBeInTheDocument();
     expect((await group("Working")).getByText("fix the parser")).toBeInTheDocument();
     // Each row names its session's project.
     expect(await (await group("Working")).findByText("alpha")).toBeInTheDocument();
