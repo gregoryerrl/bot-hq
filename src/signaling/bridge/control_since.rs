@@ -121,7 +121,9 @@ impl SignalingBridge {
             }
             None => self.since_session(storage, session_id, mark, mark_at.as_deref(), frontier, &mut reply).await?,
         };
-        reply["cut"] = json!(false);
+        // A line that is not shown is said to be there: the next read begins
+        // behind it.
+        reply["cut"] = json!(reply.get("for_driver_more").is_some());
         fit(&mut reply);
         if let Some(halt) = halt {
             halt.widen(&mut reply);
@@ -227,6 +229,17 @@ impl SignalingBridge {
             .fetch_all(storage.pool())
             .await?;
         if !lines.is_empty() {
+            let said: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM control_events WHERE session_id = ? AND kind = ? AND id > ? AND id <= ?")
+                .bind(session_id)
+                .bind(FOR_DRIVER_KIND)
+                .bind(mark)
+                .bind(frontier)
+                .fetch_one(storage.pool())
+                .await?;
+            let more = said - lines.len() as i64;
+            if more > 0 {
+                reply["for_driver_more"] = json!(more);
+            }
             let mut whole = LINES_BYTES;
             reply["for_driver"] = json!(lines
                 .iter()
@@ -459,12 +472,17 @@ pub(super) fn longest(text: &str, room: usize, cost: impl Fn(&str) -> usize) -> 
     }
 }
 
-/// Take a list's last entry off. A document taken off is counted with those
-/// left out before.
+/// Take a list's last entry off. A document or a line for the Driver taken off
+/// is counted with those left out before.
 fn drop_last(reply: &mut Value, list: &str) -> Option<Value> {
     let item = reply.get_mut(list)?.as_array_mut()?.pop()?;
-    if list == "documents" {
-        reply["documents_more"] = json!(reply["documents_more"].as_i64().unwrap_or(0) + 1);
+    let counted = match list {
+        "documents" => Some("documents_more"),
+        "for_driver" => Some("for_driver_more"),
+        _ => None,
+    };
+    if let Some(more) = counted {
+        reply[more] = json!(reply[more].as_i64().unwrap_or(0) + 1);
     }
     Some(item)
 }
@@ -743,6 +761,29 @@ mod tests {
             assert!((1..10).contains(&listed), "{listed} are left");
             assert_eq!((listed + reply["documents_more"].as_i64().unwrap_or(0), &reply["cut"]), (10 + left_out.unwrap_or(0), &json!(true)));
         }
+    }
+
+    /// More lines for the Driver than are shown are counted and the reply says
+    /// it is cut, also when the room is what leaves them out.
+    #[tokio::test]
+    async fn lines_for_the_driver_that_are_not_shown_are_counted() {
+        let r = rig().await;
+        let line = |n: i64| NewControlEvent { session_id: "t".into(), kind: FOR_DRIVER_KIND.into(), ref_id: Some("c".into()), detail: Some(format!("line {n}")), ..Default::default() };
+        for n in 1..=LINES {
+            r.storage.insert_control_event(&line(n)).await.unwrap();
+        }
+        let read = since(&r, "t", SinceFrom::Id(0)).await;
+        assert_eq!((read["for_driver"].as_array().unwrap().len() as i64, read.get("for_driver_more"), &read["cut"]), (LINES, None, &json!(false)));
+        r.storage.insert_control_event(&line(LINES + 1)).await.unwrap();
+        let read = since(&r, "t", SinceFrom::Id(0)).await;
+        assert_eq!((read["for_driver"].as_array().unwrap().len() as i64, &read["for_driver_more"], &read["cut"]), (LINES, &json!(1), &json!(true)));
+        assert_eq!(read["for_driver"][0]["text"], json!(format!("line {}", LINES + 1)), "the newest are the ones shown");
+
+        let mut reply = json!({"messages": [], "documents": [], "for_driver": vec![json!({"text": "x".repeat(1200)}); 4], "for_driver_more": 1});
+        fit(&mut reply);
+        let shown = reply["for_driver"].as_array().unwrap().len() as i64;
+        assert_eq!((shown + reply["for_driver_more"].as_i64().unwrap(), &reply["cut"]), (5, &json!(true)));
+        assert!(shown < 4);
     }
 
     /// The bound: two hundred long multibyte, JSON-escaped messages and many
