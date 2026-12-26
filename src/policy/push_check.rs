@@ -240,7 +240,9 @@ fn line_stays(command: &str, runs: &[RunCommand], push: usize, shell: &Path, kno
                 && run.behind.is_empty()
                 && match at == push {
                     true => run.tool == "git" && run.prefix.iter().all(of_git),
-                    false => matches!(run.tool.as_str(), "cd" | "chdir") || (run.prefix.is_empty() && looks_at_no_folder(run)),
+                    // `cd ready` looks for `ready` where the line runs.
+                    false if matches!(run.tool.as_str(), "cd" | "chdir") => cd_target(run).is_some_and(|to| to.is_absolute()),
+                    false => run.prefix.is_empty() && looks_at_no_folder(run),
                 }
         })
 }
@@ -1240,6 +1242,8 @@ mod tests {
         let inner = inner.display();
         for line in [
             format!("touch done && git -C {inner} push"),
+            format!("cd ready && git -C {inner} push"),
+            format!("chdir ./ready; git -C {inner} push"),
             format!("git -C {inner} push && touch done"),
             format!("cd {inner} && git push; touch done"),
             format!("cd {inner} && git push | tee log"),
