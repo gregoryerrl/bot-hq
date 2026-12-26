@@ -165,6 +165,9 @@ function lastLine(text: string | null): string {
   return !line || /\p{L}/u.test(line) ? line : `its last line: ${line}`;
 }
 
+/** The statuses of a task nobody works on any more. */
+export const FINISHED: ReadonlySet<string> = new Set(["done", "dropped"]);
+
 /** A task's hold, by one name wherever Relay says it. */
 export const HELD = "Held";
 
@@ -190,7 +193,9 @@ export function runIsLive(run: TaskView["run"]): boolean {
  *  session is there to work, with its last line. */
 export function taskMember(project: string, t: TaskView): Member {
   const base = { kind: "task" as const, project, id: t.id, number: t.number, title: t.title, held: t.hold };
-  const asked = askingWords(t.run?.asking ?? null);
+  // A finished task's run that has ended waits for nobody: its question is history.
+  const over = FINISHED.has(t.status) && !runIsLive(t.run);
+  const asked = over ? [] : askingWords(t.run?.asking ?? null);
   if (asked.length > 0) return { ...base, move: "yours", reason: `asks: ${asked[0].question}`, asks: asked };
   // Claude Code's own "waiting" is a prompt at its user; a Codex thread's is
   // something within its turn.

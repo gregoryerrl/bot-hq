@@ -7,7 +7,7 @@ import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
 import { OnlyYouOf } from "./CardRow";
 import { onlyYouWords, queueOrder } from "./cards";
 import { Fold } from "./Fold";
-import { asLine, HELD, taskGroups, waitsForUser } from "./model";
+import { asLine, FINISHED, HELD, taskGroups, waitsForUser } from "./model";
 import { pauseWords } from "./pauseWords";
 import { relaySessionPath, relayTaskPath } from "./shellSetting";
 import { newestOwn } from "./stations";
@@ -32,9 +32,6 @@ import { startsBySlot } from "../stores/runtime";
 
 const sessionPath = relaySessionPath;
 const taskPath = (project: string, task: TaskView) => relayTaskPath(project, task.id);
-
-/** The statuses of a task nobody works on any more. */
-const FINISHED = new Set(["done", "dropped"]);
 
 /** `55 tasks`, and how many of them are not at rest: held, or with a session
  *  that still works or stands at a prompt. */
@@ -142,7 +139,7 @@ export function Agents() {
           driverSaid: Object.fromEntries(
             controllers.map((c) => {
               const run = runtimeRead.data?.find((r) => r.session_id === c.session_id);
-              const own = newestOwn(c.last, c.slugs, run?.activity === "busy" ? startsBySlot(run) : null);
+              const own = newestOwn(c.last, c.slugs, run?.activity === "busy" ? startsBySlot(run) : {});
               return [c.session_id, asLine(own?.text, own?.at)];
             }),
           ),

@@ -200,8 +200,8 @@ export function stations(input: {
   /** Every open document for the user. */
   docs: ActionItemView[];
   paused: (sessionId: string) => boolean;
-  /** The turns that run in it ({@link newestOwn}). */
-  turn: (sessionId: string) => TurnStarts | null;
+  /** The starts of the turns that run in it ({@link newestOwn}). */
+  turn: (sessionId: string) => TurnStarts;
   /** Every item on the Desk. */
   items: WorkItem[];
   driverOf: DriverOf;
@@ -346,13 +346,13 @@ export function ownRows(messages: AgentMessage[], slugs: string[]): ChatRow[] {
 }
 
 /** The last of them, as a line repeats it. A halt's words are those of a halt
- *  that has ended once a turn runs, and say so. `turn`: the turns that run, with
- *  the starts that are known; `null` for none. */
-export function newestOwn(messages: AgentMessage[], slugs: string[], turn: TurnStarts | null): ChatRow | undefined {
+ *  that has ended once a later turn runs, and say so. `turn`: the starts of the
+ *  turns that run, where they are known. */
+export function newestOwn(messages: AgentMessage[], slugs: string[], turn: TurnStarts): ChatRow | undefined {
   const row = ownRows(messages, slugs).pop();
-  if (!row?.halt || !turn) return row;
-  // Its own turn can still be ending.
-  if (Object.values(turn).some((start) => parseUtcMs(row.at) >= start)) return row;
+  const starts = Object.values(turn);
+  // The turn that declared it can still be ending.
+  if (!row?.halt || starts.length === 0 || starts.some((start) => parseUtcMs(row.at) >= start)) return row;
   return { ...row, text: `before this turn: ${plainLine(row.text)}` };
 }
 

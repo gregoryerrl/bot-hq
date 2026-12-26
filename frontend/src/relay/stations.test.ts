@@ -194,7 +194,7 @@ describe("counts and coverage", () => {
       cards: [],
       docs: [],
       paused: () => false,
-      turn: () => null,
+      turn: () => ({}),
       items,
       driverOf: {},
       now: NOW,
@@ -238,19 +238,17 @@ describe("counts and coverage", () => {
 describe("newestOwn", () => {
   const at = (time: string) => `2026-12-21T${time}Z`;
   const halted = { ...call(2, "halt", { reason: "**Ready.** The build is next.\nmore" }), created_at: at("10:00:00") };
-  const text = (messages: AgentMessage[], turn: Record<string, number> | null) => newestOwn(messages, ["driver"], turn)?.text;
+  const text = (messages: AgentMessage[], turn: Record<string, number>) => newestOwn(messages, ["driver"], turn)?.text;
 
   it("says of a halt's words that they are from before the turn that runs", () => {
     expect(text([row(1), halted], { slot0: Date.parse(at("10:05:00")) })).toBe("before this turn: Ready. The build is next.");
-    // Also where the turn's start is not known: a halt that stands has no turn.
-    expect(text([row(1), halted], {})).toMatch(/^before this turn: /);
-    // Not while its own turn is still ending, nor while none runs.
+    // Not while its own turn is still ending, nor where no turn's start is known.
     expect(text([row(1), halted], { slot0: Date.parse(at("09:50:00")) })).toMatch(/^\*\*Ready/);
-    expect(text([row(1), halted], null)).toMatch(/^\*\*Ready/);
+    expect(text([row(1), halted], {})).toMatch(/^\*\*Ready/);
   });
 
   it("leaves what a Driver wrote as it is", () => {
-    expect(text([halted, row(3)], {})).toBe("driver 3");
+    expect(text([halted, row(3)], { slot0: Date.parse(at("10:05:00")) })).toBe("driver 3");
     expect(text([], {})).toBeUndefined();
   });
 });

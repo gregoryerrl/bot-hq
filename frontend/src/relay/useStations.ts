@@ -52,7 +52,7 @@ export function useStations(desk: Desk) {
       cards: desk.cards,
       docs: docs.items ?? [],
       paused: (id) => activity[id] === "paused",
-      turn: (id) => (working(id) ? (starts[id] ?? {}) : null),
+      turn: (id) => (working(id) && starts[id]) || {},
       items: desk.items,
       driverOf: desk.driverOf,
       now,

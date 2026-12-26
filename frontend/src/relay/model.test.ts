@@ -174,6 +174,12 @@ describe("a task", () => {
       expect(onDesk(task(1, "a", { status, run: run("working") }))).toBe(false);
       expect(onDesk(task(1, "a", { status, run: run("retired", { asking }) }))).toBe(false);
     }
+    // Nor when a hold keeps the finished one on the Desk.
+    const kept = task(1, "a", { status: "done", hold: true, run: run("retired", { asking }) });
+    expect([onDesk(kept), waitsForUser(kept)]).toEqual([true, false]);
+    expect(taskMember("p", kept)).toMatchObject({ move: "parked", reason: "done · held" });
+    // One in progress still waits for its answer while its session sleeps.
+    expect(waitsForUser(task(1, "a", { run: run("no_process", { asking }) }))).toBe(true);
     expect(waitsForUser(task(1, "a", { archived_at: "2026-12-20T00:00:00Z", run: run("waiting") }))).toBe(false);
   });
 
