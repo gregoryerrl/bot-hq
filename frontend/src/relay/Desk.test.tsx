@@ -188,6 +188,8 @@ describe("the Desk", () => {
     renderDesk();
     const tile = within(await screen.findByRole("article", { name: "fix the parser #7" }));
     expect(await tile.findByTitle("Fix it first")).toHaveTextContent(/^Its Driver, .+ ago: Fix it first$/);
+    // What the head cuts stands whole in its title.
+    expect(tile.getByTitle("alpha")).toHaveTextContent(/^alpha$/);
     expect(tile.queryByText("older")).toBeNull();
     fireEvent.click(tile.getByRole("button", { name: "Document for you: deploy-command and 1 more" }));
     const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));

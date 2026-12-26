@@ -64,11 +64,12 @@ export function Tile({
       aria-label={item.title}
     >
       <div className="rl-tmeta">
-        <span className="rl-proj">
+        {/* One line, so that the titles of a row start at one height. */}
+        <span className="rl-proj" title={item.project ?? undefined}>
           <i />
-          {item.project === undefined ? "Reading the project…" : (item.project ?? "No project")}
+          <span>{item.project === undefined ? "Reading the project…" : (item.project ?? "No project")}</span>
         </span>
-        {item.ref && <span>{refLabel(item.ref)}</span>}
+        {item.ref && <span className="rl-ref">{refLabel(item.ref)}</span>}
         {item.since && <When at={item.since} age className="rl-since" />}
         {/* Short, for one line: the tile's row below says whom they are for. */}
         <b>{forDocs && item.move !== "yours" ? `${docs.length} document${docs.length === 1 ? "" : "s"}` : MOVE_LABEL[item.move]}</b>

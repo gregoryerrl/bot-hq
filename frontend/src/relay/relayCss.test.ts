@@ -126,12 +126,13 @@ describe("relay.css", () => {
 
   const all = (selector: string) => rules.filter((r) => selectorsOf(r.prelude).includes(selector)).map((r) => r.body).join(" ");
 
-  it("breaks neither a tile's mark nor its age, and lets its project's name give way", () => {
-    for (const whole of [".relay .rl-tmeta b", ".relay .rl-tmeta .rl-since"]) {
+  it("keeps a tile's head to one line: its number, age and mark whole, its project's name cut", () => {
+    for (const whole of [".relay .rl-tmeta b", ".relay .rl-tmeta .rl-ref", ".relay .rl-tmeta .rl-since"]) {
       expect(all(whole)).toMatch(/flex: none/);
       expect(all(whole)).toMatch(/white-space: nowrap/);
     }
     expect(all(".relay .rl-tmeta .rl-proj")).toMatch(/min-width: 0/);
+    expect(all(".relay .rl-tmeta .rl-proj span")).toMatch(/min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap/);
   });
 
   it("gives the tuned station's pane the most of the radio's height, and a station that is not tuned in no line that is cut without need", () => {
