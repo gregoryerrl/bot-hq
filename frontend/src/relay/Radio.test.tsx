@@ -1490,8 +1490,12 @@ describe("the Driver radio", () => {
     await settled();
     moveMouse();
     expect(done()).not.toHaveClass("rl-unaimed");
+    // Open, with no text yet: nobody can have read it.
+    const its = () => radio().getByRole("button", { name: "Done: deploy-command" });
+    expect(its()).toBeDisabled();
     come();
     expect(await radio().findByText("the whole of deploy-command")).toBeInTheDocument();
+    expect(its()).toBeEnabled();
     click(done());
     expect(calls("set_action_item_done")).toEqual([]);
     moveMouse();

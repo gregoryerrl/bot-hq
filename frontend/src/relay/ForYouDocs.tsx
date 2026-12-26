@@ -47,10 +47,15 @@ export function DocRows({
   // the rows: it waits for the mouse as an open card does.
   const [shown, setShown] = useState("");
   // Done is of what the user has read, and says which revision that is: the
-  // open text's, also where this list is older or newer than it. Written again
-  // since, it waits.
+  // row's while the document is closed, else the open text's, also where this
+  // list is older or newer than it. It waits while no text stands there, and
+  // when the document was written again since.
   const [text, setText] = useState<{ id: number; at: string } | null>(null);
-  const readAt = (d: ActionItemView) => (d.id === openId && text?.id === d.id ? text.at : d.updated_at);
+  const readAt = (d: ActionItemView) => (d.id !== openId ? d.updated_at : text?.id === d.id ? text.at : undefined);
+  const unread = (d: ActionItemView) => {
+    const at = readAt(d);
+    return at === undefined || d.updated_at > at;
+  };
   const aim = useAim([above, mark.isError, shown, ...items.map((d) => d.id)].join(" "), { afterClick: true });
   const waits = cn("rl-soft", aim.unaimed && "rl-unaimed");
   return (
@@ -96,7 +101,7 @@ export function DocRows({
                 type="button"
                 className={waits}
                 aria-label={`${done ? "Not done" : "Done"}: ${d.slug}`}
-                disabled={mark.isPending || (!done && d.updated_at > readAt(d))}
+                disabled={mark.isPending || (!done && unread(d))}
                 onClickCapture={aim.onClickCapture}
                 onClick={once(() => mark.mutate({ doc: d, done: !done, read: readAt(d) }))}
               >
