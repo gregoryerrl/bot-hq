@@ -457,6 +457,8 @@ impl SignalingBridge {
         };
         let root = storage.cl_path_for_project(data_dir, project).await?;
         if !root.is_dir() {
+            // The folder may be back in a moment, so what has a row stays.
+            storage.delete_atoms_without_a_row(project).await?;
             return Ok(report);
         }
         storage.ensure_project(project).await?;
@@ -829,6 +831,28 @@ mod tests {
         assert!(report.orphaned.is_empty() && report.added.is_empty(), "{report:?}");
         assert_eq!((served("_globals").await, served("other").await), (vec!["notes.md".to_string()], vec!["gone.md".to_string()]));
         assert_eq!(storage.delete_atoms_without_a_row("_globals").await.unwrap(), 0);
+    }
+
+    /// The same while the library's folder is not there: only what has no row
+    /// goes. The folder can be back in a moment.
+    #[tokio::test]
+    async fn a_rescan_without_the_folder_drops_only_atoms_without_a_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = tmp.path().join("library");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(library.join("notes.md"), "# Notes\nlodestone kept\n").unwrap();
+        let storage = Storage::memory().await.unwrap();
+        let bridge = SignalingBridge::new_with(None, Some(tmp.path().into()));
+        bridge.set_storage(storage.clone()).await;
+        bridge.cl_rescan("_globals").await.unwrap();
+        let left = [crate::storage::Atom { heading_path: "Gone".into(), body: "lodestone gone".into(), code_hash: None }];
+        storage.replace_atoms_for_file("_globals", "gone.md", &left, "2026-12-26T00:00:00+00:00").await.unwrap();
+        std::fs::rename(&library, tmp.path().join("away")).unwrap();
+        let report = bridge.cl_rescan("_globals").await.unwrap();
+        assert!(report.orphaned.is_empty(), "{report:?}");
+        let served: Vec<_> = storage.cl_retrieve("_globals", "lodestone", None, 1000, false).await.unwrap().into_iter().map(|atom| atom.file_path).collect();
+        assert_eq!(served, ["notes.md"]);
+        assert_eq!(storage.cl_index_search(Some("_globals"), None).await.unwrap().len(), 1);
     }
 
     /// Only a held lock is worth another try.
