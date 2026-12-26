@@ -49,9 +49,25 @@ and in `docs/rebuild-archive/`.
 
 **Relay: the tuned station stays in view when the stations change their order**, and no click of the mouse lands on a card that moved away under it because a line above grew or shrank. The mouse has to move first then, whatever made the change.
 
-**Relay: an answered card says once that no reviewer had read it.** Where a warning stood under bot-hq's own line about the review, that line stood there twice.
+**Relay: an answered card tells of the reviewer's read once.** Where a warning stood under bot-hq's own line about that read, the card told of it twice.
 
 **Relay: the ticker names a planner task on its own project's line.** When two projects changed at nearly the same time, the task of one could be named on the line of the other.
+
+**The question that closes a session belongs to that session.** In the classic interface you could ask to close one session and open another before its files were listed. The list and the button then stood on the other session's page, and the button would have closed that one. The question goes now when you open another session, and an answer that comes late is dropped.
+
+**Relay: a message and an answer staged right after each other both wait.** The second was refused as if somebody else had changed what waits, and had to be sent again. They are taken one after the other now.
+
+**Relay: a halt's reason stays in the Driver's Chat after the halt ends.** Where another participant had declared the halt, its words went from the Chat with it. What this window has seen stays now, until bot-hq restarts.
+
+**What a page shows is up to date in more places.** An opened session at a station reads its last words again when bot-hq says something in it. The findings banner follows when a card is answered. A session's page opens on its newest document also when that list comes late.
+
+**A document with an appended part is drawn as one text.** A link whose address stood in the earlier part was drawn as plain words in the part appended last.
+
+**The box that gives a session its own worktree stays as you set it.** In the New Session dialog a slow answer from the settings could put your choice back.
+
+**Relay: the wait for the mouse counts from your click.** After a click that opened a card, the first movement of the mouse only marked where it started, so a hand that went straight to the answer could be asked to move again. The distance counts from the click now. It is the same distance, and it is still needed. Done at a document for you also waits again when the text under it has just been drawn or has changed.
+
+**Relay: five small words and places.** "Show the whole document" in Find in record goes to the match you were at, not to the first of its part. A card that was withdrawn no longer says that it waits for the reviewer. An answered request lists the option you did not pick. The log says when the usage during a Pause was reported.
 
 **Relay: a Driver's Chat has room.** Between the stations and the message box about four lines of it stood in view. A station you are not tuned to takes one line now, or a few where its words are long: its name, whether a card is open there, its state and "Yours". All of the tuned one stays in view. At 1400 by 900 the Chat shows twice as much as before, and in a smaller window more than that. "Yours" is yellow only while something waits on you.
 
