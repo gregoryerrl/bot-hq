@@ -1,0 +1,72 @@
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactNode } from "react";
+import { beforeEach, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import type { StagedRead, StagedResponseView } from "../lib/bindings";
+import { useTrayStaging } from "../stores/trayStaging";
+import { useStaged } from "./useStaged";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+
+let slots: Record<string, StagedResponseView | null>;
+beforeEach(() => {
+  slots = {};
+  localStorage.clear();
+  useTrayStaging.setState({ staged: {}, held: {} });
+  // The slot as the backend keeps it: whole, and changed only where it still
+  // stands as it was read.
+  vi.mocked(invoke).mockImplementation(async (command: string, args?: unknown) => {
+    const { sessionId, text, picks, read } = args as StagedResponseView & { sessionId: string; read: StagedRead };
+    const held = slots[sessionId] ?? null;
+    if (command === "get_staged_response") return held;
+    if (JSON.stringify(read.held) !== JSON.stringify(held)) throw new Error("what is staged has changed");
+    slots[sessionId] = command === "unstage_user_response" ? null : { text, picks };
+    return null;
+  });
+});
+
+/** Each card and the message box has a hook of its own. */
+const two = async (first = "s-1", second = "s-1") => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+  const box = renderHook(() => useStaged(first), { wrapper }).result;
+  const card = renderHook(() => useStaged(second), { wrapper }).result;
+  await waitFor(() => expect(box.current.known && card.current.known).toBe(true));
+  return { box, card };
+};
+const pick = { choice_id: "c-1", picked: "Yes" };
+
+it("stages a message and an answer that come at the same moment, both", async () => {
+  const { box, card } = await two();
+  const ends = await act(() => Promise.allSettled([box.current.stage("Stop that.", []), card.current.stage("", [pick])]));
+  expect(ends.map((e) => e.status)).toEqual(["fulfilled", "fulfilled"]);
+  expect(slots["s-1"]).toEqual({ text: "Stop that.", picks: [pick] });
+});
+
+it("takes a message back while an answer is staged, and keeps the answer", async () => {
+  slots["s-1"] = { text: "Stop that.", picks: [] };
+  const { box, card } = await two();
+  const [words] = await act(() => Promise.all([box.current.takeBack(null), card.current.stage("", [pick])]));
+  expect(words).toBe("Stop that.");
+  expect(slots["s-1"]).toEqual({ text: "", picks: [pick] });
+});
+
+it("goes on after a change that was refused, and waits for no other session", async () => {
+  slots["s-1"] = { text: "Stop that.", picks: [] };
+  const { box, card } = await two();
+  const [full, staged] = await act(() => Promise.allSettled([box.current.stage("And that.", []), card.current.stage("", [pick])]));
+  expect(full).toMatchObject({ status: "rejected", reason: { message: "a message is staged already" } });
+  expect(staged!.status).toBe("fulfilled");
+  expect(slots["s-1"]).toEqual({ text: "Stop that.", picks: [pick] });
+
+  const other = await two("s-2", "s-3");
+  const answer = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation((command, args) =>
+    (args as { sessionId: string }).sessionId === "s-2" ? new Promise(() => {}) : answer(command, args),
+  );
+  void other.box.current.stage("Never answered.", []);
+  await act(() => other.card.current.stage("", [pick]));
+  expect(slots["s-3"]).toEqual({ text: "", picks: [pick] });
+});

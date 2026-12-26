@@ -4,6 +4,7 @@ import { draftKeyFor } from "../components/ChatInput";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { StagedPick, StagedRead, StagedResponseView } from "../lib/bindings";
+import { inTurn } from "../lib/staging";
 import { isLocked, useActivityStore } from "../stores/activity";
 import { useTrayStaging } from "../stores/trayStaging";
 
@@ -55,44 +56,48 @@ export function useStaged(sessionId: string) {
     },
     [sessionId, queryClient],
   );
+  // Each card and the message box has a hook of its own, over the one slot: two
+  // changes asked for at the same moment go one after the other.
   return {
     staged: read.data ?? null,
     /** Has the slot been read? Until then nothing is staged from here. */
     known: read.isSuccess,
-    stage: async (text: string, picks: StagedPick[]) => {
-      // The session's own composer shows what is staged in its box, and its
-      // draft goes with the delivery: words typed there would be lost.
-      if (localStorage.getItem(draftKeyFor(sessionId))?.trim()) {
-        throw new Error("an unsent message stands in the session's own box; stage, send or clear it there first");
-      }
-      const now = await inSlot();
-      if (now && ((text && now.text.trim()) || picks.some((p) => now.picks.some((q) => q.choice_id === p.choice_id)))) {
-        queryClient.setQueryData(key, now);
-        throw new Error(`${text ? "a message" : "an answer to this card"} is staged already`);
-      }
-      const slot = { text: text || (now?.text ?? ""), picks: [...(now?.picks ?? []), ...picks] };
-      await change("stage_user_response", { ...slot }, now);
-      for (const p of picks) useTrayStaging.getState().stage(sessionId, p.choice_id, p.picked);
-      queryClient.setQueryData(key, slot);
-    },
+    stage: (text: string, picks: StagedPick[]) =>
+      inTurn(sessionId, async () => {
+        // The session's own composer shows what is staged in its box, and its
+        // draft goes with the delivery: words typed there would be lost.
+        if (localStorage.getItem(draftKeyFor(sessionId))?.trim()) {
+          throw new Error("an unsent message stands in the session's own box; stage, send or clear it there first");
+        }
+        const now = await inSlot();
+        if (now && ((text && now.text.trim()) || picks.some((p) => now.picks.some((q) => q.choice_id === p.choice_id)))) {
+          queryClient.setQueryData(key, now);
+          throw new Error(`${text ? "a message" : "an answer to this card"} is staged already`);
+        }
+        const slot = { text: text || (now?.text ?? ""), picks: [...(now?.picks ?? []), ...picks] };
+        await change("stage_user_response", { ...slot }, now);
+        for (const p of picks) useTrayStaging.getState().stage(sessionId, p.choice_id, p.picked);
+        queryClient.setQueryData(key, slot);
+      }),
     /** Takes one part out of the slot, a card's answer or (`null`) the message,
      *  and hands back its words; the rest stays staged. */
-    takeBack: async (choiceId: string | null): Promise<string> => {
-      const now = await inSlot();
-      const words = choiceId === null ? now?.text.trim() : now?.picks.find((p) => p.choice_id === choiceId)?.picked;
-      // Delivered a moment ago, it must not come back as if it was not sent.
-      if (!now || !words) {
-        queryClient.setQueryData(key, now);
-        throw new Error("it was delivered already");
-      }
-      const left = choiceId === null ? { ...now, text: "" } : { ...now, picks: now.picks.filter((p) => p.choice_id !== choiceId) };
-      const empty = !left.text.trim() && left.picks.length === 0;
-      if (empty) await change("unstage_user_response", {}, now);
-      else await change("stage_user_response", { text: left.text, picks: left.picks }, now);
-      show(empty ? null : left, () => {
-        if (choiceId !== null) useTrayStaging.getState().unstage(sessionId, choiceId);
-      });
-      return words;
-    },
+    takeBack: (choiceId: string | null): Promise<string> =>
+      inTurn(sessionId, async () => {
+        const now = await inSlot();
+        const words = choiceId === null ? now?.text.trim() : now?.picks.find((p) => p.choice_id === choiceId)?.picked;
+        // Delivered a moment ago, it must not come back as if it was not sent.
+        if (!now || !words) {
+          queryClient.setQueryData(key, now);
+          throw new Error("it was delivered already");
+        }
+        const left = choiceId === null ? { ...now, text: "" } : { ...now, picks: now.picks.filter((p) => p.choice_id !== choiceId) };
+        const empty = !left.text.trim() && left.picks.length === 0;
+        if (empty) await change("unstage_user_response", {}, now);
+        else await change("stage_user_response", { text: left.text, picks: left.picks }, now);
+        show(empty ? null : left, () => {
+          if (choiceId !== null) useTrayStaging.getState().unstage(sessionId, choiceId);
+        });
+        return words;
+      }),
   };
 }
