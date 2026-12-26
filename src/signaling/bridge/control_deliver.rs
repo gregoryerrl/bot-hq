@@ -116,24 +116,40 @@ impl SignalingBridge {
             }
             Stands::Free { halt, paused_since } => (halt, paused_since),
         };
-        match self.audited(storage, &claim, "resume", core.resume_session_controlled(session, &claim)).await {
-            Ok(()) => {
-                if dormant && !done.started {
-                    // The resume started it. Its release deals the front of
-                    // the rotation; whoever else the message names is called.
-                    done.started = true;
+        let was_started = done.started;
+        let did = std::sync::Mutex::new(crate::core::state::Resumed::default());
+        let result = self.audited(storage, &claim, "resume", core.resume_session_checked(session, &claim, halt.as_ref(), &did)).await;
+        let did = *did.lock().unwrap();
+        // Only this resume's own start: another caller's is not this message's.
+        done.started |= did.started;
+        if (did.pause_lifted && paused_since.is_some()) || did.halt_released {
+            done.released = json!({
+                "pause": paused_since.filter(|_| did.pause_lifted).map(|since| json!({"by": "you", "since": since})),
+                "halt": halt.filter(|_| did.halt_released).map(|h| json!({"by": h.by, "since": h.at, "reason": line(&h.reason, HALT_REASON_BYTES),
+                    "provider_limit": h.reason.starts_with(PROVIDER_LIMIT_HALT_PREFIX)})),
+            });
+        }
+        let failed = result.err().map(|e| format!("{e:#}"));
+        match failed {
+            // The ring was told, whatever failed after it.
+            failed if did.ring_released => {
+                if dormant && !was_started {
+                    // The release deals the front of the rotation; whoever else
+                    // the message names is called.
                     let front = called_by_message(storage, session, "").await.unwrap_or_default();
                     let named: Vec<i64> = called.iter().copied().filter(|id| !front.contains(id)).collect();
                     done.wake |= self.summon(storage, session, message, &named).await.unwrap_or(false);
                 }
                 done.resumed = true;
-                done.released = json!({
-                    "pause": paused_since.map(|since| json!({"by": "you", "since": since})),
-                    "halt": halt.map(|h| json!({"by": h.by, "since": h.at, "reason": line(&h.reason, HALT_REASON_BYTES),
-                        "provider_limit": h.reason.starts_with(PROVIDER_LIMIT_HALT_PREFIX)})),
-                });
+                done.why = failed.map(|e| format!("resumed, and a step after it failed: {e}"));
+                return done;
             }
-            Err(e) => done.why = Some(format!("not resumed: {e:#}; the message waits")),
+            None => done.why = Some("the session was told of the resume, and another halt was declared meanwhile and stands, so the message waits behind it: read session and decide again".into()),
+            Some(e) => done.why = Some(format!("not resumed: {e}; the message waits")),
+        }
+        if did.started {
+            // That new ring has not heard of the message.
+            done.wake |= self.summon(storage, session, message, called).await.unwrap_or(false);
         }
         done
     }
