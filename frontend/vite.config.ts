@@ -1,7 +1,7 @@
 /// <reference types="vitest/config" />
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
-import { rmSync } from "fs";
+import { realpathSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import path from "path";
 
@@ -10,6 +10,21 @@ import path from "path";
 export function isTestRunFolder(folder: string, tmp: string): boolean {
   const at = path.resolve(folder);
   return path.dirname(at) === path.resolve(tmp) && /^[A-Za-z0-9_-]{21}$/.test(path.basename(at));
+}
+
+/** Removes that folder, and nothing else. Judged is the place on the disk, not
+ *  its spelling (a link in it can lead elsewhere), and what was judged goes. */
+export function removeRunFolder(folder: string, tmp: string): void {
+  let parent: string;
+  let root: string;
+  try {
+    parent = realpathSync.native(path.dirname(folder));
+    root = realpathSync.native(tmp);
+  } catch {
+    return;
+  }
+  const at = path.join(parent, path.basename(folder));
+  if (isTestRunFolder(at, root)) rmSync(at, { recursive: true, force: true });
 }
 
 /** Vitest hands its workers each module it has transformed as a file, in a
@@ -22,9 +37,7 @@ const removeTestRunFolder: Plugin = {
   name: "remove-test-run-folder",
   configureVitest({ vitest }) {
     const folder = (vitest as unknown as { _tmpDir?: string })._tmpDir;
-    if (folder && isTestRunFolder(folder, tmpdir())) {
-      process.once("exit", () => rmSync(folder, { recursive: true, force: true }));
-    }
+    if (folder) process.once("exit", () => removeRunFolder(folder, tmpdir()));
   },
 };
 

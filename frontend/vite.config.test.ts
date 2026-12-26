@@ -1,10 +1,10 @@
 // @vitest-environment node
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { isTestRunFolder } from "./vite.config";
+import { isTestRunFolder, removeRunFolder } from "./vite.config";
 
 it("takes for a test run's folder only what vitest makes: its own name, directly in the temp folder", () => {
   const name = "V1StGXR8_Z5jdHi6B-myT";
@@ -27,6 +27,29 @@ it("takes for a test run's folder only what vitest makes: its own name, directly
   }
   // A temp folder whose own name has that shape is not taken for one either.
   expect(isTestRunFolder(`/${name}`, `/${name}`)).toBe(false);
+});
+
+it("removes the folder where it really stands, and none that a link leads to elsewhere", () => {
+  const name = "V1StGXR8_Z5jdHi6B-myT";
+  const base = mkdtempSync(join(tmpdir(), "bot-hq-vitest-"));
+  try {
+    const [tmp, other] = [join(base, "tmp"), join(base, "other")];
+    for (const dir of [join(tmp, name), join(other, name), join(other, "in")]) mkdirSync(dir, { recursive: true });
+    symlinkSync(join(other, "in"), join(tmp, "out"), "junction");
+    symlinkSync(tmp, join(other, "back"), "junction");
+    // Spelled as if it stood in the temp folder; the link's own parent is meant.
+    removeRunFolder(`${tmp}/out/../${name}`, tmp);
+    expect(readdirSync(other)).toContain(name);
+    removeRunFolder(join(other, name), tmp);
+    expect(readdirSync(other)).toContain(name);
+    removeRunFolder(join(other, "back", name), tmp);
+    expect(readdirSync(tmp)).toEqual(["out"]);
+    // One that is gone already is no error.
+    removeRunFolder(join(tmp, name), tmp);
+    removeRunFolder(join(base, "none", name), tmp);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });
 
 it("leaves nothing of a test run in the temp folder", () => {
