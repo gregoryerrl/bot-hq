@@ -614,6 +614,10 @@ fn validated_draft_capabilities(draft: &RoleDraft) -> Result<String> {
     canonical_capabilities(&draft.capabilities)
 }
 
+/// The `app_settings` row that keeps every address a sign-in check read, as a
+/// JSON list. No agent reads it: `app_control`'s settings are named one by one.
+const ACCOUNT_ADDRESSES_KEY: &str = "account_addresses";
+
 impl Storage {
     // ---- roles ----------------------------------------------------------
 
@@ -1736,13 +1740,36 @@ impl Storage {
 
     // ---- the persisted IPAV phase (migration 0063) -----------------------
 
-    /// Every account address recorded for any participant, of closed sessions
-    /// too: what a controller's reads mask (`bridge::account_mask`).
+    /// Every account address bot-hq knows of: the ones recorded for a
+    /// participant, of closed sessions too, the ones a limit mark holds, and
+    /// every one a sign-in check read ([`Self::note_account_address`]). What a
+    /// controller's reads mask (`bridge::account_mask`).
     pub async fn recorded_account_emails(&self) -> Result<Vec<String>> {
-        sqlx::query_scalar("SELECT DISTINCT account_email_at_spawn FROM session_participants WHERE account_email_at_spawn IS NOT NULL")
+        sqlx::query_scalar(
+            "SELECT account_email_at_spawn FROM session_participants WHERE account_email_at_spawn IS NOT NULL \
+             UNION SELECT email FROM account_marks WHERE email IS NOT NULL \
+             UNION SELECT each.value FROM app_settings held, json_each(held.value) each WHERE held.key = ?",
+        )
+            .bind(ACCOUNT_ADDRESSES_KEY)
             .fetch_all(&self.pool)
             .await
             .context("reading the recorded account addresses")
+    }
+
+    /// Keep an address a sign-in check read, for [`Self::recorded_account_emails`].
+    /// The list only grows: a notice that names the address stays in its session.
+    pub async fn note_account_address(&self, address: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO app_settings (key, value) VALUES (?1, json_array(?2)) \
+             ON CONFLICT(key) DO UPDATE SET value = json_insert(app_settings.value, '$[#]', ?2) \
+             WHERE NOT EXISTS (SELECT 1 FROM json_each(app_settings.value) each WHERE each.value = ?2)",
+        )
+        .bind(ACCOUNT_ADDRESSES_KEY)
+        .bind(address)
+        .execute(&self.pool)
+        .await
+        .context("noting an account's address")?;
+        Ok(())
     }
 
     /// The session's last transitioned-to phase, as `IpavPhase::tag()`, or `None`

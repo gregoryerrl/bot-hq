@@ -1,5 +1,5 @@
 //! The accounts' addresses stay out of what a controller reads: every address
-//! recorded for a participant (`account_email_at_spawn`) is masked in an
+//! bot-hq knows of (`Storage::recorded_account_emails`) is masked in an
 //! `app_control` reply and in a watch's wake row, wherever the text came from
 //! (a billing notice in a history, a quoted line in a document). The folder an
 //! account is signed in to names it there. Only these addresses are masked,

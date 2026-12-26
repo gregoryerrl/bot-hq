@@ -341,6 +341,8 @@ impl SignalingBridge {
         let mask = super::account_mask::AccountMask::read(&storage).await?;
         // Boxed: a request's futures stay out of this frame.
         let mut result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof)).await;
+        // And again: a start in between may have read an address and named it.
+        let mask = super::account_mask::AccountMask::read(&storage).await.unwrap_or(mask);
         match &mut result {
             Ok(reply) => mask.value(reply),
             Err(error) => {

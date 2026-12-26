@@ -1825,7 +1825,7 @@ where
     let mut org: Option<String> = None;
     let mut console_login: Option<String> = None;
     if subscription {
-        match probe((custom).then(|| dir.clone())).await {
+        match address_noted(storage, &p.slug, probe((custom).then(|| dir.clone())).await).await {
             // A signed-in dir whose method is not the claude.ai OAuth login
             // (the one measured subscription value) is a Console sign-in —
             // API usage billing, the thing spec goal 4 forbids by accident.
@@ -1919,6 +1919,22 @@ where
         console_login,
         runtime: crate::agents::runtime::Runtime::ClaudeCode,
     })
+}
+
+/// What a sign-in check found, its address noted first for the mask of a
+/// controller's reads: a notice may name an account the participant's row never
+/// records (one that changed since, a Console sign-in). An address that cannot
+/// be noted is not handed on, so no notice names it.
+async fn address_noted(storage: &Storage, slug: &str, mut found: crate::agents::spawn::AuthProbe) -> crate::agents::spawn::AuthProbe {
+    if let crate::agents::spawn::AuthProbe::LoggedIn { email, .. } = &mut found {
+        if let Some(address) = email.as_deref() {
+            if let Err(e) = storage.note_account_address(address).await {
+                warn!(participant = %slug, ?e, "an account's address could not be noted; its notices go without it");
+                *email = None;
+            }
+        }
+    }
+    found
 }
 
 /// The Codex probe, injected like the claude one so the decision can be
@@ -2029,12 +2045,13 @@ async fn resolve_codex_account_with_persistence(
     write_hooks_json(std::path::Path::new(&home), &exe, data_dir)
         .with_context(|| format!("{} can't start: the Codex home's gate hook could not be written", p.slug))?;
     let rendered = RenderedHook::new(std::path::Path::new(&home), &exe, data_dir);
-    let probed = probe(crate::agents::codex::probe::CodexProbeRequest {
+    let mut probed = probe(crate::agents::codex::probe::CodexProbeRequest {
         bin: None,
         home: home.clone(),
         cwd: cwd.map(|c| c.display().to_string()),
     })
     .await;
+    probed.auth = address_noted(storage, &p.slug, probed.auth).await;
     let mut email = None;
     let mut org = None;
     let mut console_login = None;
@@ -6093,6 +6110,44 @@ mod tests {
         assert_eq!(account_mismatch_notice(&p, &resumed), None);
         let notice = resumed.console_login.expect("said once");
         assert!(notice.contains("hands runs in /tmp/bot-hq-acct-b") && notice.contains("`console`"), "{notice}");
+    }
+
+    /// An account that changed since the participant's first start is named in
+    /// the notice of its resume, and so is a Console sign-in. The row keeps the
+    /// first one; the mask of a controller's reads has every one that was read.
+    #[tokio::test]
+    async fn every_address_a_sign_in_check_reads_is_known_to_the_mask() {
+        let s = Storage::memory().await.unwrap();
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("codex-home").to_str().unwrap().to_string();
+        s.upsert_model(&fable_row("m-a")).await.unwrap();
+        s.upsert_model(&astra_row("m-astra", &home)).await.unwrap();
+        let p = seed_hands_on(&s, "m-a").await;
+        let cfg = resolve_participant_config(&s, &p).await;
+        resolve_participant_account(&s, &p, &cfg, &fixed_probe(logged_in("first@example.com", "org-a")).0).await.unwrap();
+        let p = reread(&s).await;
+        let now = resolve_participant_account(&s, &p, &cfg, &fixed_probe(logged_in("second@example.com", "org-b")).0).await.unwrap();
+        assert!(account_mismatch_notice(&p, &now).unwrap().contains("second@example.com"));
+        let console = crate::agents::spawn::AuthProbe::LoggedIn { auth_method: Some("console".into()), email: Some("third@example.com".into()), org_id: None, subscription_type: None };
+        let now = resolve_participant_account(&s, &p, &cfg, &fixed_probe(console).0).await.unwrap();
+        assert!(now.console_login.unwrap().contains("third@example.com"));
+        // Codex, on a preparation that records nothing on the row.
+        s.set_participant_model(p.id, Some("m-astra")).await.unwrap();
+        let p = reread(&s).await;
+        let cfg = resolve_participant_config(&s, &p).await;
+        resolve_codex_account_with_persistence(&s, &p, &cfg, dir.path(), None, &*fixed_codex_probe(chatgpt_account("fourth@example.com", "acct-1"), None).0, SpawnPersistence::Deferred).await.unwrap();
+        s.set_account_mark("/tmp/x", "org", "m", Some("fifth@example.com"), None, "limited").await.unwrap();
+        let mut known = s.recorded_account_emails().await.unwrap();
+        known.sort();
+        assert_eq!(known, ["fifth", "first", "fourth", "second", "third"].map(|who| format!("{who}@example.com")));
+
+        // One that cannot be noted is named nowhere.
+        sqlx::query("CREATE TRIGGER no_note BEFORE UPDATE ON app_settings BEGIN SELECT RAISE(ABORT, 'full'); END").execute(s.pool()).await.unwrap();
+        s.set_participant_model(p.id, Some("m-a")).await.unwrap();
+        let p = reread(&s).await;
+        let cfg = resolve_participant_config(&s, &p).await;
+        let now = resolve_participant_account(&s, &p, &cfg, &fixed_probe(logged_in("sixth@example.com", "org-c")).0).await.unwrap();
+        assert_eq!((now.email.as_deref(), account_mismatch_notice(&p, &now)), (None, None));
     }
 
     /// Feedback #299: neither account check writes the account's address into
