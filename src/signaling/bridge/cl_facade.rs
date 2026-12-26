@@ -514,11 +514,15 @@ impl SignalingBridge {
                     // fresh snippet AND re-split the body into fresh atoms (don't
                     // just bump the timestamp), so neither the index TOC nor the
                     // FTS atoms can drift from the file. User-set tags are preserved.
-                    storage
-                        .refresh_cl_index_description(project, rel, snippet, mtime)
-                        .await?;
+                    // The atoms first, the time last: the time is what says that
+                    // the file was read. A rescan refused between the two finds
+                    // the file changed again; the other way round the old atoms
+                    // would be served until the next edit.
                     storage
                         .replace_atoms_for_file(project, rel, &atoms_with_code_hash(body, repo_root.as_deref()), mtime)
+                        .await?;
+                    storage
+                        .refresh_cl_index_description(project, rel, snippet, mtime)
                         .await?;
                     report.touched.push(rel.clone());
                 }
@@ -680,6 +684,35 @@ mod tests {
         assert_eq!(retrieved[0].file_path, "notes.md");
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// A rescan whose atoms were refused has not read the file: the next one
+    /// serves its new text.
+    #[tokio::test]
+    async fn a_half_refused_rescan_is_made_good_by_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("library/notes.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "# Notes\nthe former words\n").unwrap();
+        let storage = Storage::memory().await.unwrap();
+        let bridge = SignalingBridge::new_with(None, Some(tmp.path().into()));
+        bridge.set_storage(storage.clone()).await;
+        bridge.cl_rescan("_globals").await.unwrap();
+
+        std::fs::write(&file, "# Notes\nthe present words\n").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+        sqlx::query("CREATE TRIGGER refuse BEFORE INSERT ON cl_atoms_content BEGIN SELECT RAISE(ABORT, 'refused'); END").execute(storage.pool()).await.unwrap();
+        assert!(bridge.cl_rescan("_globals").await.is_err());
+        sqlx::query("DROP TRIGGER refuse").execute(storage.pool()).await.unwrap();
+
+        assert_eq!(bridge.cl_rescan("_globals").await.unwrap().touched, ["notes.md"]);
+        let served = |word: &'static str| {
+            let storage = storage.clone();
+            async move { storage.cl_retrieve("_globals", word, None, 1000, false).await.unwrap().len() }
+        };
+        assert_eq!((served("present").await, served("former").await), (1, 0));
+        assert_eq!(bridge.cl_rescan("_globals").await.unwrap().unchanged, 1, "and then it is read");
     }
 
     /// Only a held lock is worth another try.
