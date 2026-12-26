@@ -110,13 +110,15 @@ pub struct FindText {
 pub enum FindPlace {
     Message,
     /// Part `part` of `parts`, counted from 0, and the heading it stands under.
-    Document { slug: String, part: i64, parts: i64, heading: Option<String> },
+    /// `document` is its number, which opens it: `slug` is masked.
+    Document { document: i64, slug: String, part: i64, parts: i64, heading: Option<String> },
     /// `decided_by` as the tray shows it; `decided_by_unknown` says why nobody
     /// can tell.
     Card { status: String, picked: Option<String>, decided_by: Option<String>, decided_by_unknown: Option<String> },
     /// A file of the Library of the source's project; its parts are counted as
-    /// a document's.
-    Library { path: String, part: i64, parts: i64, heading: Option<String> },
+    /// a document's. `file` is its number in the Library's list, which opens it:
+    /// `path` is masked. Null when it does not stand there.
+    Library { file: Option<i64>, path: String, part: i64, parts: i64, heading: Option<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq, Eq)]
@@ -229,7 +231,7 @@ fn text(shown: Shown) -> FindText {
 fn place(place: Place) -> FindPlace {
     match place {
         Place::Message => FindPlace::Message,
-        Place::Document { slug, part, parts, heading } => FindPlace::Document { slug, part, parts, heading },
+        Place::Document { document, slug, part, parts, heading } => FindPlace::Document { document, slug, part, parts, heading },
         Place::Card { status, picked, actor } => {
             let (decided_by, decided_by_unknown) = match tray_decider(&status, Ok(Some(actor))) {
                 None => (None, None),
@@ -238,7 +240,7 @@ fn place(place: Place) -> FindPlace {
             };
             FindPlace::Card { status, picked, decided_by, decided_by_unknown }
         }
-        Place::Library { path, part, parts, heading, .. } => FindPlace::Library { path, part, parts, heading },
+        Place::Library { file, path, part, parts, heading, .. } => FindPlace::Library { file, path, part, parts, heading },
     }
 }
 
@@ -556,7 +558,7 @@ mod tests {
         assert_eq!(rows(&storage, &index, lion(|q| q.session_id = Some("s1".into()))).await, Vec::<i64>::new());
         let read = whole(&storage, &index, "lion", file[0], true).await.unwrap().unwrap();
         assert_eq!((read.source.project.as_deref(), read.source.session), (Some("alpha"), None));
-        assert_eq!(read.source.place, FindPlace::Library { path: "notes.md".into(), part: 0, parts: 1, heading: Some("Beasts".into()) });
+        assert_eq!(read.source.place, FindPlace::Library { file: None, path: "notes.md".into(), part: 0, parts: 1, heading: Some("Beasts".into()) });
         assert_eq!(read.sections[0].body.text, "# Beasts\n\na lion\n\n");
         task.abort();
 
@@ -604,6 +606,43 @@ mod tests {
         assert!(futures::poll!(&mut older).is_pending());
         assert!(matches!(asked(&storage, &index, typed("zebra"), None).await.unwrap(), FindAnswer::NotYet));
         assert!(matches!(older.await.unwrap(), FindAnswer::Replaced));
+    }
+
+    /// A hit names its document or its file by number: the name it shows is
+    /// masked, and opens nothing where a value was masked in it.
+    #[tokio::test]
+    async fn a_hit_names_its_document_and_its_file_by_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bot-hq.db");
+        let storage = Storage::open(&path).await.unwrap();
+        storage.upsert_project("alpha", "alpha", Some("/repos/alpha-web"), None, None).await.unwrap();
+        storage.create_session("s1", "one", Some("/repos/alpha-web")).await.unwrap();
+        // Of a credential's shape, made here: it was never one.
+        let made = format!("gh{}_{}", "p", "A1b2C3d4E5f6".repeat(3));
+        storage.upsert_session_document("s1", "first", "a lion", None).await.unwrap();
+        let document = storage.upsert_session_document("s1", &format!("about-{made}"), "a zebra", None).await.unwrap();
+        storage.upsert_cl_index("alpha", "first.md", "", None).await.unwrap();
+        let name = format!("notes/{made}.md");
+        let file = storage.upsert_cl_index("alpha", &name, "", None).await.unwrap();
+        let atom = |body: &str| crate::storage::Atom { heading_path: "Beasts".into(), body: body.into(), code_hash: None };
+        storage.replace_atoms_for_file("alpha", &name, &[atom("a zebra")], "2026-12-25T00:00:00+00:00").await.unwrap();
+        // A file the Library's own list does not name.
+        storage.replace_atoms_for_file("alpha", "unlisted.md", &[atom("a tiger")], "2026-12-25T00:00:00+00:00").await.unwrap();
+        let (index, task) = complete(&path).await;
+        let place = async |typed_words: &str, kind: FindKind| {
+            let rows = rows(&storage, &index, FindQuestion { kinds: vec![kind], ..typed(typed_words) }).await;
+            let hits = page(&storage, &index, typed_words, &rows).await.unwrap().hits;
+            assert_eq!(hits.len(), 1, "{typed_words}");
+            assert!(!format!("{hits:?}").contains(&made));
+            let whole = whole(&storage, &index, typed_words, rows[0], true).await.unwrap().unwrap();
+            assert_eq!(whole.source, hits[0].source);
+            serde_json::to_value(&hits[0].source.place).unwrap()
+        };
+        assert_eq!(place("zebra", FindKind::Document).await["document"], serde_json::json!(document));
+        assert_eq!(place("zebra", FindKind::Library).await["file"], serde_json::json!(file));
+        let unlisted = place("tiger", FindKind::Library).await;
+        assert_eq!(unlisted.get("file"), Some(&serde_json::Value::Null), "it says that there is no number: {unlisted}");
+        task.abort();
     }
 
     /// Neither an agent nor a plugin reaches the search: the commands are named

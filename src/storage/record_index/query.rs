@@ -260,13 +260,15 @@ pub struct Shown {
     pub marks: Vec<Mark>,
 }
 
-/// Where a hit stands, by kind.
+/// Where a hit stands, by kind. A document's name and a file's path are masked,
+/// so they are shown and name nothing: `document` is its number in the record,
+/// and `file` the file's in the Library's own list, when it stands there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
     Message,
-    Document { slug: String, part: i64, parts: i64, heading: Option<String> },
+    Document { document: i64, slug: String, part: i64, parts: i64, heading: Option<String> },
     Card { status: String, picked: Option<String>, actor: Option<String> },
-    Library { project: String, path: String, part: i64, parts: i64, heading: Option<String> },
+    Library { file: Option<i64>, project: String, path: String, part: i64, parts: i64, heading: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -457,7 +459,7 @@ impl RecordIndex {
                 let (body, cut) = &*made;
                 let Some((n, heading)) = usize::try_from(part).ok().and_then(|n| Some((n, cut.get(n)?.heading.clone()))) else { return Ok(None) };
                 let (own, text) = if all { parts::named(&slug, body, mask) } else { parts::searched(&slug, body, cut, n, mask) };
-                let place = Place::Document { slug: mask(&slug).into_owned(), part, parts: cut.len() as i64, heading };
+                let place = Place::Document { document: id, slug: mask(&slug).into_owned(), part, parts: cut.len() as i64, heading };
                 Ok(Some(Source { row, session, at, who, place, sections: vec![(None, own..text.len())], text }))
             }
             (Kind::Library, Some(id)) => {
@@ -484,7 +486,13 @@ impl RecordIndex {
                 let (body, cut) = &*made;
                 let Some((n, heading)) = usize::try_from(part).ok().and_then(|n| Some((n, cut.get(n)?.heading.clone()))) else { return Ok(None) };
                 let (own, text) = if all { parts::named(&path, body, mask) } else { parts::searched(&path, body, cut, n, mask) };
-                let place = Place::Library { project: project.clone(), path: mask(&path).into_owned(), part, parts: cut.len() as i64, heading };
+                let file: Option<i64> = sqlx::query_scalar("SELECT id FROM cl_index WHERE project_id = ? AND file_path = ?")
+                    .bind(&project)
+                    .bind(&path)
+                    .fetch_optional(record)
+                    .await
+                    .record(reading)?;
+                let place = Place::Library { file, project: project.clone(), path: mask(&path).into_owned(), part, parts: cut.len() as i64, heading };
                 Ok(Some(Source { row, session: project, at, who, place, sections: vec![(None, own..text.len())], text }))
             }
             (Kind::Card, Some(id)) => {

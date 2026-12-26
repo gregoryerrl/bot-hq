@@ -37,6 +37,8 @@ let state: FindState;
 let answer: (question: FindQuestion, older: unknown) => FindAnswer | Promise<FindAnswer>;
 let whole: Record<number, unknown>;
 let tray: unknown[];
+let documents: Record<string, { id: number; slug: string }[]>;
+let files: { id: number; project_id: string; file_path: string }[];
 let asked: { question: FindQuestion; older: unknown }[];
 let commands: string[];
 
@@ -55,6 +57,8 @@ beforeEach(() => {
   answer = () => found(hits.map((h) => h.source.row));
   whole = {};
   tray = [];
+  documents = {};
+  files = [];
   asked = [];
   commands = [];
   mockInvoke.mockReset();
@@ -82,6 +86,10 @@ beforeEach(() => {
       }
       case "list_session_tray":
         return tray;
+      case "session_doc_search":
+        return documents[a["sessionId"] as string] ?? [];
+      case "cl_index_search":
+        return files.filter((f) => f.project_id === a["project"]);
       default:
         throw new Error(`no command ${command}`);
     }
@@ -315,7 +323,8 @@ describe("the list and the reader", () => {
   });
 
   it("shows a document's part, then all of it at the match he was at", async () => {
-    const place = { kind: "document" as const, slug: "plan", part: 1, parts: 2, heading: "Two" };
+    const place = { kind: "document" as const, document: 7, slug: "plan", part: 1, parts: 2, heading: "Two" };
+    documents = { "s-d": [{ id: 7, slug: "plan" }] };
     hits = [message(2 ** 40 + 7, { session: session("s-d"), place })];
     const row = hits[0]!.source.row;
     const [one, two] = ["# One\n\nzebra\n\n", "# Two\n\nzebra zebra"];
@@ -372,10 +381,14 @@ describe("the list and the reader", () => {
   });
 
   it("shows a file of the Library, which stands in no session", async () => {
-    const place = { kind: "library" as const, path: "ui/keys.md", part: 1, parts: 2, heading: "Keys" };
+    const place = { kind: "library" as const, file: 4, path: "ui/keys.md", part: 1, parts: 2, heading: "Keys" };
     hits = [
       message(2 ** 42 + 1, { session: null, place }),
-      message(2 ** 42 + 2, { session: null, project: "_globals", place: { ...place, path: "general-policy.yaml", parts: 1 } }, "# zebra: 1"),
+      message(2 ** 42 + 2, { session: null, project: "_globals", place: { ...place, file: 5, path: "general-policy.yaml", parts: 1 } }, "# zebra: 1"),
+    ];
+    files = [
+      { id: 4, project_id: "alpha", file_path: "ui/keys.md" },
+      { id: 5, project_id: "_globals", file_path: "general-policy.yaml" },
     ];
     for (const { source, snippet } of hits) whole[source.row] = { source, sections: [{ field: null, body: { ...snippet, marks: [] } }] };
     draw();
@@ -392,6 +405,40 @@ describe("the list and the reader", () => {
     expect(screen.getByText("In the Context Library, for every project.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Open source →" }));
     await waitFor(() => expect(where()).toBe("/relay/classic/cl?project=_globals&file=general-policy.yaml"));
+  });
+
+  it("opens a document and a file by its number, whatever its shown name is, and nothing when it is gone", async () => {
+    const part = { part: 0, parts: 1, heading: null };
+    hits = [
+      message(2 ** 40 + 1, { session: session("s-d"), place: { kind: "document", document: 7, slug: "about-<redacted>", ...part } }),
+      message(2 ** 42 + 1, { session: null, place: { kind: "library", file: 4, path: "notes/<redacted>.md", ...part } }),
+      message(2 ** 42 + 2, { session: null, place: { kind: "library", file: null, path: "unlisted.md", ...part } }),
+    ];
+    const openSource = () => fireEvent.click(screen.getByRole("button", { name: "Open source →" }));
+    draw();
+    await search("zebra");
+    // Another one stands under the name that is shown.
+    documents = { "s-d": [{ id: 8, slug: "about-<redacted>" }] };
+    openSource();
+    expect(await screen.findByText(/This document is no longer in its session. Search again./)).toBeInTheDocument();
+    files = [{ id: 9, project_id: "alpha", file_path: "notes/<redacted>.md" }, { id: 10, project_id: "alpha", file_path: "unlisted.md" }];
+    for (const n of [1, 2]) {
+      fireEvent.click(listed()[n]!);
+      await waitFor(() => expect(screen.queryByText(/Search again\./)).toBeNull());
+      openSource();
+      expect(await screen.findByText(/This file is no longer in the Context Library. Search again./)).toBeInTheDocument();
+    }
+    expect(where()).toBe("/relay");
+
+    documents["s-d"]!.push({ id: 7, slug: "about-the-real-name" });
+    files.push({ id: 4, project_id: "alpha", file_path: "notes/the-real-name.md" });
+    fireEvent.click(listed()[0]!);
+    openSource();
+    await waitFor(() => expect(where()).toBe("/relay/sessions/s-d?doc=about-the-real-name"));
+    fireEvent.click(screen.getByRole("button", { name: "find" }));
+    fireEvent.click(listed()[1]!);
+    openSource();
+    await waitFor(() => expect(where()).toBe("/relay/classic/cl?project=alpha&file=notes%2Fthe-real-name.md"));
   });
 
   it("says so when the source has changed, and when a match is not drawn", async () => {

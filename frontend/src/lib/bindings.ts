@@ -3045,8 +3045,9 @@ read: number }
 export type FindPlace = { kind: "message" } | 
 /**
  * Part `part` of `parts`, counted from 0, and the heading it stands under.
+ * `document` is its number, which opens it: `slug` is masked.
  */
-{ kind: "document"; slug: string; part: number; parts: number; heading: string | null } | 
+{ kind: "document"; document: number; slug: string; part: number; parts: number; heading: string | null } | 
 /**
  * `decided_by` as the tray shows it; `decided_by_unknown` says why nobody
  * can tell.
@@ -3054,9 +3055,10 @@ export type FindPlace = { kind: "message" } |
 { kind: "card"; status: string; picked: string | null; decided_by: string | null; decided_by_unknown: string | null } | 
 /**
  * A file of the Library of the source's project; its parts are counted as
- * a document's.
+ * a document's. `file` is its number in the Library's list, which opens it:
+ * `path` is masked. Null when it does not stand there.
  */
-{ kind: "library"; path: string; part: number; parts: number; heading: string | null }
+{ kind: "library"; file: number | null; path: string; part: number; parts: number; heading: string | null }
 /**
  * What the page asks. An empty list and a null leave that open.
  */

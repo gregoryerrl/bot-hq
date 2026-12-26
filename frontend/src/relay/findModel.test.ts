@@ -45,7 +45,7 @@ describe("what is said", () => {
   it("names who said or decided it only where the record tells", () => {
     const source = (place: FindPlace, who: FindSource["who"]) => ({ place, who }) as FindSource;
     expect(whoWords(source({ kind: "message" }, "driver"))).toBe("said by a Driver");
-    expect(whoWords(source({ kind: "document", slug: "a", part: 0, parts: 1, heading: null }, "agent"))).toBeNull();
+    expect(whoWords(source({ kind: "document", document: 1, slug: "a", part: 0, parts: 1, heading: null }, "agent"))).toBeNull();
     expect(whoWords(source(card({}), "user"))).toBe("decided by you");
     expect(whoWords(source(card({ status: "pending" }), "agent"))).toBeNull();
     expect([kindWord(card({})), kindWord(card({ status: "withdrawn" }))]).toEqual(["Decision", "Card"]);

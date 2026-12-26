@@ -284,7 +284,7 @@ async fn a_document_follows_its_rewrites_and_archives_are_left_out() {
     let (index, mut indexer) = f.indexed().await;
     let before = hits(&f, &index, "zebra").await;
     assert_eq!(before.len(), 1);
-    assert_eq!(before[0].place, Place::Document { slug: "plan".into(), part: 0, parts: 1, heading: Some("One".into()) });
+    assert_eq!(before[0].place, Place::Document { document: 1, slug: "plan".into(), part: 0, parts: 1, heading: Some("One".into()) });
     // By its name as well, which is not shown as if it stood in the text.
     let named = hits(&f, &index, "plan").await;
     assert_eq!((named.len(), named[0].snippet.marks.len()), (1, 0));
@@ -459,7 +459,7 @@ async fn a_file_of_the_library_is_found_and_followed() {
     let (index, mut indexer) = f.indexed().await;
     let found = hits(&f, &index, "zebra").await;
     assert_eq!(found.len(), 1);
-    let place = Place::Library { project: "alpha".into(), path: "notes/keys.md".into(), part: 0, parts: 1, heading: Some("Keys".into()) };
+    let place = Place::Library { file: None, project: "alpha".into(), path: "notes/keys.md".into(), part: 0, parts: 1, heading: Some("Keys".into()) };
     assert_eq!((&found[0].place, found[0].session.as_str(), found[0].who), (&place, "alpha", Who::Agent));
     assert_eq!((Kind::of(found[0].row), found[0].at), (Kind::Library, 1_798_160_523_457));
     for (typed, marks) in [("deep", 1), ("keys.md", 0)] {

@@ -4,7 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useFocusTrap } from "../hooks/useFocusTrap";
-import type { FindSource, ProjectView, SessionTrayView } from "../lib/bindings";
+import type { ClIndexEntryView, FindHit, FindSource, ProjectView, SessionDocumentView, SessionTrayView } from "../lib/bindings";
 import { byHand } from "./byHand";
 import { cardId, countWords, KINDS, LIBRARY_ROOT, momentPath, recordPath, sessionTitle, stateWords, WHOSE, type Filters } from "./findModel";
 import { FindReader, Marked, SourceLine } from "./FindReader";
@@ -32,14 +32,26 @@ export function Find({ open, onClose }: { open: boolean; onClose: () => void }) 
   return open ? <FindDialog find={find} onClose={onClose} /> : null;
 }
 
-/** Where the source of a hit opens, and the state that goes with it. */
+/**
+ * Where the source of a hit opens, and the state that goes with it. The name a
+ * hit shows for a document or a file is masked and is no address: the real one
+ * is looked up by the number. One that is gone opens nothing.
+ */
 async function placeOf({ row, session, project, at, place }: FindSource): Promise<[path: string, state?: unknown]> {
-  if (place.kind === "library") return [libraryFilePath(project ?? LIBRARY_ROOT, place.path)];
+  if (place.kind === "library") {
+    const files = await invoke<ClIndexEntryView[]>("cl_index_search", { project: project ?? LIBRARY_ROOT, query: null });
+    const file = files.find((f) => f.id === place.file);
+    if (!file) throw new Error("This file is no longer in the Context Library. Search again.");
+    return [libraryFilePath(file.project_id, file.file_path)];
+  }
   if (!session) return [`${HOSTED_BASE}/cl`];
   if (place.kind === "message") return [recordPath(session.id, row)];
   if (place.kind === "document") {
-    const { heading, part, parts } = place;
-    return [relayDocPath(session.id, place.slug), { docPlace: { heading, part, parts } }];
+    const { document, heading, part, parts } = place;
+    const documents = await invoke<SessionDocumentView[]>("session_doc_search", { sessionId: session.id });
+    const slug = documents.find((d) => d.id === document)?.slug;
+    if (slug === undefined) throw new Error("This document is no longer in its session. Search again.");
+    return [relayDocPath(session.id, slug), { docPlace: { heading, part, parts } }];
   }
   const tray = await invoke<SessionTrayView[]>("list_session_tray", { sessionId: session.id });
   const card = tray.find((c) => c.id === cardId(row));
@@ -53,7 +65,8 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
   useEscapeKey(onClose);
   const field = useRef<HTMLInputElement>(null);
   const [refused, setRefused] = useState(false);
-  const [openError, setOpenError] = useState<string | null>(null);
+  // Said of the hit it was about, and of no other.
+  const [openError, setOpenError] = useState<{ of: FindHit; words: string } | null>(null);
   const projects = useTauriQuery<ProjectView[]>("list_projects", {});
 
   /** Takes a change only from a hand; React puts back what stood there. */
@@ -109,7 +122,7 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
       onClose();
       navigate(path, { state });
     } catch (e) {
-      setOpenError(errorMessage(e));
+      setOpenError({ of: hit, words: errorMessage(e) });
     }
   };
   const onKeyDown = (e: KeyboardEvent) => {
@@ -292,9 +305,9 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
           <span>
             <kbd>↑</kbd> <kbd>↓</kbd> Next hit · <kbd>Enter</kbd> Open its source
           </span>
-          {openError && (
+          {openError && openError.of === hit && (
             <span role="alert" className="rl-alert">
-              The source could not be opened: {openError}
+              The source could not be opened: {openError.words}
             </span>
           )}
           <button type="button" className="rl-solid" disabled={!hit || asking !== "answered"} onClick={() => void openSource()}>
