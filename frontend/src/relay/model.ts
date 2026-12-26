@@ -13,7 +13,7 @@
  */
 import { yourMoveWords, type NeedsYou } from "../lib/attention";
 import type { SessionInfo, TaskView } from "../lib/bindings";
-import { askingWords, hasSession, sightWords, statusWord, tasksByStatus,type Asked, type TaskGroup } from "../lib/nativeTasks";
+import { askingWords, hasSession, sightWords, statusWord, tasksByStatus, type Asked, type TaskGroup } from "../lib/nativeTasks";
 import { plainLine } from "../lib/plainLine";
 import { haltStanding, openCards, standingWords, stoppedWord, usersMove } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
