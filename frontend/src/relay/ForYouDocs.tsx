@@ -46,6 +46,9 @@ export function DocRows({
   // Done acts at one click, and what opens, closes, comes or goes here moves
   // the rows: it waits for the mouse as an open card does.
   const [shown, setShown] = useState("");
+  // The open document was written again: Done would be of a text he has not
+  // seen, and its command names the document alone.
+  const [unseen, setUnseen] = useState(false);
   const aim = useAim([above, mark.isError, shown, ...items.map((d) => d.id)].join(" "), { afterClick: true });
   const waits = cn("rl-soft", aim.unaimed && "rl-unaimed");
   return (
@@ -91,7 +94,7 @@ export function DocRows({
                 type="button"
                 className={waits}
                 aria-label={`${done ? "Not done" : "Done"}: ${d.slug}`}
-                disabled={mark.isPending}
+                disabled={mark.isPending || (!done && unseen && d.id === openId)}
                 onClickCapture={aim.onClickCapture}
                 onClick={once(() => mark.mutate({ doc: d, done: !done }))}
               >
@@ -100,7 +103,7 @@ export function DocRows({
             </li>
             {d.id === openId && (
               <li>
-                <DocText item={d} onShown={setShown} />
+                <DocText item={d} done={done} onShown={setShown} onUnseen={setUnseen} />
               </li>
             )}
           </Fragment>
@@ -113,7 +116,18 @@ export function DocRows({
 /** One document, whole, as it stood when it was opened: a rewrite is said and
  *  read on the user's click, never put in place of what is being read. It is
  *  shown from its row on, at the top of the pane, like a card that opens. */
-function DocText({ item, onShown }: { item: ActionItemView; onShown: (what: string) => void }) {
+function DocText({
+  item,
+  done,
+  onShown,
+  onUnseen,
+}: {
+  item: ActionItemView;
+  done: boolean;
+  onShown: (what: string) => void;
+  /** Whether it was written again since this text was read. */
+  onUnseen: (is: boolean) => void;
+}) {
   const read = useTauriQuery<ActionItemBodyView | null>(
     "read_action_item",
     { id: item.id },
@@ -127,6 +141,7 @@ function DocText({ item, onShown }: { item: ActionItemView; onShown: (what: stri
   // What it shows moves the rows under it: told each time that changes.
   const rewritten = !!doc && item.updated_at > doc.updated_at;
   useLayoutEffect(() => onShown(`${read.status} ${read.dataUpdatedAt} ${rewritten}`), [onShown, read.status, read.dataUpdatedAt, rewritten]);
+  useLayoutEffect(() => onUnseen(rewritten), [onUnseen, rewritten]);
   return (
     <section className="rl-doc" aria-label={item.slug} ref={text}>
       {read.isPending && <p className="rl-empty">Reading the document…</p>}
@@ -140,7 +155,7 @@ function DocText({ item, onShown }: { item: ActionItemView; onShown: (what: stri
         <>
           {rewritten && (
             <p className="rl-changed" role="status">
-              It was written again at <When at={item.updated_at} />, after you opened it.{" "}
+              It was written again at <When at={item.updated_at} />, after you opened it.{!done && " Done waits until you have read it again."}{" "}
               <button type="button" className="rl-soft" disabled={read.isFetching} onClick={() => void read.refetch()}>
                 Read it again
               </button>

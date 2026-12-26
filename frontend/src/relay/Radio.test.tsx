@@ -1337,9 +1337,15 @@ describe("the Driver radio", () => {
     act(() => fire("session:doc_changed", { session_id: "s-1", slug: "deploy-command" }));
     const again = await radio().findByRole("button", { name: "Read it again" });
     expect(open().getByText("the whole of deploy-command")).toBeInTheDocument();
+    // Nobody has seen the new one here: Done is of what the page shows.
+    const done = (slug: string) => radio().getByRole("button", { name: `Done: ${slug}` });
+    expect(done("deploy-command")).toBeDisabled();
+    expect(done("a-draft")).toBeEnabled();
+    expect(open().getByRole("status")).toHaveTextContent("Done waits until you have read it again.");
     fireEvent.click(again);
     expect(await open().findByText("another text")).toBeInTheDocument();
     expect(radio().queryByRole("button", { name: "Read it again" })).toBeNull();
+    expect(done("deploy-command")).toBeEnabled();
     // Done takes it off the list and the count, and is taken back there.
     fireEvent.click(radio().getByRole("button", { name: "Done: deploy-command" }));
     expect(await radio().findByRole("tab", { name: "Docs 1" })).toBeInTheDocument();
