@@ -372,6 +372,37 @@ mod tests {
         }
     }
 
+    /// A history's body is masked whole and cut then: not half an address at a
+    /// page's edge, and none behind a line break of a stored JSON text, whose
+    /// `n` reads as the first letter of a name.
+    #[tokio::test]
+    async fn the_pages_of_a_history_are_cut_from_the_masked_text() {
+        let r = rig().await;
+        let address = "name@example.com";
+        let roster = r.storage.participants_for_session("t").await.unwrap();
+        r.storage.set_account_at_spawn(roster[0].id, "/accounts/two", Some(address), None).await.unwrap();
+        let edge = |at: usize| format!("{} {address} {}", "w".repeat(at - 8), "v".repeat(9_000));
+        let json = |address: &str| json!({"output": format!("Signed in:\n{address}"), "rest": "v\n".repeat(20_000)}).to_string();
+        for (stored, masked) in [
+            (edge(4_096), edge(4_096).replace(address, "[address]")),
+            (edge(32_000), edge(32_000).replace(address, "[address]")),
+            (json(address), json("[address]")),
+        ] {
+            let id = r.storage.post_to_channel("t", "system", None, "system_notice", &stored, None).await.unwrap().message_id();
+            let mut request = json!({"action": "history", "session_id": "t", "query": {"limit": 1}});
+            let mut rebuilt = String::new();
+            loop {
+                let read = control(&r, request).await.unwrap();
+                let record = &read["records"][0];
+                assert_eq!((&record["id"], &record["total_bytes"]), (&json!(id), &json!(masked.len())));
+                rebuilt.push_str(record["body"].as_str().unwrap());
+                let Some(next) = record["next_offset_bytes"].as_u64() else { break };
+                request = json!({"action": "history", "session_id": "t", "query": {"record_id": id, "offset_bytes": next}});
+            }
+            assert!(rebuilt == masked, "{} and {} bytes", rebuilt.len(), masked.len());
+        }
+    }
+
     /// Whatever quotes a recorded address, no reply and no wake row has it.
     #[tokio::test]
     async fn no_reply_and_no_wake_row_carries_an_accounts_address() {

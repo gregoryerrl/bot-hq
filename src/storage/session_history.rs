@@ -5,6 +5,13 @@ use serde::{Deserialize, Serialize};
 
 pub const HISTORY_REPLY_BYTES: usize = 48_000;
 
+/// The most that one read takes of the bodies it changes for its reader, all
+/// its records together: such a body is read whole.
+pub const HISTORY_CHANGED_BYTES: i64 = 8 * 1024 * 1024;
+
+/// What a body says to the reader, where that is not what is stored.
+pub type HistoryReading<'a> = &'a (dyn Fn(&str) -> Option<String> + Send + Sync);
+
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistorySource {
@@ -69,6 +76,9 @@ pub struct HistoryRecord {
     pub offset_bytes: u64,
     pub next_offset_bytes: Option<u64>,
     pub total_bytes: u64,
+    /// Why `body` is empty although the record has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_left_out: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,6 +134,7 @@ fn record(raw: RawRecord, offset: u64, encoded_budget: usize) -> Result<HistoryR
         offset_bytes: offset,
         next_offset_bytes: None,
         total_bytes: raw.total_bytes.max(0) as u64,
+        body_left_out: None,
     };
     let (mut low, mut high, mut kept) = (0, valid.len(), None);
     while low <= high {
@@ -158,6 +169,27 @@ impl Storage {
         session: &str,
         request: &HistoryRequest,
     ) -> Result<HistoryPage> {
+        self.session_history_page(session, request, None).await
+    }
+
+    /// The same for a reader to whom a body says what `reading` makes of it.
+    /// That is made of the whole body and cut then: the offsets and the total
+    /// are those of the changed text, so its pages put together are that text.
+    pub async fn read_session_history_as(
+        &self,
+        session: &str,
+        request: &HistoryRequest,
+        reading: HistoryReading<'_>,
+    ) -> Result<HistoryPage> {
+        self.session_history_page(session, request, Some(reading)).await
+    }
+
+    async fn session_history_page(
+        &self,
+        session: &str,
+        request: &HistoryRequest,
+        reading: Option<HistoryReading<'_>>,
+    ) -> Result<HistoryPage> {
         request.validate()?;
         let single = request.record_id.is_some();
         let limit = if single {
@@ -179,14 +211,20 @@ impl Storage {
                 "'human' AS origin, 'user' AS author, 'human_words' AS kind, created_at",
             ),
         };
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(format!(
-            "SELECT id, {message_id} AS message_id, {fields}, length(CAST({body} AS BLOB)) AS total_bytes, substr(CAST({body} AS BLOB), "));
-        query
-            .push_bind(request.offset_bytes as i64 + 1)
-            .push(", ")
-            .push_bind(if single { 32_000 } else { 4_096 })
-            .push(format!(") AS chunk FROM {table} WHERE session_id = "))
-            .push_bind(session);
+        let chunk_bytes: usize = if single { 32_000 } else { 4_096 };
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(format!("SELECT id, {message_id} AS message_id, {fields}, "));
+        if reading.is_none() {
+            query
+                .push(format!("length(CAST({body} AS BLOB)) AS total_bytes, substr(CAST({body} AS BLOB), "))
+                .push_bind(request.offset_bytes as i64 + 1)
+                .push(", ")
+                .push_bind(chunk_bytes as i64)
+                .push(") AS chunk");
+        } else {
+            // The size alone, which reads no body.
+            query.push(format!("octet_length({body}) AS total_bytes, x'' AS chunk"));
+        }
+        query.push(format!(" FROM {table} WHERE session_id = ")).push_bind(session);
         if let Some(id) = request.record_id {
             query.push(" AND id = ").push_bind(id);
         }
@@ -199,15 +237,45 @@ impl Storage {
         query
             .push(" ORDER BY id DESC LIMIT ")
             .push_bind(i64::from(limit) + 1);
-        let rows: Vec<RawRecord> = query.build_query_as().fetch_all(self.pool()).await?;
+        // One view of the database for the sizes and the bodies.
+        let mut tx = self.pool().begin().await?;
+        let rows: Vec<RawRecord> = query.build_query_as().fetch_all(&mut *tx).await?;
         let more = rows.len() > limit as usize;
         let mut records = Vec::new();
-        for raw in rows.into_iter().take(limit as usize) {
-            records.push(record(
+        let mut left = HISTORY_CHANGED_BYTES;
+        for mut raw in rows.into_iter().take(limit as usize) {
+            let stored = raw.total_bytes;
+            let left_out = reading.is_some() && stored > left;
+            if left_out {
+                raw.total_bytes = 0;
+            } else if let Some(reading) = reading {
+                left -= stored;
+                let bytes: Vec<u8> = sqlx::query_scalar(&format!("SELECT CAST({body} AS BLOB) FROM {table} WHERE id = ?"))
+                    .bind(raw.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                let text = String::from_utf8_lossy(&bytes);
+                let changed = reading(&text);
+                let text = changed.as_deref().unwrap_or(&text);
+                let from = usize::try_from(request.offset_bytes)?.min(text.len());
+                raw.total_bytes = text.len() as i64;
+                raw.chunk = text.as_bytes()[from..text.len().min(from + chunk_bytes)].to_vec();
+            }
+            let mut record = record(
                 raw,
                 request.offset_bytes,
                 if single { 44_000 } else { 4_096 },
-            )?);
+            )?;
+            if left_out {
+                let alone = stored <= HISTORY_CHANGED_BYTES;
+                record.total_bytes = stored as u64;
+                record.next_offset_bytes = alone.then_some(0);
+                record.body_left_out = Some(match alone {
+                    true => "the bodies of this page are too long to be read together; read this one by its record_id, from its start",
+                    false => "longer than 8 MiB, the most that is read of a body here",
+                });
+            }
+            records.push(record);
         }
         let next_before_id = if more {
             records.last().map(|r| r.id)
@@ -336,6 +404,71 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("UTF-8 boundary"));
+    }
+
+    /// A body that reads otherwise to its reader is changed whole and cut
+    /// then: put together, the pages are the changed text.
+    #[tokio::test]
+    async fn a_changed_body_is_changed_before_it_is_cut() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("s1", "one", None).await.unwrap();
+        let reading = |text: &str| text.contains("private").then(|| text.replace("private", "[left out] 🌱"));
+        // In a page of ten and in a page of one the word stands across the cut.
+        let body = format!("{}private{}private{}", "a".repeat(4_093), "b".repeat(27_892), "\"\n".repeat(30_000));
+        let id = s.post_to_channel("s1", "user", None, "text", &body, None).await.unwrap().message_id();
+        let changed = reading(&body).unwrap();
+        for first in [HistoryRequest::default(), HistoryRequest { record_id: Some(id), ..Default::default() }] {
+            let mut page = s.read_session_history_as("s1", &first, &reading).await.unwrap();
+            let mut rebuilt = String::new();
+            loop {
+                assert!(serde_json::to_vec(&page).unwrap().len() <= HISTORY_REPLY_BYTES);
+                let record = &page.records[0];
+                assert_eq!((record.total_bytes as usize, record.offset_bytes as usize, record.body_left_out), (changed.len(), rebuilt.len(), None));
+                rebuilt.push_str(&record.body);
+                let Some(offset_bytes) = record.next_offset_bytes else { break };
+                let next = HistoryRequest { record_id: Some(id), offset_bytes, ..Default::default() };
+                page = s.read_session_history_as("s1", &next, &reading).await.unwrap();
+            }
+            assert!(rebuilt == changed);
+        }
+        let inside = HistoryRequest { record_id: Some(id), offset_bytes: changed.find('🌱').unwrap() as u64 + 1, ..Default::default() };
+        assert!(s.read_session_history_as("s1", &inside, &reading).await.unwrap_err().to_string().contains("UTF-8 boundary"));
+        // Whoever reads it as it is stored is shown what is stored.
+        assert_eq!(s.read_session_history("s1", &HistoryRequest::default()).await.unwrap().records[0].total_bytes as usize, body.len());
+    }
+
+    /// The bodies of one read are bounded together. One that is left out is
+    /// told from an empty one, and read alone when it is not too long itself.
+    #[tokio::test]
+    async fn a_body_too_long_to_change_is_left_out_by_name() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("s1", "one", None).await.unwrap();
+        let most = HISTORY_CHANGED_BYTES as usize;
+        let mut ids = Vec::new();
+        for bytes in [0, most - 1_000, most + 1, 2_000] {
+            ids.push(s.post_to_channel("s1", "user", None, "text", "x".repeat(bytes), None).await.unwrap().message_id());
+        }
+        let read = std::sync::Mutex::new(Vec::new());
+        let reading = |text: &str| {
+            read.lock().unwrap().push(text.len());
+            None
+        };
+        let page = s.read_session_history_as("s1", &HistoryRequest::default(), &reading).await.unwrap();
+        let shown: Vec<_> = page.records.iter().map(|r| (r.id, r.total_bytes as usize, r.body.is_empty(), r.next_offset_bytes, r.body_left_out.is_some())).collect();
+        assert_eq!(
+            shown,
+            [
+                (ids[3], 2_000, false, None, false),
+                (ids[2], most + 1, true, None, true),
+                (ids[1], most - 1_000, true, Some(0), true),
+                (ids[0], 0, true, None, false),
+            ]
+        );
+        assert_eq!(*read.lock().unwrap(), [2_000, 0], "no other body was read");
+        let alone = |id| HistoryRequest { record_id: Some(id), ..Default::default() };
+        let long = s.read_session_history_as("s1", &alone(ids[1]), &reading).await.unwrap().records.remove(0);
+        assert!(!long.body.is_empty() && long.body_left_out.is_none() && long.next_offset_bytes.is_some());
+        assert!(s.read_session_history_as("s1", &alone(ids[2]), &reading).await.unwrap().records[0].body_left_out.is_some());
     }
 
     #[tokio::test]
