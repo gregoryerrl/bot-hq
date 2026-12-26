@@ -50,6 +50,19 @@ fn heading_of(line: &str) -> Option<&str> {
     (rest.starts_with([' ', '\t'])).then(|| rest.trim().trim_end_matches('#').trim_end()).filter(|h| !h.is_empty())
 }
 
+/// The most characters that are kept of a heading.
+const HEADING_MAX: usize = 200;
+
+/// A heading as each part under it keeps it. It can be one endless line: only
+/// its beginning is kept, and the text itself holds all of it. The Library's
+/// own index keeps its headings by the same bound.
+pub fn bounded_heading(title: &str) -> String {
+    match title.char_indices().nth(HEADING_MAX) {
+        Some((end, _)) => format!("{}…", &title[..end]),
+        None => title.to_string(),
+    }
+}
+
 fn split(text: &str) -> Vec<Part> {
     let mut parts: Vec<Part> = Vec::new();
     let mut start = 0;
@@ -69,13 +82,13 @@ fn split(text: &str) -> Vec<Part> {
         let bare = line.trim();
         let marker = ["```", "~~~"].into_iter().find(|m| bare.starts_with(m));
         let title = if fence.is_none() && marker.is_none() { heading_of(line.trim_end()) } else { None };
-        if let Some(title) = title {
+        if let Some(title) = title.map(bounded_heading) {
             if at - start >= PART_MIN || heading.is_none() {
                 close(start, at, &heading);
                 (start, blank) = (at, None);
-                heading = Some(title.to_string());
+                heading = Some(title.clone());
             }
-            under = Some(title.to_string());
+            under = Some(title);
         }
         // Too long: cut after the last blank line, else before this line, else
         // inside it, where a character ends.
@@ -313,6 +326,24 @@ mod tests {
         // A shorter path after a longer one is a heading of its own.
         assert_eq!(library(&[section("A > B", "x"), section("A", "y")]), "# A\n\n## B\n\nx\n\n# A\n\ny\n\n");
         assert_eq!(library(&[]), "");
+    }
+
+    /// A heading can be one endless line. Each part under it names its
+    /// beginning, and the parts together still hold all of the text.
+    #[test]
+    fn a_part_keeps_the_beginning_of_an_endless_heading() {
+        let title = "é🔔".repeat(50_000);
+        let text = format!("# {title}\n\nend\n");
+        let parts = cut(&text);
+        assert_eq!(parts.iter().map(|p| p.1).collect::<String>().trim_end(), text.trim_end());
+        assert!(parts.len() > 40, "{}", parts.len());
+        let kept: usize = parts.iter().filter_map(|p| p.0.as_ref()).map(String::len).sum();
+        assert!(kept < 100_000, "the headings of {} parts hold {kept} bytes", parts.len());
+        let shown = format!("{}…", "é🔔".repeat(100));
+        assert!(parts[1..].iter().all(|p| p.0.as_deref() == Some(shown.as_str())));
+        // One that is just short enough stands as it is.
+        let whole = "é".repeat(200);
+        assert_eq!(cut(&format!("# {whole}\n\nend"))[0].0.as_deref(), Some(whole.as_str()));
     }
 
     #[test]
