@@ -169,6 +169,11 @@ impl Storage {
     /// holds control no more, when none ever instructed it, and when it holds
     /// control itself.
     pub async fn session_drivers_open(&self) -> Result<Vec<DrivenSession>> {
+        Self::session_drivers_open_on(&mut *self.pool.acquire().await?).await
+    }
+
+    /// The same on a caller's connection, inside its transaction.
+    pub(crate) async fn session_drivers_open_on(conn: &mut sqlx::SqliteConnection) -> Result<Vec<DrivenSession>> {
         sqlx::query_as(&format!(
             "WITH controllers AS (SELECT DISTINCT p.session_id AS id FROM {}), \
                   led AS (SELECT id FROM sessions WHERE closed_at IS NULL AND archived = 0 AND id NOT IN (SELECT id FROM controllers)), \
@@ -181,7 +186,7 @@ impl Storage {
             super::application_control::CONTROLLER_PARTICIPANTS,
             controller_instructions("IN (SELECT id FROM led)"),
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .context("reading which controller last instructed each open session")
     }

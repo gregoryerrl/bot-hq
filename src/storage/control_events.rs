@@ -50,6 +50,8 @@ pub enum Told {
     Written(ControlEvent),
     /// The session has said its share; the next is taken from this time on.
     NotBefore(String),
+    /// No open session that holds control has instructed this one.
+    NoDriver,
 }
 
 impl ControlEvent {
@@ -207,13 +209,18 @@ impl Storage {
         Ok(res.last_insert_rowid())
     }
 
-    /// Journal a session's line for its Driver, unless it has said its share.
-    /// Counted from the rows, so a restart changes nothing; read and written
-    /// in one transaction, so two at once are not both the last allowed.
+    /// Journal a session's line for its Driver, unless it has none or has said
+    /// its share. Counted from the rows, so a restart changes nothing. Who the
+    /// Driver is, the count and the row are one transaction: two at once are
+    /// not both the last allowed, and a Driver that has just taken the session
+    /// over is the one the line is for. The row's `ref_id` is set here.
     pub async fn insert_line_for_driver(&self, row: &NewControlEvent, now: chrono::DateTime<chrono::Utc>) -> Result<Told> {
         let stamp = |at: chrono::DateTime<chrono::Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let hour = chrono::Duration::hours(1);
         let mut tx = self.fenced_writer().await?;
+        let Some(led) = Self::session_drivers_open_on(&mut tx).await?.into_iter().find(|led| led.session_id == row.session_id) else {
+            return Ok(Told::NoDriver);
+        };
         let said: Vec<String> = sqlx::query_scalar("SELECT at FROM control_events WHERE session_id = ? AND kind = ? AND at > ? ORDER BY id DESC LIMIT ?")
             .bind(&row.session_id)
             .bind(FOR_DRIVER_KIND)
@@ -238,7 +245,7 @@ impl Storage {
         .bind(&row.session_id)
         .bind(FOR_DRIVER_KIND)
         .bind(&row.agent)
-        .bind(&row.ref_id)
+        .bind(&led.driver)
         .bind(&row.detail)
         .fetch_one(&mut *tx)
         .await

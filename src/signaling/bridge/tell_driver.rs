@@ -25,24 +25,23 @@ impl SignalingBridge {
         let storage = self.storage_handle().await.context("storage is unavailable")?;
         // An account's address is not journaled either.
         let text = super::account_mask::AccountMask::read(&storage).await?.text(&text).unwrap_or_else(|| text.to_string());
-        let driver = storage.session_drivers_open().await?.into_iter().find(|led| led.session_id == session_id).map(|led| led.driver);
-        let driver = driver.context(
-            "no Driver directs this session now: no open session that holds control has instructed it. Nothing was sent. What the user should read belongs in your turn's text.",
-        )?;
         let row = NewControlEvent {
             session_id: session_id.into(),
             kind: FOR_DRIVER_KIND.into(),
             agent: Some(slug.into()),
-            ref_id: Some(driver.clone()),
             detail: Some(text),
             ..Default::default()
         };
         let event = match storage.insert_line_for_driver(&row, chrono::Utc::now()).await? {
             Told::Written(event) => event,
+            Told::NoDriver => anyhow::bail!(
+                "no Driver directs this session now: no open session that holds control has instructed it. Nothing was sent. What the user should read belongs in your turn's text."
+            ),
             Told::NotBefore(at) => anyhow::bail!(
                 "this session has said its share to its Driver (one line a minute, four in an hour): the next one is taken from {at}. Nothing was sent; go on working, or say it in one line then."
             ),
         };
+        let driver = event.ref_id.clone().context("a line for the Driver names it")?;
         let engine = WatchEngine::new();
         engine.on_event(self, &storage, &event).await;
         let controllers = engine.controller_sessions(&storage).await;
@@ -62,7 +61,7 @@ impl SignalingBridge {
 
 #[cfg(test)]
 mod tests {
-    use super::super::control_conditions::tests::{rig, Rig};
+    use super::super::control_conditions::tests::{rig, rig_on, Rig};
     use super::*;
     use crate::signaling::bridge::application_control::AppControlRequest;
 
@@ -176,6 +175,33 @@ mod tests {
                 assert_eq!(control_watches::watch_matches(w, &event, &["c".into()]), taken, "{} for {:?}", w.request_id, event.ref_id);
             }
         }
+    }
+
+    /// Another Driver takes the session over while a line is on its way: the
+    /// line is for the one that stands when it is written.
+    #[tokio::test]
+    async fn a_line_is_for_the_driver_that_stands_when_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::open(&dir.path().join("t.db")).await.unwrap();
+        // The example pair, as the in-memory test database installs it.
+        storage.install_role_preset().await.unwrap();
+        sqlx::query("UPDATE roles SET archived = 1 WHERE slug = 'agent'").execute(storage.pool()).await.unwrap();
+        let r = rig_on(storage, true).await;
+        instructs(&r, "c", "2026-12-25T00:00:00.000Z").await;
+        let mut taking = r.storage.fenced_writer().await.unwrap();
+        sqlx::query("INSERT INTO application_control_audit (source_session, source_participant, source_slug, target_session, operation, started_at, outcome) VALUES ('d', 1, 'hands', 't', 'create', '2026-12-25T01:00:00.000Z', 'ok')")
+            .execute(&mut *taking)
+            .await
+            .unwrap();
+        let bridge = r.bridge.clone();
+        let said = tokio::spawn(async move { bridge.tell_driver("t", "hands", "READY").await });
+        // It reads what stands now, and waits for the writer.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!said.is_finished());
+        taking.commit().await.unwrap();
+        assert_eq!(said.await.unwrap().unwrap()["told"], json!("d"));
+        let kept: String = sqlx::query_scalar("SELECT ref_id FROM control_events WHERE kind = 'for_driver'").fetch_one(r.storage.pool()).await.unwrap();
+        assert_eq!(kept, "d");
     }
 
     #[tokio::test]
