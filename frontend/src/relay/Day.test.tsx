@@ -340,7 +340,7 @@ describe("Day", () => {
     renderDay();
     fireEvent.click(await main().findByRole("button", { name: "Done: deploy-command" }));
     expect(await main().findByText("No open FOR YOU documents.")).toBeInTheDocument();
-    expect(mockInvoke).toHaveBeenCalledWith("set_action_item_done", { id: 9, done: true });
+    expect(mockInvoke).toHaveBeenCalledWith("set_action_item_done", { id: 9, done: true, read: "2026-12-21T12:00:00Z" });
     // The done ones are not read until they are asked for.
     expect(itemCalls.every((c) => c["done"] === false)).toBe(true);
     const toggle = await main().findByRole("button", { name: "Done · 2" });
@@ -371,7 +371,7 @@ describe("Day", () => {
     expect(mockInvoke).not.toHaveBeenCalledWith("set_action_item_done", expect.anything());
     move();
     fireEvent.click(done, { detail: 1, clientX: 300, clientY: y });
-    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("set_action_item_done", { id: 9, done: true }));
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("set_action_item_done", expect.objectContaining({ id: 9, done: true })));
   });
 
   it("says so when an item could not be marked, and leaves it where it is", async () => {

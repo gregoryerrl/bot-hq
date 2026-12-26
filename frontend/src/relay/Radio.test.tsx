@@ -260,6 +260,10 @@ beforeEach(() => {
         return d ? { updated_at: d.updated_at, body: d.body } : null;
       }
       case "set_action_item_done":
+        // Done is of the revision that was read; the way back asks for none.
+        if (a["done"] && forYou.find((d) => d.id === a["id"])?.updated_at !== a["read"]) {
+          throw { kind: "Validation", message: "it was written again since you read it" };
+        }
         forYou = forYou.map((d) => (d.id === a["id"] ? { ...d, done: a["done"] as boolean } : d));
         return null;
       case "get_app_setting":
@@ -1397,12 +1401,37 @@ describe("the Driver radio", () => {
     expect(radio().getByText(/is marked done\./)).toBeInTheDocument();
     fireEvent.click(radio().getByRole("button", { name: "Not done" }));
     expect(await radio().findByRole("tab", { name: "Docs 2" })).toBeInTheDocument();
-    expect(calls("set_action_item_done").map(([, a]) => a)).toEqual([{ id: 9, done: true }, { id: 9, done: false }]);
+    expect(calls("set_action_item_done").map(([, a]) => a)).toEqual([
+      { id: 9, done: true, read: "2026-12-21T13:00:00Z" },
+      { id: 9, done: false },
+    ]);
     // One of a session under no open Driver stands in the last entry.
     fireEvent.click(within(radio().getByRole("region", { name: "No Driver" })).getByRole("button", { name: "Yours 1" }));
     fireEvent.click(radio().getByRole("tab", { name: "Docs 1" }));
     expect(await radio().findByRole("button", { name: /^a-note/ })).toBeInTheDocument();
     expect(radio().queryByRole("button", { name: /^deploy-command/ })).toBeNull();
+  });
+
+  it("says with Done which revision was read: the open text's, or the row's", async () => {
+    forYou = [forYouDoc(9, "s-1", "deploy-command"), forYouDoc(8, "s-1", "a-draft")];
+    renderRelay();
+    const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
+    fireEvent.click(await alpha.findByRole("button", { name: "Docs 2" }));
+    const done = (slug: string) => radio().getByRole("button", { name: `Done: ${slug}` });
+    const asked = () => calls("set_action_item_done").map(([, a]) => a);
+    // Both are written again, and the list has not heard of it.
+    forYou = forYou.map((d) => ({ ...d, updated_at: "2026-12-21T13:00:00Z", body: `the new text of ${d.slug}` }));
+    fireEvent.click(done("a-draft"));
+    expect(await radio().findByText("Could not mark a-draft: it was written again since you read it")).toBeInTheDocument();
+    expect(asked()).toEqual([{ id: 8, done: true, read: "2026-12-21T12:00:00Z" }]);
+    // A text newer than the list that stands beside it.
+    await waitFor(() => expect(done("deploy-command")).toBeEnabled());
+    forYou = forYou.map((d) => (d.id === 9 ? { ...d, updated_at: "2026-12-21T14:00:00Z", body: "the newest" } : d));
+    fireEvent.click(radio().getByRole("button", { name: /^deploy-command/ }));
+    expect(await radio().findByText("the newest")).toBeInTheDocument();
+    fireEvent.click(done("deploy-command"));
+    expect(await radio().findByRole("tab", { name: "Docs 1" })).toBeInTheDocument();
+    expect(asked()[1]).toEqual({ id: 9, done: true, read: "2026-12-21T14:00:00Z" });
   });
 
   /** Moves the mouse further than a hand that only clicks. */

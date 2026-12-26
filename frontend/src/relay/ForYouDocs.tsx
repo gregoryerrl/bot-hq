@@ -38,17 +38,19 @@ export function DocRows({
   const client = useQueryClient();
   const [openId, setOpenId] = useState(opened);
   const mark = useMutation({
-    mutationFn: (m: { doc: ActionItemView; done: boolean }) =>
-      invoke("set_action_item_done", { id: m.doc.id, done: m.done }),
+    mutationFn: (m: { doc: ActionItemView; done: boolean; read?: string }) =>
+      invoke("set_action_item_done", { id: m.doc.id, done: m.done, ...(m.done && { read: m.read }) }),
     onSettled: () => client.invalidateQueries({ queryKey: ["list_action_items"] }),
   });
   const marked = mark.isSuccess && mark.variables.done ? mark.variables.doc : null;
   // Done acts at one click, and what opens, closes, comes or goes here moves
   // the rows: it waits for the mouse as an open card does.
   const [shown, setShown] = useState("");
-  // The open document was written again: Done would be of a text he has not
-  // seen, and its command names the document alone.
-  const [unseen, setUnseen] = useState(false);
+  // Done is of what the user has read, and says which revision that is: the
+  // open text's, also where this list is older or newer than it. Written again
+  // since, it waits.
+  const [text, setText] = useState<{ id: number; at: string } | null>(null);
+  const readAt = (d: ActionItemView) => (d.id === openId && text?.id === d.id ? text.at : d.updated_at);
   const aim = useAim([above, mark.isError, shown, ...items.map((d) => d.id)].join(" "), { afterClick: true });
   const waits = cn("rl-soft", aim.unaimed && "rl-unaimed");
   return (
@@ -94,16 +96,16 @@ export function DocRows({
                 type="button"
                 className={waits}
                 aria-label={`${done ? "Not done" : "Done"}: ${d.slug}`}
-                disabled={mark.isPending || (!done && unseen && d.id === openId)}
+                disabled={mark.isPending || (!done && d.updated_at > readAt(d))}
                 onClickCapture={aim.onClickCapture}
-                onClick={once(() => mark.mutate({ doc: d, done: !done }))}
+                onClick={once(() => mark.mutate({ doc: d, done: !done, read: readAt(d) }))}
               >
                 {done ? "Not done" : "Done"}
               </button>
             </li>
             {d.id === openId && (
               <li>
-                <DocText item={d} done={done} onShown={setShown} onUnseen={setUnseen} />
+                <DocText item={d} done={done} onShown={setShown} onRead={setText} />
               </li>
             )}
           </Fragment>
@@ -120,13 +122,13 @@ function DocText({
   item,
   done,
   onShown,
-  onUnseen,
+  onRead,
 }: {
   item: ActionItemView;
   done: boolean;
   onShown: (what: string) => void;
-  /** Whether it was written again since this text was read. */
-  onUnseen: (is: boolean) => void;
+  /** Which revision the text that stands here is; `null` while there is none. */
+  onRead: (text: { id: number; at: string } | null) => void;
 }) {
   const read = useTauriQuery<ActionItemBodyView | null>(
     "read_action_item",
@@ -141,7 +143,8 @@ function DocText({
   // What it shows moves the rows under it: told each time that changes.
   const rewritten = !!doc && item.updated_at > doc.updated_at;
   useLayoutEffect(() => onShown(`${read.status} ${read.dataUpdatedAt} ${rewritten}`), [onShown, read.status, read.dataUpdatedAt, rewritten]);
-  useLayoutEffect(() => onUnseen(rewritten), [onUnseen, rewritten]);
+  const at = doc?.updated_at;
+  useLayoutEffect(() => onRead(at ? { id: item.id, at } : null), [onRead, item.id, at]);
   return (
     <section className="rl-doc" aria-label={item.slug} ref={text}>
       {read.isPending && <p className="rl-empty">Reading the document…</p>}
