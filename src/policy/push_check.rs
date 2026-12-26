@@ -142,9 +142,13 @@ pub fn rerun_folder(folder: &Path) -> Option<String> {
     let own = String::from_utf8(out.stdout).ok().filter(|_| out.status.success())?;
     let found = git_says(folder, &["rev-parse", "--absolute-git-dir"])?;
     let top = git_says(folder, &["rev-parse", "--show-toplevel"])?;
-    let written = !top.contains(|c: char| c.is_control() || matches!(c, '"' | '$' | '`' | '\\' | '!' | '%'));
-    (same_folder(Path::new(own.trim_end_matches(['\n', '\r'])), Path::new(&found)) && same_folder(Path::new(&top), folder) && written)
+    (same_folder(Path::new(own.trim_end_matches(['\n', '\r'])), Path::new(&found)) && same_folder(Path::new(&top), folder) && is_plain_folder(&top))
         .then_some(top)
+}
+
+/// Whether a shell takes `folder` between double quotes as it is written.
+pub(super) fn is_plain_folder(folder: &str) -> bool {
+    !folder.contains(|c: char| c.is_control() || matches!(c, '"' | '$' | '`' | '\\' | '!' | '%'))
 }
 
 /// What git prints in `folder` when no variable of the caller's says which

@@ -737,16 +737,10 @@ pub fn push_refspecs(updates: &[PushRef]) -> Option<Vec<String>> {
     if updates.is_empty() {
         return None;
     }
-    let safe = |s: &str| {
-        !s.is_empty()
-            && s
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@'))
-    };
     updates
         .iter()
         .map(|u| {
-            if is_zero_oid(&u.local_oid) || !safe(&u.local_oid) || !safe(&u.remote_ref) {
+            if is_zero_oid(&u.local_oid) || !is_plain_ref(&u.local_oid) || !is_plain_ref(&u.remote_ref) {
                 None
             } else {
                 Some(format!("{}:{}", u.local_oid, u.remote_ref))
@@ -755,19 +749,25 @@ pub fn push_refspecs(updates: &[PushRef]) -> Option<Vec<String>> {
         .collect()
 }
 
+/// An oid or a ref that a shell takes as it is written.
+fn is_plain_ref(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@'))
+}
+
+/// A remote that a shell takes as it is written, and git as no option.
+fn is_plain_remote(remote: &str) -> bool {
+    !remote.is_empty()
+        && !remote.starts_with('-')
+        && remote.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '@'))
+}
+
 /// The command a late approve re-runs on the agent's behalf: `git push
 /// <remote> <local_oid>:<remote_ref> …` — plain, never `--force` (a
 /// non-fast-forward original re-runs as a rejected push, loudly), over the
 /// remote NAME git handed the hook. `None` when the push cannot be rebuilt
 /// faithfully (see [`push_refspecs`]) or the remote name is not a plain token.
 pub fn push_rerun_command(remote: &str, updates: &[PushRef]) -> Option<String> {
-    // One that begins with `-` would be read as an option.
-    let remote_ok = !remote.is_empty()
-        && !remote.starts_with('-')
-        && remote
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '@'));
-    if !remote_ok {
+    if !is_plain_remote(remote) {
         return None;
     }
     let refspecs = push_refspecs(updates)?;
@@ -785,6 +785,18 @@ pub fn push_rerun_in(folder: &str, remote: &str, updates: &[PushRef]) -> Option<
 pub fn push_rerun_place(command: &str) -> Option<(&str, &str)> {
     let (folder, rest) = command.strip_prefix("git -C \"")?.split_once("\" push ")?;
     Some((folder, rest.split_whitespace().next()?))
+}
+
+/// The folder and the remote of a command that reads, to the letter, as
+/// [`push_rerun_in`] writes one: a shell hands git each of its words as it
+/// stands there. `None` for any other, a quoted remote included.
+pub fn push_written_as_a_rerun(command: &str) -> Option<(&str, &str)> {
+    let (folder, remote) = push_rerun_place(command)?;
+    let refspecs = push_rerun_refspecs(command)?;
+    let plain = push_check::is_plain_folder(folder)
+        && is_plain_remote(remote)
+        && refspecs.iter().all(|r| !r.starts_with('-') && r.split_once(':').is_some_and(|(oid, to)| is_plain_ref(oid) && is_plain_ref(to)));
+    (plain && command == format!("git -C \"{folder}\" push {remote} {}", refspecs.join(" "))).then_some((folder, remote))
 }
 
 /// The refspecs a re-run command pushes, read back off the command

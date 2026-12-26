@@ -2420,13 +2420,14 @@ enum BrokenPin {
 /// changed. A card that ends with it was told.
 const BROKEN_PIN_TAIL: &str = "While that is so an Approve is refused and nothing runs.";
 
-/// The folder and the remote of a line that reads as bot-hq writes the second
-/// run of a push ([`crate::policy::push_rerun_in`]), whoever wrote this one: its
-/// repository is marked with that remote alone. Asked at the park and at the
+/// The folder and the remote of a line that reads to the letter as bot-hq
+/// writes the second run of a push ([`crate::policy::push_rerun_in`]), whoever
+/// wrote this one: its repository is marked with that remote alone. A remote
+/// written any other way may be another word to git than it is here, so such a
+/// line gets the mark that holds every remote. Asked at the park and at the
 /// approval, so that both take the same mark.
 fn marked_with_its_remote(command: &str) -> Option<(String, String)> {
-    let (folder, remote) = crate::policy::push_rerun_place(command)?;
-    crate::policy::push_rerun_refspecs(command)?;
+    let (folder, remote) = crate::policy::push_written_as_a_rerun(command)?;
     // A folder that is not written whole counts from the session's.
     std::path::Path::new(folder).is_absolute().then(|| (folder.to_string(), remote.to_string()))
 }
@@ -4281,17 +4282,20 @@ mod tests {
             let storage = storage.clone();
             async move { storage.get_tray_entry(&gate).await.unwrap().unwrap().run_refusal }
         };
-        for (folder, name) in [(inner.as_str(), "x"), ("inner", "y")] {
-            let gate = park(format!("git -C \"{folder}\" push origin {head}:refs/heads/{name}")).await;
+        for (folder, remote, name) in [(inner.as_str(), "origin", "x"), ("inner", "origin", "y"), (inner.as_str(), "'origin'", "w")] {
+            let gate = park(format!("git -C \"{folder}\" push {remote} {head}:refs/heads/{name}")).await;
             bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
             assert_eq!(refusal(gate).await, None, "{folder}");
             assert_eq!(git("remote", &["rev-parse", name]).trim(), head, "{folder}");
         }
-        // The remote it names is still compared.
-        let gate = park(format!("git -C \"{inner}\" push origin {head}:refs/heads/z")).await;
-        git("inner", &["remote", "set-url", "origin", "../elsewhere"]);
-        bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
-        assert_eq!(refusal(gate).await.as_deref(), Some("the repository of this push changed after it was parked"));
+        // The remote it names is still compared, however the line writes it.
+        for (at, remote) in ["origin", "\"origin\"", "'origin'", "ori\\gin", "orig''in"].into_iter().enumerate() {
+            git("inner", &["remote", "set-url", "origin", "../remote"]);
+            let gate = park(format!("git -C \"{inner}\" push {remote} {head}:refs/heads/z{at}")).await;
+            git("inner", &["remote", "set-url", "origin", "../elsewhere"]);
+            bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
+            assert_eq!(refusal(gate).await.as_deref(), Some("the repository of this push changed after it was parked"), "{remote}");
+        }
     }
 
     /// Publishing under `auto_allow` does not carry such a push past the card.
