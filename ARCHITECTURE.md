@@ -2897,6 +2897,7 @@ three stays refused, and so does every form the check does not know.
   asked for again is read again, because nothing is known to be read, and one
   that is parked already is checked against the text its notice names. A notice
   an earlier build posted names none: there the hash on the gate decides alone.
+  With a notice that cannot be read, the edit is refused.
   Every parked edit stores the live hash where it could be read, so approval
   re-checks a re-issue too.
 - **One reading of a body file.** What is judged as read, what a notice shows and
@@ -2908,7 +2909,10 @@ three stays refused, and so does every form the check does not know.
   queued gate keeps the text it has. Only a regular file is read
   (`read_regular_file`), never a pipe or a device: up to 256 KiB for a review,
   and up to 64 MiB where a card without a reviewer only ties itself to the hash.
-  Anything else is as a file that cannot be read. An automatic
+  Anything else is as a file that cannot be read. A card is made only with files
+  that can be read, also where nobody reviews it (`park_reviewed_command`): it
+  would hold no hash, and an Approve would send whatever stood there by then. The
+  note that a card has no hash is for one from before 0084. An automatic
   publish (`auto_allow`) has no approval: it keeps the checks it had, which are
   weaker than a card's for a file or a live text that changes after the read.
 
@@ -2949,7 +2953,9 @@ order reads.** Who issues the command again does not matter, also when it is
 that reviewer. Coverage, the checks for a reviewer that is down, settlement, a
 showing again, a revision, a relaunch and a changed roster all ask for that
 reviewer (`reader`); one that has left is replaced by the first reviewer of the
-roster, who has to read it. The card says who read it. An approved override for a
+roster, who has to read it. The card says who read it. While a gate is queued, the
+checks ask for the reviewer of the one who asked for it, whoever issues the command
+again: another reviewer that is dead holds nothing. An approved override for a
 reviewer that is down leaves a gate that names a healthy one queued; a gate
 without a name is released as before.
 Naming another participant cannot: while a card waits for the user nobody in
