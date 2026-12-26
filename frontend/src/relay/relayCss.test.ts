@@ -124,6 +124,16 @@ describe("relay.css", () => {
     expect(body(".relay .rl-onlymark")).toMatch(/white-space: nowrap/);
   });
 
+  const all = (selector: string) => rules.filter((r) => selectorsOf(r.prelude).includes(selector)).map((r) => r.body).join(" ");
+
+  it("breaks neither a tile's mark nor its age, and lets its project's name give way", () => {
+    for (const whole of [".relay .rl-tmeta b", ".relay .rl-tmeta .rl-since"]) {
+      expect(all(whole)).toMatch(/flex: none/);
+      expect(all(whole)).toMatch(/white-space: nowrap/);
+    }
+    expect(all(".relay .rl-tmeta .rl-proj")).toMatch(/min-width: 0/);
+  });
+
   it("draws what a station's cards ask in yellow, and a halt that wakes by itself in no colour of its own", () => {
     const yellow = rules.filter((r) => /color: var\(--warn\)/.test(r.body)).flatMap((r) => selectorsOf(r.prelude));
     expect(yellow).toContain(".relay .rl-tune .rl-linecards");

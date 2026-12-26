@@ -3,7 +3,6 @@ import { useNavigate } from "react-router-dom";
 import type { ActionItemView, SessionDriverView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { docPreview } from "../lib/plainLine";
-import { docsWords } from "../lib/standing";
 import { formatShort } from "../lib/time";
 import { OnlyYouMark } from "./CardRow";
 import { cardLine, type Card } from "./cards";
@@ -71,7 +70,8 @@ export function Tile({
         </span>
         {item.ref && <span>{refLabel(item.ref)}</span>}
         {item.since && <When at={item.since} age className="rl-since" />}
-        <b>{forDocs && item.move !== "yours" ? docsWords(docs.length) : MOVE_LABEL[item.move]}</b>
+        {/* Short, for one line: the tile's row below says whom they are for. */}
+        <b>{forDocs && item.move !== "yours" ? `${docs.length} document${docs.length === 1 ? "" : "s"}` : MOVE_LABEL[item.move]}</b>
       </div>
       <button
         type="button"

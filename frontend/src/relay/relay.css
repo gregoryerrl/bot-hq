@@ -280,6 +280,10 @@
 .relay .rl-yours .rl-tileline { color: var(--text); }
 .relay .rl-tmeta .rl-since { margin-left: auto; font: 500 11.5px var(--sans); }
 .relay .rl-tmeta .rl-since + b { margin-left: 0; }
+/* The age and the mark keep to one line: the project's name gives way. */
+.relay .rl-tmeta b,
+.relay .rl-tmeta .rl-since { flex: none; white-space: nowrap; }
+.relay .rl-tmeta .rl-proj { min-width: 0; overflow-wrap: anywhere; }
 /* What its Driver last wrote, and the newest document for the user: a line each. */
 .relay .rl-tilenote { margin: 0 0 8px; padding: 0; font-size: 12px; line-height: 17px; text-align: left; color: var(--mute); background: none; border: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .relay .rl-tilenote.rl-clamp2 { white-space: normal; overflow-wrap: anywhere; }

@@ -325,7 +325,7 @@ describe("the Desk", () => {
     // Its mark says why it is here; its Driver's own stand in a row below.
     const tiles = await screen.findAllByRole("article");
     expect(tiles).toHaveLength(1);
-    expect(mark(tiles[0])).toBe("1 document for you");
+    expect(mark(tiles[0])).toBe("1 document");
     expect(within(tiles[0]).getByRole("button", { name: "Document for you: deploy-command" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "alpha driver · 2 documents for you a-draft" })).toHaveAttribute("href", "/relay?doc=8");
     expect(screen.queryByText(/documents written last/)).toBeNull();
