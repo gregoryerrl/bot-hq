@@ -282,6 +282,18 @@ enum QueueSubject<'a> {
     PolicyWrite,
 }
 
+impl QueueSubject<'_> {
+    /// What a refusal calls it.
+    fn what(&self) -> &'static str {
+        match self {
+            QueueSubject::Publish => OUTWARD_PUBLISH,
+            QueueSubject::Listed(_) => "listed data read",
+            QueueSubject::Explicit(_) => "forced approval request",
+            QueueSubject::PolicyWrite => "local policy write",
+        }
+    }
+}
+
 /// Which bound a reply speaks of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Bound {
@@ -454,7 +466,7 @@ impl SignalingBridge {
                             reviewer.id,
                             named.is_some(),
                         )
-                        .await;
+                        .await?;
                     }
                     return Ok(AutoPublishPreparation::Deferred {
                         outcome: ParkOutcome::Queued {
@@ -488,7 +500,7 @@ impl SignalingBridge {
             OutwardReview::Proceed(note) if configured.is_empty() || note.is_none() => {
                 // Even a solo roster cannot silently bypass a recorded veto
                 // on this exact command by disabling its former reviewer.
-                anyhow::ensure!(storage.open_targeted_veto_for_command(session_id, command).await?.is_none(),
+                anyhow::ensure!(storage.open_targeted_vetoes_for_command(session_id, command).await?.is_empty(),
                     "an open targeted finding vetoed this command; disposition it before publishing without a reviewer");
                 Ok(AutoPublishPreparation::Direct { note })
             }
@@ -921,7 +933,7 @@ impl SignalingBridge {
     }
 
     /// The refusal for a command an OPEN blocking finding vetoed by gate
-    /// (`open_targeted_veto_for_command`), or `None`. A changed script is a
+    /// (`open_targeted_vetoes_for_command`), or `None`. A changed script is a
     /// different command text and matches nothing — it goes to a fresh read.
     async fn open_veto_refusal(&self, session_id: &str, command: &str, what: &str) -> Result<Option<String>> {
         let storage = self
@@ -930,14 +942,22 @@ impl SignalingBridge {
             .await
             .clone()
             .ok_or_else(|| anyhow::anyhow!("no storage wired"))?;
-        Ok(storage.open_targeted_veto_for_command(session_id, command).await?.map(|(finding, gate, _)| {
-            format!(
-                "{what} held: open blocking finding {} vetoed this exact command (gate {}). Fix what \
-                 it raises and disposition it `fixed`, or rebut it, then re-issue.",
-                &finding[..finding.len().min(8)],
-                &gate[..gate.len().min(8)]
-            )
-        }))
+        let vetoes = storage.open_targeted_vetoes_for_command(session_id, command).await?;
+        Ok(vetoes.first().map(|(finding, gate, _)| veto_text(what, finding, gate)))
+    }
+
+    /// An error for a command that an open finding withdrew, unless its body
+    /// files hold another text by now, which the finding does not speak about.
+    /// `body`: the hash of what the new card or notice holds, so that no other
+    /// reading of the files decides. Whoever is left to read, and whatever kind
+    /// of approval is asked for.
+    async fn refuse_if_withdrawn(&self, session_id: &str, command: &str, what: &str, body: Option<&str>) -> Result<()> {
+        let Some(storage) = self.storage.lock().await.clone() else { return Ok(()) };
+        let vetoes = storage.open_targeted_vetoes_for_command(session_id, command).await?;
+        match vetoes.iter().find(|(_, _, read)| !is_another_body(read.as_deref(), body)) {
+            Some((finding, gate, _)) => anyhow::bail!("{}", veto_text(what, finding, gate)),
+            None => Ok(()),
+        }
     }
 
     /// Who takes a fresh read now: the one [`Self::reader`] picks (`Reviewer`), nobody — no other reviewer, a user-approved reviewer-down
@@ -1213,15 +1233,19 @@ impl SignalingBridge {
         // A DEAD reviewer is reported before the dedupe (feedback #32): "already
         // queued, nothing to do" would leave the executor waiting on a read
         // that can never happen.
+        let what = if outward_command(command) {
+            OUTWARD_PUBLISH
+        } else if reviewed_read {
+            "listed data read"
+        } else if explicit {
+            "forced approval request"
+        } else {
+            "gated command"
+        };
         if outward_command(command) || reviewed_read || explicit {
             if let Some(reviewer) = self.reviewer_dead(session_id, agent, named.as_deref()) {
-                let what = if outward_command(command) {
-                    "outward publish"
-                } else if reviewed_read {
-                    "listed data read"
-                } else {
-                    "forced approval request"
-                };
+                let now = body_files_sha(&self.read_body_files(session_id, command).await).and_then(Result::ok);
+                self.refuse_if_withdrawn(session_id, command, what, now.as_deref()).await?;
                 anyhow::bail!(
                     "{what} held: the reviewer ({reviewer}) is dead and not \
                      recently active. Respawn it, or ask the user to approve \
@@ -1244,7 +1268,7 @@ impl SignalingBridge {
                                 anyhow::bail!("{reason}");
                             }
                         }
-                        self.repost_revised_body(&storage, session_id, agent, &existing, command, reviewer.id, named.is_some()).await;
+                        self.repost_revised_body(&storage, session_id, agent, &existing, command, reviewer.id, named.is_some()).await?;
                         if let Some(prior) = upgraded.as_ref() {
                             if let Some(current) = storage.get_tray_entry(&existing).await? {
                                 if let Some(at) = prior.reviewed_at.as_deref().filter(|_| prior.body_row_id == current.body_row_id) {
@@ -1361,7 +1385,7 @@ impl SignalingBridge {
         // (The body hash, and the live text's for an edit, are recorded as the
         // row is written — `persist_question` — before the card is visible.)
         let (gate_id, existing) = PARK_LIVE_SHA
-            .scope(live_sha, self.park_reviewed_command(session_id, agent, command, &card_extra, read_sha))
+            .scope(live_sha, self.park_reviewed_command(session_id, agent, command, what, &card_extra, read_sha))
             .await?;
         // Feedback #40: a publish that parks on PRIOR review used to leave no
         // row at all — the reviewer could not tell it had gone to the user.
@@ -1397,6 +1421,7 @@ impl SignalingBridge {
         session_id: &str,
         agent: &str,
         command: &str,
+        what: &str,
         card_extra: &str,
         // The hash of the body files as the reviewer read them, when it did.
         read_sha: Option<String>,
@@ -1419,6 +1444,7 @@ impl SignalingBridge {
         let now = self.body_files_snapshot(session_id, command).await;
         let files = body_files_line(command, now.as_ref(), read_sha.as_deref());
         let pinned = read_sha.or_else(|| Some(now?.ok()?.0));
+        self.refuse_if_withdrawn(session_id, command, what, pinned.as_deref()).await?;
         let prompt = self.gate_card_prompt(session_id, command, &format!("{files}{card_extra}")).await;
         // Park and return IMMEDIATELY (same contract as ask_user_choice). The
         // old design held the RPC open and the MCP client timed out at ~60s
@@ -2718,6 +2744,31 @@ fn can_be_covered(bytes: &std::result::Result<Vec<u8>, String>) -> bool {
     body_text(bytes).is_ok_and(|text| text.len() <= 256 * 1024)
 }
 
+/// What a refusal calls a command that publishes.
+const OUTWARD_PUBLISH: &str = "outward publish";
+
+/// Why a command is refused that the open finding `finding` withdrew as `gate`.
+fn veto_text(what: &str, finding: &str, gate: &str) -> String {
+    let (finding, gate) = (&finding[..finding.len().min(8)], &gate[..gate.len().min(8)]);
+    if what == OUTWARD_PUBLISH {
+        return format!(
+            "{what} held: open blocking finding {finding} vetoed this exact publish (gate {gate}). Fix what it \
+             raises (a changed body file goes to a fresh review) and disposition it `fixed`, or rebut it, then \
+             re-issue."
+        );
+    }
+    format!(
+        "{what} held: open blocking finding {finding} vetoed this exact command (gate {gate}). Fix what it raises \
+         and disposition it `fixed`, or rebut it, then re-issue."
+    )
+}
+
+/// Whether body files with the hash `now` hold another text than those with the
+/// hash `read`. A file that cannot be read has none, and does not show that.
+fn is_another_body(read: Option<&str>, now: Option<&str>) -> bool {
+    matches!((read, now), (Some(read), Some(now)) if read != now)
+}
+
 /// The digest of [`SignalingBridge::body_files_digest`] over one reading, or the
 /// first file that could not be read. `None` for no file.
 fn body_files_sha(files: &[BodyFile]) -> Option<std::result::Result<String, String>> {
@@ -2989,23 +3040,12 @@ impl SignalingBridge {
         // re-issue of the exact command it withdrew is refused while that
         // finding is open. Fix it (disposition `fixed`) or rebut it first —
         // either is on the record the user reads.
-        let veto = storage.open_targeted_veto_for_command(session_id, command).await?;
+        let vetoes = storage.open_targeted_vetoes_for_command(session_id, command).await?;
         // A body FILE that changed since the vetoed version is new content —
         // it goes to a fresh review instead (0084).
         let body_sha = body_files_sha(&files).and_then(Result::ok);
-        let body_changed = match veto.as_ref().and_then(|(_, _, sha)| sha.as_deref()) {
-            Some(vetoed_sha) => body_sha.as_deref().is_some_and(|now| now != vetoed_sha),
-            None => false,
-        };
-        let veto = if body_changed { None } else { veto };
-        if let Some((finding, gate, _)) = veto {
-            return Ok(OutwardReview::Refuse(format!(
-                "outward publish held: open blocking finding {} vetoed this exact publish (gate \
-                 {}). Fix what it raises (a changed body file goes to a fresh review) and \
-                 disposition it `fixed`, or rebut it, then re-issue.",
-                &finding[..finding.len().min(8)],
-                &gate[..gate.len().min(8)]
-            )));
+        if let Some((finding, gate, _)) = vetoes.iter().find(|(_, _, read)| !is_another_body(read.as_deref(), body_sha.as_deref())) {
+            return Ok(OutwardReview::Refuse(veto_text(OUTWARD_PUBLISH, finding, gate)));
         }
         // A publish a blocking finding WITHDREW is re-reviewed, never re-parked
         // on its old coverage: its body row was delivered when it first
@@ -3160,7 +3200,7 @@ impl SignalingBridge {
             // reviewer's read, the advisory findings that asked for the
             // revision are settled as fixed, and the reviewer is summoned
             // again. With the body unchanged it is the plain dedupe.
-            self.repost_revised_body(&storage, session_id, agent, &existing, command, reviewer_id, by_name).await;
+            self.repost_revised_body(&storage, session_id, agent, &existing, command, reviewer_id, by_name).await?;
             return Ok((existing, true));
         }
         let gate_id = uuid::Uuid::new_v4().to_string();
@@ -3173,6 +3213,8 @@ impl SignalingBridge {
             // record no hash, and whatever stands there at approval would run.
             anyhow::bail!("outward publish held: cannot read {path} ({why}). Nothing was queued; re-issue the command once the file is there.");
         }
+        let body_sha = body_files_sha(&files).and_then(Result::ok);
+        self.refuse_if_withdrawn(session_id, command, subject.what(), body_sha.as_deref()).await?;
         let bodies = Self::queued_bodies(command, &files);
         self.reached("read");
         let mut exact = exact_text_for(command, &bodies);
@@ -3267,12 +3309,7 @@ impl SignalingBridge {
                 "{} held: its review notice is {} bytes and a delivered row is cut at {} bytes, so the \
                  reviewer could not read all of it before it parks. Nothing was queued. Shorten the \
                  command or its body, or split it, and re-issue.",
-                match subject {
-                    QueueSubject::Publish => "outward publish",
-                    QueueSubject::Listed(_) => "listed data read",
-                    QueueSubject::Explicit(_) => "forced approval request",
-                    QueueSubject::PolicyWrite => "local policy write",
-                },
+                subject.what(),
                 stored.len(),
                 crate::storage::WIRE_BODY_CLAMP_BYTES
             );
@@ -3282,7 +3319,7 @@ impl SignalingBridge {
             .await?;
         if let Some(secs) = run_timeout_secs { storage.set_tray_run_timeout_secs(&gate_id, secs).await?; }
         self.record_script_pins(session_id, &gate_id, command).await;
-        if let Some(Ok(sha)) = body_files_sha(&files) {
+        if let Some(sha) = body_sha {
             if let Err(e) = storage.set_tray_body_sha(&gate_id, &sha).await {
                 tracing::warn!(%gate_id, error = %e, "could not record the gate's body hash");
             }
@@ -3321,7 +3358,8 @@ impl SignalingBridge {
     /// advisory finding that named the gate (`fixed`, by the re-issuing
     /// agent, with the reason on the record), and summon the reviewer.
     /// Nothing happens when the body is unchanged or has no files. `by_name` as
-    /// in [`Self::queue_outward_park`].
+    /// in [`Self::queue_outward_park`]. An error when a finding withdrew the new
+    /// text: the gate keeps the one it has.
     #[allow(clippy::too_many_arguments)]
     async fn repost_revised_body(
         &self,
@@ -3332,9 +3370,9 @@ impl SignalingBridge {
         command: &str,
         reviewer_id: i64,
         by_name: bool,
-    ) {
-        let Ok(Some(row)) = storage.get_tray_entry(gate_id).await else { return };
-        if row.status != "queued" || row.run_started_at.is_some() { return; }
+    ) -> Result<()> {
+        let Ok(Some(row)) = storage.get_tray_entry(gate_id).await else { return Ok(()) };
+        if row.status != "queued" || row.run_started_at.is_some() { return Ok(()); }
         let files = self.read_body_files(session_id, command).await;
         let revised = match body_files_sha(&files) {
             Some(Ok(now)) if row.body_sha256.as_deref() != Some(now.as_str()) || row.body_row_id.is_none() => Some(now),
@@ -3344,8 +3382,9 @@ impl SignalingBridge {
             // The same text. A gate bot-hq had stopped showing is shown again:
             // that is what its row asked the asker to do.
             self.show_again_on_request(storage, session_id, &row, agent, reviewer_id).await;
-            return;
+            return Ok(());
         };
+        self.refuse_if_withdrawn(session_id, command, OUTWARD_PUBLISH, Some(&now_sha)).await?;
         self.reached("read");
         let bodies = Self::queued_bodies(command, &files);
         let mut exact = exact_text_for(command, &bodies);
@@ -3400,10 +3439,10 @@ impl SignalingBridge {
                 None,
             )
             .await;
-            return;
+            return Ok(());
         }
         if let Some(old_body) = row.body_row_id {
-            if !storage.begin_queued_gate_revision(gate_id, old_body).await.unwrap_or(false) { return; }
+            if !storage.begin_queued_gate_revision(gate_id, old_body).await.unwrap_or(false) { return Ok(()); }
         }
         // Before the notice: a revision whose live text is not on record is not
         // shown, because its approval would check nothing.
@@ -3411,12 +3450,12 @@ impl SignalingBridge {
         if let Some(sha) = first_live {
             if let Err(e) = storage.set_tray_live_body_sha(gate_id, sha).await {
                 tracing::warn!(%gate_id, error = %e, "could not record the live body's hash of a revision");
-                return;
+                return Ok(());
             }
         }
         if let Err(e) = storage.set_tray_body_sha(gate_id, &now_sha).await {
             tracing::warn!(%gate_id, error = %e, "could not record the revised body's hash");
-            return;
+            return Ok(());
         }
         let Some(posted) = crate::core::post_system_notice(
             storage,
@@ -3428,7 +3467,7 @@ impl SignalingBridge {
         )
         .await
         else {
-            return;
+            return Ok(());
         };
         self.note_diff_shown(session_id, posted.message_id(), live_edit.as_ref().and_then(|edit| edit.shown_against()));
         // Another text: how often the old one was shown says nothing about it.
@@ -3437,8 +3476,8 @@ impl SignalingBridge {
         self.reached("new text");
         match storage.set_tray_body_row(gate_id, posted.message_id()).await {
             Ok(1) => {}
-            Ok(_) => return,
-            Err(e) => { tracing::warn!(%gate_id, error = %e, "could not point the queued gate at its revised body"); return; }
+            Ok(_) => return Ok(()),
+            Err(e) => { tracing::warn!(%gate_id, error = %e, "could not point the queued gate at its revised body"); return Ok(()); }
         }
         self.reached("revised");
         // The advisories that asked for the revision are answered by it.
@@ -3458,6 +3497,7 @@ impl SignalingBridge {
             let _ = self.event_tx.send(SignalingEvent::FindingsChanged { session_id: session_id.to_string() });
         }
         self.summon_participant(session_id, reviewer_id).await;
+        Ok(())
     }
 
     /// Ask the ring to deal `participant_id` next, without resetting the
@@ -7104,7 +7144,7 @@ mod tests {
             std::fs::write(repo.path().join("draft.md"), "replacement body").unwrap();
             if reissue {
                 let row = storage.get_tray_entry("auto-publish").await.unwrap().unwrap();
-                bridge.repost_revised_body(&storage, "s1", "hands", "auto-publish", row.command_text.as_deref().unwrap(), reviewer, false).await;
+                bridge.repost_revised_body(&storage, "s1", "hands", "auto-publish", row.command_text.as_deref().unwrap(), reviewer, false).await.unwrap();
                 assert_eq!(bridge.run_reviewed_auto_publications().await, 0);
                 let revised = storage.get_tray_entry("auto-publish").await.unwrap().unwrap();
                 assert!(revised.reviewed_at.is_none());
@@ -10069,6 +10109,196 @@ mod tests {
         assert!(bridge.park_gated_command("s1", "hands", &cmd_a).await.is_err(), "unchanged: refused");
         std::fs::write(&path, "The corrected claim.\n").unwrap();
         queued(bridge.park_gated_command("s1", "hands", &cmd_a).await.unwrap());
+    }
+
+    /// Who is left to read when a withdrawn command is issued again.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Left {
+        Nobody,
+        AnUnknownOne,
+        ADeadOne,
+        ADeadOneOverridden,
+    }
+
+    impl Left {
+        const ALL: [Left; 4] = [Left::Nobody, Left::AnUnknownOne, Left::ADeadOne, Left::ADeadOneOverridden];
+
+        fn set(self, bridge: &std::sync::Arc<SignalingBridge>) {
+            match self {
+                Left::Nobody => bridge.register_session_reviewers("s1".into(), Vec::new()),
+                Left::AnUnknownOne => bridge.register_session_reviewers("s1".into(), vec!["ghost".into()]),
+                Left::ADeadOne | Left::ADeadOneOverridden => bridge.notify_agent_health("s1".into(), "eyes", "dead"),
+            }
+            if self == Left::ADeadOneOverridden {
+                bridge.reviewer_override.lock().unwrap().insert("s1".into(), "user-approved fixture".into());
+            }
+        }
+    }
+
+    /// `gate` is read, and withdrawn by a finding that names it.
+    async fn withdrawn_by_a_finding(bridge: &std::sync::Arc<SignalingBridge>, storage: &crate::storage::Storage, eyes: i64, gate: &str) -> String {
+        let blocking = crate::storage::FindingSeverity::Blocking;
+        let finding =
+            bridge.eyes_flag_for_gate("s1".into(), "eyes".into(), blocking, "wrong".into(), None, Some(gate.into())).await.unwrap();
+        storage.commit_delivery(eyes, &[(body_row_of(storage, gate).await, None)]).await.unwrap();
+        bridge.settle_after_a_read("s1", eyes).await;
+        assert_eq!(status_of(storage, gate).await, "withdrawn");
+        finding
+    }
+
+    /// A finding that withdrew a card holds the same command until it is
+    /// answered, also when nobody is there any more who would read it (R118-F3).
+    #[tokio::test]
+    async fn a_withdrawn_publish_stays_refused_when_nobody_reads() {
+        let mut said = Vec::new();
+        for left in Left::ALL {
+            let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+            let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+            let _ring = ring_for(&bridge).await;
+            let cmd = format!("gh issue comment 5 --body-file {path}");
+            let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+            let finding = withdrawn_by_a_finding(&bridge, &storage, eyes, &gate).await;
+            left.set(&bridge);
+
+            let refused = bridge.park_gated_command("s1", "hands", &cmd).await.err().map(|e| e.to_string());
+            let names_both = refused.as_ref().is_some_and(|r| r.contains(&finding[..8]) && r.contains(&gate[..8]));
+            said.push((left, names_both, refused, storage.pending_gate_ids("s1").await.unwrap().len()));
+        }
+        assert!(said.iter().all(|(_, names_both, _, cards)| *names_both && *cards == 0), "{said:#?}");
+    }
+
+    /// With nobody to read, another body is another publish, and an answered
+    /// finding holds nothing.
+    #[tokio::test]
+    async fn a_withdrawn_publish_parks_with_another_body_or_an_answered_finding() {
+        for left in [Left::Nobody, Left::AnUnknownOne, Left::ADeadOneOverridden] {
+            let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+            let (bridge, storage, eyes, path, body) = outward_fixture(&data, &repo).await;
+            let _ring = ring_for(&bridge).await;
+            let cmd = format!("gh issue comment 5 --body-file {path}");
+            let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+            let finding = withdrawn_by_a_finding(&bridge, &storage, eyes, &gate).await;
+            left.set(&bridge);
+
+            std::fs::write(&path, "The corrected claim.").unwrap();
+            let (other, ..) = parked(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+            assert!(bridge.withdraw_question(&other, Some("hands")).await);
+            std::fs::write(&path, &body).unwrap();
+            assert!(bridge.park_gated_command("s1", "hands", &cmd).await.is_err(), "{left:?}: the withdrawn body again");
+
+            let fixed = crate::storage::FindingStatus::Fixed;
+            storage.disposition_finding("s1", &finding, fixed, Some("answered"), "hands").await.unwrap();
+            parked(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+        }
+    }
+
+    /// What counts is the text the new card or the new notice holds, not one the
+    /// file held a moment before: the withdrawn text comes back while the
+    /// command is checked.
+    #[tokio::test]
+    async fn a_withdrawn_text_that_comes_back_during_the_check_is_refused() {
+        let mut said = Vec::new();
+        for left in [None, Some(Left::Nobody), Some(Left::AnUnknownOne), Some(Left::ADeadOneOverridden)] {
+            let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+            let (bridge, storage, eyes, path, body) = outward_fixture(&data, &repo).await;
+            let _ring = ring_for(&bridge).await;
+            let cmd = format!("gh issue comment 5 --body-file {path}");
+            let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+            withdrawn_by_a_finding(&bridge, &storage, eyes, &gate).await;
+            if let Some(left) = left {
+                left.set(&bridge);
+            }
+            std::fs::write(&path, "The corrected claim.").unwrap();
+            bridge.at("reviewed", move || std::fs::write(&path, &body).unwrap());
+            let refused = bridge.park_gated_command("s1", "hands", &cmd).await.err().map(|e| e.to_string());
+            let open = storage.pending_gate_ids("s1").await.unwrap().len() + storage.queued_gates_for_session("s1").await.unwrap().len();
+            said.push((left, refused, open));
+        }
+        assert!(said.iter().all(|(_, refused, open)| refused.as_ref().is_some_and(|r| r.contains("vetoed this exact")) && *open == 0), "{said:#?}");
+    }
+
+    /// A queued gate is not revised to a text that a finding withdrew: it keeps
+    /// the text it has, and takes the next one. That holds for a gate that is to
+    /// run by itself after its read, too.
+    #[tokio::test]
+    async fn a_queued_gate_is_not_revised_to_a_withdrawn_text() {
+        for approval in [true, false] {
+            let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+            let (bridge, storage, eyes, path, body) = outward_fixture(&data, &repo).await;
+            let _ring = ring_for(&bridge).await;
+            let cmd = format!("gh issue comment 5 --body-file {path}");
+            let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+            let finding = withdrawn_by_a_finding(&bridge, &storage, eyes, &gate).await;
+            std::fs::write(&path, "The corrected claim.").unwrap();
+            let (other, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+            sqlx::query("UPDATE session_tray SET approval_required = ? WHERE choice_id = ?")
+                .bind(approval).bind(&other).execute(storage.pool()).await.unwrap();
+            let before = storage.get_tray_entry(&other).await.unwrap().unwrap();
+
+            std::fs::write(&path, &body).unwrap();
+            let refused = bridge.park_gated_command("s1", "hands", &cmd).await.err().map(|e| e.to_string());
+            let after = storage.get_tray_entry(&other).await.unwrap().unwrap();
+            assert_eq!((after.body_row_id, &after.body_sha256, after.status.as_str()), (before.body_row_id, &before.body_sha256, "queued"), "{approval}");
+            let refused = refused.unwrap_or_else(|| panic!("{approval}: nothing was said"));
+            assert!(refused.contains(&finding[..8]) && refused.contains(&gate[..8]), "{approval}: {refused}");
+
+            std::fs::write(&path, "A third text.").unwrap();
+            queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+            assert!(body_row_of(&storage, &other).await > before.body_row_id.unwrap(), "{approval}: a third text is a revision");
+        }
+    }
+
+    /// Two texts of one command were withdrawn: each stays refused, not only the
+    /// one of the newer finding.
+    #[tokio::test]
+    async fn every_withdrawn_text_of_a_command_stays_refused() {
+        let mut said = Vec::new();
+        for left in [None, Some(Left::Nobody), Some(Left::ADeadOneOverridden)] {
+            let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+            let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+            let _ring = ring_for(&bridge).await;
+            let cmd = format!("gh issue comment 5 --body-file {path}");
+            let texts = ["The first claim.", "The second claim."];
+            let mut findings = Vec::new();
+            for text in texts {
+                std::fs::write(&path, text).unwrap();
+                let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+                findings.push(withdrawn_by_a_finding(&bridge, &storage, eyes, &gate).await);
+            }
+            if let Some(left) = left {
+                left.set(&bridge);
+            }
+            for (text, finding) in texts.iter().zip(&findings) {
+                std::fs::write(&path, text).unwrap();
+                let refused = bridge.park_gated_command("s1", "hands", &cmd).await.err().map(|e| e.to_string());
+                said.push((left, text.to_string(), refused.as_ref().is_some_and(|r| r.contains(&finding[..8])), refused));
+            }
+        }
+        assert!(said.iter().all(|(_, _, named, _)| *named), "{said:#?}");
+    }
+
+    /// The same for a command that publishes nothing: it was read because its
+    /// asker wanted that, and asking without it is no way past the finding. A
+    /// command that no list holds still runs when it is asked for that way.
+    #[tokio::test]
+    async fn a_withdrawn_command_is_not_parked_by_asking_for_less() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, storage, eyes, _path, _body) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        let cmd = "echo a-report";
+        let asked = bridge.action_gate("s1".into(), "hands".into(), cmd.into(), true).await.unwrap();
+        let gate = gate_id_in(&asked);
+        let finding = withdrawn_by_a_finding(&bridge, &storage, eyes, &gate).await;
+
+        let refused = bridge.park_gated_command("s1", "hands", cmd).await.err().map(|e| e.to_string()).expect("it parked");
+        assert!(refused.contains(&finding[..8]) && refused.contains(&gate[..8]), "{refused}");
+        assert!(storage.pending_gate_ids("s1").await.unwrap().is_empty());
+        let ran = bridge.action_gate("s1".into(), "hands".into(), cmd.into(), false).await.unwrap();
+        assert!(ran.contains("a-report") && ran.contains("exit"), "{ran}");
+
+        let rebutted = crate::storage::FindingStatus::Rebutted;
+        storage.disposition_finding("s1", &finding, rebutted, Some("answered"), "hands").await.unwrap();
+        parked(bridge.park_gated_command("s1", "hands", cmd).await.unwrap());
     }
 
     /// Feedback #29: a QUEUED outward card carries the same "why it was
