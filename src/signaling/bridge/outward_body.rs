@@ -1274,7 +1274,10 @@ fn script_files<'a>(shell: bool, args: &'a [Word], input: &'a [Word]) -> Vec<&'a
     let mut i = 0;
     while let Some(option) = args.get(i).map(|w| w.text.as_str()) {
         i += 1;
-        if option == "--" {
+        // A lone `-` ends a shell's options as `--` does. To an interpreter it
+        // is the program: what it reads, the words behind it are arguments.
+        if option == "--" || option == "-" {
+            runs_input |= option == "-" && !shell;
             break;
         }
         if !option.starts_with('-') && !(shell && option.starts_with('+')) {
@@ -1302,7 +1305,7 @@ fn script_files<'a>(shell: bool, args: &'a [Word], input: &'a [Word]) -> Vec<&'a
     // These alone are what it reads: a script can lie in `/dev/shm`.
     let is_input = |file: &str| {
         let fd = file.strip_prefix("/dev/fd/").or_else(|| file.strip_prefix("/proc/self/fd/"));
-        file == "/dev/stdin" || fd.is_some_and(|fd| !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()))
+        matches!(file, "-" | "/dev/stdin") || fd.is_some_and(|fd| !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()))
     };
     match args.get(i) {
         Some(file) if !runs_input && !is_input(&file.text) => files.push(file),
@@ -3248,6 +3251,18 @@ mod tests {
         }
         assert_eq!(executed_scripts_split(">log cd sub && ./run.sh"), (vec![], vec!["./run.sh".to_string()]));
         assert_eq!(executed_scripts_split("bash -c 'true' <answers.txt"), (vec![], vec![]));
+    }
+
+    /// To an interpreter `-` is the program, to a shell the end of its options.
+    #[test]
+    fn a_lone_dash_is_the_input_or_ends_the_options() {
+        for (command, script) in [
+            ("python3 -u - prod.env <tools/report.py", "tools/report.py"),
+            ("perl -- - prod.env <tools/report.pl", "tools/report.pl"),
+            ("bash - scripts/deploy.sh prod.env <answers.txt", "scripts/deploy.sh"),
+        ] {
+            assert_eq!(executed_scripts_split(command), (vec![script.to_string()], vec![]), "{command}");
+        }
     }
 
     /// A shell's options are not an interpreter's.
