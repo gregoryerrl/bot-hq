@@ -392,6 +392,26 @@ async fn the_cards_of_several_batches_are_followed() {
     }
 }
 
+/// What is typed can match by the name of a document or of a file. All of it
+/// then shows the same matches as its first part.
+#[tokio::test]
+async fn all_of_a_hit_marks_what_its_first_part_marks() {
+    let f = fixture().await;
+    f.doc("s1", "plan", "# One\n\nzebra").await;
+    f.file(2, "alpha", "keys.md", &[("Doors", "lion")]).await;
+    let (index, _) = f.indexed().await;
+    for (typed, marks) in [("plan zebra", "zebra"), ("\"plan one\"", "# One"), ("keys lion", "lion")] {
+        let found = hits(&f, &index, typed).await;
+        assert_eq!(found.len(), 1, "{typed}");
+        for all in [false, true] {
+            let whole = index.whole(f.db.pool(), &question(typed).words, found[0].row, all).await.unwrap().unwrap();
+            let shown = &whole.sections[0].1;
+            assert_eq!(marked_words(shown), [marks], "{typed}, all of it: {all}");
+            assert!(shown.text.starts_with("# "), "the name is no part of the text: {}", shown.text);
+        }
+    }
+}
+
 /// A file of the Library is found by its text, its headings and its path, in no
 /// session, and follows what the Library's scan makes of it.
 #[tokio::test]

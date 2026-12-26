@@ -456,7 +456,7 @@ impl RecordIndex {
                 };
                 let (body, cut) = &*made;
                 let Some((n, heading)) = usize::try_from(part).ok().and_then(|n| Some((n, cut.get(n)?.heading.clone()))) else { return Ok(None) };
-                let (own, text) = if all { (0, body.clone()) } else { parts::searched(&slug, body, cut, n, mask) };
+                let (own, text) = if all { parts::named(&slug, body, mask) } else { parts::searched(&slug, body, cut, n, mask) };
                 let place = Place::Document { slug: mask(&slug).into_owned(), part, parts: cut.len() as i64, heading };
                 Ok(Some(Source { row, session, at, who, place, sections: vec![(None, own..text.len())], text }))
             }
@@ -484,7 +484,7 @@ impl RecordIndex {
                 };
                 let (body, cut) = &*made;
                 let Some((n, heading)) = usize::try_from(part).ok().and_then(|n| Some((n, cut.get(n)?.heading.clone()))) else { return Ok(None) };
-                let (own, text) = if all { (0, body.clone()) } else { parts::searched(&path, body, cut, n, mask) };
+                let (own, text) = if all { parts::named(&path, body, mask) } else { parts::searched(&path, body, cut, n, mask) };
                 let place = Place::Library { project: project.clone(), path: mask(&path).into_owned(), part, parts: cut.len() as i64, heading };
                 Ok(Some(Source { row, session: project, at, who, place, sections: vec![(None, own..text.len())], text }))
             }

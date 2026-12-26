@@ -37,8 +37,14 @@ pub fn document(body: &str, mask: Mask) -> (String, Vec<Part>) {
 /// part carries the document's name.
 pub fn searched(slug: &str, text: &str, parts: &[Part], n: usize, mask: Mask) -> (usize, String) {
     let body = parts.get(n).and_then(|p| text.get(p.range.clone())).unwrap_or_default();
-    let name = if n == 0 { format!("{}\n\n", mask(slug)) } else { String::new() };
-    (name.len(), name + body)
+    if n == 0 { named(slug, body, mask) } else { (0, body.to_string()) }
+}
+
+/// A text with the document's name before it, as its first part is searched,
+/// and where the text begins in that.
+pub fn named(slug: &str, text: &str, mask: Mask) -> (usize, String) {
+    let name = format!("{}\n\n", mask(slug));
+    (name.len(), name + text)
 }
 
 fn heading_of(line: &str) -> Option<&str> {
