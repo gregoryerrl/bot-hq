@@ -241,8 +241,9 @@ export function stations(input: {
     );
 }
 
-/** The radio's id for {@link noDriver}'s entry; no session has it. */
-export const NO_DRIVER = "no-driver";
+/** The radio's id for {@link noDriver}'s entry. No session can have it: one's id
+ *  holds letters, digits, hyphens and underscores alone. */
+export const NO_DRIVER = "no driver";
 
 /** The radio's last entry: what stands under no station. */
 export type Undriven = Pick<Station, "sessionId" | "title" | "project" | "line" | "items" | "yours" | "counts">;
