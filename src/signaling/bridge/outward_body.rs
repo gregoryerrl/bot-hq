@@ -585,13 +585,21 @@ fn simple_commands(command: &str, depth: usize) -> Vec<Cmd> {
 
 /// What a shell without `&>` (dash, a plain POSIX `sh`) runs behind it: to that
 /// one the `&` ends the command, the redirection stands alone, and the words
-/// behind its target are a command of their own, unless they begin with an
-/// option.
+/// behind its target, up to the next such `&`, are a command of their own,
+/// unless they begin with an option. No word is in two of them.
 fn read_without_both_outputs(seg: &Segment) -> Vec<Segment> {
-    let ops = seg.words.iter().enumerate().filter(|(_, w)| w.is_both_outputs());
-    ops.filter_map(|(at, _)| seg.words.get(at + 2..))
-        .filter(|rest| own_words(rest).first().is_some_and(|first| !first.text.starts_with('-')))
-        .map(|rest| Segment { words: rest.to_vec(), end: seg.end, ..Segment::default() })
+    let mut pieces = seg.words.split(Word::is_both_outputs);
+    let left = pieces.clone().count() - 1;
+    pieces.next();
+    pieces
+        .enumerate()
+        .filter_map(|(at, piece)| Some((at + 1 == left, piece.get(1..)?)))
+        .filter(|(_, rest)| own_words(rest).first().is_some_and(|first| !first.text.starts_with('-')))
+        .map(|(last, rest)| Segment {
+            words: rest.to_vec(),
+            end: if last { seg.end } else { SegmentEnd::Background },
+            ..Segment::default()
+        })
         .collect()
 }
 
@@ -2790,6 +2798,25 @@ mod tests {
 
     /// The publication check reads the whole call, and knows a file that such
     /// a redirection writes.
+    /// The words behind one redirection of both outputs end at the next: the
+    /// second reading of a line is never longer than the line.
+    #[test]
+    fn the_second_reading_of_a_line_reads_no_word_twice() {
+        let line = format!("true {}", "&>f run x ".repeat(3000));
+        let segs = segments(&line);
+        let pieces: Vec<Segment> = segs.iter().flat_map(read_without_both_outputs).collect();
+        assert_eq!((segs.len(), pieces.len()), (1, 3000));
+        assert!(pieces.iter().map(|piece| piece.words.len()).sum::<usize>() <= segs[0].words.len());
+        let texts = |command: &str| -> Vec<Vec<String>> {
+            let segs = segments(command);
+            segs.iter().flat_map(read_without_both_outputs).map(|s| s.words.into_iter().map(|w| w.text).collect()).collect()
+        };
+        assert_eq!(texts("a &>f b c &>>g -d &>h e"), [vec!["b", "c"], vec!["e"]]);
+        assert_eq!(texts("a &>f"), Vec::<Vec<String>>::new());
+        let tools = |command: &str| commands_run(command).into_iter().map(|run| run.tool).collect::<Vec<_>>();
+        assert_eq!(tools("a &>f b &>g c; d"), ["a", "b", "c", "d"]);
+    }
+
     #[test]
     fn both_outputs_in_one_redirection_hide_nothing_a_call_publishes() {
         for command in ["gh api repos/o/r/issues &>out -f title=x", "gh api repos/o/r &>>out -X DELETE"] {
