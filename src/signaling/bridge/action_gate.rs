@@ -1992,7 +1992,8 @@ impl SignalingBridge {
 
     /// Record the pinned scripts of a freshly parked or queued gate (0096).
     pub(super) async fn record_script_pins(&self, session_id: &str, gate_id: &str, command: &str) {
-        let (pinned, _) = self.script_pins(session_id, command).await;
+        let (mut pinned, _) = self.script_pins(session_id, command).await;
+        pinned.extend(self.push_places(session_id, command).await);
         if pinned.is_empty() {
             return;
         }
@@ -2003,6 +2004,77 @@ impl SignalingBridge {
                 tracing::warn!(%gate_id, error = %e, "could not record the gate's pinned scripts");
             }
         }
+    }
+
+    /// The repositories whose pushes `command` is parked for, as pins: by folder,
+    /// [`REPOSITORY_PIN`] and the repository's mark. A push that is run again
+    /// names its folder; any other is one that `push_check` holds.
+    async fn push_places(&self, session_id: &str, command: &str) -> Vec<(String, String)> {
+        if !push_check::may_push(command) {
+            return Vec::new();
+        }
+        let marked = match crate::policy::push_rerun_place(command).filter(|_| crate::policy::push_rerun_refspecs(command).is_some()) {
+            Some((folder, remote)) => {
+                let (folder, remote) = (folder.to_string(), remote.to_string());
+                tokio::task::spawn_blocking(move || {
+                    let mark = push_check::repository_mark(std::path::Path::new(&folder), Some(&remote));
+                    mark.map(|mark| (folder, mark)).into_iter().collect()
+                })
+                .await
+            }
+            None => {
+                let (Some(data_dir), Some(repo)) = (self.data_dir.clone(), self.session_working_repo(session_id).await) else {
+                    return Vec::new();
+                };
+                let policy = self.resolve_policy_for(session_id).await.ok();
+                let command = command.to_string();
+                tokio::task::spawn_blocking(move || {
+                    let session = || Some(repo.clone());
+                    push_check::held_places(&command, &PushPlace { data_dir: &data_dir, policy: policy.as_ref(), shell: &repo, session: &session })
+                })
+                .await
+            }
+        };
+        let marked: Vec<(String, String)> = marked.unwrap_or_default();
+        marked.into_iter().map(|(folder, mark)| (folder, format!("{REPOSITORY_PIN}{mark}"))).collect()
+    }
+
+    /// Why an approved push does not run: a repository it was parked for is not
+    /// the one that is there now. `rerun` is a push that bot-hq would run
+    /// again; without its repository on the card it does not run.
+    pub(super) async fn moved_push_place(&self, command: &str, pinned_json: Option<&str>, rerun: bool) -> Option<(String, String)> {
+        let pins: std::collections::BTreeMap<String, String> = all_pins(pinned_json);
+        let places: Vec<(String, String)> = pins
+            .into_iter()
+            .filter_map(|(folder, pin)| Some((folder, pin.strip_prefix(REPOSITORY_PIN)?.to_string())))
+            .collect();
+        if rerun && places.is_empty() {
+            return Some((
+                "NOT RUN: the card does not say in which repository this push was made, so bot-hq cannot run it again. \
+                 Nothing was pushed. Run the push again; it is asked for again."
+                    .to_string(),
+                "the card names no repository for this push".to_string(),
+            ));
+        }
+        let remote = crate::policy::push_rerun_place(command).filter(|_| rerun).map(|(_, remote)| remote.to_string());
+        let moved = tokio::task::spawn_blocking(move || {
+            places.into_iter().find(|(folder, then)| {
+                let now = push_check::repository_mark(std::path::Path::new(folder), remote.as_deref());
+                now.as_deref().unwrap_or("none") != then
+            })
+        })
+        .await
+        .unwrap_or_else(|_| Some(("its folder".to_string(), String::new())));
+        moved.map(|(folder, _)| {
+            (
+                format!(
+                    "NOT RUN: the repository in {folder} is not as it was when this push was asked for: the folder is \
+                     gone or holds another one, or its remote points elsewhere. Nothing was pushed. Issue the command \
+                     again if it is still wanted; it is asked for again."
+                ),
+                "the repository of this push changed after it was parked".to_string(),
+            )
+        })
     }
 
     /// The approval-time check of a gate's pinned scripts (feedback #55):
@@ -2326,8 +2398,19 @@ enum BrokenPin {
 /// changed. A card that ends with it was told.
 const BROKEN_PIN_TAIL: &str = "While that is so an Approve is refused and nothing runs.";
 
-fn pins_of(json: Option<&str>) -> std::collections::BTreeMap<String, String> {
+/// What a pin of a repository begins with ([`SignalingBridge::push_places`]); a
+/// script's pin is its sha256 alone.
+const REPOSITORY_PIN: &str = "repository:";
+
+fn all_pins(json: Option<&str>) -> std::collections::BTreeMap<String, String> {
     json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default()
+}
+
+/// The pinned scripts of a card.
+fn pins_of(json: Option<&str>) -> std::collections::BTreeMap<String, String> {
+    let mut pins = all_pins(json);
+    pins.retain(|_, pin| !pin.starts_with(REPOSITORY_PIN));
+    pins
 }
 
 /// What every notice of a queued gate tells its reviewer.
@@ -4093,6 +4176,17 @@ mod tests {
         assert!(card.contains("this push runs in ") && card.contains("/inner, whose push hook is not bot-hq's, so it is held for approval."), "{card}");
         bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
         assert_eq!(git("remote", &["rev-parse", "x"]), git("inner", &["rev-parse", "HEAD"]));
+
+        // Another repository in its place since the card: nothing of it runs.
+        let command = "cd inner && git push origin HEAD:refs/heads/y";
+        bridge.action_gate("s1".into(), "hands".into(), command.into(), false).await.unwrap();
+        let gate = storage.pending_gate_ids("s1").await.unwrap().pop().unwrap();
+        std::fs::rename(repo.path().join("inner"), repo.path().join("away")).unwrap();
+        git(".", &["clone", "-q", "remote", "inner"]);
+        bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
+        let refusal = storage.get_tray_entry(&gate).await.unwrap().unwrap().run_refusal;
+        assert_eq!(refusal.as_deref(), Some("the repository of this push changed after it was parked"));
+        assert_eq!(git("remote", &["for-each-ref", "--format=%(refname:short)"]).trim(), "x");
     }
 
     /// Publishing under `auto_allow` does not carry such a push past the card.

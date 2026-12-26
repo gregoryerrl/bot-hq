@@ -63,6 +63,79 @@ pub fn may_push(command: &str) -> bool {
 
 /// Judge every push of `command`; `None` when none of them needs anything.
 pub fn check(command: &str, place: &PushPlace) -> Option<PushVerdict> {
+    judge(command, place, &mut Vec::new())
+}
+
+/// The repositories of the pushes for which `command` is held, by folder, each
+/// with its [`repository_mark`].
+pub fn held_places(command: &str, place: &PushPlace) -> Vec<(String, String)> {
+    let mut folders = Vec::new();
+    match judge(command, place, &mut folders) {
+        Some(PushVerdict::Hold(_)) => marks_of(&folders),
+        _ => Vec::new(),
+    }
+}
+
+fn marks_of(folders: &[PathBuf]) -> Vec<(String, String)> {
+    folders
+        .iter()
+        .map(|folder| (folder.display().to_string(), repository_mark(folder, None).unwrap_or_else(|| "none".to_string())))
+        .collect()
+}
+
+/// What tells the repository in `folder` from another one that lies there
+/// later: its git folder (the folder itself, not only its path), its working
+/// folder, and where `remote` (every remote, for `None`) pushes to. `None` when
+/// git finds no repository there.
+pub fn repository_mark(folder: &Path, remote: Option<&str>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let git_dir = git_says(folder, &["rev-parse", "--absolute-git-dir"])?;
+    let top = git_says(folder, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
+    let pushes_to = match remote {
+        // A push can name a place in the remote's stead.
+        Some(remote) => git_says(folder, &["remote", "get-url", "--push", "--all", remote]).unwrap_or_else(|| remote.to_string()),
+        None => git_says(folder, &["remote", "-v"]).unwrap_or_default(),
+    };
+    #[cfg(unix)]
+    let itself = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&git_dir).ok().map(|m| (m.dev(), m.ino()))
+    };
+    #[cfg(not(unix))]
+    let itself = std::fs::metadata(&git_dir).and_then(|m| m.created()).ok();
+    Some(format!("{:x}", Sha256::digest(format!("{git_dir}\0{itself:?}\0{top}\0{pushes_to}"))))
+}
+
+/// The folder in which a push that asks now can be run again: `folder`, the
+/// one its hook runs in, when git finds the push's own repository there with
+/// nothing but the folder to go by, and the folder can be written into a
+/// command.
+pub fn rerun_folder(folder: &Path) -> Option<String> {
+    let out = crate::process::command("git").current_dir(folder).args(["rev-parse", "--absolute-git-dir"]).output().ok()?;
+    let own = String::from_utf8(out.stdout).ok().filter(|_| out.status.success())?;
+    let found = git_says(folder, &["rev-parse", "--absolute-git-dir"])?;
+    let top = git_says(folder, &["rev-parse", "--show-toplevel"])?;
+    let written = !top.contains(|c: char| c.is_control() || matches!(c, '"' | '$' | '`' | '\\' | '!' | '%'));
+    (same_folder(Path::new(own.trim_end_matches(['\n', '\r'])), Path::new(&found)) && same_folder(Path::new(&top), folder) && written)
+        .then_some(top)
+}
+
+/// What git prints in `folder` when no variable of the caller's says which
+/// repository it is; `None` when it fails.
+fn git_says(folder: &Path, args: &[&str]) -> Option<String> {
+    let mut git = crate::process::command("git");
+    git.current_dir(folder).args(args).stdin(std::process::Stdio::null());
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            git.env_remove(name);
+        }
+    }
+    let out = git.output().ok().filter(|out| out.status.success())?;
+    Some(String::from_utf8(out.stdout).ok()?.trim_end_matches(['\n', '\r']).to_string())
+}
+
+/// [`check`], with the folder of each push that is held.
+fn judge(command: &str, place: &PushPlace, held_in: &mut Vec<PathBuf>) -> Option<PushVerdict> {
     if !may_push(command) {
         return None;
     }
@@ -103,16 +176,24 @@ pub fn check(command: &str, place: &PushPlace) -> Option<PushVerdict> {
             if !asks {
                 continue;
             }
-            // An approved command runs in the session's folder.
-            let elsewhere = Path::new("/nowhere");
-            let fixed = push.folders(run, &runs[..at], elsewhere).as_ref() == Some(&folders);
-            if !fixed && !(place.session)().is_some_and(|session| same_folder(&session, place.shell)) {
+            // An approved command runs in the session's folder: the push, and
+            // whatever else is on its line.
+            let fixed = push.folders(run, &runs[..at], Path::new("/nowhere")).as_ref() == Some(&folders);
+            let others = || others_stay(command, &runs, at, place.shell);
+            if !(fixed && others()) && !(place.session)().is_some_and(|session| same_folder(&session, place.shell)) {
                 let folder = folder.display();
+                let rest = if fixed {
+                    " An approved line runs in the session's folder, and another command of this line would run there \
+                     too: put it behind the same `cd … &&`, or issue it by itself."
+                } else {
+                    ""
+                };
                 return Some(PushVerdict::Refuse(format!(
                     "This push runs in {folder}, whose push hook is not bot-hq's, so it needs the user's approval. Issue \
-                     it with the folder written out: `cd {folder} && git push …`."
+                     it with the folder written out: `cd {folder} && git push …`.{rest}"
                 )));
             }
+            held_in.push(push.place_in(folder));
             held.get_or_insert_with(|| {
                 let forced = push.forced.as_deref().map(|word| format!("; {}", forcing(word))).unwrap_or_default();
                 format!("this push runs in {}, whose push hook is not bot-hq's, so it is held for approval{forced}", push.place_in(folder).display())
@@ -120,6 +201,23 @@ pub fn check(command: &str, place: &PushPlace) -> Option<PushVerdict> {
         }
     }
     held.map(PushVerdict::Hold)
+}
+
+/// Whether every other command of the line runs in the same folder wherever the
+/// line starts, or is one that only prints.
+fn others_stay(command: &str, runs: &[RunCommand], push: usize, shell: &Path) -> bool {
+    const PRINTS: &[&str] = &[
+        "echo", "printf", "cat", "grep", "egrep", "fgrep", "rg", "head", "tail", "wc", "uniq", "cut", "tr", "jq", "true",
+        "false", "sleep", "date",
+    ];
+    let writes = ["2>&1", ">/dev/null", "> /dev/null"].iter().fold(command.to_string(), |line, form| line.replace(form, "")).contains('>');
+    runs.iter().enumerate().all(|(at, run)| {
+        let folders = |start: &Path| Push::default().folders(run, &runs[..at], start);
+        at == push
+            || matches!(run.tool.as_str(), "cd" | "chdir")
+            || (!writes && PRINTS.contains(&run.tool.as_str()))
+            || folders(shell).is_some_and(|here| folders(Path::new("/nowhere")) == Some(here))
+    })
 }
 
 fn forcing(word: &str) -> String {
@@ -891,6 +989,51 @@ mod tests {
         let whole = format!("cd {} && git push", inner.display());
         held(at.judge_from(&inner, &asks(), &whole), &whole);
         held(at.judge_from(&at.root, &asks(), &format!("git -C {} push", inner.display())), "-C");
+
+        // Nor may another command of the line then run in another folder.
+        let inner = inner.display();
+        for line in [
+            format!("touch done && git -C {inner} push"),
+            format!("git -C {inner} push && touch done"),
+            format!("cd {inner} && git push; touch done"),
+            format!("cd {inner} && git push | tee log"),
+            format!("cd {inner} && git push | tail > log"),
+        ] {
+            let text = refused(at.judge_from(&at.root, &asks(), &line), &line);
+            assert!(text.contains("another command of this line"), "{line}: {text}");
+            held(at.judge(&asks(), &line), &line);
+        }
+        for line in [
+            format!("cd {inner} && touch done && git push && touch done"),
+            format!("cd {inner} && git push 2>&1 | tail -5"),
+            format!("cd {inner} && git push > /dev/null; echo done"),
+        ] {
+            held(at.judge_from(&at.root, &asks(), &line), &line);
+        }
+    }
+
+    /// The folder a push is run again in is its repository's own.
+    #[test]
+    fn a_push_is_run_again_only_in_its_repositorys_own_folder() {
+        let at = place();
+        let named = |folder: &Path| rerun_folder(folder).map(PathBuf::from);
+        assert_eq!(named(&at.own), Some(at.own.clone()));
+        assert_eq!(named(&at.own.join("inner")), Some(at.own.join("inner")));
+        assert_eq!(named(&at.own.join("sub")), None, "not the top");
+        assert_eq!(named(&at.own.join(".git")), None);
+        assert_eq!(named(&at.data), None, "no repository");
+        assert_eq!(named(&at.root.join("gone")), None);
+        for name in ["a \"b\"", "$(x)", "a`b", "a!b"] {
+            let folder = at.root.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            git(&folder, &["init", "-q"]);
+            assert_eq!(named(&folder), None, "{name}");
+            assert!(repository_mark(&folder, None).is_some(), "{name}");
+        }
+        let mark = |folder: &Path| repository_mark(folder, Some("origin"));
+        assert_ne!(mark(&at.own), mark(&at.own.join("inner")));
+        assert_eq!(mark(&at.own), mark(&at.own));
+        assert_eq!(mark(&at.data), None);
     }
 
     #[test]

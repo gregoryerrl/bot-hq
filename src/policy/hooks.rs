@@ -1616,10 +1616,14 @@ fn run_pre_push(
     // Feedback #166: what a late approve may do. The app rebuilds the push on
     // the same two facts: it is the whole line, and it can be rebuilt.
     let whole_line = host_line.unwrap_or_else(|| take_push_line(data_dir, &session_id, &agent));
-    let reruns = whole_line
-        && remote
-            .and_then(|r| crate::policy::push_rerun_command(r, updates.get_or_init(read_push_updates)))
-            .is_some();
+    // The folder this push was made in, for the re-run: git starts its hook
+    // there, whatever `cd` or `-C` the line had.
+    let folder = std::env::current_dir().ok().filter(|_| whole_line).and_then(|folder| push_check::rerun_folder(&folder));
+    let reruns = folder
+        .as_deref()
+        .zip(remote)
+        .and_then(|(folder, remote)| crate::policy::push_rerun_in(folder, remote, updates.get_or_init(read_push_updates)))
+        .is_some();
 
     // One non-alarming line so the agent doesn't mistake the wait for a block and
     // try to work around it. Silent until the user answers.
@@ -1644,7 +1648,7 @@ fn run_pre_push(
         branch.as_deref(),
         remote,
         updates.get_or_init(read_push_updates),
-        whole_line,
+        folder.as_deref(),
     )) {
         PushDecision::Approved => Ok(0),
         PushDecision::Rejected(rejection) => {
@@ -1790,9 +1794,9 @@ async fn decide_push(
     branch: Option<&str>,
     remote: Option<&str>,
     updates: &[PushUpdate],
-    whole_line: bool,
+    rerun_in: Option<&str>,
 ) -> PushDecision {
-    let body = pre_push_request_body(session_id, agent, branch, remote, updates, None, whole_line);
+    let body = pre_push_request_body(session_id, agent, branch, remote, updates, None, rerun_in);
     post_pre_push(data_dir, body, std::time::Duration::from_secs(1800)).await
 }
 
@@ -1806,16 +1810,16 @@ async fn redeem_push_nonce(
     nonce: &str,
     updates: &[PushUpdate],
 ) -> PushDecision {
-    let body = pre_push_request_body(session_id, agent, None, None, updates, Some(nonce), true);
+    let body = pre_push_request_body(session_id, agent, None, None, updates, Some(nonce), None);
     post_pre_push(data_dir, body, std::time::Duration::from_secs(30)).await
 }
 
 /// The JSON the hook POSTs to `/hooks/pre-push`: the session + agent + prompt
 /// label as before, plus (round 12) the remote name and the ref updates the
 /// app needs to rebuild the push for a late approve, and — on a re-run — the
-/// nonce it redeems. `whole_line` says that the push is the whole command line
-/// (feedback #166): without it the app rebuilds nothing. Pure, so the shape is
-/// unit-testable.
+/// nonce it redeems. `rerun_in` is the push's folder when the push is the whole
+/// command line (feedback #166) and can be run again there: without it the app
+/// rebuilds nothing. Pure, so the shape is unit-testable.
 fn pre_push_request_body(
     session_id: &str,
     agent: &str,
@@ -1823,10 +1827,11 @@ fn pre_push_request_body(
     remote: Option<&str>,
     updates: &[PushUpdate],
     nonce: Option<&str>,
-    whole_line: bool,
+    rerun_in: Option<&str>,
 ) -> String {
     serde_json::json!({
-        "whole_line": whole_line,
+        "whole_line": rerun_in.is_some(),
+        "folder": rerun_in,
         "session_id": session_id,
         "agent": agent,
         "branch": branch,
@@ -4756,7 +4761,7 @@ mod tests {
         // No signaling-addr file → the app isn't reachable → fail-closed Blocked,
         // with a reason naming the cause (no network call attempted).
         let data = tempdir().unwrap();
-        match decide_push(data.path(), "s1", "hands", Some("main"), Some("origin"), &[], true).await {
+        match decide_push(data.path(), "s1", "hands", Some("main"), Some("origin"), &[], None).await {
             PushDecision::Blocked(kind, reason) => {
                 assert_eq!(kind, BlockKind::Unreachable);
                 assert!(reason.contains("not running"), "reason: {reason}");
@@ -4918,7 +4923,7 @@ mod tests {
             remote_ref: "refs/heads/x".into(),
             remote_oid: "0000000000000000000000000000000000000000".into(),
         };
-        let body = pre_push_request_body("s1", "hands", Some("x"), Some("origin"), std::slice::from_ref(&u), None, false);
+        let body = pre_push_request_body("s1", "hands", Some("x"), Some("origin"), std::slice::from_ref(&u), None, None);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["session_id"], "s1");
         assert_eq!(v["agent"], "hands");
@@ -4928,13 +4933,17 @@ mod tests {
         assert_eq!(v["updates"][0]["remote_ref"], "refs/heads/x");
         assert!(v["nonce"].is_null(), "a first-time push presents no nonce");
         assert_eq!(v["whole_line"], false);
+        assert!(v["folder"].is_null());
         // The round trip the app makes: the same struct parses back.
         let back: Vec<PushUpdate> = serde_json::from_value(v["updates"].clone()).unwrap();
         assert_eq!(back, vec![u.clone()]);
-        let body = pre_push_request_body("s1", "hands", None, None, &[u], Some("n0nce"), true);
+        let body = pre_push_request_body("s1", "hands", None, None, std::slice::from_ref(&u), Some("n0nce"), None);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["nonce"], "n0nce");
         assert!(v["remote"].is_null() && v["branch"].is_null());
+        let body = pre_push_request_body("s1", "hands", None, Some("origin"), &[u], None, Some("/srv/my app"));
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((&v["whole_line"], &v["folder"]), (&true.into(), &"/srv/my app".into()));
     }
 
     #[test]

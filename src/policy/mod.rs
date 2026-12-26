@@ -774,11 +774,28 @@ pub fn push_rerun_command(remote: &str, updates: &[PushRef]) -> Option<String> {
     Some(format!("git push {remote} {}", refspecs.join(" ")))
 }
 
+/// [`push_rerun_command`] in the folder the push was made in, as
+/// [`push_check::rerun_folder`] gives it: `git -C "<folder>" push …`.
+pub fn push_rerun_in(folder: &str, remote: &str, updates: &[PushRef]) -> Option<String> {
+    let push = push_rerun_command(remote, updates)?;
+    Some(format!("git -C \"{folder}\" {}", push.strip_prefix("git ")?))
+}
+
+/// The folder and the remote of a command [`push_rerun_in`] built.
+pub fn push_rerun_place(command: &str) -> Option<(&str, &str)> {
+    let (folder, rest) = command.strip_prefix("git -C \"")?.split_once("\" push ")?;
+    Some((folder, rest.split_whitespace().next()?))
+}
+
 /// The refspecs a re-run command pushes, read back off the command
-/// [`push_rerun_command`] built (the tray row carries only the command).
+/// [`push_rerun_in`] built (the tray row carries only the command), or
+/// [`push_rerun_command`] on a card from before the folder was kept.
 /// Tokens after the remote that carry a `:`; `None` for any other command.
 pub fn push_rerun_refspecs(command: &str) -> Option<Vec<String>> {
-    let rest = command.strip_prefix("git push ")?;
+    let rest = match push_rerun_place(command) {
+        Some(_) => command.split_once("\" push ")?.1,
+        None => command.strip_prefix("git push ")?,
+    };
     let mut parts = rest.split_whitespace();
     let _remote = parts.next()?;
     let refspecs: Vec<String> = parts.map(str::to_string).collect();

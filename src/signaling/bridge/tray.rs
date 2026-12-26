@@ -2063,7 +2063,10 @@ impl SignalingBridge {
                 }
             }
         }
-        let push_rerun = crate::policy::push_rerun_refspecs(command);
+        // Only a push hook's card is run again; the same words in a gate that an
+        // agent asked for run as any other command, whose own hook asks.
+        let push_rerun = crate::policy::push_rerun_refspecs(command)
+            .filter(|_| row.as_ref().is_none_or(|r| r.prompt.starts_with("Allow `git push`")));
         let limit = if push_rerun.is_some() {
             PUSH_RERUN_TIMEOUT
         } else {
@@ -2230,6 +2233,23 @@ impl SignalingBridge {
         // pre-push hook redeems (instead of parking a second gate), a bound
         // sized for a network push rather than a local command (EYES F11), and
         // one line saying so — the agent reads the OOB row.
+        // The folder a push was written for stays with its card, and it runs
+        // only while the same repository lies there.
+        let pins = row.as_ref().and_then(|r| r.pinned_scripts.as_deref());
+        if let Some((refusal, short)) = self.moved_push_place(command, pins, push_rerun.is_some()).await {
+            self.refuse_approved_run(
+                session_id,
+                choice_id,
+                command,
+                row.as_ref(),
+                body,
+                &refusal,
+                &short,
+                "approved but NOT RUN: the push's repository changed or is not known",
+            )
+            .await;
+            return GateRunOutcome::Refused;
+        }
         if let Some(refspecs) = push_rerun {
             let nonce = self.mint_push_nonce(session_id, choice_id, refspecs);
             body.push_str(
@@ -4531,7 +4551,8 @@ mod tests {
             remote_ref: "refs/heads/main".into(),
             remote_oid: "0000000000000000000000000000000000000000".into(),
         }];
-        let command = crate::policy::push_rerun_command("origin", &refs).expect("rebuildable");
+        let folder = crate::policy::push_check::rerun_folder(&work).expect("a repository");
+        let command = crate::policy::push_rerun_in(&folder, "origin", &refs).expect("rebuildable");
         let ctx = || super::super::ApprovalContext {
             kind: crate::policy::ViolationKind::PushGate,
             action: crate::policy::push_gate_action(Some("main")),
@@ -4640,6 +4661,117 @@ mod tests {
             bridge.redeem_push_nonce("s1", nonce, &refspecs).is_err(),
             "a nonce the run did not redeem is discarded, not left redeemable"
         );
+    }
+
+    /// A push from another folder than the session's is run again there, and
+    /// only while the repository it was made in lies there and pushes to the
+    /// same place. Two linked worktrees of one repository are two folders.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_late_approved_push_runs_in_its_own_repository_or_not_at_all() {
+        fn git(folder: &std::path::Path, args: &[&str]) -> String {
+            let out = crate::process::command("git")
+                .current_dir(folder)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let at = |name: &str| root.join(name);
+        // Each with its own remote of the same name.
+        for name in ["session", "other", "third"] {
+            git(&root, &["init", "-q", "--bare", &format!("{name}.git")]);
+            git(&root, &["init", "-q", "-b", "main", name]);
+            git(&at(name), &["remote", "add", "origin", at(&format!("{name}.git")).to_str().unwrap()]);
+            git(&at(name), &["commit", "-q", "--allow-empty", "-m", name]);
+        }
+        git(&at("other"), &["worktree", "add", "-q", "-b", "side", at("linked").to_str().unwrap()]);
+        std::os::unix::fs::symlink(at("other"), at("link")).unwrap();
+
+        let bridge = SignalingBridge::new();
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        storage.create_session("s1", "t", Some(at("session").to_str().unwrap())).await.unwrap();
+        let park = |branch: &str, command: String| {
+            let bridge = Arc::clone(&bridge);
+            let ctx = super::super::ApprovalContext {
+                kind: crate::policy::ViolationKind::PushGate,
+                action: crate::policy::push_gate_action(Some(branch)),
+                detail: Some(branch.to_string()),
+                command: Some(command),
+            };
+            let question = format!("Allow `git push` to `{branch}` in this session's repo?");
+            async move {
+                let ack = bridge
+                    .request_approval_inner("s1".into(), "hands".into(), question, vec!["Approve".into(), "Reject".into()], ctx, false, true)
+                    .await
+                    .unwrap();
+                let v: serde_json::Value = serde_json::from_str(&ack).unwrap();
+                v["choice_id"].as_str().unwrap().to_string()
+            }
+        };
+        let approve = |id: String| {
+            let bridge = Arc::clone(&bridge);
+            async move {
+                match bridge.resolve_choice(&id, "Approve".into()).await.unwrap() {
+                    ResolveOutcome::DeliveredOutOfBand { body, .. } => body,
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        let push = |folder: &str, branch: &str| {
+            let refs = [crate::policy::PushRef {
+                local_ref: format!("refs/heads/{branch}"),
+                local_oid: git(&at(folder), &["rev-parse", "HEAD"]),
+                remote_ref: format!("refs/heads/{branch}"),
+                remote_oid: "0000000000000000000000000000000000000000".into(),
+            }];
+            let folder = crate::policy::push_check::rerun_folder(&at(folder)).unwrap();
+            crate::policy::push_rerun_in(&folder, "origin", &refs).unwrap()
+        };
+        let refs = |remote: &str| git(&at(remote), &["for-each-ref", "--format=%(refname:short)"]);
+
+        for (folder, branch) in [("other", "one"), ("linked", "two")] {
+            let id = park(branch, push(folder, branch)).await;
+            let body = approve(id).await;
+            assert!(body.contains("Late approval"), "{body}");
+        }
+        assert_eq!((refs("other.git").as_str(), refs("session.git").as_str()), ("one\ntwo", ""));
+
+        // What has become another repository, or pushes elsewhere, runs nothing.
+        let told = |body: &str, why: &str| assert!(body.contains("NOT RUN: ") && body.contains(why) && body.contains("Nothing was pushed"), "{body}");
+        let id = park("moved", push("other", "moved")).await;
+        git(&at("other"), &["remote", "set-url", "--push", "origin", at("third.git").to_str().unwrap()]);
+        told(&approve(id).await, "is not as it was");
+        git(&at("other"), &["config", "--unset", "remote.origin.pushurl"]);
+
+        let through_link = push("other", "linked").replace(at("other").to_str().unwrap(), at("link").to_str().unwrap());
+        let id = park("linked", through_link).await;
+        std::fs::remove_file(at("link")).unwrap();
+        std::os::unix::fs::symlink(at("third"), at("link")).unwrap();
+        told(&approve(id).await, "is not as it was");
+
+        // A copy in the same place, with the same remote and the same commits.
+        let id = park("copied", push("other", "copied")).await;
+        std::fs::rename(at("other"), at("away")).unwrap();
+        let id_gone = park("gone", format!("git -C \"{}\" push origin 1111aaaa:refs/heads/gone", at("other").display())).await;
+        told(&approve(id_gone).await, "does not say in which repository");
+        git(&root, &["clone", "-q", at("other.git").to_str().unwrap(), "other"]);
+        told(&approve(id).await, "is not as it was");
+
+        let id = park("later", push("third", "later")).await;
+        std::fs::rename(at("third"), at("third-away")).unwrap();
+        told(&approve(id).await, "is not as it was");
+
+        // A card from before the folder was kept.
+        let head = git(&at("session"), &["rev-parse", "HEAD"]);
+        let id = park("old", format!("git push origin {head}:refs/heads/old")).await;
+        told(&approve(id).await, "does not say in which repository");
+        assert_eq!((refs("other.git").as_str(), refs("session.git").as_str(), refs("third.git").as_str()), ("one\ntwo", "", ""));
     }
 
     /// A second run of a gate that was refused never started; one of a gate

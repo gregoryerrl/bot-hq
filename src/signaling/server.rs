@@ -354,7 +354,7 @@ pub(crate) const NO_LATE_PUSH: &str = "\n\nAnswer while the push waits: if it ha
 
 /// Handle `POST /hooks/pre-push` from the git pre-push hook subprocess. Body:
 /// `{ "session_id", "agent", "branch"?, "remote"?, "updates"?: [PushRef],
-/// "nonce"?, "whole_line"?: bool }`. Surfaces a `request_approval` (kind=push_gate) prompt and
+/// "nonce"?, "whole_line"?: bool, "folder"? }`. Surfaces a `request_approval` (kind=push_gate) prompt and
 /// blocks until the user picks, then replies `{ "approved": <bool> }`. The
 /// hook maps `approved` → exit 0 (push proceeds) / not-approved → exit 1
 /// (blocked). Reuses the same `PendingChoice` → `resolve_choice` → `PushGate`
@@ -474,11 +474,20 @@ pub(crate) async fn pre_push_reply_for(
     // push cannot be rebuilt faithfully (an old hook body forwards no remote;
     // a delete), or when it was not known to be the whole command line
     // (feedback #166: what followed it on the line would be left undone) —
-    // then a late approve runs nothing, and the card says so.
+    // then a late approve runs nothing, and the card says so. Nor without the
+    // folder the push was made in: the re-run would start in the session's.
     let whole_line = v.get("whole_line").and_then(|w| w.as_bool()) == Some(true);
-    let command = match &still_valid {
-        Some(_) => None,
-        None => remote.filter(|_| whole_line).and_then(|r| crate::policy::push_rerun_command(r, &updates)),
+    let folder = v.get("folder").and_then(|f| f.as_str()).filter(|_| whole_line && still_valid.is_none());
+    let command = match (folder, remote) {
+        (Some(folder), Some(remote)) => {
+            let folder = std::path::PathBuf::from(folder);
+            tokio::task::spawn_blocking(move || crate::policy::push_check::rerun_folder(&folder))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|folder| crate::policy::push_rerun_in(&folder, remote, &updates))
+        }
+        _ => None,
     };
     let question = if still_valid.is_none() && command.is_none() {
         format!("{question}{NO_LATE_PUSH}")
@@ -1047,10 +1056,15 @@ mod tests {
         );
 
         // The first-time path (no nonce) parks the prompt with the rebuilt
-        // command on the durable row — sha-pinned over the remote name.
+        // command on the durable row — sha-pinned over the remote name, in the
+        // folder the push was made in.
+        let repo = data.path().canonicalize().unwrap().join("a repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        assert!(crate::process::command("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+        let folder = crate::policy::push_check::rerun_folder(&repo).expect("a repository");
         let call = tokio::spawn(post(json!({
             "session_id": "s1", "agent": "hands", "branch": "x", "remote": "origin", "updates": updates,
-            "whole_line": true
+            "whole_line": true, "folder": repo
         })));
         let cid = loop {
             match sub.recv().await.unwrap() {
@@ -1059,17 +1073,24 @@ mod tests {
             }
         };
         let row = storage.get_tray_entry(&cid).await.unwrap().unwrap();
-        assert_eq!(row.command_text.as_deref(), Some("git push origin 1111aaaa:refs/heads/x"));
+        assert_eq!(row.command_text, Some(format!("git -C \"{folder}\" push origin 1111aaaa:refs/heads/x")));
         assert_eq!(row.prompt, "Allow `git push` to `x` in this session's repo?");
         bridge.resolve_choice(&cid, "Reject".into()).await.unwrap();
         assert_eq!(call.await.unwrap()["approved"], json!(false));
 
         // Feedback #166: a push that was part of a longer line, and one from a
         // hook that does not say, carry nothing to run, and the card says so.
-        for whole_line in [json!(false), json!(null)] {
+        // Nor does one whose folder is not told or is no repository's own.
+        for (whole_line, folder) in [
+            (json!(false), json!(repo)),
+            (json!(null), json!(repo)),
+            (json!(true), json!(null)),
+            (json!(true), json!(repo.join("sub"))),
+            (json!(true), json!(repo.join("gone"))),
+        ] {
             let call = tokio::spawn(post(json!({
                 "session_id": "s1", "agent": "hands", "branch": "x", "remote": "origin", "updates": updates,
-                "whole_line": whole_line
+                "whole_line": whole_line, "folder": folder
             })));
             let cid = loop {
                 match sub.recv().await.unwrap() {
