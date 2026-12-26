@@ -7,6 +7,34 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A Driver's hold keeps a session still, also across a start.** A session that a Driver holds could be dealt a turn after it was started or bot-hq was restarted, and a message sent "now" could release a hold that another Driver had placed in the same moment. The hold is read when a session starts, and a message releases only the halt that was checked for it. A hold on a session that does not run is refused while a message of yours is staged there, as it was for a running one. When a "now" message was stored and a later step fails, the answer says what was done.
+
+**A restart waits for the readers a message was sent to.** A Driver can let a restart wait until its message was read. When the reader had left the session meanwhile, bot-hq counted the message as read, and a participant added later counted as a reader. Whom a message calls is now kept with it. A message that calls nobody, or whose reader is gone, is named instead of counted as read, and so is one older than 89 days, whose receipts may be gone.
+
+**A restart does not release a halt on an authority that has ended.** When a restart decided to wake a session out of its halt, and the grant of the Driver that asked was withdrawn or you wrote to the session before the wake arrived, the session was woken all the same. Both are checked again right before the halt is released.
+
+**A Driver is told once, and truly, how a card ended.** The finished run of an approved command was reported like a second answer, and an answer could name whoever held the session a moment after you gave it.
+
+**A Driver's list of what waits leaves no card out.** `inbox` could drop an open card, and not count it, when the event that announced it did not fit on the page.
+
+**A halted Driver whose last condition watch has already woken it counts as one that nothing will wake.** That watch still counted as a wake to come.
+
+**A watch on free disk space ends at once when there is too little already.** Before, the first look came after its interval, and a watch with a shorter deadline ended without having said it. A watch that ends at its deadline keeps room to say that it could not read anything, however long the last reading was.
+
+**Your save of a document leaves it to the agent that wrote it.** After you saved a document that was for you, any agent could take it off your list. Only its writer can now. A document you saved before this version stays as it was.
+
+**A planner task stays with the Driver that wrote it last.** A `task_write` that saved nothing made its sender the task's Driver.
+
+**No page of a history cuts an account's address in two.** `app_control history` cut a long message into pages before it masked the addresses, so a piece of one could stand at a page's edge. The pages are cut from the masked text now. One answer reads up to 8 MiB of long messages for that; one beyond it is named and left out.
+
+**A session starts without reading what other sessions wrote.** To count your messages in it, bot-hq walked through every message without a participant in the time the session spans. It looks up the session's own now, which takes a very long session some hundredths of a second.
+
+**On Linux a Pause is not confirmed over a process bot-hq could not read.** Such a process was taken for an ended one.
+
+**A script's first command is shown also behind a long header.** Where the documents for you are listed, a script with more than 4,096 characters of comments showed its first line only.
+
+**The warning that bot-hq runs short of something stays while it does.** After a restart that left bot-hq without its planner, or with other database versions than it had declared, the warning went away when a newer restart waited, was cancelled or failed. It stays until another bot-hq runs.
+
 **"Close and delete these too" deletes what you were shown.** The word you gave was bound to the names and sizes in the list. A file in an ignored folder that was replaced by another of the same size went with it unseen. Now the list knows of every file in such a folder when it was last changed. If it is another list when you confirm, nothing is closed and you are shown the new one. A folder that could not be read within two seconds says "could not be read in time, kept" and no button deletes it; the session closes and its worktree stays with that folder. bot-hq looks a last time right before it deletes. If something changed or came by then, nothing is deleted: the session is closed already, its worktree stays, and a line in its chat says so. What changes after that last look, while the deletion runs, is not noticed.
 
 **A close deletes only in the session's own worktree.** When the folder at that place had become a link or another checkout, build output and ignored files could be deleted there. bot-hq now checks first that the folder is this session's worktree, and deletes nothing when it is not. A folder counts as cargo's build output only when its mark is an ordinary file.
