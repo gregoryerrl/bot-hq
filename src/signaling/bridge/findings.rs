@@ -303,14 +303,19 @@ impl SignalingBridge {
     pub(crate) async fn open_findings_verdict(&self, session_id: &str, details: bool) -> Result<String> {
         let storage = self.findings_storage().await?;
         let open = storage.open_blocking_findings_for_session(session_id).await?;
-        let mut blocking = render_open_findings(&open);
+        // With `details`, a verdict that is about something else has the
+        // advisories' texts under it.
+        let with_advisories = |verdict: String| async {
+            let advisories = if details { open_advisories(&storage, session_id).await } else { Vec::new() };
+            if advisories.is_empty() {
+                return verdict;
+            }
+            format!("{verdict}\nand {} advisory finding(s), none blocks:\n{}", advisories.len(), advisory_lines(&advisories))
+        };
+        let blocking = render_open_findings(&open);
         if blocking != "ok" {
             // Open blocking findings gate first.
-            let advisories = if details { open_advisories(&storage, session_id).await } else { Vec::new() };
-            if !advisories.is_empty() {
-                blocking.push_str(&format!("\nand {} advisory finding(s), none blocks:\n{}", advisories.len(), advisory_lines(&advisories)));
-            }
-            return Ok(blocking);
+            return Ok(with_advisories(blocking).await);
         }
         // Batch 7 fail-closed: a Stalled/Dead reviewer can't have reviewed this
         // change — block commit unless the executor overrode it. No-op when the
@@ -336,7 +341,7 @@ impl SignalingBridge {
             if let Some(verdict) =
                 reviewer_block_decision(true, health.as_deref(), recent, override_reason.as_deref())
             {
-                return Ok(verdict);
+                return Ok(with_advisories(verdict).await);
             }
         }
         // T13: advisories don't gate, but a clean "ok" that never names them
@@ -796,6 +801,31 @@ mod tests {
             .unwrap();
         assert!(res.contains("fixed"), "got: {res}");
         assert_eq!(bridge.check_open_findings("s1").await.unwrap(), "ok");
+    }
+
+    /// `details` promises the advisories' texts, also where the verdict is about
+    /// a reviewer that is down (R111-F3). The verdict itself comes first and is
+    /// the short form's, word for word.
+    #[tokio::test]
+    async fn the_advisories_are_listed_beside_a_reviewer_that_is_down() {
+        let bridge = bridge_with_session("s1").await;
+        bridge.register_session_reviewers("s1".into(), vec!["eyes".into()]);
+        bridge.notify_agent_health("s1".to_string(), "eyes", "dead");
+        let mut said = Vec::new();
+        for (overridden, begins) in [(false, "blocked: reviewer down"), (true, "ok (reviewer-down overridden: ")] {
+            if overridden {
+                bridge.reviewer_override.lock().unwrap().insert("s1".into(), "user-approved fixture".into());
+            }
+            let short = bridge.check_open_findings("s1").await.unwrap();
+            assert!(short.starts_with(begins), "{short}");
+            assert_eq!(bridge.open_findings_verdict("s1", true).await.unwrap(), short, "with none open nothing is added");
+            let nit = bridge.eyes_flag("s1".into(), "eyes".into(), FindingSeverity::Advisory, "nit: a typo".into(), None).await.unwrap();
+            assert_eq!(bridge.check_open_findings("s1").await.unwrap(), short);
+            let details = bridge.open_findings_verdict("s1", true).await.unwrap();
+            said.push((details, format!("{short}\nand 1 advisory finding(s), none blocks:\n- advisory [{nit}] nit: a typo")));
+            bridge.disposition_finding("s1".into(), nit, FindingStatus::Fixed, "done".into(), "hands".into()).await.unwrap();
+        }
+        assert!(said.iter().all(|(details, wanted)| details == wanted), "{said:#?}");
     }
 
     #[tokio::test]
