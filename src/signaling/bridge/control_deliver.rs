@@ -143,6 +143,11 @@ impl SignalingBridge {
                 done.why = failed.map(|e| format!("resumed, and a step of it failed: {e}"));
                 return done;
             }
+            // A second `send` would find nothing to release.
+            failed if did.ring_missed => {
+                let failed = failed.map(|e| format!("; a step of the resume failed too: {e}")).unwrap_or_default();
+                done.why = Some(format!("nothing keeps the session at rest any more, but its turn ring did not take the release, so no turn is dealt and the message waits: call resume{failed}"));
+            }
             None => done.why = Some("the session was told of the resume, and another halt was declared meanwhile and stands, so the message waits behind it: read session and decide again".into()),
             Some(e) => done.why = Some(format!("not resumed: {e}; the message waits")),
         }
