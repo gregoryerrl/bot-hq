@@ -86,13 +86,12 @@ pub(super) fn change(run: &RunCommand) -> Option<GhChange> {
     if run.tool != "gh" || run.is_api_get || is_only_named(run) {
         return None;
     }
-    // `xargs gh` adds the words that say what it does.
-    let adds_words = run.behind.first().is_some_and(|w| matches!(basename(w), "xargs" | "parallel"));
     let words = run.words.as_slice();
     let (noun, words) = match next_word(words) {
         Next::Word(noun, rest) => (noun, rest),
         Next::Unclear(word) => return Some(GhChange::new(word, "", &[])),
-        Next::End => return adds_words.then(|| GhChange::new("", "", &[])),
+        // `xargs gh` adds the words that say what it does.
+        Next::End => return run.gets_more_words.then(|| GhChange::new("", "", &[])),
     };
     if READ_NOUNS.contains(&noun) {
         return None;
@@ -107,7 +106,11 @@ pub(super) fn change(run: &RunCommand) -> Option<GhChange> {
         change.said = "gh auth status --show-token".to_string();
         return Some(change);
     }
-    let reads = NOUNS.contains(&noun) && READ_WORDS.contains(&verb);
+    // The option that prints the token can be among the added words.
+    if noun == "auth" && verb == "status" && run.gets_more_words {
+        return Some(change);
+    }
+    let reads =NOUNS.contains(&noun) && READ_WORDS.contains(&verb);
     (!reads).then_some(change)
 }
 
@@ -222,6 +225,55 @@ mod tests {
             assert!(READS_SAID.split(", ").any(|said| said == *word), "{word}");
         }
         assert_eq!(READS_SAID.split(", ").count(), 6);
+    }
+
+    /// What `xargs` or `parallel` adds can make a change of a call that reads
+    /// as written, wherever it stands in front.
+    #[test]
+    fn a_call_that_gets_more_words_is_held_unless_noun_and_verb_are_written() {
+        for (command, what) in [
+            ("cat list | xargs gh api repos/o/r", "gh api repos/o/r"),
+            ("xargs -n1 gh api < list", "gh api"),
+            ("cat list | xargs -I% gh api repos/o/r/pulls/%", "gh api repos/o/r/pulls/%"),
+            ("cat list | timeout 5 xargs gh api repos/o/r", "gh api repos/o/r"),
+            ("cat list | /usr/bin/xargs gh api repos/o/r", "gh api repos/o/r"),
+            ("cat list | A=1 xargs gh api -X GET repos/o/r", "gh api -X"),
+            ("cat list | xargs -I% sh -c 'gh api repos/o/r/%'", "gh api repos/o/r/%"),
+            ("cat list | xargs -I% sh -c 'sh -c \"gh api repos/o/r/%\"'", "gh api repos/o/r/%"),
+            ("parallel gh api repos/o/r/pulls/{} ::: 1 2", "gh api repos/o/r/pulls/{}"),
+            ("parallel -j4 'gh api repos/o/r/pulls/{}' ::: 1 2", "gh api repos/o/r/pulls/{}"),
+            ("parallel 'gh pr merge {}' ::: 1 2", "gh pr merge"),
+            ("cat list | timeout 5 xargs gh", "gh"),
+            ("cat list | xargs gh -R o/r", "gh"),
+            ("cat list | xargs gh pr", "gh pr"),
+            ("cat list | sudo xargs gh pr -R o/r", "gh pr"),
+            ("cat list | xargs gh auth status", "gh auth status"),
+            ("parallel gh auth status ::: x", "gh auth status"),
+            ("cat list | xargs gh pr close", "gh pr close"),
+        ] {
+            let said = said(command);
+            assert_eq!(said.len(), 1, "{command}: {said:?}");
+            assert!(said[0].starts_with(what.split(" -").next().unwrap_or(what)), "{command}: {said:?}");
+        }
+        for command in [
+            "cat list | xargs -n1 gh pr view",
+            "cat list | timeout 5 xargs -n1 gh issue view",
+            "cat list | xargs -I% gh pr checks %",
+            "cat list | xargs -I% sh -c 'gh pr view %'",
+            "parallel gh pr list -R {} ::: o/r o/s",
+            "parallel 'gh pr view {}' ::: 1 2",
+            "cat list | xargs gh search prs",
+            // Behind the read, or only named.
+            "gh api repos/o/r/pulls | xargs -n1 echo",
+            "gh pr list | xargs -n1 basename",
+            "gh api 'repos/o/r/contents/xargs'",
+            "echo xargs gh api repos/o/r",
+            "echo 'xargs gh api repos/o/r'",
+            "grep -rn 'parallel' src; gh api repos/o/r",
+            "xargs --version && gh auth status",
+        ] {
+            assert_eq!(said(command), Vec::<String>::new(), "{command}");
+        }
     }
 
     /// The words behind `&>file` are gh's too.

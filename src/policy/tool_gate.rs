@@ -1396,6 +1396,24 @@ mod tests {
         }
     }
 
+    /// The exemption of a pure `gh api` read is for a call that shows all its
+    /// words; so is the publication check's.
+    #[test]
+    fn a_read_that_gets_more_words_has_no_exemption() {
+        for command in [
+            "xargs gh api repos/o/r",
+            "cat list | xargs gh api repos/o/r",
+            "xargs -I% sh -c 'gh api repos/o/r/%'",
+            "parallel gh api repos/o/r/pulls/{} ::: 1 2",
+        ] {
+            assert_eq!(match_keyword("Bash", command, &[]), Some(GateMode::Gate), "{command}");
+            assert!(crate::signaling::is_outward(command), "{command}");
+        }
+        for command in ["gh api repos/o/r", "gh api repos/o/r | head -5", "cat list | xargs -n1 gh pr view"] {
+            assert_eq!(match_keyword("Bash", command, &[]), None, "{command}");
+        }
+    }
+
     /// A keyword's words are found on both sides of `&>file`.
     #[test]
     fn both_outputs_in_one_redirection_split_no_keyword() {

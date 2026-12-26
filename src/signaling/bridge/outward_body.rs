@@ -683,6 +683,17 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
                             out.extend(chained_commands(&s, depth + 1, last, &within(*last, true)));
                         }
                     }
+                    "parallel" => {
+                        // `parallel 'cmd {}' ::: a b` — one quoted word is the
+                        // whole command, run in a shell; the shell's own words
+                        // do not say that they come from `parallel`.
+                        let own = own_words(&args);
+                        let template = own.iter().take_while(|w| !w.text.starts_with(":::"));
+                        if let Some(script) = template.into_iter().find(|w| w.text.contains(char::is_whitespace)) {
+                            let shell = Around { words: texts(&words[..=k]), floor: *last, remote: false };
+                            out.extend(chained_commands(&script.text, depth + 1, last, &[around, &[shell]].concat()));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -815,8 +826,22 @@ pub(crate) fn is_outward(command: &str) -> bool {
 /// method. An unquoted `$x` can word-split into `-X POST`, so it stays out;
 /// so does any expansion in a flag's value. The endpoint is a URL path, never
 /// a body: nothing the variable holds leaves the machine as content.
+///
+/// Behind `xargs` or `parallel` no call is one: a method or a field can come
+/// with the words they add ([`gets_more_words`]).
 fn is_gh_api_get(c: &Cmd) -> bool {
     gh_api_get(c).is_some()
+}
+
+/// Whether `xargs` or `parallel` starts this command, or a shell it runs in,
+/// and so gives it words that the line does not show.
+fn gets_more_words(c: &Cmd) -> bool {
+    let adds = |words: &[String]| {
+        let mut words = words.iter().map(|w| basename(w)).skip_while(|w| w.contains('='));
+        let first = words.next().unwrap_or_default();
+        !GATE_DATA_TOOLS.contains(&first) && std::iter::once(first).chain(words).any(|w| matches!(w, "xargs" | "parallel"))
+    };
+    adds(&c.behind) || c.around.iter().any(|shell| adds(&shell.words))
 }
 
 /// What a `gh api` GET holds beside its endpoint, for a caller that allows
@@ -839,7 +864,7 @@ pub(crate) struct GhApiGet {
 
 /// [`is_gh_api_get`], with what the call holds.
 fn gh_api_get(c: &Cmd) -> Option<GhApiGet> {
-    if c.tool != "gh" || read_program_name(&c.program) != Some("gh") || c.opaque {
+    if c.tool != "gh" || read_program_name(&c.program) != Some("gh") || c.opaque || gets_more_words(c) {
         return None;
     }
     let args: Vec<&Word> = c.args.iter().filter(|w| !w.op).collect();
@@ -1826,6 +1851,8 @@ pub(crate) struct RunCommand {
     pub around: Vec<Around>,
     /// A `gh api` call that is a recognised GET.
     pub is_api_get: bool,
+    /// `xargs` or `parallel` adds words to it that the line does not show.
+    pub gets_more_words: bool,
 }
 
 /// `words` without the redirections and their targets.
@@ -1857,6 +1884,7 @@ pub(crate) fn commands_run(command: &str) -> Vec<RunCommand> {
         .into_iter()
         .map(|c| RunCommand {
             is_api_get: is_gh_api_get(&c),
+            gets_more_words: gets_more_words(&c),
             words: c.words,
             behind: c.behind,
             chain: c.chain,
