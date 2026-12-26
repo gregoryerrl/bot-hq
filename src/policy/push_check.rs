@@ -106,8 +106,8 @@ pub fn held_places(command: &str, place: &PushPlace) -> Result<Vec<(String, Stri
 /// What tells the repository in `folder` from another one that lies there
 /// later: its git folder (the folder itself, not only its path), its working
 /// folder, and where `remote` pushes to; for `None` where every remote does, and
-/// which one a push of the current branch goes to when it names none. `None`
-/// when git finds no repository there. What is pushed is no part of it.
+/// which one the settings name for a push that names none, on a branch or not.
+/// `None` when git finds no repository there. What is pushed is no part of it.
 pub fn repository_mark(folder: &Path, remote: Option<&str>) -> Option<String> {
     use sha2::{Digest, Sha256};
     let git_dir = git_says(folder, &["rev-parse", "--absolute-git-dir"])?;
@@ -116,10 +116,16 @@ pub fn repository_mark(folder: &Path, remote: Option<&str>) -> Option<String> {
         // A push can name a place in the remote's stead.
         Some(remote) => git_says(folder, &["remote", "get-url", "--push", "--all", remote]).unwrap_or_else(|| remote.to_string()),
         None => {
-            let branch = git_says(folder, &["symbolic-ref", "-q", "HEAD"]);
-            // From `branch.<name>.pushRemote`, `remote.pushDefault` and
-            // `branch.<name>.remote`, in git's own order.
-            let chosen = branch.and_then(|branch| git_says(folder, &["for-each-ref", "--format=%(push:remotename)", &branch]));
+            // Read from the settings and not from the branch: a detached HEAD
+            // has none, and a branch without a commit is no ref yet.
+            let head = git_says(folder, &["symbolic-ref", "-q", "HEAD"]);
+            let branch = head.as_deref().and_then(|head| head.strip_prefix("refs/heads/"));
+            let of_branch = |setting: &str| git_says(folder, &["config", "--get", &format!("branch.{}.{setting}", branch?)]);
+            // In git's own order. With none of them it takes `origin` or the
+            // only remote there is.
+            let chosen = of_branch("pushRemote")
+                .or_else(|| git_says(folder, &["config", "--get", "remote.pushDefault"]))
+                .or_else(|| of_branch("remote"));
             format!("{}\0{}", git_says(folder, &["remote", "-v"])?, chosen.unwrap_or_default())
         }
     };
@@ -1454,6 +1460,34 @@ mod tests {
             assert_ne!(mark(), before, "{setting}");
         }
         assert_eq!(named(), origin, "a push that names its remote");
+    }
+
+    /// The settings are asked also where git has no branch to ask them for.
+    #[test]
+    fn a_repositorys_mark_holds_the_push_remote_without_a_branch() {
+        let at = place();
+        let inner = at.own.join("inner");
+        git(&inner, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        for name in ["origin", "other"] {
+            git(&inner, &["remote", "add", name, &format!("../{name}")]);
+        }
+        let changes = |setting: &str, to: &str| {
+            let before = repository_mark(&inner, None).unwrap();
+            assert_eq!(repository_mark(&inner, None).unwrap(), before);
+            git(&inner, &["config", setting, to]);
+            assert_ne!(repository_mark(&inner, None).unwrap(), before, "{setting}");
+        };
+        git(&inner, &["checkout", "-q", "--detach"]);
+        changes("remote.pushDefault", "other");
+        changes("remote.pushDefault", "origin");
+        // A branch that shares its name with a tag.
+        git(&inner, &["checkout", "-q", "-b", "twice"]);
+        git(&inner, &["tag", "twice"]);
+        changes("branch.twice.pushRemote", "other");
+        // A branch with no commit yet, its name with a dot in it.
+        git(&inner, &["checkout", "-q", "--orphan", "new.one"]);
+        changes("remote.pushDefault", "other");
+        changes("branch.new.one.pushRemote", "origin");
     }
 
     #[test]
