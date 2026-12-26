@@ -55,7 +55,7 @@ and in `docs/rebuild-archive/`.
 
 **The question that closes a session belongs to that session.** In the classic interface you could ask to close one session and open another before its files were listed. The list and the button then stood on the other session's page, and the button would have closed that one. The question goes now when you open another session, and an answer that comes late is dropped.
 
-**Relay: a message and an answer staged right after each other both wait.** The second was refused as if somebody else had changed what waits, and had to be sent again. They are taken one after the other now.
+**Relay: a message and an answer staged right after each other both wait.** The second was refused as if somebody else had changed what waits, and had to be sent again. They are taken one after the other now. The message box on a session's page takes its turn with them too: a pick made there no longer drops an answer that you stage in the Driver radio at the same moment, and does not bring one back that you just took back.
 
 **Relay: a halt's reason stays in the Driver's Chat after the halt ends.** Where another participant had declared the halt, its words went from the Chat with it. What this window has seen stays now, until bot-hq restarts.
 
