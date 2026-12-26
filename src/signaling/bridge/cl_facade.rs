@@ -504,8 +504,9 @@ impl SignalingBridge {
             match by_path.get(rel.as_str()) {
                 None => {
                     storage.upsert_cl_index(project, rel, snippet, None).await?;
+                    // The row has the time of now; the text is of the file's.
                     storage
-                        .replace_atoms_for_file(project, rel, &atoms_with_code_hash(body, repo_root.as_deref()), mtime)
+                        .index_file_text(project, rel, snippet, &atoms_with_code_hash(body, repo_root.as_deref()), mtime)
                         .await?;
                     report.added.push(rel.clone());
                 }
@@ -514,22 +515,15 @@ impl SignalingBridge {
                     // fresh snippet AND re-split the body into fresh atoms (don't
                     // just bump the timestamp), so neither the index TOC nor the
                     // FTS atoms can drift from the file. User-set tags are preserved.
-                    // The atoms first, the time last: the time is what says that
-                    // the file was read. A rescan refused between the two finds
-                    // the file changed again; the other way round the old atoms
-                    // would be served until the next edit.
                     storage
-                        .replace_atoms_for_file(project, rel, &atoms_with_code_hash(body, repo_root.as_deref()), mtime)
-                        .await?;
-                    storage
-                        .refresh_cl_index_description(project, rel, snippet, mtime)
+                        .index_file_text(project, rel, snippet, &atoms_with_code_hash(body, repo_root.as_deref()), mtime)
                         .await?;
                     report.touched.push(rel.clone());
                 }
                 _ => {
                     if !atomised.contains(rel.as_str()) {
                         storage
-                            .replace_atoms_for_file(project, rel, &atoms_with_code_hash(body, repo_root.as_deref()), mtime)
+                            .index_file_text(project, rel, &by_path[rel.as_str()].description, &atoms_with_code_hash(body, repo_root.as_deref()), mtime)
                             .await?;
                         report.touched.push(rel.clone());
                     } else {
@@ -686,8 +680,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
-    /// A rescan whose atoms were refused has not read the file: the next one
-    /// serves its new text.
+    /// A rescan that was refused in between has not read the file: nothing of it
+    /// is kept, and the next one serves the new text.
     #[tokio::test]
     async fn a_half_refused_rescan_is_made_good_by_the_next() {
         let tmp = tempfile::tempdir().unwrap();
@@ -702,17 +696,55 @@ mod tests {
         std::fs::write(&file, "# Notes\nthe present words\n").unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
-        sqlx::query("CREATE TRIGGER refuse BEFORE INSERT ON cl_atoms_content BEGIN SELECT RAISE(ABORT, 'refused'); END").execute(storage.pool()).await.unwrap();
-        assert!(bridge.cl_rescan("_globals").await.is_err());
-        sqlx::query("DROP TRIGGER refuse").execute(storage.pool()).await.unwrap();
-
-        assert_eq!(bridge.cl_rescan("_globals").await.unwrap().touched, ["notes.md"]);
         let served = |word: &'static str| {
             let storage = storage.clone();
             async move { storage.cl_retrieve("_globals", word, None, 1000, false).await.unwrap().len() }
         };
+        for refused in ["INSERT ON cl_atoms_content", "UPDATE ON cl_index"] {
+            sqlx::query(&format!("CREATE TRIGGER refuse BEFORE {refused} BEGIN SELECT RAISE(ABORT, 'refused'); END")).execute(storage.pool()).await.unwrap();
+            assert!(bridge.cl_rescan("_globals").await.is_err());
+            sqlx::query("DROP TRIGGER refuse").execute(storage.pool()).await.unwrap();
+            assert_eq!((served("present").await, served("former").await), (0, 1), "{refused}");
+        }
+
+        assert_eq!(bridge.cl_rescan("_globals").await.unwrap().touched, ["notes.md"]);
         assert_eq!((served("present").await, served("former").await), (1, 0));
         assert_eq!(bridge.cl_rescan("_globals").await.unwrap().unchanged, 1, "and then it is read");
+    }
+
+    /// The index has a text under the time the file had when it was read. A
+    /// rescan that ends late with an older text is found out by the next, and so
+    /// is a change that came while a new file was being indexed.
+    #[tokio::test]
+    async fn a_text_that_was_read_too_early_is_read_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("library/notes.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let storage = Storage::memory().await.unwrap();
+        let bridge = SignalingBridge::new_with(None, Some(tmp.path().into()));
+        bridge.set_storage(storage.clone()).await;
+        let write = |text: &str, ago: u64| {
+            std::fs::write(&file, text).unwrap();
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(ago);
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+            chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339()
+        };
+        let served = |word: &'static str| {
+            let storage = storage.clone();
+            async move { storage.cl_retrieve("_globals", word, None, 1000, false).await.unwrap().len() }
+        };
+        let old = write("# Notes\nthe former words\n", 60);
+        assert_eq!(bridge.cl_rescan("_globals").await.unwrap().added, ["notes.md"]);
+        // Changed before the row was written, and after the file was read.
+        write("# Notes\nthe present words\n", 30);
+        assert_eq!(bridge.cl_rescan("_globals").await.unwrap().touched, ["notes.md"]);
+        assert_eq!((served("present").await, served("former").await), (1, 0));
+
+        let late = crate::storage::Atom { heading_path: "Notes".into(), body: "the former words".into(), code_hash: None };
+        storage.index_file_text("_globals", "notes.md", "the former words", &[late], &old).await.unwrap();
+        assert_eq!((served("present").await, served("former").await), (0, 1));
+        assert_eq!(bridge.cl_rescan("_globals").await.unwrap().touched, ["notes.md"]);
+        assert_eq!((served("present").await, served("former").await), (1, 0));
     }
 
     /// Only a held lock is worth another try.

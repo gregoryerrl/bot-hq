@@ -56,9 +56,29 @@ pub struct RetrievedAtom {
 }
 
 impl Storage {
+    /// What `cl_rescan` read of one file, in a single transaction: its atoms, its
+    /// index row's description and the time the file had when it was read. The
+    /// time says which text the atoms are of. So a rescan that is refused leaves
+    /// the former text under its former time, and one that comes late with an
+    /// older text writes its older time too: the next finds the file changed.
+    /// Tags are the user's and stay.
+    pub async fn index_file_text(
+        &self,
+        project_id: &str,
+        file_path: &str,
+        description: &str,
+        atoms: &[Atom],
+        mtime: &str,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        Self::replace_atoms_on(&mut tx, project_id, file_path, atoms, mtime).await?;
+        Self::refresh_cl_index_description(&mut *tx, project_id, file_path, description, mtime).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Replace ALL atoms for one CL file in a single transaction: delete the
-    /// file's existing atoms, then insert the freshly-split set. Called by
-    /// `cl_rescan` when a file is added or its body changed on disk. Atomic so a
+    /// file's existing atoms, then insert the freshly-split set. Atomic so a
     /// mid-replace failure can't leave a half-updated file (stale + fresh atoms).
     pub async fn replace_atoms_for_file(
         &self,
@@ -68,10 +88,16 @@ impl Storage {
         mtime: &str,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        Self::replace_atoms_on(&mut tx, project_id, file_path, atoms, mtime).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn replace_atoms_on(conn: &mut sqlx::SqliteConnection, project_id: &str, file_path: &str, atoms: &[Atom], mtime: &str) -> Result<()> {
         sqlx::query("DELETE FROM cl_atoms WHERE project_id = ? AND file_path = ?")
             .bind(project_id)
             .bind(file_path)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         // kind is per-FILE (derived from its path), stamped on every atom so
         // retrieval can pin/decay by kind without re-deriving from the filename.
@@ -89,10 +115,9 @@ impl Storage {
             .bind(mtime)
             .bind(atom_body_hash(&atom.body))
             .bind(atom.code_hash.as_deref())
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 

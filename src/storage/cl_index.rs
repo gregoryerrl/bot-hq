@@ -74,13 +74,13 @@ impl Storage {
     }
 
     /// Refresh the auto-derived `description` (and `updated_at`) when a file's
-    /// body changed on disk — used by the rescan sync when disk mtime is newer
-    /// than the stored row. Unlike [`Self::upsert_cl_index`] it leaves user-set
+    /// body changed on disk — written with the file's atoms, in one transaction
+    /// ([`Self::index_file_text`]). Unlike [`Self::upsert_cl_index`] it leaves user-set
     /// `tags` intact (upsert binds `tags = excluded.tags`, which a `None` would
     /// wipe). Without this the description froze at first-index and drifted from
     /// the file's actual content.
-    pub async fn refresh_cl_index_description(
-        &self,
+    pub(super) async fn refresh_cl_index_description(
+        to: impl sqlx::SqliteExecutor<'_>,
         project_id: &str,
         file_path: &str,
         description: &str,
@@ -94,7 +94,7 @@ impl Storage {
         .bind(updated_at)
         .bind(project_id)
         .bind(file_path)
-        .execute(&self.pool)
+        .execute(to)
         .await?;
         Ok(())
     }
@@ -529,7 +529,7 @@ mod tests {
             .await
             .unwrap();
 
-        s.refresh_cl_index_description("p", "notes.md", "fresh description", "2030-01-01T00:00:00+00:00")
+        Storage::refresh_cl_index_description(s.pool(), "p", "notes.md", "fresh description", "2030-01-01T00:00:00+00:00")
             .await
             .unwrap();
 
