@@ -11227,6 +11227,26 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         }
     }
 
+    /// An edit cannot be taken back: while the text its last notice shows its diff
+    /// for cannot be told, it is not made. A notice that names none says so.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_approval_refuses_an_edit_whose_notice_cannot_be_read() {
+        for (envelope, runs) in [(Some("{"), false), (Some("{}"), true), (None, true)] {
+            let edit = QueuedEdit::against("Text A.").await;
+            edit.read(1).await;
+            // What a relaunch leaves of the record.
+            edit.bridge.review_reads_of("s1", |reads| *reads = Default::default());
+            sqlx::query("UPDATE messages SET envelope = ? WHERE id = ?").bind(envelope)
+                .bind(body_row_of(&edit.storage, &edit.gate).await).execute(edit.storage.pool()).await.unwrap();
+            let out = approve_oob(&edit.bridge, &edit.gate).await;
+            assert_eq!(out.contains("NOT RUN: which live text the difference of this edit was shown for could not be read"), !runs, "{envelope:?}: {out}");
+            assert_eq!(edit.repo.path().join("published").exists(), runs, "{envelope:?}: {out}");
+            let refusal = edit.storage.get_tray_entry(&edit.gate).await.unwrap().unwrap().run_refusal;
+            assert_eq!(refusal.is_some_and(|why| why.contains("could not be read")), !runs, "{envelope:?}");
+        }
+    }
+
     /// That refusal is the approval's. An automatic edit that was read runs as
     /// before, and stops only for a live text that is not the first one.
     #[cfg(unix)]

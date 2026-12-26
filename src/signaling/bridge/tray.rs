@@ -2326,39 +2326,48 @@ impl SignalingBridge {
         // overwrite the change with a body whose diff nobody saw — refused,
         // the same shape as the body-file check (EYES, s-3158eb35; 0088). So
         // is one the user approved whose last notice showed its diff against
-        // another live text than there is now, be it the first one again. A
-        // re-read that FAILS is not evidence of a change: the edit runs and
-        // the result says it was not re-checked.
+        // another live text than there is now, be it the first one again, or
+        // whose notice cannot be read to tell. A re-read of the LIVE body that
+        // fails is not evidence of a change: the edit runs and the result says
+        // it was not re-checked.
         if let Some(then) = row.as_ref().and_then(|r| r.live_body_sha256.clone()) {
             let live = self.live_body_sha(session_id, command).await;
             let another = match &live {
-                Ok(Some(now)) => *now != then
-                    || (matches!(authority, GateRunAuthority::UserApproval)
-                        && self.last_diff_was_against_another(session_id, row.as_ref(), now).await),
-                _ => false,
-            };
-            match live {
-                Ok(_) if another => {
-                    self.refuse_approved_run(
-                        session_id,
-                        choice_id,
-                        command,
-                        row.as_ref(),
-                        body,
-                        "NOT RUN: the live body this edit replaces changed after the edit was asked \
-                         for, so the edit was not made — it would overwrite that change. Re-issue \
-                         the command; a reviewer in this session reads the new diff first.",
-                        "the live body changed after the edit was asked for",
-                        "approved but NOT RUN: the live body changed after the edit was asked for",
-                    )
-                    .await;
-                    return GateRunOutcome::Refused;
+                Ok(Some(now)) if *now != then => Ok(true),
+                Ok(Some(now)) if matches!(authority, GateRunAuthority::UserApproval) => {
+                    self.last_diff_was_against_another(session_id, row.as_ref(), now).await
                 }
-                Ok(_) => {}
-                Err(why) => body.push_str(&format!(
+                _ => Ok(false),
+            };
+            let refusal = match another {
+                Ok(true) => Some((
+                    "NOT RUN: the live body this edit replaces changed after the edit was asked \
+                     for, so the edit was not made — it would overwrite that change. Re-issue \
+                     the command; a reviewer in this session reads the new diff first.",
+                    "the live body changed after the edit was asked for",
+                    "approved but NOT RUN: the live body changed after the edit was asked for",
+                )),
+                Ok(false) => None,
+                Err(error) => {
+                    tracing::warn!(session_id, choice_id, %error, "which live text an edit's notice shows could not be read");
+                    Some((
+                        "NOT RUN: which live text the difference of this edit was shown for could not be \
+                         read, so the edit was not made — it could overwrite a change nobody saw. Re-issue \
+                         the command; a reviewer in this session reads the new diff first.",
+                        "which live text the edit's difference was shown for could not be read",
+                        "approved but NOT RUN: the live text of the edit's diff could not be read",
+                    ))
+                }
+            };
+            if let Some((refusal, short, audit)) = refusal {
+                self.refuse_approved_run(session_id, choice_id, command, row.as_ref(), body, refusal, short, audit).await;
+                return GateRunOutcome::Refused;
+            }
+            if let Err(why) = live {
+                body.push_str(&format!(
                     "Note: the live body could not be re-read before running ({why}), so it was \
                      not re-checked.\n"
-                )),
+                ));
             }
         }
         // The scripts the command RUNS that were pinned at park (0096, feedback

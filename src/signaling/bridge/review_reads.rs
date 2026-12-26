@@ -14,6 +14,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use anyhow::Context as _;
+
 use super::action_gate::{revises_queued_gate, vetoes_queued_gate};
 use super::SignalingBridge;
 use crate::storage::row_begins::SHOWN_AGAIN;
@@ -398,20 +400,15 @@ impl SignalingBridge {
 
     /// Whether the notice a gate points at shows its edit against another live
     /// text than `now`: from the record, or, after a relaunch, from the notice's
-    /// envelope. A notice of which nothing is known says neither.
-    pub(super) async fn last_diff_was_against_another(&self, session_id: &str, gate: Option<&SessionTrayEntry>, now: &str) -> bool {
-        let Some(row) = gate.and_then(|gate| gate.body_row_id) else { return false };
+    /// envelope. A notice that names none does not; an error is no answer.
+    pub(super) async fn last_diff_was_against_another(&self, session_id: &str, gate: Option<&SessionTrayEntry>, now: &str) -> anyhow::Result<bool> {
+        let Some(row) = gate.and_then(|gate| gate.body_row_id) else { return Ok(false) };
         if let Some(live) = self.review_reads_of(session_id, |reads| reads.diff_against(row).map(str::to_string)) {
-            return live != now;
+            return Ok(live != now);
         }
-        let Some(storage) = self.storage.lock().await.clone() else { return false };
-        match storage.row_with_envelope(session_id, row).await {
-            Ok(notice) => notice.and_then(|(_, envelope)| envelope).is_some_and(|e| e.diff_against().is_some_and(|live| live != now)),
-            Err(error) => {
-                tracing::warn!(session_id, row, %error, "which live text an edit's notice shows could not be read");
-                false
-            }
-        }
+        let storage = self.storage.lock().await.clone().context("no storage wired")?;
+        let (_, envelope) = storage.row_with_envelope(session_id, row).await?.context("the notice is gone")?;
+        Ok(envelope.is_some_and(|e| e.diff_against().is_some_and(|live| live != now)))
     }
 
     /// When the participant read message `row`: the end of the turn that
