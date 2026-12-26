@@ -149,8 +149,8 @@ describe("Agents", () => {
     renderAgents();
     const held = within(await main().findByRole("region", { name: "Its Driver's move" }));
     expect(held.getByText("review the cache")).toBeInTheDocument();
-    // Its halt's own words: the group's name says whose move it is.
-    expect(held.getByText("pick one")).toBeInTheDocument();
+    // In its tile's words, its halt's own after them.
+    expect(held.getByText("halted · its Driver's move — pick one")).toBeInTheDocument();
     expect(await main().findByText("Nothing waits on you")).toBeInTheDocument();
     expect(main().queryByRole("region", { name: "Your move" })).toBeNull();
   });

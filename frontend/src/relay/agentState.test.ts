@@ -139,17 +139,19 @@ describe("agentRow", () => {
     const driver = { session_id: "d", held: false, cannot_be_woken: null as string | null };
     const row = (over: Partial<typeof driver>, input: Over = {}, wake: string | null = null) =>
       agentRow(s, inputs({ runtime: [live("a", "awaiting_user")], halts: [{ ...halt("a", wake), driver: { ...driver, ...over } }], ...input }));
-    expect(row({})).toMatchObject({ state: "held", note: "r", said: null });
+    // In its tile's words; that it does not run is said after them.
+    expect(row({})).toMatchObject({ state: "held", note: "halted · its Driver's move — r", said: null });
     expect(row({ held: true })).toMatchObject({ state: "held", note: "held at rest by its Driver — r" });
     expect(row({}, { runtime: [] }, EARLIER)).toMatchObject({
       state: "held",
-      note: "r (its wake time has passed); not running",
+      note: "halted · its Driver's move (its wake time has passed) — r; not running",
     });
-    // Without a reason, whose move it is; a ring that stopped by itself tells its newest line.
-    const under = (over: object) =>
-      agentRow({ ...s, last_message: "All green." }, inputs({ runtime: [live("a", "idle")], halts: [{ ...halt("a"), driver, ...over }] }));
+    // Without a reason, whose move it is; a ring that stopped by itself is at rest, and tells its newest line.
+    const under = (over: object, runtime = [live("a", "idle")]) =>
+      agentRow({ ...s, last_message: "All green." }, inputs({ runtime, halts: [{ ...halt("a"), driver, ...over }] }));
     expect(under({ reason: "" })).toMatchObject({ state: "held", note: "halted · its Driver's move" });
-    expect(under({ at_rest: true })).toMatchObject({ state: "held", note: "at rest", said: { text: "All green." } });
+    expect(under({ at_rest: true })).toMatchObject({ state: "idle", note: "its Driver's move", said: { text: "All green." } });
+    expect(under({ at_rest: true }, [])).toMatchObject({ state: "idle", note: "its Driver's move; not running", said: { text: "All green." } });
     expect(row({}, { asked: ["a"] })).toMatchObject({ state: "yours", note: "1 question · halted" });
     expect(row({ held: true, cannot_be_woken: "paused" })).toMatchObject({
       state: "yours",
@@ -162,7 +164,7 @@ describe("agentRow", () => {
     const rest = { drivers: new Set(["a"]), halts: [{ ...halt("a"), at_rest: true }] };
     const running = [live("a", "awaiting_user")];
     expect(agentRow(s, inputs({ ...rest, runtime: running }))).toMatchObject({ state: "idle", note: null, said: { text: "nothing said yet" } });
-    expect(agentRow(s, inputs(rest))).toMatchObject({ state: "dormant", note: "a message starts it" });
+    expect(agentRow(s, inputs(rest))).toMatchObject({ state: "idle", note: "a message starts it", said: { text: "nothing said yet" } });
     expect(agentRow(s, inputs({ ...rest, runtime: running, asked: ["a"] }))).toMatchObject({
       state: "yours",
       note: "1 question · at rest",

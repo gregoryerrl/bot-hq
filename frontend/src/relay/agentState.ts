@@ -20,13 +20,19 @@ import { newestLine, type NewestLine } from "./model";
  * 2. `dead` — a participant's runtime reads dead;
  * 3. `paused` — the session is paused;
  * 4. `busy` — a turn runs (or is being cancelled);
- * 5. `held` — a halt that is its Driver's move, or its Driver's hold;
- * 6. `waking` — a temporary halt still ahead of its wake time, with a runtime
+ * 5. `idle` — at rest: its ring stopped by itself, with or without a runtime;
+ *    a Driver that directs it is named on its row, as on its tile;
+ * 6. `held` — a halt that was declared and is its Driver's move, or its
+ *    Driver's hold;
+ * 7. `waking` — a temporary halt still ahead of its wake time, with a runtime
  *    to wake: neither at rest nor anybody's move;
- * 7. `dormant` — `get_session_runtime` does not list it: no runtime (the
+ * 8. `dormant` — `get_session_runtime` does not list it: no runtime (the
  *    backend lists the live sessions and the ones stored paused). A wake time
  *    it has stands on its row: nothing fires while it does not run;
- * 8. `idle` — the rest: at rest.
+ * 9. `idle` again — the rest.
+ *
+ * A row goes on from its group's name, so the two cannot say two things; that
+ * a session does not run is an addition at the end.
  */
 export type AgentState = "yours" | "dead" | "paused" | "busy" | "held" | "waking" | "dormant" | "idle";
 
@@ -111,17 +117,17 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
     driver,
   });
   const said = input.driverSaid?.[session.id] ?? newestLine(session);
-  /** A halt with no card beside it: its reason tells more than whose move it
-   *  is, which the group's name says, or its newest line where the ring stopped
-   *  by itself. Why it is not its Driver's stands before either. */
-  const halted = (state: AgentState): AgentRow => {
+  const reason = plainLine((needs?.halt ?? needs?.held)?.reason ?? "");
+  /** A halt that is the user's move, with no card beside it: its reason, or its
+   *  newest line where the ring stopped by itself; the group's name says whose
+   *  move it is. Why it is not its Driver's stands before either. */
+  const usersHalt = (): AgentRow => {
     const stuck = needs?.halt?.driver?.cannot_be_woken;
-    if (needs?.halt?.atRest) return { ...make(state, stuck ? words : stoppedWord(true), runs), said };
-    const reason = plainLine((needs?.halt ?? needs?.held)?.reason ?? "");
-    if (!reason) return make(state, words, runs);
-    return make(state, standing === "held" || stuck ? `${words} — ${reason}` : reason + (needs?.halt?.overdue ? OVERDUE : ""), runs);
+    if (needs?.halt?.atRest) return { ...make("yours", stuck ? words : stoppedWord(true), runs), said };
+    if (!reason) return make("yours", words, runs);
+    return make("yours", stuck ? `${words} — ${reason}` : reason + (needs?.halt?.overdue ? OVERDUE : ""), runs);
   };
-  if (usersMove(needs, driver)) return openCards(needs) > 0 ? make("yours", words, runs) : halted("yours");
+  if (usersMove(needs, driver)) return openCards(needs) > 0 ? make("yours", words, runs) : usersHalt();
   if (row && anyHealth(row, "dead")) return make("dead", standing === "resting" ? null : words);
   if (row?.activity === "paused") {
     const detail = row.pause_detail;
@@ -130,7 +136,11 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   }
   if (row?.activity === "busy") return { ...make("busy"), said };
   if (row?.activity === "cancelling") return make("busy", runs);
-  if (standing === "driver" || standing === "held") return halted("held");
+  if (needs?.halt?.atRest) {
+    const rests = standing === "driver" ? make("idle", "its Driver's move", runs) : make("idle", row ? null : "a message starts it");
+    return { ...rests, said };
+  }
+  if (standing === "driver" || standing === "held") return make("held", [words, reason].filter(Boolean).join(" — "), runs);
   if (standing === "waking" && row) return make("waking", wakeTime(needs!.wakesAt!, input.now), runs);
   if (standing === "none" && row?.activity === "awaiting_user") {
     return make("idle", "it says it awaits you, with no card or halt on record");
