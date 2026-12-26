@@ -128,7 +128,7 @@ async fn carried_pause(f: &Fixture, holder: i64) -> (Arc<AtomicU64>, mpsc::Recei
     // What `AppState::new` does with the rows a boot finds.
     f.state.pause_records.note_stored("s1");
     s.declare_session_halt("s1", "hands", "waiting on CI").await.unwrap();
-    sqlx::query("UPDATE sessions SET halt_wake_at = '2026-12-01T00:00:00Z' WHERE id = 's1'").execute(s.pool()).await.unwrap();
+    sqlx::query("UPDATE sessions SET halt_wake_at = '2000-01-01T00:00:00Z' WHERE id = 's1'").execute(s.pool()).await.unwrap();
     let mut live = f.state.sessions.lock().await.remove("s1").unwrap();
     f.state.quiesce_session_handle(&mut live).await.unwrap();
     let (ring_tx, ring_rx) = mpsc::channel(64);
@@ -225,6 +225,8 @@ async fn a_resume_after_a_relaunch_starts_paused_says_what_was_lost_and_deals_th
         assert_eq!(dealt(&mut ring).await, expected, "{release}: who is dealt, in order");
         assert_eq!(wakes(&f).await, 1, "{release}: the overdue wake fired once");
         let wake_row = rows.iter().position(|r| r.contains("temporary halt ended — waiting on CI")).unwrap();
+        assert!(rows[wake_row].contains("scheduled for 2000-01-01T00:00:00Z, woke ")
+            && rows[wake_row].contains(" seconds late"), "{}", rows[wake_row]);
         assert!(wake_row < rows.len() - 1, "{release}: before the message");
         assert!(f.state.storage.session_halt("s1").await.unwrap().is_none(), "{release}: the halt is released with the Pause");
         // A second release in the same run says nothing more.

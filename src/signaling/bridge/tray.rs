@@ -161,6 +161,17 @@ pub enum HaltWakeOutcome {
 /// How often a timer whose wake the ring deferred asks again.
 pub const HALT_WAKE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// A delay is observable. The reason for it is not (#183).
+fn wake_timing(wake_at: &str, now: &str) -> String {
+    if let (Some(due), Some(actual)) = (parse_tray_ts(wake_at), parse_tray_ts(now)) {
+        let ms = (actual - due).num_milliseconds();
+        if ms > 60_000 {
+            return format!("scheduled for {wake_at}, woke {now}, {}.{:03} seconds late", ms / 1000, ms % 1000);
+        }
+    }
+    format!("woke {now}")
+}
+
 /// Whether the standing halt is the temporary halt a timer was armed for: the
 /// same instant and the same id (none for none).
 pub fn temporary_halt_is(current: &crate::storage::HaltSnapshot, wake_at: &str, halt_id: Option<&str>) -> bool {
@@ -3513,8 +3524,8 @@ impl SignalingBridge {
             session_id,
             crate::storage::MessageKind::SystemNotice,
             format!(
-                "[System: temporary halt ended — {} (declared {}, woke {now}). {agent} takes the next turn.]",
-                declared.reason, declared.at
+                "[System: temporary halt ended — {} (declared {}, {}). {agent} takes the next turn.]",
+                declared.reason, declared.at, wake_timing(wake_at, &now)
             ),
             None,
         )
@@ -5138,6 +5149,13 @@ mod tests {
         assert_eq!(halt_wait_chunk(now, now, HALT_WAIT_CHUNK), None, "due now: fire");
         assert_eq!(halt_wait_chunk(now, now - chrono::Duration::minutes(30), HALT_WAIT_CHUNK), None, "overdue (the Mac slept): fire");
         assert_eq!(HALT_WAIT_CHUNK, std::time::Duration::from_secs(60));
+        let due = "2026-10-12T08:00:00.000Z";
+        for at in ["2026-10-12T07:59:59.000Z", due, "2026-10-12T08:01:00.000Z"] {
+            assert_eq!(wake_timing(due, at), format!("woke {at}"));
+        }
+        let late = "2026-10-12T08:01:00.001Z";
+        assert_eq!(wake_timing(due, late), format!("scheduled for {due}, woke {late}, 60.001 seconds late"));
+        assert_eq!(wake_timing("unknown", late), format!("woke {late}"));
     }
 
     #[tokio::test]
