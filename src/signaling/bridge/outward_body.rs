@@ -567,8 +567,20 @@ pub(crate) struct Around {
     /// The commands of its script have a [`RunCommand::chain`] above this,
     /// and every command before it has none above.
     pub floor: usize,
+    /// The [`RunCommand::chain`] it is started in.
+    pub chain: usize,
+    /// What it hands its script to.
+    pub kind: ShellKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShellKind {
+    /// `eval`: no shell of its own, so what the script changes stays changed.
+    Same,
+    /// A child: what the script changes ends with it.
+    Child,
     /// `ssh`: another machine, which inherits nothing.
-    pub remote: bool,
+    Remote,
 }
 
 /// Every simple command `command` runs, as `(tool, args)`, looking through:
@@ -662,12 +674,14 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
             let args: Vec<Word> = words[k + 1..end].to_vec();
             let mut opaque = false;
             let texts = |words: &[Word]| -> Vec<String> { words.iter().filter(|w| !w.op).map(|w| w.text.clone()).collect() };
-            let within = |floor: usize, remote: bool| [around, &[Around { words: texts(&words[..k]), floor, remote }]].concat();
+            let within = |floor: usize, kind: ShellKind| {
+                [around, &[Around { words: texts(&words[..k]), floor, chain: own_chain, kind }]].concat()
+            };
             if depth < MAX_NESTING {
                 match tool.as_str() {
                     t if SHELLS.contains(&t) => {
                         match shell_script(&args, seg, idx, &segs) {
-                            ShellScript::Text(script) => out.extend(chained_commands(&script, depth + 1, last, &within(*last, false))),
+                            ShellScript::Text(script) => out.extend(chained_commands(&script, depth + 1, last, &within(*last, ShellKind::Child))),
                             ShellScript::Opaque => opaque = true,
                             ShellScript::None => {}
                         }
@@ -677,7 +691,7 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
                             opaque = true;
                         } else {
                             let s = own_words(&args).iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                            out.extend(chained_commands(&s, depth + 1, last, &within(*last, false)));
+                            out.extend(chained_commands(&s, depth + 1, last, &within(*last, ShellKind::Same)));
                         }
                     }
                     "ssh" => {
@@ -688,7 +702,7 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
                             opaque = true;
                         } else if !rest.is_empty() {
                             let s = rest.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                            out.extend(chained_commands(&s, depth + 1, last, &within(*last, true)));
+                            out.extend(chained_commands(&s, depth + 1, last, &within(*last, ShellKind::Remote)));
                         }
                     }
                     "parallel" => {
@@ -698,7 +712,7 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
                         let own = own_words(&args);
                         let template = own.iter().take_while(|w| !w.text.starts_with(":::"));
                         if let Some(script) = template.into_iter().find(|w| w.text.contains(char::is_whitespace)) {
-                            let shell = Around { words: texts(&words[..=k]), floor: *last, remote: false };
+                            let shell = Around { words: texts(&words[..=k]), floor: *last, chain: own_chain, kind: ShellKind::Child };
                             out.extend(chained_commands(&script.text, depth + 1, last, &[around, &[shell]].concat()));
                         }
                     }

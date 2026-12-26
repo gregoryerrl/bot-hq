@@ -79,7 +79,7 @@ mod feedback;
 mod findings;
 mod gate_lines;
 mod outward_body;
-pub(crate) use outward_body::{commands_run, gate_surface, gh_api_read, is_gh_api_read, is_outward, GateSurface, GhApiGet, RunCommand, Word};
+pub(crate) use outward_body::{commands_run, gate_surface, gh_api_read, is_gh_api_read, is_outward, GateSurface, GhApiGet, RunCommand, ShellKind, Word};
 mod prod_read;
 mod prompt_gate;
 pub(crate) mod hook_answers;

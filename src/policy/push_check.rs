@@ -16,6 +16,7 @@
 //! the shell computes; one that `--recurse-submodules` makes in a submodule;
 //! what a repository's own configuration, or one in `GIT_CONFIG_*`, turns into a
 //! forced push; a hooks folder that an earlier command of the same line moves.
+//! A push that `ssh` makes on another machine is judged as if it ran here.
 //! `git send-pack` runs no hook in any repository and is not held. Nor is a
 //! hook told from bot-hq's that is written to look like it: one with its marker
 //! and its call as the first line that is no comment, with any file that exists
@@ -26,7 +27,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::read_only_rules::DATA_TOOLS;
 use super::{ForcePushMode, Policy, PushGateMode};
-use crate::signaling::{commands_run, RunCommand, Word};
+use crate::signaling::{commands_run, RunCommand, ShellKind, Word};
 
 /// What becomes of a line with such a push.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,8 +146,10 @@ fn judge(command: &str, place: &PushPlace, held_in: &mut Vec<PathBuf>) -> Option
     // `cp` may be anything on a line that makes a function or an alias.
     let redefines = ["()", "( )", "function", "alias"].iter().any(|made| command.contains(made));
     let mut held = None;
-    for (at, run) in runs.iter().enumerate() {
-        let Some(push) = Push::of(run, &runs[..at], !redefines) else { continue };
+    let pushes = runs.iter().enumerate().flat_map(|(at, run)| {
+        Push::readings(run, &runs[..at], !redefines).into_iter().map(move |push| (at, run, push))
+    });
+    for (at, run, push) in pushes {
         // Under `auto` a push goes through whatever its hook is, but for what
         // is refused under both settings.
         let refusable = push.skips_hook || !push.overrides.is_empty() || (no_force && push.forced.is_some());
@@ -229,6 +232,27 @@ fn forcing(word: &str) -> String {
 /// The folders one push may have: git is asked in each of them.
 const MOST_FOLDERS: usize = 32;
 
+/// The `export`s in front of one push that may or may not count for it: it is
+/// judged with and without each.
+const MOST_DOUBTFUL_EXPORTS: usize = 2;
+
+/// The shells `run` has on this machine: from the last `ssh` on, or all.
+fn local_shells(run: &RunCommand) -> usize {
+    run.around.iter().rposition(|shell| shell.kind == ShellKind::Remote).map_or(0, |at| at + 1)
+}
+
+/// Whether what `step`, a command in front of `run`, changes in its shell is
+/// changed for `run`: they share the shell, or `run`'s was started from it.
+fn reaches(step: &RunCommand, run: &RunCommand) -> bool {
+    let shared = step.around.iter().zip(&run.around).take_while(|(a, b)| a == b).count();
+    step.around[shared..].iter().all(|shell| shell.kind == ShellKind::Same)
+}
+
+/// Whether `run` runs only when `step` has succeeded.
+fn surely_before(step: &RunCommand, run: &RunCommand) -> bool {
+    step.chain == run.chain || run.around[local_shells(run)..].iter().any(|shell| shell.chain == step.chain)
+}
+
 /// One `git push` as the line writes it.
 #[derive(Default)]
 struct Push {
@@ -246,6 +270,8 @@ struct Push {
     skips_hook: bool,
     /// The word that forces it or deletes a branch.
     forced: Option<String>,
+    /// The `export`s that may not have happened, or not for this push.
+    doubtful: usize,
 }
 
 #[derive(Default)]
@@ -261,9 +287,23 @@ impl Settings {
 }
 
 impl Push {
+    /// The push `run` makes, if it makes one, with every set of variables it
+    /// may have.
+    fn readings(run: &RunCommand, before: &[RunCommand], known: bool) -> Vec<Self> {
+        let Some(mut push) = Push::of(run, before, known, 0) else { return Vec::new() };
+        if push.doubtful > MOST_DOUBTFUL_EXPORTS {
+            push.moves.push(None);
+            return vec![push];
+        }
+        let others = (1..1u32 << push.doubtful).filter_map(|without| Push::of(run, before, known, without));
+        let others: Vec<Self> = others.collect();
+        std::iter::once(push).chain(others).collect()
+    }
+
     /// The push `run` makes, if it makes one; `before` are the line's commands
-    /// in front of it. `known`: a program's name says what it is.
-    fn of(run: &RunCommand, before: &[RunCommand], known: bool) -> Option<Self> {
+    /// in front of it. `known`: a program's name says what it is. `without`: a
+    /// bit for each of the doubtful exports that is left out.
+    fn of(run: &RunCommand, before: &[RunCommand], known: bool, without: u32) -> Option<Self> {
         let words = run.words.as_slice();
         // Behind a wrapper bot-hq need not know: `timeout 5 git push`. A
         // program the shell computes is taken for git: `$g -C inner push`.
@@ -326,12 +366,22 @@ impl Push {
         }
         // What the push inherits, the oldest first: of two values of one
         // variable the later counts. Another machine inherits nothing.
-        let local = run.around.iter().rposition(|shell| shell.remote).map_or(0, |at| at + 1);
-        let mut exports = before
-            .iter()
-            .filter(|run| matches!(run.tool.as_str(), "export" | "declare" | "typeset"))
-            .peekable();
-        for shell in &run.around[local..] {
+        let mut exports = Vec::new();
+        for step in before.iter().filter(|step| matches!(step.tool.as_str(), "export" | "declare" | "typeset")) {
+            let sets = |w: &Word| w.text.split_once('=').is_some_and(|(name, _)| push.settings_of(name).is_some());
+            if !reaches(step, run) || !step.words.iter().any(sets) {
+                continue;
+            }
+            if !surely_before(step, run) {
+                push.doubtful += 1;
+                if without.checked_shr(push.doubtful as u32 - 1).is_some_and(|bits| bits & 1 == 1) {
+                    continue;
+                }
+            }
+            exports.push(step);
+        }
+        let mut exports = exports.into_iter().peekable();
+        for shell in &run.around[local_shells(run)..] {
             while let Some(export) = exports.next_if(|export| export.chain <= shell.floor) {
                 push.read_environment(export.words.iter().map(|w| w.text.as_str()).collect());
             }
@@ -360,12 +410,21 @@ impl Push {
         }
     }
 
+    /// Whether a variable says something of this push: `true` when it can say
+    /// where the hooks lie, `false` when it says which repository.
+    fn settings_of(&self, name: &str) -> Option<bool> {
+        // The variables that git's own `--config-env` reads.
+        let named = || self.overrides.args.iter().any(|setting| config_env(setting).is_some_and(|(_, given)| given == name));
+        match name {
+            "GIT_DIR" | "GIT_WORK_TREE" | "GIT_COMMON_DIR" | "GIT_NAMESPACE" => Some(false),
+            "HOME" | "XDG_CONFIG_HOME" => Some(true),
+            _ => (name.starts_with("GIT_CONFIG") || named()).then_some(true),
+        }
+    }
+
     /// `NAME=value` in front of the command; the answer is the folders of
     /// `env -C <folder>`.
     fn read_environment(&mut self, words: Vec<&str>) -> Vec<Option<PathBuf>> {
-        // The variables that git's own `--config-env` reads.
-        let named: Vec<String> =
-            self.overrides.args.iter().filter_map(|setting| Some(config_env(setting)?.1.to_string())).collect();
         let mut moves = Vec::new();
         let mut in_env = false;
         let mut words = words.into_iter();
@@ -380,12 +439,8 @@ impl Push {
                 continue;
             }
             let Some((name, value)) = word.split_once('=') else { continue };
-            let settings = match name {
-                "GIT_DIR" | "GIT_WORK_TREE" | "GIT_COMMON_DIR" | "GIT_NAMESPACE" => &mut self.location,
-                "HOME" | "XDG_CONFIG_HOME" => &mut self.overrides,
-                _ if name.starts_with("GIT_CONFIG") || named.iter().any(|n| n == name) => &mut self.overrides,
-                _ => continue,
-            };
+            let Some(of_hooks) = self.settings_of(name) else { continue };
+            let settings = if of_hooks { &mut self.overrides } else { &mut self.location };
             if value.contains(['$', '`']) {
                 self.moves.push(None);
             }
@@ -439,9 +494,9 @@ impl Push {
 
     /// Every folder the push may run in when the line starts in `shell`, or
     /// `None` when the shell computes one or they are more than
-    /// [`MOST_FOLDERS`]. A `cd` that the push stands behind
-    /// with `&&` alone has surely happened; after any other the push may run
-    /// where the line was before.
+    /// [`MOST_FOLDERS`]. A `cd` that the push stands behind with `&&` alone has
+    /// surely happened; after any other the push may run where the line was
+    /// before, and one in a shell that has ended is none of this push's.
     fn folders(&self, run: &RunCommand, before: &[RunCommand], shell: &Path) -> Option<Vec<PathBuf>> {
         // Without the `.` of `-C .`, for the texts.
         fn go(folders: &mut [PathBuf], moves: &[Option<PathBuf>]) -> Option<()> {
@@ -457,12 +512,15 @@ impl Push {
             while let Some((_, moves)) = shells.next_if(|(floor, _)| step.chain > *floor) {
                 go(&mut folders, moves)?;
             }
+            if !reaches(step, run) {
+                continue;
+            }
             match step.tool.as_str() {
                 // `chdir` is zsh's other name for `cd`.
                 "cd" | "chdir" | "pushd" => {
                     let target = cd_target(step)?;
                     let there: Vec<PathBuf> = folders.iter().map(|f| plain(&f.join(&target))).collect();
-                    if step.chain == run.chain && step.prefix.is_empty() {
+                    if surely_before(step, run) && step.prefix.is_empty() {
                         folders = there;
                     } else {
                         folders.extend(there);
@@ -806,6 +864,37 @@ mod tests {
         ] {
             assert_eq!(refused(at.judge(&asks(), command), command), WRITE_IT_OUT, "{command}");
         }
+        // What a shell that has ended did is none of the push's.
+        for command in [
+            "sh -c 'cd inner && git fetch' && git push",
+            "sh -c 'export GIT_DIR=inner/.git'; git push",
+            "cd sub && sh -c 'cd ../inner'; git push",
+        ] {
+            assert_eq!(at.judge(&asks(), command), None, "{command}");
+        }
+        // Nor does it hide where the push goes.
+        for command in [
+            "export GIT_DIR=inner/.git; sh -c 'export GIT_DIR=.git'; git push",
+            "export GIT_DIR=inner/.git; (export GIT_DIR=.git); git push",
+            "export GIT_DIR=inner/.git; true $(export GIT_DIR=.git); git push",
+            "export GIT_DIR=inner/.git; false && export GIT_DIR=.git; git push",
+            "sh -c 'GIT_DIR=.git sh -c \"export GIT_DIR=.git\"; cd inner && git push'",
+            "cd inner; export GIT_DIR=../.git; unset GIT_DIR; git push",
+            "export GIT_DIR=.git; cd inner; ssh host 'git push'",
+            "export GIT_DIR=.git && cd inner && ssh host 'git push'",
+            // `eval` is the shell itself.
+            "eval 'cd inner'; git push",
+            "eval 'export GIT_DIR=inner/.git'; git push",
+        ] {
+            held(at.judge(&asks(), command), command);
+        }
+        // Past two such variables the line does not say what the push is given.
+        let exports = |n: usize| format!("{}git push", "export GIT_DIR=.git; ".repeat(n));
+        assert_eq!(at.judge(&asks(), &exports(2)), None);
+        assert_eq!(refused(at.judge(&asks(), &exports(3)), "three"), WRITE_IT_OUT);
+        assert_eq!(refused(at.judge(&asks(), &exports(400)), "many"), WRITE_IT_OUT);
+        let sure = format!("{}git push", "export GIT_DIR=inner/.git && ".repeat(9));
+        held(at.judge(&asks(), &sure), &sure);
         for command in [
             "sh -c 'git push'",
             "GIT_TRACE=1 sh -c 'git push'",
