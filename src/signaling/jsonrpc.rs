@@ -4141,7 +4141,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(storage.answer_tray_entry(choice_id, "Approve").await.unwrap(), 1);
+        assert!(storage.answer_tray_entry(choice_id, "Approve").await.unwrap().is_some());
     }
 
     #[tokio::test]

@@ -238,21 +238,21 @@ impl ControlEventJournal {
                     })
                     .await;
             }
-            SignalingEvent::ChoiceResolved { choice_id, picked } => {
-                let Ok(Some(row)) = storage.get_tray_entry(choice_id).await else { return };
+            SignalingEvent::ChoiceResolved { choice_id, picked, end } => {
                 // A withdrawn or replaced card was answered by nobody. For an
                 // answer the row keeps who gave it, when that is a controller,
-                // and who holds the session now: a watch looks at the row more
+                // and who held the session then: a watch looks at the row more
                 // than once, and the hold may be gone by then. The user's cancel
                 // of a scheduled run is not the approver's doing.
-                let answered = row.status == "answered";
-                let cancelled = row.run_refusal.as_deref() == Some(picked.as_str());
-                let by: Option<serde_json::Value> = row.decision_actor_json.as_deref().filter(|_| answered && !cancelled).and_then(|a| serde_json::from_str(a).ok());
-                let of = |field: &str| by.as_ref().and_then(|a| a.get(field)?.as_str().map(str::to_string));
-                let halt = match answered {
-                    true => storage.session_halt(&row.session_id).await.ok().flatten(),
-                    false => None,
+                let (answered, halted_by) = match end {
+                    ChoiceEnd::Answered { halted_by } => (true, halted_by.as_deref()),
+                    ChoiceEnd::Cancelled { halted_by } => (false, halted_by.as_deref()),
+                    ChoiceEnd::Retired => (false, None),
+                    ChoiceEnd::Unanswered => return,
                 };
+                let Ok(Some(row)) = storage.get_tray_entry(choice_id).await else { return };
+                let by: Option<serde_json::Value> = row.decision_actor_json.as_deref().filter(|_| answered).and_then(|a| serde_json::from_str(a).ok());
+                let of = |field: &str| by.as_ref().and_then(|a| a.get(field)?.as_str().map(str::to_string));
                 NewControlEvent {
                     source_session: of("session_id"),
                     source_slug: of("slug"),
@@ -260,7 +260,7 @@ impl ControlEventJournal {
                     kind: "decision_resolved".into(),
                     agent: Some(row.agent),
                     ref_id: Some(choice_id.clone()),
-                    detail: Some(crate::storage::answer_detail(&cut(picked), halt.as_ref().map(|(by, _, _)| by.as_str()))),
+                    detail: Some(crate::storage::answer_detail(&cut(picked), halted_by)),
                 }
             }
             SignalingEvent::AwaitingUser { session_id, agent, reason, halt_id } => {
@@ -821,6 +821,69 @@ mod tests {
         storage.control_events_page(0, None, None, 100).await.unwrap().events
     }
 
+    /// The journal reads an answer some time after it was given. The row names
+    /// who held the session at the answer, not who does then; an answer to a
+    /// card that is settled already is no second one.
+    #[tokio::test]
+    async fn an_answer_names_who_held_the_session_when_it_was_given() {
+        let (bridge, storage, journal) = fixture().await;
+        let (ours, theirs) = (crate::storage::hold_owner("c", "hands"), crate::storage::hold_owner("c", "eyes"));
+        let hold = |by: Option<String>| {
+            let storage = storage.clone();
+            async move {
+                storage.clear_session_halt("t").await.unwrap();
+                if let Some(by) = by {
+                    storage.declare_session_halt("t", &by, "at rest").await.unwrap();
+                }
+            }
+        };
+        let menu = ["Approve".to_string(), "Reject".to_string()];
+        let cases = [
+            ("released", Some(ours.clone()), None),
+            ("held-after", None, Some(theirs.clone())),
+            ("held-by-another", Some(ours.clone()), Some(theirs.clone())),
+        ];
+        for waits in [false, true] {
+            for (case, before, after) in &cases {
+                let mut events = bridge.subscribe();
+                // A card with nobody waiting on it, and one a caller waits on.
+                let asker = waits.then(|| {
+                    let (bridge, menu, question) = (bridge.clone(), menu.to_vec(), format!("Push {case}?"));
+                    let ctx = crate::signaling::bridge::ApprovalContext { kind: crate::policy::ViolationKind::PushGate, action: question.clone(), detail: None, command: None };
+                    tokio::spawn(async move { bridge.request_gate_decision("t".into(), "hands".into(), question, menu, ctx).await })
+                });
+                let card = match waits {
+                    true => loop {
+                        if let Some(card) = storage.pending_gate_ids("t").await.unwrap().pop() {
+                            if bridge.has_pending_choice(&card).await {
+                                break card;
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    },
+                    false => {
+                        storage.insert_tray_entry("t", case, "hands", crate::storage::QuestionKind::Choice, "Go on?", Some(&menu), None, None).await.unwrap();
+                        case.to_string()
+                    }
+                };
+                hold(before.clone()).await;
+                bridge.resolve_choice(&card, "Approve".into()).await.unwrap();
+                if let Some(asker) = asker {
+                    assert_eq!(asker.await.unwrap().unwrap().picked, "Approve");
+                }
+                hold(after.clone()).await;
+                bridge.resolve_choice(&card, "Reject".into()).await.unwrap();
+                while let Ok(event) = events.try_recv() {
+                    journal.record(&event).await;
+                }
+                let rows = rows(&storage).await;
+                let said: Vec<_> = rows.iter().filter(|r| r.kind == "decision_resolved" && r.ref_id.as_deref() == Some(card.as_str()))
+                    .map(|r| crate::storage::answer_parts(r.detail.as_deref().unwrap())).collect();
+                assert_eq!(said, [("Approve", before.as_deref().and_then(crate::storage::held_by))], "{case}, waited on: {waits}");
+            }
+        }
+    }
+
     /// A native task's turn end is one row for each count of its run, however
     /// often the count is said, under the project's own pseudo-session; a
     /// watch that names the kind (and, if it names sessions, that one) takes
@@ -1093,8 +1156,8 @@ mod tests {
         let yes_no = ["yes".to_string(), "no".to_string()];
         storage.insert_tray_entry("t", "q1", "hands", crate::storage::QuestionKind::Choice, "Deploy the token ghp_abcdefghijklmnopqrstuvwxyz0123456789 now?", Some(&yes_no), None, None).await.unwrap();
         journal.record(&SignalingEvent::PendingChoice(PendingChoice { choice_id: "q1".into(), session_id: "t".into(), agent: "hands".into(), question: format!("Deploy {}?", "x".repeat(400)), options: yes_no.to_vec(), approval: None })).await;
-        journal.record(&SignalingEvent::ChoiceResolved { choice_id: "q1".into(), picked: "yes".into() }).await;
-        journal.record(&SignalingEvent::ChoiceResolved { choice_id: "absent".into(), picked: "yes".into() }).await;
+        journal.record(&SignalingEvent::ChoiceResolved { choice_id: "q1".into(), picked: "yes".into(), end: ChoiceEnd::Answered { halted_by: None } }).await;
+        journal.record(&SignalingEvent::ChoiceResolved { choice_id: "absent".into(), picked: "yes".into(), end: ChoiceEnd::Answered { halted_by: None } }).await;
         journal.record(&SignalingEvent::AwaitingUser { session_id: "t".into(), agent: "eyes".into(), reason: "CI".into(), halt_id: Some("2026-10-26T00:00:00.000Z".into()) }).await;
         journal.record(&SignalingEvent::HaltsCleared { session_id: "t".into() }).await;
         journal.record(&SignalingEvent::AgentHealth { session_id: "t".into(), agent: "hands".into(), health: "stalled".into() }).await;

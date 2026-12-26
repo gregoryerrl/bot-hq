@@ -228,6 +228,23 @@ pub enum UserActionChange {
     NotDone,
 }
 
+/// What a [`SignalingEvent::ChoiceResolved`] is about. The window refreshes on
+/// each; the control-event journal tells controllers of all but `Unanswered`.
+/// It goes by this and not by what the card and the session say when it gets
+/// to the event, which can be later. `halted_by`: who had declared the
+/// session's halt when that was written, if it was halted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChoiceEnd {
+    Answered { halted_by: Option<String> },
+    /// The user cancelled its scheduled run.
+    Cancelled { halted_by: Option<String> },
+    /// Withdrawn, or replaced by another card.
+    Retired,
+    /// Nobody answered: bot-hq started or finished its run, or it was settled
+    /// before.
+    Unanswered,
+}
+
 #[derive(Debug, Clone)]
 pub enum SignalingEvent {
     RingRecovered { session_id: String, slug: String, notice_id: Option<i64>, reason: String },
@@ -285,6 +302,7 @@ pub enum SignalingEvent {
     ChoiceResolved {
         choice_id: String,
         picked: String,
+        end: ChoiceEnd,
     },
     /// A new message row was persisted to storage. Fired by every writer
     /// (the per-participant pumps, the host notices) after the row lands. Lets a
@@ -564,6 +582,8 @@ pub struct GateDecision {
     pub choice_id: String,
     pub picked: String,
     pub actor: Option<crate::storage::ControlActor>,
+    /// Who had declared the session's halt then ([`ChoiceEnd`]).
+    pub halted_by: Option<String>,
 }
 
 impl GateDecision {

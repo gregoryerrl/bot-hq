@@ -612,6 +612,7 @@ impl SignalingBridge {
         let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
             choice_id: stale.choice_id.clone(),
             picked: "(superseded)".to_string(),
+            end: ChoiceEnd::Retired,
         });
     }
 
@@ -936,6 +937,7 @@ impl SignalingBridge {
         let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
             choice_id,
             picked: decision.picked.clone(),
+            end: ChoiceEnd::Answered { halted_by: decision.halted_by.clone() },
         });
         Ok(Asked::Decided(decision))
     }
@@ -1152,6 +1154,7 @@ impl SignalingBridge {
             let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
                 choice_id: choice_id.to_string(),
                 picked: "(withdrawn)".to_string(),
+                end: ChoiceEnd::Retired,
             });
             Withdrawal::Withdrawn
         } else {
@@ -1281,20 +1284,22 @@ impl SignalingBridge {
         // gated-command execution on it so a duplicate / stale resolve can't
         // double-run. This is the durable exactly-once that replaces the
         // in-memory oneshot's guarantee.
-        let flipped = {
+        let settled = {
             let storage = self.storage.lock().await.clone();
             match storage {
-                Some(storage) if claim.is_some() => self.claim_delegated_answer(&storage, choice_id, &picked, claim.unwrap()).await? == 1,
+                Some(storage) if claim.is_some() => self.claim_delegated_answer(&storage, choice_id, &picked, claim.unwrap()).await?,
                 Some(storage) => match storage.answer_tray_entry(choice_id, &picked).await {
-                    Ok(rows) => rows == 1,
+                    Ok(settled) => settled,
                     Err(e) => {
                         tracing::warn!(?e, choice_id, "answer_question storage update failed");
-                        false
+                        None
                     }
                 },
-                None => false,
+                None => None,
             }
         };
+        let flipped = settled.is_some();
+        let halted_by = settled.and_then(|card| card.halted_by);
         // The ring may resume as soon as it sees the resolution. Carry this
         // through delivery so it never wakes before the answer/result exists
         // or before the bridge has finished clearing the approval's wait flag.
@@ -1433,6 +1438,7 @@ impl SignalingBridge {
                     choice_id: choice_id.to_string(),
                     picked,
                     actor: actor.cloned(),
+                    halted_by,
                 };
                 match p.tx.send(decision) {
                     // The live hook proceeds on its own: a push on approve,
@@ -1440,6 +1446,7 @@ impl SignalingBridge {
                     Ok(()) => Ok(ResolveOutcome::Delivered),
                     Err(decision) => {
                         let picked = decision.picked;
+                        let end = ChoiceEnd::Answered { halted_by: decision.halted_by };
                         // Nobody is waiting on the oneshot. For `ask_user_choice`
                         // that is the NORMAL case — the tool is non-blocking (rc3
                         // D35) and dropped its receiver at park time — so this is the
@@ -1477,6 +1484,7 @@ impl SignalingBridge {
                                 picked,
                                 command,
                                 flipped,
+                                end,
                                 asked_at,
                                 is_gate,
                                 actor,
@@ -1560,6 +1568,10 @@ impl SignalingBridge {
                     }
                 }
                 let is_gate = crate::storage::is_gate_row(&q.kind, q.options_json.as_deref());
+                let end = match flipped {
+                    true => ChoiceEnd::Answered { halted_by },
+                    false => ChoiceEnd::Unanswered,
+                };
                 Ok(self
                     .deliver_oob(
                         choice_id,
@@ -1569,6 +1581,7 @@ impl SignalingBridge {
                         picked,
                         q.command_text.as_deref(),
                         flipped,
+                        end,
                         Some(q.asked_at.clone()),
                         is_gate,
                         actor,
@@ -1707,6 +1720,7 @@ impl SignalingBridge {
         picked: String,
         command_text: Option<&str>,
         flipped: bool,
+        end: ChoiceEnd,
         asked_at: Option<String>,
         is_gate: bool,
         actor: Option<&crate::storage::ControlActor>,
@@ -1924,6 +1938,7 @@ impl SignalingBridge {
         let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
             choice_id: choice_id.to_string(),
             picked,
+            end,
         });
         ResolveOutcome::DeliveredOutOfBand {
             session_id,
@@ -2122,7 +2137,7 @@ impl SignalingBridge {
                 Ok(true) => {
                     if matches!(authority, GateRunAuthority::ReviewedAuto { .. }) {
                         let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
-                            choice_id: choice_id.into(), picked: "Auto-run started".into(),
+                            choice_id: choice_id.into(), picked: "Auto-run started".into(), end: ChoiceEnd::Unanswered,
                         });
                     }
                 }
@@ -2543,7 +2558,7 @@ impl SignalingBridge {
         }
         drop(outcome);
         let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
-            choice_id: row.choice_id.clone(), picked: "Auto-allowed after review".into(),
+            choice_id: row.choice_id.clone(), picked: "Auto-allowed after review".into(), end: ChoiceEnd::Unanswered,
         });
         if receipt.is_some() && linked.is_ok() {
             self.wake_gate_result_reader(&storage, row).await;
@@ -2613,6 +2628,7 @@ impl SignalingBridge {
         let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
             choice_id: row.choice_id.clone(),
             picked: "Approve".to_string(),
+            end: ChoiceEnd::Unanswered,
         });
         Some(started)
     }
@@ -2831,7 +2847,7 @@ impl SignalingBridge {
         let command = row.command_text.clone().unwrap_or_default();
         let now = crate::storage::now_utc();
         let short = format!("cancelled by the user at {} before the scheduled run", super::action_gate::window_time(&now));
-        storage.set_tray_run_refusal(choice_id, &short).await?;
+        let halted_by = storage.set_tray_run_refusal(choice_id, &short).await?;
         if let Some(log) = self.violations.as_ref() {
             let _ = log
                 .record(
@@ -2862,6 +2878,7 @@ impl SignalingBridge {
         let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
             choice_id: choice_id.to_string(),
             picked: short,
+            end: ChoiceEnd::Cancelled { halted_by },
         });
         Ok(format!("scheduled gate {id8} cancelled; it will not run"))
     }
@@ -5915,7 +5932,7 @@ mod tests {
         assert_eq!(bridge.withdraw_question_for("q-9", None).await, Withdrawal::Withdrawn);
         let mut saw = false;
         while let Ok(ev) = sub.try_recv() {
-            if let SignalingEvent::ChoiceResolved { choice_id, picked } = ev {
+            if let SignalingEvent::ChoiceResolved { choice_id, picked, .. } = ev {
                 assert_eq!(choice_id, "q-9");
                 assert_eq!(picked, "(withdrawn)");
                 saw = true;
@@ -6460,7 +6477,7 @@ mod tests {
         // Drain buffered events; one must be ChoiceResolved for our choice.
         let mut saw_resolved = false;
         while let Ok(ev) = sub.try_recv() {
-            if let SignalingEvent::ChoiceResolved { choice_id, picked } = ev {
+            if let SignalingEvent::ChoiceResolved { choice_id, picked, .. } = ev {
                 if choice_id == "cid-oob" && picked == "Yes" {
                     saw_resolved = true;
                     break;

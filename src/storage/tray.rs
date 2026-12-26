@@ -13,6 +13,17 @@ const TRAY_COLUMNS: &str = "id, session_id, choice_id, agent, kind, prompt, \
      run_timeout_secs, pinned_scripts, urgent_reason, run_not_before, run_not_after, run_started_at, \
      approval_required, reviewed_at, reviewed_by, close_archive, decision_actor_json, user_only_reason";
 
+/// Who has declared the halt of a card's session, for the `RETURNING` of the
+/// statement that settles the card: read under the same writer lock.
+pub(crate) const CARD_HALTED_BY: &str =
+    "(SELECT halt_declared_by FROM sessions WHERE sessions.id = session_tray.session_id)";
+
+/// A card that was answered, and who had declared its session's halt then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledCard {
+    pub halted_by: Option<String>,
+}
+
 /// The statuses a tray row passes through. `queued` (0080) is the one that is
 /// NOT a user-facing item: an outward publish waiting for the reviewer to read
 /// its body. It renders nowhere, latches nothing, and cannot be answered
@@ -331,20 +342,20 @@ impl Storage {
 
     /// Mark a tray entry as answered + record the picked option. Idempotent on
     /// already-answered:
-    /// returns Ok with 0 rows affected so callers don't have to guard.
-    pub async fn answer_tray_entry(&self, choice_id: &str, picked: &str) -> Result<u64> {
-        let res = sqlx::query(
+    /// returns Ok(None) so callers don't have to guard.
+    pub async fn answer_tray_entry(&self, choice_id: &str, picked: &str) -> Result<Option<SettledCard>> {
+        let halted_by = sqlx::query_scalar::<_, Option<String>>(&format!(
             "UPDATE session_tray \
              SET status = 'answered', picked_option = ?, answered_at = ? \
-             WHERE choice_id = ? AND status = 'pending'",
-        )
+             WHERE choice_id = ? AND status = 'pending' RETURNING {CARD_HALTED_BY}",
+        ))
         .bind(picked)
         .bind(now_utc())
         .bind(choice_id)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .with_context(|| format!("answering tray entry {choice_id}"))?;
-        Ok(res.rows_affected())
+        Ok(halted_by.map(|halted_by| SettledCard { halted_by }))
     }
 
     // `clear_pending_halts` lived here until rc3 D35 moved the halt off the
@@ -1128,16 +1139,19 @@ impl Storage {
     /// `gate_status` says "approved but NOT RUN" instead of "executed". Its
     /// command never started, so the claim's start goes in the same write
     /// (#180); a run that did start is [`Self::set_tray_run_interrupted`]'s.
-    pub async fn set_tray_run_refusal(&self, choice_id: &str, refusal: &str) -> Result<()> {
-        sqlx::query("UPDATE session_tray SET run_refusal = ?, run_started_at = NULL, \
-            status = CASE WHEN status = 'auto_running' THEN 'auto_resolved' ELSE status END \
-            WHERE choice_id = ?")
+    /// Answers who had declared the session's halt then.
+    pub async fn set_tray_run_refusal(&self, choice_id: &str, refusal: &str) -> Result<Option<String>> {
+        let halted_by = sqlx::query_scalar::<_, Option<String>>(&format!(
+            "UPDATE session_tray SET run_refusal = ?, run_started_at = NULL, \
+             status = CASE WHEN status = 'auto_running' THEN 'auto_resolved' ELSE status END \
+             WHERE choice_id = ? RETURNING {CARD_HALTED_BY}"
+        ))
             .bind(refusal)
             .bind(choice_id)
-            .execute(&self.pool)
+            .fetch_optional(&self.pool)
             .await
             .with_context(|| format!("recording the run refusal of gate {choice_id}"))?;
-        Ok(())
+        Ok(halted_by.flatten())
     }
 
     /// Link an approved gate to what its run produced (0087): the delivery row
@@ -1579,7 +1593,7 @@ mod tests {
             s.insert_tray_entry("s1", id, "hands", QuestionKind::Approval, "Run?", Some(&gate), None, Some("true")).await.unwrap();
         }
         for id in ["mine", "theirs", "garbled"] {
-            assert_eq!(s.answer_tray_entry(id, "Approve").await.unwrap(), 1);
+            assert!(s.answer_tray_entry(id, "Approve").await.unwrap().is_some());
         }
         sqlx::query("UPDATE session_tray SET decision_actor_json = ? WHERE choice_id = 'theirs'")
             .bind(r#"{"slug":"driver","session_id":"s-ctl","participant_id":7}"#).execute(s.pool()).await.unwrap();
@@ -1947,7 +1961,7 @@ mod tests {
         // Visible to the watchdog (item 1).
         assert!(s.has_pending_tray("s-1").await.unwrap());
         // Unanswerable while queued: the pending-only flip touches 0 rows.
-        assert_eq!(s.answer_tray_entry("q-1", "Approve").await.unwrap(), 0);
+        assert_eq!(s.answer_tray_entry("q-1", "Approve").await.unwrap(), None);
         assert_eq!(s.get_tray_entry("q-1").await.unwrap().unwrap().status, TRAY_STATUS_QUEUED);
 
         // Promotion: exactly one flip, then it is an ordinary pending gate.
@@ -1955,7 +1969,7 @@ mod tests {
         assert_eq!(s.promote_queued_gate("q-1").await.unwrap(), 0, "second flip finds nothing");
         assert_eq!(s.pending_gate_ids("s-1").await.unwrap(), vec!["q-1".to_string()]);
         assert_eq!(pending_count(&s, "s-1").await, 1);
-        assert_eq!(s.answer_tray_entry("q-1", "Reject").await.unwrap(), 1);
+        assert!(s.answer_tray_entry("q-1", "Reject").await.unwrap().is_some());
 
         // The close sweep (item 2) and the boot GC both retire a queued row.
         s.insert_queued_gate("s-1", "q-2", "hands", "Run gated command?", "gh pr merge 1")
