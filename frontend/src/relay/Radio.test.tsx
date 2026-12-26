@@ -1403,6 +1403,20 @@ describe("the Driver radio", () => {
       expect(radio().queryByText(/full lap/)).toBeNull();
     });
 
+    it.each([
+      ["without a runtime", [], "At rest · its Driver's move · not running"],
+      ["with one", [{ session_id: "s-b", activity: "idle", slot0_busy: false, slot1_busy: false, busy_slots: [], pause_detail: null, slot0_health: null, slot1_health: null, attention: null }], "At rest · its Driver's move"],
+    ])("says once that a session is at rest under its Driver, %s", async (_, runs, line) => {
+      runtime = runs;
+      halts = [{ session_id: "s-b", declared_by: "system", reason: "a full lap of passes", declared_at: "2026-12-21T11:00:00Z", wake_at: null, at_rest: true, driver: { session: "s-drv", slug: "driver", held: false, cannot_be_woken: null } }];
+      drivers = [{ session_id: "s-b", driver: "s-drv" }];
+      renderRelay();
+      const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
+      fireEvent.click(await alpha.findByRole("button", { name: "Parked 1" }));
+      fireEvent.click(await radio().findByRole("button", { name: /beta chore/, expanded: false }));
+      expect(await radio().findByText(line)).toBeInTheDocument();
+    });
+
     it("names the other session of an item on his move, and says that a task leads to its page", async () => {
       created = [session("s-2", "review the parser #7", "reading the diff")];
       tasks = [{ id: 30, number: 3, title: "sort the shelf", status: "running", hold: false, archived_at: null, run: { sight: "working", asking: null, last_line: "sorting" } }];
