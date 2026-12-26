@@ -119,6 +119,20 @@ describe("Providers — the slot-shaped runtime wire", () => {
     expect(client!.getQueryState(key)?.isInvalidated).toBe(true);
   });
 
+  it("reads the findings again when a card is withdrawn: one about it blocks no commit any more", async () => {
+    let client: import("@tanstack/react-query").QueryClient | undefined;
+    function Probe() { client = useQueryClient(); return null; }
+    render(<Providers><Probe /></Providers>);
+    await waitFor(() => expect(handlers.has("session:choice_resolved")).toBe(true));
+    const keys = [["list_session_findings", { sessionId: "s1" }], ["list_session_tray", { sessionId: "s1" }]];
+    for (const key of keys) client!.setQueryData(key, []);
+    // Two listeners hear it; the map above holds the last.
+    for (const [event, handler] of mockListen.mock.calls) {
+      if (event === "session:choice_resolved") handler({ event, id: 0, payload: { choice_id: "g1", picked: "(withdrawn)" } });
+    }
+    for (const key of keys) expect(client!.getQueryState(key)?.isInvalidated).toBe(true);
+  });
+
   it("refreshes the prod_read marker when a library file changes", async () => {
     let client: import("@tanstack/react-query").QueryClient | undefined;
     function Probe() { client = useQueryClient(); return null; }

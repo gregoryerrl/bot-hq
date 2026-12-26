@@ -199,6 +199,8 @@ function GlobalEventSync() {
     [queryClient],
   );
   const onTray = useCallback(() => invalidate(TRAY_KEYS), [invalidate]);
+  // A finding about a card stops nothing more once the card is withdrawn.
+  const onCardSettled = useCallback(() => invalidate([...TRAY_KEYS, ...FINDINGS_KEYS]), [invalidate]);
   const onPhase = useCallback(() => invalidate(PHASE_KEYS), [invalidate]);
   const onDoc = useCallback(() => invalidate(DOC_KEYS), [invalidate]);
   // #199: the session's Pause is now in its record; the bar may have read
@@ -376,7 +378,7 @@ function GlobalEventSync() {
 
   useTauriEvent("session:stage_delivered", onStageDelivered, [onStageDelivered]);
   useTauriEvent("session:pending_choice", onTray, [onTray]);
-  useTauriEvent("session:choice_resolved", onTray, [onTray]);
+  useTauriEvent("session:choice_resolved", onCardSettled, [onCardSettled]);
   useTauriEvent("session:card_noted", onTray, [onTray]);
   useTauriEvent("session:awaiting_user", onTray, [onTray]);
   useTauriEvent("session:halt_cleared", onTray, [onTray]);
