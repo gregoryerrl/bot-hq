@@ -2389,8 +2389,9 @@ around (limits below). It applies from each participant's next spawn.
   `ln -s ../.env .env`, any `tar` naming `.env`, and the like. It is not a
   file-access boundary: a recursive search over a folder (`grep -r KEY .`),
   a name built at run time, a glob, a path an interpreter builds, a reader
-  not on the list, a Codex participant, the
-  `Monitor` tool, hooks and MCP servers pass it; it leans on Claude Code's own
+  not on the list, a Codex participant, a `Monitor` command of a native task
+  (its hook is registered for `Bash` alone; in a classic session `Monitor` is
+  checked like `Bash`), hooks and MCP servers pass it; it leans on Claude Code's own
   check for every other plain command, so a later Claude Code version that
   analyses less reopens a gap until it is measured again. The refusal of a
   shape it cannot read ends, for a participant with an edit tool, with the way
