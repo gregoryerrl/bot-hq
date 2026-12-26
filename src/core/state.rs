@@ -2380,10 +2380,29 @@ impl AppState {
         // self-advance answers the halt without being a message anyone reads,
         // so waking the ring on it would hand out a turn over an empty backlog.
         if release_ring {
-            self.bridge
-                .notify_ring_user_message(session_id, mentions, restarts_rotation, answer_for.into_iter().collect())
-                .await;
+            self.release_ring(session_id, mentions, restarts_rotation, answer_for).await;
         }
+    }
+
+    /// The one call that releases the ring. Its two callers see to the halt:
+    /// [`Self::user_responded`] and [`Self::release_ring_if_free`].
+    async fn release_ring(&self, session_id: &str, mentions: Vec<i64>, restarts_rotation: bool, answer_for: Option<String>) {
+        self.bridge
+            .notify_ring_user_message(session_id, mentions, restarts_rotation, answer_for.into_iter().collect())
+            .await;
+    }
+
+    /// Release the ring unless a halt stands, which clears nothing: the caller
+    /// has put aside the one it may. A halt that stands, or that cannot be
+    /// read, keeps the ring at rest. Returns whether the ring was told.
+    async fn release_ring_if_free(&self, session_id: &str, mentions: Vec<i64>, restarts_rotation: bool) -> bool {
+        let free = matches!(self.storage.session_halt_snapshot(session_id).await, Ok(None));
+        if free {
+            self.release_ring(session_id, mentions, restarts_rotation, None).await;
+        } else {
+            self.bridge.set_session_awaiting(session_id, "", false).await;
+        }
+        free
     }
 
     /// Clear exactly the halt a caller read; `false` when it stands no more.
@@ -2693,22 +2712,16 @@ impl AppState {
             (Some(claim), None) => claim.check(&self.bridge)?,
             (None, _) => {}
         }
-        // Before anything is lowered or posted: the halt its caller read is
-        // released, and any other refuses the resume. One whose wake fell due
-        // under a carried Pause is left to that wake (below).
+        // Before anything is lowered or posted: another halt than the one its
+        // caller read refuses the resume. That one is cleared below, once the
+        // row is stored, so a row that fails leaves it standing; when its wake
+        // fell due under a carried Pause, that wake clears it.
         let due = checked.and_then(|c| c.halt).filter(|halt| {
             halt.halt_id.is_some() && halt_wake_due(halt) && release.deleted_row().is_some_and(|p| p.carried)
         });
         if let Some(checked) = checked {
-            let stands = match checked.halt {
-                Some(halt) if due.is_none() => {
-                    let cleared = self.clear_checked_halt(session_id, halt).await?;
-                    checked.did(|did| did.halt_released = cleared);
-                    !cleared
-                }
-                _ => self.storage.session_halt_snapshot(session_id).await?.as_ref() != checked.halt,
-            };
-            anyhow::ensure!(!stands, HALT_CHANGED);
+            let standing = self.storage.session_halt_snapshot(session_id).await?;
+            anyhow::ensure!(standing.as_ref() == checked.halt, HALT_CHANGED);
         }
         // Clear the awaiting flag BEFORE posting the user's reply so the
         // activity state leaves `AwaitingUser`.
@@ -2808,10 +2821,34 @@ impl AppState {
         if let Some(checked) = checked.filter(|_| halt_wake.is_some()) {
             checked.did(|did| did.halt_released = true);
         }
+        // The cut holder is dealt first unless the message names someone;
+        // a fired wake's declarer is summoned after them.
+        let summon_too = |mentions: &mut Vec<i64>| {
+            if let (true, Some(holder)) = (mentions.is_empty(), cut_holder) {
+                mentions.push(holder);
+            }
+            for id in halt_wake.iter().flat_map(|(_, woken)| woken) {
+                if !mentions.contains(id) {
+                    mentions.push(*id);
+                }
+            }
+        };
+        let restarts_rotation = authored != Authored::ByController;
         let id = match broadcast_user_message(&self.storage, session_id, text, phase, reconcile, authored).await {
             Ok(id) => id,
             Err(e) => {
-                // No release follows, so nothing else would end the handoff.
+                // What was released by then, a Pause or the halt of a fired
+                // wake, is gone from the store: a ring that is not told would
+                // rest with nothing left to say why.
+                if checked.is_some() || halt_wake.is_some() {
+                    let mut mentions = Vec::new();
+                    summon_too(&mut mentions);
+                    let released = self.release_ring_if_free(session_id, mentions, restarts_rotation).await;
+                    if let Some(checked) = checked {
+                        checked.did(|did| did.ring_released = released);
+                    }
+                }
+                // No other release follows, so nothing else would end the handoff.
                 if let Some((token, _)) = halt_wake {
                     self.bridge.end_halt_handoff(session_id, token);
                 }
@@ -2824,27 +2861,16 @@ impl AppState {
         // follow. A participant that types `@advisor` writes text, and there is
         // no code anywhere that could act on it.
         let mut mentions = self.resolve_mentions(session_id, text).await;
-        // The cut holder is dealt first unless the message names someone;
-        // a fired wake's declarer is summoned after them.
-        if let (true, Some(holder)) = (mentions.is_empty(), cut_holder) {
-            mentions.push(holder);
-        }
-        if let Some((_, woken)) = &halt_wake {
-            for id in woken {
-                if !mentions.contains(id) {
-                    mentions.push(*id);
-                }
-            }
-        }
+        summon_too(&mut mentions);
         // Told AFTER the row exists, so the participant it wakes has something
         // to drain. Reversing these two hands out a turn over an empty backlog
         // and the message lands a turn late. Both halves of "the user responded"
         // ride this one call (rc3 D28).
         match checked {
-            None => self.user_responded(session_id, mentions, true, authored != Authored::ByController, None).await,
+            None => self.user_responded(session_id, mentions, true, restarts_rotation, None).await,
             Some(checked) => {
-                // The checked halt again: its due wake may not have fired. What
-                // cannot be read or cleared stands.
+                // The checked halt and no other; a wake that fired has cleared
+                // it. What cannot be cleared stands.
                 let mut cleared = false;
                 if let Some(halt) = checked.halt {
                     match self.clear_checked_halt(session_id, halt).await {
@@ -2852,17 +2878,13 @@ impl AppState {
                         Err(e) => tracing::warn!(session_id, ?e, "the halt a resume was to release could not be cleared"),
                     }
                 }
-                let free = matches!(self.storage.session_halt_snapshot(session_id).await, Ok(None));
-                if free {
-                    self.bridge.notify_ring_user_message(session_id, mentions, authored != Authored::ByController, Vec::new()).await;
-                } else {
-                    // Declared while this resume was under way: it keeps the ring
-                    // at rest, and the row above tells the session of the resume only.
-                    self.bridge.set_session_awaiting(session_id, "", false).await;
-                }
+                // Another one, declared while this resume was under way, keeps
+                // the ring at rest: the row above tells the session of the
+                // resume only.
+                let released = self.release_ring_if_free(session_id, mentions, restarts_rotation).await;
                 checked.did(|did| {
                     did.halt_released |= cleared;
-                    did.ring_released = free;
+                    did.ring_released = released;
                 });
             }
         }
