@@ -1,6 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { ReactNode } from "react";
+import { createElement, type ReactNode } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import type { StagedRead, StagedResponseView } from "../lib/bindings";
@@ -31,7 +31,7 @@ beforeEach(() => {
 /** Each card and the message box has a hook of its own. */
 const two = async (first = "s-1", second = "s-1") => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+  const wrapper = ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children);
   const box = renderHook(() => useStaged(first), { wrapper }).result;
   const card = renderHook(() => useStaged(second), { wrapper }).result;
   await waitFor(() => expect(box.current.known && card.current.known).toBe(true));
