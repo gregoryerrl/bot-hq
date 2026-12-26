@@ -162,4 +162,17 @@ mod tests {
         assert_eq!(super::super::merge(general.clone(), Some(project)).production_reads, vec!["gcloud run"]);
         assert_eq!(super::super::merge(general, Some(Policy::default())).production_reads, vec!["bq"]);
     }
+
+    /// An entry's words count also behind `&>file`, and in a shell that ends
+    /// the command there.
+    #[test]
+    fn both_outputs_in_one_redirection_hide_no_data_read() {
+        let policy = Policy { production_reads: vec!["reader run --prod".into()], ..Policy::default() };
+        for command in ["reader &>out run --prod", "reader run &>>out --prod", "true &>out reader run --prod"] {
+            assert!(match_command(&policy, command).is_some(), "{command}");
+        }
+        for command in ["reader &>out list", "echo reader &>out run"] {
+            assert_eq!(match_command(&policy, command), None, "{command}");
+        }
+    }
 }

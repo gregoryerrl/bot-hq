@@ -1396,6 +1396,17 @@ mod tests {
         }
     }
 
+    /// A keyword's words are found on both sides of `&>file`.
+    #[test]
+    fn both_outputs_in_one_redirection_split_no_keyword() {
+        for command in ["rm &>out -rf x", "git clean &>>out -df", "true &>out rm -r -f x"] {
+            assert!(gated(command), "{command}");
+        }
+        for command in ["ls &>out -la", "echo 'gh api' &>/dev/null", "gh pr view 5 &>out --json url"] {
+            assert!(!gated(command), "{command}");
+        }
+    }
+
     /// Word matching only adds hits: spellings the substring missed.
     #[test]
     fn word_matching_catches_spellings_the_substring_missed() {

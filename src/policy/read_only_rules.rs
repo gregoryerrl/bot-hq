@@ -1098,6 +1098,32 @@ mod tests {
         }
     }
 
+    /// Each of the three reads is judged with what stands behind `&>file`.
+    #[test]
+    fn both_outputs_in_one_redirection_open_none_of_the_three() {
+        for op in ["&>", "&>>", "&> ", "&>|", ">&|"] {
+            for command in [
+                format!("git apply --numstat x.patch {op}out --apply"),
+                format!("git apply --numstat {op}out --index x.patch"),
+                format!("git stash list {op}out --output=x"),
+                format!("git stash {op}out drop"),
+                format!("git apply {op}out x.patch"),
+                format!("gh api repos/o/r {op}out -X DELETE"),
+            ] {
+                assert_refused(&command);
+            }
+        }
+        for command in [
+            "git stash list &>/dev/null",
+            "git stash list &>>out -5",
+            "git apply --numstat x.patch &>out",
+            "git apply --numstat &>out x.patch",
+            "git log &>out -5",
+        ] {
+            assert_passes(command);
+        }
+    }
+
     /// Only the three opened kinds say which of their reads pass, and only to
     /// a participant they are open to.
     #[test]

@@ -224,6 +224,27 @@ mod tests {
         assert_eq!(READS_SAID.split(", ").count(), 6);
     }
 
+    /// The words behind `&>file` are gh's too.
+    #[test]
+    fn both_outputs_in_one_redirection_hide_no_word_of_gh() {
+        for (command, what) in [
+            ("gh &>out pr merge 5", "gh pr merge"),
+            ("gh pr &>>out merge 5", "gh pr merge"),
+            ("gh auth status &>out --show-token", "gh auth status --show-token"),
+            ("gh api repos/o/r &>out -X DELETE", "gh api repos/o/r"),
+        ] {
+            assert_eq!(said(command), [what], "{command}");
+        }
+        for command in [
+            "gh pr view 5 &>out",
+            "gh pr view 5 &>/dev/null --json url",
+            "gh &>>out pr view 5",
+            "gh api repos/o/r &>out --jq .x",
+        ] {
+            assert_eq!(said(command), Vec::<String>::new(), "{command}");
+        }
+    }
+
     #[test]
     fn a_plain_read_is_no_change() {
         for command in [

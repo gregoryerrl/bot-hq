@@ -509,6 +509,23 @@ mod tests {
         }
     }
 
+    /// A push is the same push with `&>file` in the middle of it.
+    #[test]
+    fn both_outputs_in_one_redirection_hide_no_push() {
+        let at = place();
+        for command in
+            ["git &>out -C inner push", "git -C inner &>>out push origin main", "timeout 5 git &>out -C inner push"]
+        {
+            held(at.judge(&asks(), command), command);
+        }
+        for command in ["git push &>out --no-verify", "git &>out push --no-verify"] {
+            assert_eq!(refused(at.judge(&asks(), command), command), HOOK_MUST_RUN, "{command}");
+        }
+        for command in ["git push &>out", "git push &>>out -u origin main", "git -C inner &>out status"] {
+            assert_eq!(at.judge(&asks(), command), None, "{command}");
+        }
+    }
+
     #[test]
     fn a_push_whose_hook_is_not_bot_hqs_is_held() {
         let at = place();

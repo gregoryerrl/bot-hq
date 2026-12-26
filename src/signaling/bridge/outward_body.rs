@@ -57,6 +57,25 @@ impl Word {
     pub(crate) fn may_split(&self) -> bool {
         self.unquoted_dynamic || self.unquoted_pattern
     }
+
+    fn operator(text: String) -> Self {
+        Self { literal_prefix: text.clone(), text, dynamic: false, op: true, unquoted_dynamic: false, unquoted_pattern: false }
+    }
+
+    /// `&>`, `&>>`, `&>|`: standard output and errors into one file.
+    fn is_both_outputs(&self) -> bool {
+        self.op && self.text.starts_with('&')
+    }
+
+    /// The words an operator takes, itself included: `>&1` and `<&-` name no
+    /// file behind them.
+    fn operator_width(&self) -> usize {
+        let duplicates = self
+            .text
+            .rsplit_once('&')
+            .is_some_and(|(_, fd)| !fd.is_empty() && fd.chars().all(|c| c.is_ascii_digit() || c == '-'));
+        if duplicates { 1 } else { 2 }
+    }
 }
 
 /// One simple command's words, the heredoc BODIES it declared (in order), and
@@ -228,18 +247,25 @@ fn segments(command: &str) -> Vec<Segment> {
                     }
                 }
             }
+            '&' if chars.get(i + 1) == Some(&'>') && chars.get(i + 2) != Some(&'(') => {
+                // `&>file`, `&>>file`: one redirection, and what stands behind
+                // its target still belongs to this command.
+                finish(&mut cur, &mut word, &mut started, &mut seg);
+                let mut op = String::from("&");
+                i += 1;
+                while i < chars.len() && matches!(chars[i], '>' | '|') {
+                    op.push(chars[i]);
+                    i += 1;
+                }
+                seg.words.push(Word::operator(op));
+            }
             ';' | '&' | '|' | '(' | ')' => {
                 finish(&mut cur, &mut word, &mut started, &mut seg);
                 // A single `|` (or `|&`) pipes into the next segment; `||`,
                 // `&&`, `;`, `&` and parens do not.
                 let pipe = c == '|' && chars.get(i + 1) != Some(&'|');
                 if c == '&' {
-                    // `&>` is a redirection, not the end of a background list.
-                    seg.end = match chars.get(i + 1) {
-                        Some('&') => SegmentEnd::And,
-                        Some('>') => SegmentEnd::Other,
-                        _ => SegmentEnd::Background,
-                    };
+                    seg.end = if chars.get(i + 1) == Some(&'&') { SegmentEnd::And } else { SegmentEnd::Background };
                 }
                 end_segment(&mut seg, &mut segs, pipe, &mut next_piped);
                 i += 1;
@@ -277,6 +303,11 @@ fn segments(command: &str) -> Vec<Segment> {
                         op.push(chars[i]);
                         i += 1;
                     }
+                    if op.ends_with(">&") && chars.get(i) == Some(&'|') {
+                        // zsh's `>&|file`.
+                        op.push('|');
+                        i += 1;
+                    }
                 }
                 let heredoc = op.starts_with("<<") && !op.starts_with("<<<");
                 let strip_tabs = heredoc && i < chars.len() && chars[i] == '-';
@@ -284,7 +315,7 @@ fn segments(command: &str) -> Vec<Segment> {
                     op.push('-');
                     i += 1;
                 }
-                seg.words.push(Word { text: op.clone(), dynamic: false, op: true, unquoted_dynamic: false, unquoted_pattern: false, literal_prefix: op });
+                seg.words.push(Word::operator(op));
                 if heredoc {
                     // The delimiter word follows (quotes around it are removed).
                     while i < chars.len() && matches!(chars[i], ' ' | '\t') {
@@ -527,6 +558,18 @@ fn simple_commands(command: &str, depth: usize) -> Vec<Cmd> {
     chained_commands(command, depth, &mut 0)
 }
 
+/// What a shell without `&>` (dash, a plain POSIX `sh`) runs behind it: to that
+/// one the `&` ends the command, the redirection stands alone, and the words
+/// behind its target are a command of their own, unless they begin with an
+/// option.
+fn read_without_both_outputs(seg: &Segment) -> Vec<Segment> {
+    let ops = seg.words.iter().enumerate().filter(|(_, w)| w.is_both_outputs());
+    ops.filter_map(|(at, _)| seg.words.get(at + 2..))
+        .filter(|rest| own_words(rest).first().is_some_and(|first| !first.text.starts_with('-')))
+        .map(|rest| Segment { words: rest.to_vec(), end: seg.end, ..Segment::default() })
+        .collect()
+}
+
 /// [`simple_commands`], numbering the `&&` chains from `last` on.
 fn chained_commands(command: &str, depth: usize, last: &mut usize) -> Vec<Cmd> {
     fn next(last: &mut usize) -> usize {
@@ -536,11 +579,16 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize) -> Vec<Cmd> {
     let segs = segments(command);
     let mut out = Vec::new();
     let mut chain = next(last);
-    for (idx, seg) in segs.iter().enumerate() {
+    let readings = segs.iter().enumerate().flat_map(|(idx, seg)| {
+        std::iter::once((idx, std::borrow::Cow::Borrowed(seg)))
+            .chain(read_without_both_outputs(seg).into_iter().map(move |rest| (idx, std::borrow::Cow::Owned(rest))))
+    });
+    for (idx, seg) in readings {
+        let seg = seg.as_ref();
         let words = &seg.words;
         // A part of a pipe can run in a shell of its own.
         let own_chain = chain;
-        if seg.end != SegmentEnd::And || seg.piped_from_prev {
+        if seg.end != SegmentEnd::And || seg.piped_from_prev || words.iter().any(Word::is_both_outputs) {
             chain = next(last);
         }
         if words.is_empty() {
@@ -1325,7 +1373,7 @@ pub(crate) fn extract(command: &str) -> Result<OutwardBodies, String> {
     for Cmd { tool, args, .. } in &commands {
         let mut i = 0;
         while i < args.len() {
-            if args[i].op && args[i].text.starts_with('>') {
+            if args[i].op && (args[i].text.starts_with('>') || args[i].is_both_outputs()) {
                 if let Some(target) = args.get(i + 1) {
                     written.push((target.text.clone(), None));
                 }
@@ -1641,7 +1689,8 @@ fn quotes_balance(command: &str) -> bool {
 
 /// What the Tool Gate matches a Bash line against (L): every command the
 /// line runs, as words (the segment's words before it, its tool, its
-/// arguments), and whether the line is RELAXABLE — the one shape in which a
+/// arguments; a second time without its redirections' targets when it has
+/// some), and whether the line is RELAXABLE — the one shape in which a
 /// keyword stops matching as a substring of the whole line:
 /// - the parser accounts for all of it: the quotes close, there is no
 ///   heredoc, no script it cannot read (`opaque`), and no command or process
@@ -1665,12 +1714,14 @@ pub(crate) fn gate_surface(command: &str) -> GateSurface {
     let cmds = simple_commands(command, 0);
     let commands = cmds
         .iter()
-        .map(|c| {
-            let mut words = c.prefix.clone();
-            words.push(c.tool.clone());
-            words.extend(c.args.iter().filter(|w| !w.op).map(|w| w.text.clone()));
-            words
+        .flat_map(|c| {
+            let line = |args: Vec<String>| [c.prefix.clone(), vec![c.tool.clone()], args].concat();
+            let all = c.args.iter().filter(|w| !w.op).map(|w| w.text.clone()).collect();
+            // A redirection's target does not come between a keyword's words.
+            let own = c.args.iter().any(|w| w.op).then(|| own_words(&c.args).into_iter().map(|w| w.text).collect());
+            [Some(line(all)), own.map(line)]
         })
+        .flatten()
         .collect();
     GateSurface { commands, relaxable: relaxable(command, &cmds) }
 }
@@ -1696,9 +1747,8 @@ fn relaxable(command: &str, cmds: &[Cmd]) -> bool {
             }
             if op.contains('>') {
                 // `>&2`, `2>&1`, `>&-`: an fd duplication — `[n]>&` and digits
-                // or `-`, nothing else. `>&file`, `&>`, `&>>` (the parser
-                // splits those at the `&`) and every other form write a file
-                // (EYES 9392b713).
+                // or `-`, nothing else. `>&file`, `&>`, `&>>` and every other
+                // form write a file (EYES 9392b713).
                 let dup = op
                     .split_once(">&")
                     .is_some_and(|(_, fd)| !fd.is_empty() && fd.chars().all(|c| c.is_ascii_digit() || c == '-'));
@@ -1757,13 +1807,11 @@ fn own_words(words: &[Word]) -> Vec<Word> {
             out.push(w.clone());
             continue;
         }
-        // `2>` is the word `2` and the operator; `>&1` has no target.
-        if out.last().is_some_and(|last| last.text.len() == 1 && last.text.as_bytes()[0].is_ascii_digit()) {
+        // `2>` is the word `2` and the operator; `&>` takes no number.
+        if !w.is_both_outputs() && out.last().is_some_and(|last| last.text.len() == 1 && last.text.as_bytes()[0].is_ascii_digit()) {
             out.pop();
         }
-        if !w.text.contains('&') || w.text.ends_with('&') {
-            i += 1;
-        }
+        i += w.operator_width() - 1;
     }
     out
 }
@@ -2612,6 +2660,55 @@ mod tests {
             .map(|s| s.words.into_iter().map(|w| w.text).collect::<Vec<_>>())
             .filter(|s| !s.is_empty())
             .collect()
+    }
+
+    /// `&>` is one redirection: what stands behind its target belongs to the
+    /// same command. Any other `&` still ends it.
+    #[test]
+    fn both_outputs_in_one_redirection_do_not_end_the_command() {
+        for (command, words) in [
+            ("tool a &>out b c", vec![vec!["a", "b", "c"], vec!["c"]]),
+            ("tool a &> out b", vec![vec!["a", "b"], vec![]]),
+            ("tool a&>>out b", vec![vec!["a", "b"], vec![]]),
+            ("tool a &>>  out b", vec![vec!["a", "b"], vec![]]),
+            ("tool a &>|out b", vec![vec!["a", "b"], vec![]]),
+            ("tool a >&|out b", vec![vec!["a", "b"]]),
+            ("tool 5 &>out b", vec![vec!["5", "b"], vec![]]),
+            ("tool a &>out", vec![vec!["a"]]),
+            ("tool a &>/dev/null; other b", vec![vec!["a"], vec!["b"]]),
+            ("tool a &>out & other b", vec![vec!["a"], vec!["b"]]),
+            ("tool a &>out && other b", vec![vec!["a"], vec!["b"]]),
+            ("tool a &>out | other b", vec![vec!["a"], vec!["b"]]),
+            ("tool a & other b", vec![vec!["a"], vec!["b"]]),
+            ("tool a >out & other b", vec![vec!["a"], vec!["b"]]),
+            ("tool a '&>' b", vec![vec!["a", "&>", "b"]]),
+            ("tool a \\&\\> b", vec![vec!["a", "&>", "b"]]),
+            ("tool \"a &> b\" c", vec![vec!["a &> b", "c"]]),
+        ] {
+            let runs: Vec<Vec<String>> =
+                commands_run(command).into_iter().map(|run| run.words.into_iter().map(|w| w.text).collect()).collect();
+            assert_eq!(runs, words, "{command}");
+        }
+        // The second reading is what a shell without `&>` runs.
+        let tools: Vec<String> = commands_run("tool a &>out other b").into_iter().map(|run| run.tool).collect();
+        assert_eq!(tools, ["tool", "other"]);
+        let ends: Vec<SegmentEnd> = segments("a &>x b & c").iter().map(|s| s.end).collect();
+        assert_eq!(ends, [SegmentEnd::Background, SegmentEnd::Other]);
+    }
+
+    /// The publication check reads the whole call, and knows a file that such
+    /// a redirection writes.
+    #[test]
+    fn both_outputs_in_one_redirection_hide_nothing_a_call_publishes() {
+        for command in ["gh api repos/o/r/issues &>out -f title=x", "gh api repos/o/r &>>out -X DELETE"] {
+            assert!(is_outward(command), "{command}");
+        }
+        for command in ["gh api repos/o/r/issues &>out", "gh api repos/o/r/issues &>out --jq .x", "ls &>out -la"] {
+            assert!(!is_outward(command), "{command}");
+        }
+        let found = extract("gh issue comment 5 &>out --body-file notes.md").unwrap();
+        assert_eq!(found.files, ["notes.md"]);
+        assert!(extract("cat x &> notes.md && gh issue comment 5 --body-file notes.md").is_err());
     }
 
     /// Feedback #260: every edit that carries a body, whatever stands around
