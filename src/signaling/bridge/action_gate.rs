@@ -426,14 +426,17 @@ impl SignalingBridge {
         anyhow::ensure!(configured.len() == registered.len() && configured.iter().all(|s| registered.contains(s)),
             "outward publish held: reviewer registration does not match the enabled roster; restore the reviewer before automatic publication");
         let named = self.reader_named(session_id, agent, command, approve_after).await?;
-        if let Some(reviewer) = self.reviewer_dead(session_id, agent, named.as_deref()) {
+        // A queued gate waits for its own asker's reviewer, whoever issues it again.
+        let standing = storage.active_gate_for_command(session_id, command).await?.filter(|gate| gate.status == "queued");
+        let asker = standing.as_ref().map_or(agent, |gate| gate.agent.as_str());
+        if let Some(reviewer) = self.reviewer_dead(session_id, asker, named.as_deref()) {
             anyhow::bail!("outward publish held: reviewer {reviewer} is dead; restore it or request the existing reviewer override");
         }
         // Validate revised content before dedupe can update its digest/body
         // pointer. Otherwise an empty or unreadable revision could be blessed
         // by a later review of the queue's diagnostic text.
         let review = self
-            .outward_review_check(session_id, agent, command, named.as_deref())
+            .outward_review_check(session_id, asker, command, named.as_deref())
             .await?;
         if let OutwardReview::Refuse(reason) = &review {
             anyhow::bail!("{reason}");
@@ -1119,6 +1122,8 @@ impl SignalingBridge {
         let explicit = intent != ReviewIntent::Routine;
         let named = self.reader_named(session_id, agent, command, approve_after).await?;
         let mut upgraded = None;
+        // Whose reviewer a gate waits for: its own asker's, whoever issues it again.
+        let mut asker = agent.to_string();
         // Bound first: the `if let` scrutinee's guard would otherwise live
         // across the awaits below, and the explicit branch locks storage again.
         let storage = self.storage.lock().await.clone();
@@ -1136,6 +1141,9 @@ impl SignalingBridge {
                 }
                 if row.status == "auto_running" {
                     anyhow::bail!("the identical automatic run was already claimed (gate_id: {}); approval cannot be added retroactively. Read gate_status; nothing new was parked or run", row.choice_id);
+                }
+                if row.status == "queued" {
+                    asker.clone_from(&row.agent);
                 }
                 let automatic = row.status == "queued" && !row.approval_required;
                 if automatic && storage.require_queued_gate_approval(&row.choice_id).await? != 1 {
@@ -1243,7 +1251,7 @@ impl SignalingBridge {
             "gated command"
         };
         if outward_command(command) || reviewed_read || explicit {
-            if let Some(reviewer) = self.reviewer_dead(session_id, agent, named.as_deref()) {
+            if let Some(reviewer) = self.reviewer_dead(session_id, &asker, named.as_deref()) {
                 let now = body_files_sha(&self.read_body_files(session_id, command).await).and_then(Result::ok);
                 self.refuse_if_withdrawn(session_id, command, what, now.as_deref()).await?;
                 anyhow::bail!(
@@ -1263,11 +1271,9 @@ impl SignalingBridge {
                     // a changed body is the revision step of feedback #69
                     // (re-posted for the reviewer, the advisory settled); with
                     // the body unchanged this is the plain dedupe.
-                    // Its asker's reviewer, whoever issues it again.
-                    let asker = storage.get_tray_entry(&existing).await?.map_or_else(|| agent.to_string(), |row| row.agent);
                     if let Some(reviewer) = self.queued_reviewer(session_id, &asker, named.as_deref()).await {
                         if upgraded.is_some() {
-                            if let OutwardReview::Refuse(reason) = self.outward_review_check(session_id, agent, command, named.as_deref()).await? {
+                            if let OutwardReview::Refuse(reason) = self.outward_review_check(session_id, &asker, command, named.as_deref()).await? {
                                 anyhow::bail!("{reason}");
                             }
                         }
@@ -5385,6 +5391,49 @@ mod tests {
         assert!(body_row_of(&two.storage, &gate).await > before, "revised");
         assert_eq!(two.summoned(), vec![two.second]);
         two.waits_for_the_second(&gate, 1).await;
+    }
+
+    /// Nor is it held for the health of another one: a queued gate waits for its
+    /// own reviewer, also when that reviewer issues it again.
+    #[tokio::test]
+    async fn a_reissue_by_its_reviewer_asks_after_nobody_elses_health() {
+        // Queued for a card; queued as automatic, and a card is asked for now;
+        // queued as automatic, and issued as such again.
+        for step in ["card", "upgraded", "automatic"] {
+            for named in [false, true] {
+                let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+                let mut two = TwoReviewers::new(&data, &repo).await;
+                sqlx::query("UPDATE session_participants SET capabilities = ? WHERE slug = 'eyes' OR slug = 'eyes-2'")
+                    .bind("[\"read_channel\",\"post_channel\",\"file_finding\",\"edit_files\"]")
+                    .execute(two.storage.pool()).await.unwrap();
+                tool_gate::save(data.path(), &[gk("gh", GateMode::AutoAllow)]).unwrap();
+                let (its, its_id, other) = if named { ("eyes-2", two.second, "eyes") } else { ("eyes", two.first, "eyes-2") };
+                let command = format!("gh issue create --title fixture --body-file {}", two.path);
+                let after = named.then_some("eyes-2 has read it");
+                if step == "card" {
+                    two.bridge.park_gated_command_with("s1", "hands", &command, after, None).await.unwrap();
+                } else {
+                    two.bridge.prepare_auto_publication("s1", "hands", &command, after, None).await.unwrap();
+                }
+                let gate = two.queued(&command).await;
+                two.summoned();
+                two.bridge.notify_agent_health("s1".into(), other, "dead");
+                std::fs::write(&two.path, "Another text.").unwrap();
+                let again = if step == "automatic" {
+                    two.bridge.prepare_auto_publication("s1", its, &command, None, None).await.map(|_| ())
+                } else {
+                    two.bridge.park_gated_command("s1", its, &command).await.map(|_| ())
+                };
+                assert!(again.is_ok(), "{step}, {its}: {again:?}");
+                assert_eq!(two.queued(&command).await, gate, "{step}, {its}");
+                assert_eq!(two.summoned(), vec![its_id], "{step}, {its}");
+                // Its own reviewer's health still counts, whoever issues it.
+                two.bridge.notify_agent_health("s1".into(), other, "running");
+                two.bridge.notify_agent_health("s1".into(), its, "dead");
+                let refused = two.bridge.park_gated_command("s1", other, &command).await.unwrap_err().to_string();
+                assert!(refused.contains(&format!("the reviewer ({its}) is dead")), "{step}, {its}: {refused}");
+            }
+        }
     }
 
     /// The reviewer a gate names left the session: the first one there takes the
