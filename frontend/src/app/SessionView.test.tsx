@@ -72,6 +72,7 @@ const readingsCall = vi.hoisted(() => ({
 // Keyed invoke mock: `get_session` must return a session row or the view
 // renders its not-found state; everything else gets an empty default.
 const tray: { rows: unknown[] } = { rows: [] };
+const stage = vi.hoisted(() => ({ slot: null as { id: string; text: string; picks: unknown[] } | null }));
 
 /** A pending APPROVAL row — `isApproval` is options === ["Approve","Reject"].
  *  rc3 D33 gives an approval the input slot, which UNMOUNTS ChatInput. */
@@ -124,7 +125,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "list_session_participants":
         return Promise.resolve(roster.rows);
       case "get_staged_response":
-        return Promise.resolve(null);
+        return Promise.resolve(stage.slot);
       case "list_session_tray":
         return Promise.resolve(tray.rows);
       case "rename_session":
@@ -211,6 +212,7 @@ beforeEach(() => {
   phaseFixture.value = null;
   advanceCall.args = null;
   tray.rows = [];
+  stage.slot = null;
   localStorage.clear();
 });
 
@@ -642,9 +644,13 @@ describe("SessionView context readings (rc3 P7)", () => {
   /// the input slot, so `ChatInput` is UNMOUNTED and cannot do the clearing.
   it("clears the persisted draft even with the composer unmounted", async () => {
     tray.rows = [APPROVAL_ROW];
-    localStorage.setItem(draftKeyFor("s1"), "queued while they work");
-    renderSessionView();
+    const client = newClient();
+    const key = ["get_staged_response", { sessionId: "s1" }];
+    stage.slot = { id: "A", text: "queued while they work", picks: [] };
+    localStorage.setItem(draftKeyFor("s1"), stage.slot.text);
+    renderSessionView(client);
     await screen.findByLabelText("Workspace");
+    await waitFor(() => expect(client.getQueryData(key)).toEqual(stage.slot));
     // The gate has the slot, so there is no COMPOSER to hear the tick. The
     // property is the composer's absence, not a textbox-free page — the gate
     // legitimately carries its own small <input> now (the Batch-8
@@ -660,7 +666,9 @@ describe("SessionView context readings (rc3 P7)", () => {
     };
     const deliver = events.__listeners.get("session:stage_delivered");
     expect(deliver, "the window must subscribe to session:stage_delivered").toBeTruthy();
-    await act(async () => deliver!({ payload: { session_id: "s1" } }));
+    stage.slot = null;
+    await act(async () => deliver!({ payload: { session_id: "s1", id: "A" } }));
+    expect(client.getQueryData(key)).toBeNull();
 
     expect(
       localStorage.getItem(draftKeyFor("s1")),
