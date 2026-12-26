@@ -1100,28 +1100,40 @@ mod tests {
         assert_eq!(bare, "ticket-canary-0301\n", "a bare value has no shape to find");
     }
 
+    /// Makes `program` a script with this text. Another process writes it: a
+    /// child started by a test beside this one could hold a file open that we
+    /// wrote, and Linux runs no program that is open for writing.
+    #[cfg(unix)]
+    fn write_program(program: &Path, text: &str) {
+        let source = program.with_extension("txt");
+        std::fs::write(&source, text).unwrap();
+        let made = std::process::Command::new("/bin/sh")
+            .args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\"", "sh"])
+            .args([source.as_path(), program])
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
     /// #235, in a real shell: the line keeps the runtime's proxy and still
     /// unsets the user's credential (the names printed are the program's own
     /// answer for this environment).
     #[cfg(unix)]
     #[test]
     fn in_a_real_shell_the_runtimes_proxy_survives_the_env_file_line() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bot-hq");
         let env = runtime_env();
         // The stand-in answers as the program does for this environment,
         // with the flag or without it.
-        std::fs::write(
+        write_program(
             &fake,
-            format!(
+            &format!(
                 "#!/bin/sh\ncase \"$*\" in\n  *--sandboxed*) printf '%s' '{}' ;;\n  *) printf '%s' '{}' ;;\nesac\n",
                 private_env_names_output(env.clone(), true),
                 private_env_names_output(env.clone(), false),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         for (sandboxed, expected) in [(true, "http://srt-canary:ticket-canary-0301@localhost:53111|ticket-canary-0301|gone"), (false, "gone|gone|gone")] {
         let line = env_file_line(&fake, dir.path(), sandboxed);
         for shell in ["/bin/sh", "/bin/zsh", "/bin/bash"] {
@@ -1162,11 +1174,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_env_file_line_unsets_the_printed_names_in_a_real_shell() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("fake bot-hq");
-        std::fs::write(&fake, "#!/bin/sh\nprintf 'CANARY_A_TOKEN\\nCANARY_B_PASSWORD\\n'\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&fake, "#!/bin/sh\nprintf 'CANARY_A_TOKEN\\nCANARY_B_PASSWORD\\n'\n");
         let line = env_file_line(&fake, dir.path(), false);
         for shell in ["/bin/sh", "/bin/zsh", "/bin/bash"] {
             if !Path::new(shell).exists() {
@@ -1200,7 +1210,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn paths_with_shell_characters_reach_the_program_unchanged_and_the_scrub_runs() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let odd = "a $HOME `echo x` \"q\" 'it' ; | & * ? ~ (b)";
         let place = root.path().join(odd);
@@ -1211,16 +1220,14 @@ mod tests {
         // The stand-in records each call's arguments, one per line; asked for
         // the names it prints one; asked to arm, it appends the real line.
         let armed = env_file_line(&exe, &data, false);
-        std::fs::write(
+        write_program(
             &exe,
-            format!(
+            &format!(
                 "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {rec}; done; printf -- '--\\n' >> {rec}\ncase \"$2\" in\n  private-env-names) printf 'CANARY_C_TOKEN\\n' ;;\n  private-env-file) printf '%s' {line} >> \"$CLAUDE_ENV_FILE\" ;;\nesac\n",
                 rec = sh_quote(&record.to_string_lossy()),
                 line = sh_quote(&armed),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let env_file = root.path().join("env file.sh");
         let group = env_scrub_group(&exe, &data, false);
         let hook = group["hooks"][0]["command"].as_str().unwrap();
