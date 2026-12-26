@@ -12,7 +12,7 @@ use super::parts::{self, CardRow};
 use super::query::Kind;
 use super::*;
 use sqlx::{FromRow, Row};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 const BATCH_ROWS: usize = 500;
@@ -143,9 +143,10 @@ pub struct Indexer {
     directions_read: i64,
     sessions: HashMap<String, i64>,
     documents: HashMap<i64, DocState>,
-    cards: HashMap<i64, i64>,
-    /// The last card the sweep that runs has passed; 0 between two sweeps.
-    card: i64,
+    cards: BTreeMap<i64, i64>,
+    /// The last card the sweep that runs has passed, and the last one there was
+    /// when it began; none between two sweeps.
+    card: Option<(i64, i64)>,
     /// The Library's files by project and path, with the index's number of each.
     files: HashMap<(String, String), (i64, FileState)>,
     pub counts: Counts,
@@ -208,8 +209,8 @@ impl Indexer {
             directions_read: 0,
             sessions: HashMap::new(),
             documents: HashMap::new(),
-            cards: HashMap::new(),
-            card: 0,
+            cards: BTreeMap::new(),
+            card: None,
             files: HashMap::new(),
             counts: Counts::default(),
         };
@@ -534,26 +535,41 @@ impl Indexer {
 
     /// Bring up to date the next cards, in the order of their numbers: one
     /// batch is read, whether they changed or not, for the table has nothing
-    /// that tells. False after the last ones; the next call begins at the first.
+    /// that tells, and at most a batch of those that went is taken out. False
+    /// behind the last one there was at the first call; the next call begins
+    /// again, and has what came meanwhile.
     pub async fn sweep_cards(&mut self) -> Result<bool, Trouble> {
         let step = "reading cards";
-        // The rows' sizes first, so that one batch never holds much text.
-        let sizes = format!("SELECT id, {} FROM session_tray WHERE id > ? ORDER BY id LIMIT {BATCH_ROWS}", CardRow::BYTES);
-        let ahead: Vec<(i64, i64)> = sqlx::query_as(&sizes).bind(self.card).fetch_all(&mut self.record).await.record(step)?;
-        let (mut last, mut bytes, mut taken) = (self.card, 0, 0);
-        for (id, size) in &ahead {
-            if bytes > 0 && bytes + size > BATCH_BYTES {
-                break;
-            }
-            (last, bytes, taken) = (*id, bytes + size, taken + 1);
-        }
-        let ended = taken == ahead.len() && taken < BATCH_ROWS;
-        let sql = format!("SELECT {} FROM session_tray WHERE id > ? AND id <= ?", CardRow::columns());
-        let rows: Vec<CardRow> = sqlx::query_as(&sql).bind(self.card).bind(last).fetch_all(&mut self.record).await.record(step)?;
-        // Behind the last card there is none any more.
+        let (card, until) = match self.card {
+            Some(place) => place,
+            None => (0, sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM session_tray").fetch_one(&mut self.record).await.record(step)?),
+        };
+        // Measured and read in ONE statement: a card can grow between two.
+        let sql = format!(
+            "WITH ahead AS (SELECT id, {} AS bytes FROM session_tray WHERE id > ? AND id <= ? ORDER BY id LIMIT {BATCH_ROWS}), \
+                 sums AS (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS place, SUM(bytes) OVER (ORDER BY id) AS upto FROM ahead) \
+             SELECT {} FROM session_tray WHERE id IN (SELECT id FROM sums WHERE place = 1 OR upto <= {BATCH_BYTES}) ORDER BY id",
+            CardRow::BYTES,
+            CardRow::columns()
+        );
+        let rows: Vec<CardRow> = sqlx::query_as(&sql).bind(card).bind(until).fetch_all(&mut self.record).await.record(step)?;
+        // Behind the last card there is none that is known.
+        let last = rows.last().map_or(until, |r| r.id);
+        let ended = last == until;
         let there: HashSet<i64> = rows.iter().map(|r| r.id).collect();
-        let passed = |id: i64| id > self.card && (ended || id <= last);
-        let gone: Vec<i64> = self.cards.keys().filter(|id| passed(**id) && !there.contains(id)).copied().collect();
+        let passed = self.cards.range(card + 1..=if ended { i64::MAX } else { last }).map(|(id, _)| *id);
+        let mut gone: Vec<i64> = passed.filter(|id| !there.contains(id)).take(BATCH_ROWS + 1).collect();
+        // More than a batch of them went: the next call reads the same cards
+        // again and takes out the next ones.
+        let left = gone.len() > BATCH_ROWS;
+        gone.truncate(BATCH_ROWS);
+        let next = if left {
+            Some((card, until))
+        } else if ended {
+            None
+        } else {
+            Some((last, until))
+        };
         let known: Vec<Option<i64>> = rows.iter().map(|r| self.cards.get(&r.id).copied()).collect();
         let mask = self.mask;
         let made = off_thread(move || {
@@ -570,10 +586,9 @@ impl Indexer {
             made
         })
         .await?;
-        let next = if ended { 0 } else { last };
         if made.is_empty() && gone.is_empty() {
             self.card = next;
-            return Ok(!ended);
+            return Ok(next.is_some());
         }
         let step = "writing cards";
         let mut tx = self.index.begin().await.index(step)?;
@@ -597,7 +612,7 @@ impl Indexer {
         }
         self.cards.extend(states);
         self.card = next;
-        Ok(!ended)
+        Ok(next.is_some())
     }
 
     /// Bring up to date the Library's files that changed, as the Library's own

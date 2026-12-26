@@ -353,6 +353,93 @@ async fn the_cards_are_read_a_batch_at_a_time() {
     assert_eq!(indexer.counts.cards, 10, "once is enough");
 }
 
+/// What a batch holds is measured at the moment it is read: cards that grow
+/// meanwhile do not make it larger. The reading is stopped at each of its waits
+/// in turn and the cards grow there.
+#[tokio::test]
+async fn cards_that_grow_while_they_are_read_stay_a_batch() {
+    for waits in 1..60 {
+        let f = fixture().await;
+        for n in 0..10 {
+            f.card(&format!("c-{n}"), "zebra?", &["yes"]).await;
+        }
+        let mut indexer = f.indexer().await.unwrap();
+        let ended = {
+            let mut sweep = Box::pin(indexer.sweep_cards());
+            let mut ended = false;
+            for _ in 0..waits {
+                if let std::task::Poll::Ready(more) = futures::poll!(&mut sweep) {
+                    more.unwrap();
+                    ended = true;
+                    break;
+                }
+                // What it waits for is there when it goes on.
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+            sqlx::query("UPDATE session_tray SET prompt = ?").bind("word ".repeat(60_000)).execute(f.db.pool()).await.unwrap();
+            if !ended {
+                sweep.await.unwrap();
+            }
+            ended
+        };
+        assert!(indexer.counts.text_bytes < 1_100_000, "stopped at wait {waits}, one batch held {} bytes", indexer.counts.text_bytes);
+        if ended {
+            // Every wait had its turn.
+            return assert!(waits > 2, "{waits}");
+        }
+    }
+    panic!("it never came to an end");
+}
+
+/// A sweep ends at the last card there was when it began, however fast others
+/// arrive; the next one has those.
+#[tokio::test]
+async fn a_sweep_of_the_cards_ends_while_others_arrive() {
+    let f = fixture().await;
+    // Two of them are more than a batch, so each call takes one.
+    let long = format!("zebra {}", "word ".repeat(120_000));
+    for n in 0..3 {
+        f.card(&format!("c-{n}"), &long, &["yes"]).await;
+    }
+    let mut indexer = f.indexer().await.unwrap();
+    let mut calls = 1;
+    while indexer.sweep_cards().await.unwrap() {
+        f.card(&format!("later-{calls}"), &long, &["yes"]).await;
+        calls += 1;
+        assert!(calls < 8, "it does not end");
+    }
+    assert_eq!((calls, indexer.counts.cards), (3, 3));
+    while indexer.sweep_cards().await.unwrap() {}
+    assert_eq!(indexer.counts.cards, 5, "what came meanwhile");
+}
+
+/// One call takes out one batch of the cards that went, however many did.
+#[tokio::test]
+async fn the_cards_that_went_are_taken_out_a_batch_at_a_time() {
+    let f = fixture().await;
+    for n in 0..1_100 {
+        f.card(&format!("c-{n}"), "zebra?", &["yes"]).await;
+    }
+    let (_, mut indexer) = f.indexed().await;
+    let mut read = read_options(&f.path.with_file_name(FILE_NAME)).connect().await.unwrap();
+    let mut held = async || -> i64 { sqlx::query_scalar("SELECT COUNT(*) FROM card").fetch_one(&mut read).await.unwrap() };
+    // The first cards stay: some went between two that are there, some behind.
+    for (gone, left) in [("id BETWEEN 3 AND 1000", 102), ("1 = 1", 0)] {
+        sqlx::query(&format!("DELETE FROM session_tray WHERE {gone}")).execute(f.db.pool()).await.unwrap();
+        let mut before = held().await;
+        loop {
+            let more = indexer.sweep_cards().await.unwrap();
+            let now = held().await;
+            assert!(before - now <= 500, "one call took out {}", before - now);
+            before = now;
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(before, left, "{gone}");
+    }
+}
+
 /// The cards of several batches follow the record: one that changed behind a
 /// batch in which nothing did, and those that went, wherever they stood.
 #[tokio::test]

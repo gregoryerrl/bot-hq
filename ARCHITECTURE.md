@@ -3823,8 +3823,10 @@ it came; it rests after each batch for as long as the batch took. Then it looks
 every 2 s for something new. Documents and cards are compared at most once in
 100 times the duration of the last comparison, and the Library's files with
 them. A card's row has nothing that says it changed, so a comparison reads them
-all, in the order of their numbers and a batch at a time, and takes a card out
-when a batch passes its number and does not find it. Trouble is tried again after 5 s
+all, in the order of their numbers and a batch at a time, each measured and read
+in one statement, and takes a card out when a batch passes its number and does
+not find it, at most 500 in one write. It ends at the last card there was when
+it began; what came meanwhile is the next one's. Trouble is tried again after 5 s
 up to 10 min; `find_state` says `starting`, `building`, `complete`,
 `low_disk` or `failed`. Putting the first build together writes the index once
 more through its write-ahead log, so it takes about twice the file's size for a
