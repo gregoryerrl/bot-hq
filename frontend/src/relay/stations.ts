@@ -21,6 +21,7 @@ import type {
 import { chatRows as toolRows, isPassNotice } from "../lib/chatRows";
 import { haltStanding, haltWords, openCards, waitingCount, wakingWords, type DocsCount, type Waiting } from "../lib/standing";
 import { formatShort, parseUtcMs } from "../lib/time";
+import type { TurnStarts } from "../stores/activity";
 import type { Card } from "./cards";
 import { workItems, type Member, type Move, type WorkItem } from "./model";
 import { plainLine } from "../lib/plainLine";
@@ -199,6 +200,8 @@ export function stations(input: {
   /** Every open document for the user. */
   docs: ActionItemView[];
   paused: (sessionId: string) => boolean;
+  /** The turns that run in it ({@link newestOwn}). */
+  turn: (sessionId: string) => TurnStarts | null;
   /** Every item on the Desk. */
   items: WorkItem[];
   driverOf: DriverOf;
@@ -216,7 +219,7 @@ export function stations(input: {
       const project = projectOf[c.session_id];
       const items = stationItems({ sessionId: c.session_id, project }, input.items, driverOf);
       const yours = stationYours({ sessionId: c.session_id, needs: needs[c.session_id], cards, docs, items });
-      const said = ownRows(c.last, c.slugs).pop();
+      const said = newestOwn(c.last, c.slugs, input.turn(c.session_id));
       return [
         {
           sessionId: c.session_id,
@@ -340,6 +343,17 @@ export function ownRows(messages: AgentMessage[], slugs: string[]): ChatRow[] {
       .map((m) => ({ id: m.id, at: m.created_at, slug: m.author, text: m.content })),
     ...haltRows(messages, slugs),
   ].sort((a, b) => a.id - b.id);
+}
+
+/** The last of them, as a line repeats it. A halt's words are those of a halt
+ *  that has ended once a turn runs, and say so. `turn`: the turns that run, with
+ *  the starts that are known; `null` for none. */
+export function newestOwn(messages: AgentMessage[], slugs: string[], turn: TurnStarts | null): ChatRow | undefined {
+  const row = ownRows(messages, slugs).pop();
+  if (!row?.halt || !turn) return row;
+  // Its own turn can still be ending.
+  if (Object.values(turn).some((start) => parseUtcMs(row.at) >= start)) return row;
+  return { ...row, text: `before this turn: ${plainLine(row.text)}` };
 }
 
 /** Can a new row change what {@link ownRows} gives, or the user's own words? A

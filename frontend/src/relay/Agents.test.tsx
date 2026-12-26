@@ -43,8 +43,13 @@ let cards: unknown[];
 let haltDriver: unknown = null;
 let openDocs = 0;
 let moreTasks: unknown[] = [];
+/** The Driver's runtime and its newest own row. */
+let driverRun: object;
+let driverLast: object;
 
 beforeEach(() => {
+  driverRun = live("s-drv", "idle");
+  driverLast = { id: 5, session_id: "s-drv", author: "driver", kind: "text", content: "Installed and checked.", created_at: "2026-12-21T10:00:00Z" };
   openDocs = 0;
   moreTasks = [];
   cards = [];
@@ -66,7 +71,7 @@ beforeEach(() => {
         ];
       case "get_session_runtime":
         if (runtimeFails) throw { kind: "DbError", message: "unreadable" };
-        return [live("s-drv", "idle"), live("s-busy", busyDone ? "idle" : "busy"), live("s-halt", "idle"), live("s-rest", "paused", "at_rest")];
+        return [driverRun, live("s-busy", busyDone ? "idle" : "busy"), live("s-halt", "idle"), live("s-rest", "paused", "at_rest")];
       case "list_session_halts":
         return [{ session_id: "s-halt", declared_by: "hands", reason: "pick one", declared_at: "2026-12-21T10:00:00Z", wake_at: null, driver: haltDriver }];
       case "list_pending_tray":
@@ -78,7 +83,7 @@ beforeEach(() => {
           {
             session_id: "s-drv",
             slugs: ["driver"],
-            last: [{ id: 5, session_id: "s-drv", author: "driver", kind: "text", content: "Installed and checked.", created_at: "2026-12-21T10:00:00Z" }],
+            last: [driverLast],
           },
         ];
       case "get_session_pause":
@@ -156,6 +161,17 @@ describe("Agents", () => {
     expect(held.getByText("halted — pick one")).toBeInTheDocument();
     expect(await main().findByText("Nothing waits on you")).toBeInTheDocument();
     expect(main().queryByRole("region", { name: "Your move" })).toBeNull();
+  });
+
+  it("says that a working Driver's halt words are from before the turn that runs", async () => {
+    driverRun = { ...live("s-drv", "busy"), busy_slots: [0], busy_turns: [{ slot: 0, started_at: "2026-12-21T10:40:00Z" }] };
+    driverLast = {
+      id: 5, session_id: "s-drv", author: "driver", kind: "tool_use", created_at: "2026-12-21T10:00:00Z",
+      content: JSON.stringify({ input: { reason: "The install is asked for." }, name: "mcp__bot-hq-signaling__halt", tool_use_id: "t5" }),
+    };
+    renderAgents();
+    const working = within(await main().findByRole("region", { name: "Working" }));
+    expect((await working.findByText(/ago/)).parentElement).toHaveTextContent(/ago · before this turn: The install is asked for\.$/);
   });
 
   it("keeps a halted session with an open card under the user's move", async () => {

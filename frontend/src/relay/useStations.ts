@@ -34,7 +34,11 @@ export function useStations(desk: Desk) {
   const { projectOf, reads } = useSessionProjects(desk.controllers.map((c) => c.session_id));
   const activity = useActivityStore((s) => s.bySession);
   const busyFlags = useActivityStore((s) => s.busyBySession);
+  const starts = useActivityStore((s) => s.startedBySession);
   const now = useNow(30_000);
+  // The message box's rule (`useWorking`): the one word for a session's state
+  // can say that it waits while its turn still runs.
+  const working = (id: string) => isLocked(activity[id], busyFlags[id]);
   const state = desk.reads.state !== "ready" ? desk.reads : readState(reads);
   useEffect(() => note(desk.halts), [desk.halts]);
   const stood = useRef<{ list: Station[]; rest: Undriven | null } | null>(null);
@@ -48,6 +52,7 @@ export function useStations(desk: Desk) {
       cards: desk.cards,
       docs: docs.items ?? [],
       paused: (id) => activity[id] === "paused",
+      turn: (id) => (working(id) ? (starts[id] ?? {}) : null),
       items: desk.items,
       driverOf: desk.driverOf,
       now,
@@ -55,8 +60,5 @@ export function useStations(desk: Desk) {
     stood.current = { list, rest: noDriver(desk.items, list, desk.driverOf, desk.cards, docs.items ?? []) };
   }
   const { list, rest } = stood.current ?? { list: [], rest: null };
-  // The message box's rule (`useWorking`): the one word for a session's state
-  // can say that it waits while its turn still runs.
-  const working = (id: string) => isLocked(activity[id], busyFlags[id]);
   return { state, stood: stood.current !== null, list, rest, docs, working, now };
 }

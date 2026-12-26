@@ -414,6 +414,18 @@ describe("the Driver radio", () => {
     await waitFor(() => expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent("working now · tuned in · last said 20m ago"));
   });
 
+  it("says of an ended halt's words that they are from before the turn that runs", async () => {
+    cardless = true;
+    runtime = [
+      { session_id: "s-drv", activity: "busy", slot0_busy: true, slot1_busy: false, busy_slots: [0], busy_turns: [{ slot: 0, started_at: "2026-12-21T10:40:00Z" }], slot0_health: null, slot1_health: null, attention: null },
+    ];
+    controllers = [{ session_id: "s-drv", slugs: ["driver"], last: [haltCall(11, "The install is asked for.", { at: "2026-12-21T10:00:00Z" })] }];
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    expect(await within(station).findByText("before this turn: The install is asked for.")).toBeInTheDocument();
+    expect(station).toHaveTextContent("working now");
+  });
+
   it("says at the station and in Control that a Driver works while its box does, though its halt is on record", async () => {
     // One word for the session ranks the halt over the turn that still ends.
     runtime = [

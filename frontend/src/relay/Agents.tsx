@@ -10,7 +10,7 @@ import { Fold } from "./Fold";
 import { asLine, HELD, taskGroups, waitsForUser } from "./model";
 import { pauseWords } from "./pauseWords";
 import { relaySessionPath, relayTaskPath } from "./shellSetting";
-import { ownRows } from "./stations";
+import { newestOwn } from "./stations";
 import {
   askingIn,
   projectWords,
@@ -28,6 +28,7 @@ import {
   useTaskDrivers,
 } from "./useRelayData";
 import { When } from "./When";
+import { startsBySlot } from "../stores/runtime";
 
 const sessionPath = relaySessionPath;
 const taskPath = (project: string, task: TaskView) => relayTaskPath(project, task.id);
@@ -153,7 +154,8 @@ export function Agents() {
           drivers,
           driverSaid: Object.fromEntries(
             controllers.map((c) => {
-              const own = ownRows(c.last, c.slugs).pop();
+              const run = runtimeRead.data?.find((r) => r.session_id === c.session_id);
+              const own = newestOwn(c.last, c.slugs, run?.activity === "busy" ? startsBySlot(run) : null);
               return [c.session_id, asLine(own?.text, own?.at)];
             }),
           ),
