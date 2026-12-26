@@ -212,7 +212,7 @@ impl SignalingBridge {
         };
         if whole.is_none() {
             // The last one said something too, and nothing else here has it.
-            if let Some(row) = storage.halt_event(session_id, None).await?.filter(|row| row.id > mark && row.id <= frontier) {
+            if let Some(row) = storage.halt_event(session_id, None, frontier).await?.filter(|row| row.id > mark) {
                 let mut shown = json!({"by": row.agent, "at": row.at});
                 whole = Some(HaltText::cut_into(&mut shown, "last_halt", row.ref_id.as_deref(), row.detail.as_deref().unwrap_or("")));
                 reply["last_halt"] = shown;
@@ -745,6 +745,22 @@ mod tests {
         assert_eq!(read["next_since_id"], json!(frontier));
         let next = since(&r, "t", SinceFrom::Id(frontier)).await;
         assert_eq!(next["messages"].as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()).collect::<Vec<_>>(), [late], "the next read has it");
+    }
+
+    /// The last halt is the last one of the range: one journaled during the
+    /// read is in the next, and hides none.
+    #[tokio::test]
+    async fn a_halt_journaled_during_the_read_hides_no_earlier_one() {
+        let r = rig().await;
+        let halted = |id: &str| NewControlEvent { session_id: "t".into(), kind: "halt_declared".into(), agent: Some("hands".into()), ref_id: Some(id.into()), detail: Some(format!("{id} is READY")), ..Default::default() };
+        let mark = journal(&r, "t", "activity", None).await;
+        let frontier = r.storage.insert_control_event(&halted("first")).await.unwrap();
+        r.storage.insert_control_event(&halted("second")).await.unwrap();
+        let read = r.bridge.since_upto(&r.storage, &r.actor, "t", SinceFrom::Id(mark), frontier).await.unwrap();
+        assert_eq!(read["last_halt"]["reason"], json!("first is READY"), "{read}");
+        let next = since(&r, "t", SinceFrom::Id(frontier)).await;
+        assert_eq!(next["last_halt"]["reason"], json!("second is READY"));
+        assert!(since(&r, "t", SinceFrom::Id(next["next_since_id"].as_i64().unwrap())).await.get("last_halt").is_none());
     }
 
     /// A document taken out to make room is counted with those left out before,

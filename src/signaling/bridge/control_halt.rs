@@ -96,7 +96,7 @@ impl SignalingBridge {
                 (shown, crate::policy::secret_scan::redact(&halt.reason).into_owned())
             }
             None => {
-                let Some(row) = storage.halt_event(session_id, halt_id).await? else {
+                let Some(row) = storage.halt_event(session_id, halt_id, i64::MAX).await? else {
                     match halt_id {
                         Some(id) => anyhow::bail!(
                             "no halt {id} of {session_id} stands or is journaled: a halt is journaled just after its declaration, and kept for {} days",
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(shown.len(), 99, "the gap's own row is a marker");
         assert!(shown.iter().all(|e| e["detail"].as_str().unwrap().len() <= EVENT_DETAIL_BYTES));
         assert_eq!(shown[0]["detail_bytes"], json!(ready.len()));
-        let row = r.storage.halt_event("t", None).await.unwrap().unwrap();
+        let row = r.storage.halt_event("t", None, i64::MAX).await.unwrap().unwrap();
         assert!(crate::tauri_cmd::day::ControlEventView::from(row).detail.unwrap().len() <= EVENT_DETAIL_BYTES);
     }
 

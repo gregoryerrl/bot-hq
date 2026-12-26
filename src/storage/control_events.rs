@@ -423,15 +423,17 @@ impl Storage {
             .collect())
     }
 
-    /// The journal's row of the halt `halt_id`, or of the session's newest.
-    pub async fn halt_event(&self, session_id: &str, halt_id: Option<&str>) -> Result<Option<ControlEvent>> {
+    /// The journal's row of the halt `halt_id`, or of the session's newest,
+    /// among the rows up to `upto`.
+    pub async fn halt_event(&self, session_id: &str, halt_id: Option<&str>, upto: i64) -> Result<Option<ControlEvent>> {
         Ok(sqlx::query_as(
             "SELECT id, at, session_id, kind, agent, ref_id, detail, source_session, source_slug FROM control_events \
-             WHERE session_id = ? AND kind = 'halt_declared' AND (? IS NULL OR ref_id = ?) ORDER BY id DESC LIMIT 1",
+             WHERE session_id = ? AND kind = 'halt_declared' AND (? IS NULL OR ref_id = ?) AND id <= ? ORDER BY id DESC LIMIT 1",
         )
         .bind(session_id)
         .bind(halt_id)
         .bind(halt_id)
+        .bind(upto)
         .fetch_optional(&self.pool)
         .await?)
     }
