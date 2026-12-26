@@ -68,6 +68,8 @@ impl Storage {
         limited_until: Option<&str>,
         limited_text: &str,
     ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::keep_recorded_addresses(&mut tx).await?;
         sqlx::query(
             "INSERT INTO account_marks (config_dir, org_id, model_name, email, limited_until, limited_text, marked_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?) \
@@ -84,9 +86,10 @@ impl Storage {
         .bind(limited_until)
         .bind(limited_text)
         .bind(now_utc())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .context("marking an account limited")?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -97,15 +100,18 @@ impl Storage {
         org_id: &str,
         model_name: &str,
     ) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::keep_recorded_addresses(&mut tx).await?;
         let res = sqlx::query(
             "DELETE FROM account_marks WHERE config_dir = ? AND org_id = ? AND model_name = ?",
         )
         .bind(config_dir)
         .bind(org_id)
         .bind(model_name)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .context("clearing an account mark")?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 }

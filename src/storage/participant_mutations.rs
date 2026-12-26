@@ -216,6 +216,7 @@ impl Storage {
         if cursor != history_frontier { return Ok(false); }
         let current = participant(&mut tx, session, participant_id).await?;
         if !current.enabled || current.runtime != metadata.runtime { return Ok(false); }
+        Self::keep_recorded_addresses(&mut tx).await?;
         sqlx::query("UPDATE session_participants SET runtime_version_at_spawn = ?, claude_session_id = ?, \
             account_dir_at_spawn = ?, account_email_at_spawn = ?, account_org_at_spawn = ?, \
             effort_at_spawn = ?, ultracode_at_spawn = ?, spawn_knobs_recorded = ?, prompt = ? WHERE session_id = ? AND id = ?")
@@ -261,6 +262,7 @@ impl Storage {
         anyhow::ensure!(cursor == frontier, "the participant's delivery cursor changed during startup; recover before publishing");
         let current = participant(&mut tx, session, target).await?;
         if current.runtime != metadata.runtime { anyhow::bail!("spawn metadata belongs to another runtime"); }
+        Self::keep_recorded_addresses(&mut tx).await?;
         sqlx::query("UPDATE session_participants SET runtime_version_at_spawn = ?, claude_session_id = ?, \
             account_dir_at_spawn = ?, account_email_at_spawn = ?, account_org_at_spawn = ?, \
             effort_at_spawn = ?, ultracode_at_spawn = ?, spawn_knobs_recorded = ?, prompt = ? \
@@ -348,6 +350,7 @@ impl Storage {
                 let before: ModelState = sqlx::query_as("SELECT * FROM session_participants WHERE session_id = ? AND id = ?")
                     .bind(session).bind(participant_id).fetch_one(&mut *tx).await?;
                 let runtime = &model.as_ref().context("model switch has no model")?.runtime;
+                Self::keep_recorded_addresses(&mut tx).await?;
                 sqlx::query("UPDATE session_participants SET model_id = ?, runtime = ?, claude_session_id = NULL, \
                     effort_at_spawn = NULL, ultracode_at_spawn = NULL, spawn_knobs_recorded = 0, account_dir_at_spawn = NULL, \
                     account_email_at_spawn = NULL, account_org_at_spawn = NULL, runtime_version_at_spawn = '' WHERE session_id = ? AND id = ?")
@@ -628,7 +631,8 @@ mod tests {
     }
 
     /// An address that a build before the kept list recorded outlives the row
-    /// and the mark that held it: the session's notices still name it.
+    /// and the mark that held it: the session's notices still name it. While it
+    /// can't be kept, neither at the start nor after it, nothing clears it.
     #[tokio::test]
     async fn an_address_of_an_earlier_build_is_known_after_a_model_switch() {
         let dir = tempfile::tempdir().unwrap();
@@ -637,17 +641,32 @@ mod tests {
         s.install_role_preset().await.unwrap();
         let (s, before) = fixture_on(s).await;
         s.set_account_mark("/accounts/old", "org", "m", Some("mark@example.com"), None, "limited").await.unwrap();
+        for what in ["INSERT", "UPDATE"] {
+            sqlx::query(&format!("CREATE TRIGGER no_{what} BEFORE {what} ON app_settings BEGIN SELECT RAISE(ABORT, 'full'); END")).execute(s.pool()).await.unwrap();
+        }
         s.pool().close().await;
 
         let s = Storage::open(&path).await.unwrap();
+        let known = s.recorded_account_emails().await.unwrap();
+        assert_eq!(known, ["mark@example.com", "old@example.com"]);
+        let hands = &before[0];
+        claim(&s, &hands.slug, switch(hands)).await;
+        assert!(s.prepare_participant_change("s1", &hands.slug).await.is_err());
+        assert!(s.set_account_at_spawn(hands.id, "/accounts/new", Some("new@example.com"), None).await.is_err());
+        assert!(s.set_account_mark("/accounts/old", "org", "m", None, None, "limited").await.is_err());
+        assert!(s.clear_account_mark("/accounts/old", "org", "m").await.is_err());
+        assert_eq!(s.recorded_account_emails().await.unwrap(), known);
+        assert_eq!(s.participants_for_session("s1").await.unwrap(), before);
+
+        sqlx::raw_sql("DROP TRIGGER no_INSERT; DROP TRIGGER no_UPDATE").execute(s.pool()).await.unwrap();
         for p in &before {
-            claim(&s, &p.slug, switch(p)).await;
+            if p.id != hands.id { claim(&s, &p.slug, switch(p)).await; }
             s.prepare_participant_change("s1", &p.slug).await.unwrap();
             assert!(s.finish_participant_change("s1", &p.slug, None).await.unwrap());
         }
         assert!(s.clear_account_mark("/accounts/old", "org", "m").await.unwrap());
         assert!(s.participants_for_session("s1").await.unwrap().iter().all(|p| p.account_email_at_spawn.is_none()));
-        assert_eq!(s.recorded_account_emails().await.unwrap(), ["mark@example.com", "old@example.com"]);
+        assert_eq!(s.recorded_account_emails().await.unwrap(), known);
     }
 
     #[tokio::test]

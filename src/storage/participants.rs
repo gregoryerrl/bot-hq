@@ -1649,6 +1649,8 @@ impl Storage {
         email: Option<&str>,
         org_id: Option<&str>,
     ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::keep_recorded_addresses(&mut tx).await?;
         sqlx::query(
             "UPDATE session_participants \
              SET account_dir_at_spawn = ?, account_email_at_spawn = ?, account_org_at_spawn = ? \
@@ -1658,9 +1660,10 @@ impl Storage {
         .bind(email)
         .bind(org_id)
         .bind(participant_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .with_context(|| format!("recording the account at spawn for participant {participant_id}"))?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1758,20 +1761,22 @@ impl Storage {
 
     /// Keep the addresses that only a participant's row or a limit mark holds:
     /// what a build before the list wrote. Both can lose them, by a model switch
-    /// or a mark that is cleared, and the notices that name them stay. Nothing
-    /// is written when the list has them all.
-    pub(super) async fn keep_recorded_addresses(&self) -> Result<()> {
+    /// or a mark that is cleared, and the notices that name them stay. Called at
+    /// a start, and in each transaction that clears or replaces one: a copy that
+    /// fails leaves them where they are. Nothing is written when the list has
+    /// them all.
+    pub(super) async fn keep_recorded_addresses(conn: &mut sqlx::SqliteConnection) -> Result<()> {
         let missing: Vec<String> = sqlx::query_scalar(
             "SELECT account_email_at_spawn FROM session_participants WHERE account_email_at_spawn IS NOT NULL \
              UNION SELECT email FROM account_marks WHERE email IS NOT NULL \
              EXCEPT SELECT each.value FROM app_settings held, json_each(held.value) each WHERE held.key = ?",
         )
         .bind(ACCOUNT_ADDRESSES_KEY)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .context("reading the account addresses to keep")?;
         for address in missing {
-            self.note_account_address(&address).await?;
+            Self::note_address(&mut *conn, &address).await?;
         }
         Ok(())
     }
@@ -1779,6 +1784,10 @@ impl Storage {
     /// Keep an address a sign-in check read, for [`Self::recorded_account_emails`].
     /// The list only grows: a notice that names the address stays in its session.
     pub async fn note_account_address(&self, address: &str) -> Result<()> {
+        Self::note_address(&self.pool, address).await
+    }
+
+    async fn note_address(to: impl sqlx::SqliteExecutor<'_>, address: &str) -> Result<()> {
         sqlx::query(
             "INSERT INTO app_settings (key, value) VALUES (?1, json_array(?2)) \
              ON CONFLICT(key) DO UPDATE SET value = json_insert(app_settings.value, '$[#]', ?2) \
@@ -1786,7 +1795,7 @@ impl Storage {
         )
         .bind(ACCOUNT_ADDRESSES_KEY)
         .bind(address)
-        .execute(&self.pool)
+        .execute(to)
         .await
         .context("noting an account's address")?;
         Ok(())

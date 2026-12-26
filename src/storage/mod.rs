@@ -406,9 +406,10 @@ impl Storage {
                 .parent()
                 .map(|local| std::sync::Arc::new(crate::agents::handoff::dir_under(local))),
         };
-        // Here, so that nothing can clear one before. Not fatal: the rows are
-        // still read as they are, and the next start tries again.
-        if let Err(e) = storage.keep_recorded_addresses().await {
+        // Not fatal: the rows are still read as they are, and whatever would
+        // clear one tries this again first.
+        let kept = async { Self::keep_recorded_addresses(&mut *storage.pool.acquire().await?).await };
+        if let Err(e) = kept.await {
             tracing::warn!(?e, "the accounts' recorded addresses could not be kept");
         }
         // Windows: rewrite legacy `\`-keyed CL rows to the portable `/` form.
