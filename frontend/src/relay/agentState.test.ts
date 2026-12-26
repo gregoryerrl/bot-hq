@@ -79,6 +79,14 @@ describe("agentRow", () => {
     expect(agentRow(his, inputs({ ...busy, drivers: new Set(["a"]), driverSaid: { a: own } })).said).toEqual(own);
   });
 
+  it("says a silence on the session's own row, with its length where that is known", () => {
+    const quiet = { runtime: [live("a", "busy", { slot0_health: "stalled" })] };
+    const note = (over: Over) => agentRow(session("a"), inputs({ ...quiet, ...over })).note;
+    expect(note({ silent: { a: NOW - 3 * 60_000 } })).toBe("silent for 3m: thinking, or stuck");
+    expect(note({})).toBe("silent for a while: thinking, or stuck");
+    expect(note({ asked: ["a"], silent: { a: NOW - 3 * 60_000 } })).toBe("1 question; a turn is running, silent for 3m: thinking, or stuck");
+  });
+
   it("takes the activity from the snapshot only, so a fresh idle read wins over any older busy", () => {
     expect(agentRow(session("a"), inputs({ runtime: [live("a", "idle")] })).state).toBe("idle");
     expect(agentRow(session("a"), inputs({ runtime: [live("a", "cancelling")] })).note).toBe("its turn is being cancelled");

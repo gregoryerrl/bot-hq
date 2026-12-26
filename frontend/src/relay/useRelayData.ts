@@ -33,6 +33,7 @@ import { onlyYouWords, queueOrder, type Card } from "./cards";
 import { criticalRows, unreadDrivers, type Critical } from "./critical";
 import { onDesk, sessionMember, taskMember, workItems, type Member, type WorkItem } from "./model";
 import { pauseWords } from "./pauseWords";
+import { silentSince } from "./silence";
 import { saysSomething, taskKey, type DriverOf } from "./stations";
 
 /** Whether the reads a count rests on have answered. */
@@ -104,6 +105,13 @@ export function useRuntimes() {
   return read;
 }
 
+/** Since when each session's runtime is silent, as this window heard it. */
+export function useSilences(): Record<string, number> {
+  const health = useHealthStore((s) => s.bySession);
+  const since = useHealthStore((s) => s.sinceBySession);
+  return silentSince(health, since);
+}
+
 /** What is critical (`critical.ts`), and which of its reads gave no answer:
  *  while one did not, an empty list does not mean that nothing is. */
 export function useCritical(desk: Desk): Critical {
@@ -125,6 +133,7 @@ export function useCritical(desk: Desk): Critical {
     stuck: stuck.data ?? [],
     needs: desk.needs,
     restart: restart.data ?? null,
+    silent: useSilences(),
     now,
   };
   return {

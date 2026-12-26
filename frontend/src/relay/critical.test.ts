@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { wakesLabel, type NeedsYou } from "../lib/attention";
 import { criticalHead, criticalRows, criticalWords, unreadDrivers, type CriticalInput } from "./critical";
+import { silentSince, span } from "./silence";
 
 const NOW = Date.parse("2026-12-24T12:00:00Z");
 const halt = { halt: { reason: "done", declaredBy: "hands", driver: null } } as unknown as NeedsYou;
@@ -25,6 +26,7 @@ const read = (over: Partial<CriticalInput> = {}) =>
     stuck: [],
     needs: {},
     restart: null,
+    silent: { d: NOW - 11 * 60_000, w: NOW - 11 * 60_000 },
     now: NOW,
     ...over,
   });
@@ -107,6 +109,25 @@ describe("what is critical", () => {
     expect(rows.map((r) => [r.key, r.counted])).toEqual([["w", true], ["d", false]]);
     expect(criticalWords(rows)).toBe("1 critical · 1 to look at");
     expect(said({ runtime: [run("w", { attention: "idle_unflagged" })] })).toEqual([["w", false, "session"]]);
+  });
+
+  it("calls nobody to a model that thinks: not before ten minutes of silence, and not for one of unknown length", () => {
+    const silent = (since: number | null, over: object = {}) =>
+      read({ runtime: [run("w", { activity: "busy", slot0_health: "stalled", ...over })], silent: since === null ? {} : { w: NOW - since } }).map((r) => r.what);
+    expect(silent(90_000)).toEqual([]);
+    expect(silent(10 * 60_000 - 1)).toEqual([]);
+    expect(silent(null)).toEqual([]);
+    expect(silent(10 * 60_000)).toEqual(["silent for 10m: thinking, or stuck"]);
+    // A dead one is critical at once.
+    expect(silent(0, { slot1_health: "dead" })).toEqual(["a participant stopped after errors"]);
+  });
+
+  it("knows a silence from what an event told: 90 seconds after it began", () => {
+    const since = { a: { hands: NOW, eyes: NOW - 5000 }, b: { hands: NOW } };
+    expect(silentSince({ a: { hands: "stalled", eyes: "stalled" }, b: { hands: "running" }, c: { "slot:0": "stalled" } }, since)).toEqual({
+      a: NOW - 95_000,
+    });
+    expect([40_000, 12 * 60_000, 3 * 3_600_000, 11 * 86_400_000].map(span)).toEqual(["40s", "12m", "3h", "11d"]);
   });
 
   it("counts a restart that left bot-hq short of something, and names another for a day", () => {

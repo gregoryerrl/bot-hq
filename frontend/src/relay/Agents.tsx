@@ -24,6 +24,7 @@ import {
   usePauses,
   useRuntimes,
   useSessionProjects,
+  useSilences,
   useTaskDrivers,
 } from "./useRelayData";
 import { When } from "./When";
@@ -100,6 +101,7 @@ export function Agents() {
   const { controllers, read: controllerRead } = useControllers();
   const native = useNativeBoards();
   const docs = useOpenDocs();
+  const silent = useSilences();
   useBatchRefresh(sessionRead.refetch);
 
   const drivers = new Set(controllers.map((c) => c.session_id));
@@ -132,6 +134,7 @@ export function Agents() {
             }),
           ),
           paused: Object.fromEntries([...pauses].map(([id, p]) => [id, pauseWords(p, titleOf, needs.now)])),
+          silent,
         })
       : [];
   const boards = native.boards

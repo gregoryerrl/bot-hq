@@ -5,6 +5,7 @@ import { haltStanding, openCards, OVERDUE, standingWords, stoppedWord, usersMove
 import type { AgentHealth } from "../stores/health";
 import { anyHealth, type SessionRuntime } from "../stores/runtime";
 import { newestLine, type NewestLine } from "./model";
+import { span } from "./silence";
 
 /**
  * Relay's Agents page: every open session in one state, the first that
@@ -90,8 +91,16 @@ export interface AgentInputs {
   driverSaid?: Record<string, NewestLine>;
   /** The Pause of each paused session, in words (`pauseWords`). */
   paused?: Record<string, string>;
+  /** Since when a session's runtime is silent, where that is known. */
+  silent?: Record<string, number>;
   now: number;
 }
+
+/** A runtime that lives and says nothing: for how long, where that is known. */
+const silentWords = (row: SessionRuntime | undefined, since: number | undefined, now: number): string | null =>
+  !row || !anyHealth(row, "stalled")
+    ? null
+    : `silent ${since === undefined ? "for a while" : `for ${span(now - since)}`}: thinking, or stuck`;
 
 /** What the runtime does, in the words a row under another state adds. */
 export function runtimeWords(row: SessionRuntime | undefined): string | null {
@@ -110,7 +119,8 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   const driver = input.drivers.has(session.id);
   const standing = haltStanding(needs, driver);
   const words = standingWords(needs, driver, input.now) || null;
-  const runs = runtimeWords(row);
+  const silent = silentWords(row, input.silent?.[session.id], input.now);
+  const runs = [runtimeWords(row), row?.activity === "busy" && silent].filter(Boolean).join(", ") || null;
   const make = (state: AgentState, ...notes: (string | null)[]): AgentRow => ({
     session,
     state,
@@ -140,7 +150,7 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
     const by = (input.paused?.[session.id] ?? "").replace(/^paused ?/, "");
     return make("paused", by, detail && detail !== "at_rest" ? (PAUSE_DETAIL_WORDS[detail] ?? detail) : null);
   }
-  if (row?.activity === "busy") return { ...make("busy"), said };
+  if (row?.activity === "busy") return { ...make("busy", silent), said };
   if (row?.activity === "cancelling") return make("busy", runs);
   if (needs?.halt?.atRest) {
     const rests = standing === "driver" ? make("idle", "its Driver's move", runs) : make("idle", row ? null : "a message starts it");
