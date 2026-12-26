@@ -35,23 +35,22 @@ pub fn messages_tail_sql() -> String {
 /// The count of a session's user messages (`count_user_messages`). `author` is
 /// in no index, so asking for it by session alone read every row of the
 /// session, a second and more on a long one at each spawn (feedback #271). A
-/// row the user wrote has no participant: the count walks the text rows
-/// without one between the session's first and last row, keeps the session's
-/// own, both from an index alone, and reads only those rows for their author
-/// (an agent's row whose slug the roster did not know has no participant
-/// either). `CROSS JOIN` and `INDEXED BY` hold SQLite to that order: with no
-/// statistics to go by it takes the session's rows first, which was the
-/// defect. A migration that drops that index makes this statement fail: the
-/// tests below fail with it, and a spawn would warn "seeding the user-message
-/// count failed" and seed zero. A test EXPLAINs this exact string.
+/// row the user wrote has no participant: the count goes through the session's
+/// ids, looks each up among the text rows without one, both from an index
+/// alone, and reads only those rows for their author (an agent's row whose
+/// slug the roster did not know has no participant either). Its cost is that
+/// of the session's own length, whatever other sessions wrote meanwhile.
+/// `CROSS JOIN` and `INDEXED BY` hold SQLite to that order and those indexes,
+/// with no statistics to go by. A migration that drops one of them makes this
+/// statement fail: the tests below fail with it, and a spawn would warn
+/// "seeding the user-message count failed" and seed zero. A test EXPLAINs
+/// this exact string.
 fn count_user_messages_sql() -> &'static str {
-    "SELECT count(*) FROM messages AS spoken \
-     CROSS JOIN messages AS own INDEXED BY idx_messages_session_id \
+    "SELECT count(*) FROM messages AS own INDEXED BY idx_messages_session_id \
+     CROSS JOIN messages AS spoken INDEXED BY idx_messages_participant_kind_id \
      CROSS JOIN messages AS line \
-     WHERE spoken.participant_id IS NULL AND spoken.kind = 'text' \
-     AND spoken.id BETWEEN (SELECT MIN(id) FROM messages WHERE session_id = ?1) \
-     AND (SELECT MAX(id) FROM messages WHERE session_id = ?1) \
-     AND own.session_id = ?1 AND own.id = spoken.id \
+     WHERE own.session_id = ?1 \
+     AND spoken.participant_id IS NULL AND spoken.kind = 'text' AND spoken.id = own.id \
      AND line.id = own.id AND line.author = 'user'"
 }
 
@@ -568,9 +567,9 @@ mod tests {
     }
 
     /// The count reads the rows it counts, not the session's whole history
-    /// (feedback #271). Pins the PLAN over the production string: the text
-    /// rows without a participant within the session's span, then the
-    /// session's own among them, both from an index alone, then those rows.
+    /// (feedback #271), and walks no other session's. Pins the PLAN over the
+    /// production string: the session's own ids, then each among the text rows
+    /// without a participant, both from an index alone, then those rows.
     #[tokio::test]
     async fn the_user_message_count_does_not_walk_the_session() {
         let s = Storage::memory().await.unwrap();
@@ -584,13 +583,10 @@ mod tests {
                 .position(|step| step.contains(table) && step.contains(how))
                 .unwrap_or_else(|| panic!("no step `{table} … {how}` in: {steps:?}"))
         };
-        let spoken = at(
-            "spoken",
-            "COVERING INDEX idx_messages_participant_kind_id (participant_id=? AND kind=? AND id>? AND id<?)",
-        );
-        let own = at("own", "COVERING INDEX idx_messages_session_id (session_id=? AND id=?");
+        let own = at("own", "COVERING INDEX idx_messages_session_id (session_id=?)");
+        let spoken = at("spoken", "COVERING INDEX idx_messages_participant_kind_id (participant_id=? AND kind=? AND id=?");
         let line = at("line", "INTEGER PRIMARY KEY (rowid=?)");
-        assert!(spoken < own && own < line, "the order is the point, got: {steps:?}");
+        assert!(own < spoken && spoken < line, "the order is the point, got: {steps:?}");
         assert!(steps.iter().all(|step| !step.contains("SCAN")), "a whole table is read: {steps:?}");
     }
 
