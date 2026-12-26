@@ -192,12 +192,13 @@ fn judge(command: &str, place: &PushPlace, held_in: &mut Vec<PathBuf>) -> Option
             // An approved command runs in the session's folder: the push, and
             // whatever else is on its line.
             let fixed = push.folders(run, &runs[..at], Path::new("/nowhere")).as_ref() == Some(&folders);
-            let others = || others_stay(command, &runs, at, place.shell);
+            let others = || line_stays(command, &runs, at, place.shell, !redefines);
             if !(fixed && others()) && !(place.session)().is_some_and(|session| same_folder(&session, place.shell)) {
                 let folder = folder.display();
                 let rest = if fixed {
-                    " An approved line runs in the session's folder, and another command of this line would run there \
-                     too: put it behind the same `cd … &&`, or issue it by itself."
+                    " An approved line runs in the session's folder, and another command of this line, or a file it \
+                     names, would be looked for there too: put every command behind the same `cd … &&` and write files \
+                     with their whole path, or issue the push by itself."
                 } else {
                     ""
                 };
@@ -216,21 +217,76 @@ fn judge(command: &str, place: &PushPlace, held_in: &mut Vec<PathBuf>) -> Option
     held.map(PushVerdict::Hold)
 }
 
-/// Whether every other command of the line runs in the same folder wherever the
-/// line starts, or is one that only prints.
-fn others_stay(command: &str, runs: &[RunCommand], push: usize, shell: &Path) -> bool {
-    const PRINTS: &[&str] = &[
-        "echo", "printf", "cat", "grep", "egrep", "fgrep", "rg", "head", "tail", "wc", "uniq", "cut", "tr", "jq", "true",
-        "false", "sleep", "date",
-    ];
-    let writes = ["2>&1", ">/dev/null", "> /dev/null"].iter().fold(command.to_string(), |line, form| line.replace(form, "")).contains('>');
-    runs.iter().enumerate().all(|(at, run)| {
-        let folders = |start: &Path| Push::default().folders(run, &runs[..at], start);
-        at == push
-            || matches!(run.tool.as_str(), "cd" | "chdir")
-            || (!writes && PRINTS.contains(&run.tool.as_str()))
-            || folders(shell).is_some_and(|here| folders(Path::new("/nowhere")) == Some(here))
-    })
+/// Whether the whole line means the same wherever it starts: every command of it
+/// runs in a folder that the line itself writes out, or looks at none, and so
+/// does every redirection. `known`: a program's name says what it is.
+fn line_stays(command: &str, runs: &[RunCommand], push: usize, shell: &Path, known: bool) -> bool {
+    let known = known && !command.contains(['`']) && !command.contains("$(");
+    let bare = |run: &RunCommand| run.program == run.tool || run.program.starts_with("/bin/") || run.program.starts_with("/usr/bin/");
+    !names_a_file_beside(command)
+        && runs.iter().enumerate().all(|(at, run)| {
+            let folders = |start: &Path| Push::default().folders(run, &runs[..at], start);
+            if folders(shell).is_some_and(|here| folders(Path::new("/nowhere")) == Some(here)) {
+                return true;
+            }
+            // The push itself is given its folder by its own words.
+            let of_git = |word: &String| word.starts_with("GIT_") && word.contains('=');
+            known
+                && bare(run)
+                && run.behind.is_empty()
+                && match at == push {
+                    true => run.tool == "git" && run.prefix.iter().all(of_git),
+                    false => matches!(run.tool.as_str(), "cd" | "chdir") || (run.prefix.is_empty() && looks_at_no_folder(run)),
+                }
+        })
+}
+
+/// Whether a redirection of the line may name a file by a path that counts from
+/// where the line runs. One in quotes counts too.
+fn names_a_file_beside(command: &str) -> bool {
+    let mut rest = command;
+    while let Some(at) = rest.find(['<', '>']) {
+        let behind = rest[at..].trim_start_matches(['<', '>', '|']);
+        let heredoc = rest[at..].starts_with("<<");
+        // `2>&1`, `<&-`.
+        let duplicate = behind.strip_prefix('&').is_some_and(|fd| fd.starts_with(|c: char| c.is_ascii_digit() || c == '-'));
+        let target = behind.trim_start_matches('&').trim_start_matches([' ', '\t', '"', '\'']);
+        if heredoc || !(duplicate || target.starts_with('/')) {
+            return true;
+        }
+        rest = behind;
+    }
+    false
+}
+
+/// Whether a command, as it is written, neither reads nor writes a file or a
+/// folder: it prints its words, or only what it is piped.
+fn looks_at_no_folder(run: &RunCommand) -> bool {
+    let words = &run.words;
+    // `-5`, `-n5`, `-c`; a value of its own only behind `-n` and `-c`.
+    let counts = || {
+        words.iter().enumerate().all(|(at, word)| {
+            let value = at > 0 && matches!(words[at - 1].text.as_str(), "-n" | "-c");
+            let text = word.text.strip_prefix(if value { "+" } else { "-" }).unwrap_or(if value { &word.text } else { "" });
+            !text.is_empty() && text.chars().all(|c| c.is_ascii_digit() || (!value && c.is_ascii_alphabetic()))
+        })
+    };
+    // One pattern; no option that takes a file, a folder or a word.
+    let searches = || {
+        let patterns = words.iter().filter(|w| !w.text.starts_with('-')).count();
+        let plain = |w: &&Word| w.text.starts_with('-');
+        patterns == 1
+            && words.iter().filter(plain).all(|w| w.text.len() > 1 && w.text[1..].chars().all(|c| "EFGPivcnowxqshHlabABCm0123456789".contains(c)))
+    };
+    match run.tool.as_str() {
+        "echo" | "printf" | "true" | "false" | "sleep" => words.iter().all(|word| !word.may_split()),
+        "date" => words.iter().all(|word| word.is_literal() && (word.text.starts_with('+') || word.text == "-u")),
+        "tr" => words.iter().all(Word::is_literal),
+        "cat" => words.is_empty(),
+        "head" | "tail" | "wc" => counts() && words.iter().all(Word::is_literal),
+        "grep" | "egrep" | "fgrep" => searches() && words.iter().all(Word::is_literal),
+        _ => false,
+    }
 }
 
 fn forcing(word: &str) -> String {
@@ -1131,10 +1187,45 @@ mod tests {
             assert!(text.contains("another command of this line"), "{line}: {text}");
             held(at.judge(&asks(), &line), &line);
         }
+        // Printing is no reason: these look at a file or a folder beside them.
+        for line in [
+            format!("cat notes; git -C {inner} push"),
+            format!("cd {inner} && git push; cat notes"),
+            format!("git -C {inner} push | grep -f patterns"),
+            format!("git -C {inner} push | grep -r main"),
+            format!("git -C {inner} push | grep main notes"),
+            format!("git -C {inner} push | head -5 notes"),
+            format!("git -C {inner} push | wc --files0-from=notes"),
+            format!("git -C {inner} push | jq -f filter"),
+            format!("git -C {inner} push | rg main"),
+            format!("date -r notes; git -C {inner} push"),
+            format!("echo *; git -C {inner} push"),
+            format!("echo \"$(cat notes)\"; git -C {inner} push"),
+            format!("./echo x; git -C {inner} push"),
+            format!("PATH=bin echo x; git -C {inner} push"),
+            format!("git -C {inner} push > log"),
+            format!("cd {inner} && git push >> log 2>&1"),
+            format!("git -C {inner} push &> log"),
+            format!("git -C {inner} push < answers"),
+            format!("echo x > log; git -C {inner} push"),
+            format!("./git -C {inner} push"),
+            format!("PATH=bin git -C {inner} push"),
+            format!("xargs -a list git -C {inner} push"),
+            format!("time -o log git -C {inner} push"),
+            format!("echo() {{ cat notes; }}; echo; git -C {inner} push"),
+        ] {
+            let text = refused(at.judge_from(&at.root, &asks(), &line), &line);
+            assert!(text.contains("or a file it names, would be looked for there too"), "{line}: {text}");
+        }
         for line in [
             format!("cd {inner} && touch done && git push && touch done"),
             format!("cd {inner} && git push 2>&1 | tail -5"),
             format!("cd {inner} && git push > /dev/null; echo done"),
+            format!("cd {inner} && cat notes && git push && grep -f patterns log"),
+            format!("cd {inner} && git push > /tmp/log 2>&1; echo \"exit $?\""),
+            format!("GIT_TRACE=1 git -C {inner} push 2>&1 | grep -iv remote | tail -n 5"),
+            format!("git -C {inner} push &>/dev/null; date -u +%H; sleep 1"),
+            format!("cd {inner} && sh -c 'cat notes && git push'"),
         ] {
             held(at.judge_from(&at.root, &asks(), &line), &line);
         }
