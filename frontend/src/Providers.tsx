@@ -19,6 +19,7 @@ import { useChatStore } from "./stores/chat";
 import { useActivityStore, type PauseDetail, type SessionActivity } from "./stores/activity";
 import { inTurn } from "./lib/staging";
 import type { StagedResponseView } from "./lib/bindings";
+import { pruneCardDrafts, settleCardDraft } from "./stores/relayDrafts";
 import { useTrayStaging } from "./stores/trayStaging";
 import {
   busyBySlot,
@@ -246,7 +247,10 @@ function GlobalEventSync() {
   );
   const onTray = useCallback(() => invalidate(TRAY_KEYS), [invalidate]);
   // A finding about a card stops nothing more once the card is withdrawn.
-  const onCardSettled = useCallback(() => invalidate([...TRAY_KEYS, ...FINDINGS_KEYS]), [invalidate]);
+  const onCardSettled = useCallback((p: { choice_id: string }) => {
+    if (p.choice_id) settleCardDraft(p.choice_id);
+    invalidate([...TRAY_KEYS, ...FINDINGS_KEYS]);
+  }, [invalidate]);
   const onPhase = useCallback(() => invalidate(PHASE_KEYS), [invalidate]);
   const onDoc = useCallback(() => invalidate(DOC_KEYS), [invalidate]);
   // #199: the session's Pause is now in its record; the bar may have read
@@ -282,6 +286,7 @@ function GlobalEventSync() {
   const onClose = useCallback(
     (p: { session_id: string }) => {
       invalidate(CLOSE_KEYS);
+      void pruneCardDrafts();
       clearHealth(p.session_id);
       clearActivity(p.session_id);
       clearContext(p.session_id);
@@ -387,6 +392,7 @@ function GlobalEventSync() {
     // readback endpoint: forget uncertain readings until the new pump reports.
     useContextStore.setState({ bySession: {} });
     invalidate(RESYNC_KEYS);
+    void pruneCardDrafts();
   }, [invalidate]);
   const onConfiguration = useCallback(() => {
     invalidate(CONFIGURATION_KEYS);
@@ -413,6 +419,7 @@ function GlobalEventSync() {
   useTauriEvent("session:attention", onAttention, [onAttention]);
   useTauriEvent("session:activity", onActivity, [onActivity]);
   useTauriEvent("session:resync", onResync, [onResync]);
+  useEffect(() => { void pruneCardDrafts(); }, []);
   useTauriEvent("plugin:state-changed", onPlugin, [onPlugin]);
   useTauriEvent("plugin:uninstalled", onPlugin, [onPlugin]);
   useTauriEvent("plugin:crashed", onPlugin, [onPlugin]);

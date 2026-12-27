@@ -28,6 +28,7 @@ import { StagedNote } from "./MessageBox";
 import { once } from "./once";
 import { ONLY_YOU_REFUSED, ONLY_YOU_WHERE, useOnlyYou } from "./onlyYou";
 import { relaySessionPath } from "./shellSetting";
+import { cardDraft, settleCardDraft, useRelayDraft } from "../stores/relayDrafts";
 import { useAim } from "./useAim";
 import { useStaged, useWorking } from "./useStaged";
 import { When } from "./When";
@@ -81,13 +82,11 @@ export function QueueCard({
   const locked = gate && approveLocked(card);
   const review = gate ? reviewWords(card) : null;
 
-  const [busy, setBusy] = useState<string | null>(null);
-  const inFlight = useRef(false);
+  const draft = useRelayDraft(cardDraft(card.choice_id));
+  const { busy, text } = draft;
   const [error, setError] = useState<string | null>(null);
-  const [own, setOwn] = useState("");
   const [discarding, setDiscarding] = useState(false);
   const [stale, setStale] = useState<{ picked: string; command: string; askedAt: string | null } | null>(null);
-  const [reason, setReason] = useState("");
   const answers = useRef<HTMLDivElement>(null);
   // The answer a key asked for while its button was out of view.
   const [again, setAgain] = useState<number | null>(null);
@@ -126,12 +125,11 @@ export function QueueCard({
     refused = "Not sent",
     outcome: Outcome = "sent",
   ) => {
-    if (inFlight.current) return;
-    inFlight.current = true;
-    setBusy(label);
+    if (!draft.begin(label)) return;
     setError(null);
     try {
       if (await send()) {
+        settleCardDraft(card.choice_id);
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }),
           queryClient.invalidateQueries({ queryKey: ["list_session_tray"] }),
@@ -141,8 +139,7 @@ export function QueueCard({
     } catch (e) {
       setError(`${refused}: ${errorMessage(e)}`);
     } finally {
-      inFlight.current = false;
-      setBusy(null);
+      draft.end();
     }
   };
 
@@ -161,7 +158,7 @@ export function QueueCard({
       ? settle(
           async () => {
             await stage("", [{ choice_id: card.choice_id, picked: option }]);
-            setOwn("");
+            if (option === text.trim()) draft.clear();
             // The card stays open until the turn's end delivers the answer.
             return false;
           },
@@ -177,7 +174,7 @@ export function QueueCard({
     settle(
       async () => {
         const was = await takeBack(card.choice_id);
-        if (!card.options.includes(was)) setOwn(was);
+        if (!card.options.includes(was)) draft.restore(was);
         return false;
       },
       "take back",
@@ -224,7 +221,7 @@ export function QueueCard({
         if (!refuse(e)) byKey(0, () => void resolve("Approve"));
       } else if (k === "x") {
         e.preventDefault();
-        if (!refuse(e)) byKey(1, () => void resolve(rejectPick(reason)));
+        if (!refuse(e)) byKey(1, () => void resolve(rejectPick(text)));
       }
     } else if (!gate && !held && /^[1-9]$/.test(k)) {
       const place = Number(k) - 1;
@@ -345,15 +342,15 @@ export function QueueCard({
               {busy === "Approve" ? (close ? "Closing…" : "Approving…") : close ? "Close the session" : "Approve"}
               {cap(0, "A")}
             </button>
-            <button type="button" className="rl-soft" disabled={!!busy} onClick={byOwner(once(() => void resolve(rejectPick(reason))))}>
+            <button type="button" className="rl-soft" disabled={!!busy} onClick={byOwner(once(() => void resolve(rejectPick(text))))}>
               {busy?.startsWith("Reject") ? (close ? "Keeping open…" : "Rejecting…") : close ? "Keep open" : "Reject"}
               {cap(1, "X")}
             </button>
           </div>
           <input
             className="rl-input"
-            value={reason}
-            onChange={(e) => setReason(e.target.value)}
+            value={text}
+            onChange={(e) => draft.edit(e.target.value)}
             disabled={!!busy}
             aria-label={close ? "Next instruction" : "Rejection reason"}
             placeholder={close ? "next instruction, sent with Keep open (optional)" : "why? sent with Reject (optional)"}
@@ -408,8 +405,8 @@ export function QueueCard({
               <textarea
                 className="rl-input"
                 rows={2}
-                value={own}
-                onChange={(e) => setOwn(e.target.value)}
+                value={text}
+                onChange={(e) => draft.edit(e.target.value)}
                 readOnly={!!busy}
                 aria-label="Your own answer"
                 placeholder={card.options.length > 0 ? "or answer in your own words" : "answer in your own words"}
@@ -417,8 +414,8 @@ export function QueueCard({
               <button
                 type="button"
                 className="rl-soft"
-                disabled={!!busy || held || !own.trim()}
-                onClick={byOwner(once(() => void pick(own.trim())))}
+                disabled={!!busy || held || !text.trim()}
+                onClick={byOwner(once(() => void pick(text.trim())))}
               >
                 {working ? "Stage answer" : "Send answer"}
               </button>

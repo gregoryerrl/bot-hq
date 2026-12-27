@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type SyntheticEvent } from "react";
-import { flushSync } from "react-dom";
+import { stationDraft, useRelayDraft } from "../stores/relayDrafts";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import { usePromptcodes } from "../hooks/usePromptcodes";
@@ -84,9 +84,9 @@ export function MessageBox({
   onSent?: () => void;
 }) {
   const queryClient = useQueryClient();
-  const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
-  const inFlight = useRef(false);
+  const draft = useRelayDraft(stationDraft(sessionId));
+  const { text } = draft;
+  const busy = !!draft.busy;
   const [error, setError] = useState<string | null>(null);
   const working = useWorking(sessionId);
   const { staged, known, stage, takeBack } = useStaged(sessionId);
@@ -106,17 +106,14 @@ export function MessageBox({
   const { helping, onFocus, onBlur } = useHelpWhileFocused();
 
   const act = async (what: string, run: () => Promise<void>) => {
-    if (inFlight.current) return;
-    inFlight.current = true;
-    setBusy(true);
+    if (!draft.begin(what)) return;
     setError(null);
     try {
       await run();
     } catch (e) {
       setError(`${what}: ${errorMessage(e)}`);
     } finally {
-      inFlight.current = false;
-      setBusy(false);
+      draft.end();
     }
   };
 
@@ -129,11 +126,11 @@ export function MessageBox({
     void act(working ? "Not staged" : "Not sent", async () => {
       if (working) {
         await stage(body, []);
-        setText("");
+        draft.clear();
         return;
       }
       await invoke("broadcast_message", { sessionId, text: body });
-      setText("");
+      draft.clear();
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["get_session_user_words", { sessionId }] }),
         queryClient.invalidateQueries({ queryKey: ["get_session_messages", { sessionId }] }),
@@ -163,9 +160,11 @@ export function MessageBox({
               ? () =>
                   void act("Not taken back", async () => {
                     await takeBack(null, (was) => {
-                      // Drawn before it is said to be here.
-                      if (field.current) flushSync(() => setText((now) => [was, now].filter((t) => t.trim()).join("\n\n")));
-                      return !!field.current;
+                      // Join a station draft even offscreen. If its empty
+                      // box closed, keep the session composer's fallback.
+                      if (!field.current && !text) return false;
+                      draft.restore(was);
+                      return true;
                     });
                   })
               : undefined
@@ -178,7 +177,7 @@ export function MessageBox({
           className="rl-input"
           rows={1}
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => draft.edit(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) send(e);
           }}

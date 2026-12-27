@@ -69,6 +69,7 @@ let resolveReply: (args: Record<string, unknown>) => unknown;
 let queryClient: QueryClient;
 
 beforeEach(() => {
+  localStorage.clear();
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
   pending = [];
   settled = [];

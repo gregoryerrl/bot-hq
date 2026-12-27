@@ -7,6 +7,12 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay saves drafts between visits and restarts.** Each station message
+and each card answer has its own draft, separate from the session page’s
+message. A failed send keeps the text. A pending send stays locked even
+if you leave and come back. Taking back a message puts it before any
+station draft. When a card is settled, its draft goes too.
+
 **Relay keeps the radio tuned while you browse.** Opening a project,
 task or session keeps your station, pane, open card and choice to show
 the stations. A link to a particular station, card or document still
