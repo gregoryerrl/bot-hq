@@ -813,6 +813,16 @@ impl SignalingBridge {
         Ok((id, previous, retired))
     }
 
+    /// Mark the row this caller just wrote. An archive can free its slug
+    /// between the body write and the mark, even for the same participant.
+    pub(crate) async fn mark_written_as_action(&self, session: &str, slug: &str, writer: &str, id: i64) -> Result<()> {
+        self.reached("before action mark");
+        let storage = self.storage_handle().await.ok_or_else(|| anyhow::anyhow!("storage unavailable, document not marked"))?;
+        storage.mark_written_as_action(session, slug, writer, id).await?;
+        self.notify_doc_changed(session, None);
+        Ok(())
+    }
+
     /// Tell controllers that a `user_action` document was written (Stage B
     /// (d)): read AFTER the write and its kind are stored, so the event names
     /// a document that is already there and already marked. An ordinary doc,
@@ -1565,7 +1575,11 @@ impl SignalingBridge {
                         Err("still on the user's list, first use session_doc_edit with kind: \"none\""),
                     Ok(Some(doc)) => {
                         self.reached("before document archive");
-                        storage.archive_document_if_current(&doc, writer).await.unwrap_or(Err("archive write unconfirmed, read the document before retrying"))
+                        match storage.archive_document_if_current(&doc, writer).await {
+                            Ok(result) => result,
+                            Err(e) if crate::storage::is_fenced_out(&e) => Err("not archived because the session was paused"),
+                            Err(_) => Err("archive write unconfirmed, read the document before retrying"),
+                        }
                     }
                 }
             };
@@ -1577,6 +1591,7 @@ impl SignalingBridge {
             match result {
                 Ok(n) => {
                     self.notify_doc_changed(session, Some(slug));
+                    self.reached("after document archive");
                     row["version"] = json!(n);
                     if echo { row["archived_as"] = json!(format!("{slug}@{n}")); }
                     else { row["suffix"] = json!(format!("@{n}")); }

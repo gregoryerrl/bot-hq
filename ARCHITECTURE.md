@@ -4188,7 +4188,12 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   a FOR YOU mark or a settlement still restorable keeps the tab in place.
   Each result gives the new name or a refusal in input order. Long names
   use their 1-based input index and exact suffix. Successful moves emit
-  `doc_changed`.
+  `doc_changed`. A Pause stops remaining writes and the error includes
+  the per-input receipts for the batch. A FOR YOU mark must reach the
+  same row, session, slug and writer as the preceding body write.
+  If an open custom tab disappears during editing, DocumentPane keeps
+  the unsaved draft until Save, Cancel or a tab change. Save uses the
+  same name. An archived version remains available.
   `session_doc_edit` corrects a passage in place with `cl_edit_file`'s
   contract (one shared `replace_exactly`). Agent edits and replacements
   check the row again inside the transaction that archives and writes it.

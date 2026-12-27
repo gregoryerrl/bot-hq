@@ -610,7 +610,7 @@ describe("custom document tabs", () => {
     },
   ];
 
-  function renderDocs(taken: unknown[] = []) {
+  function renderDocs(taken: unknown[] = [], documents: "tabs" | "menu" = "tabs") {
     mockInvoke.mockImplementation((cmd: string, args?: unknown) => {
       if (cmd === "list_settled_documents") return Promise.resolve(taken);
       if (cmd === "session_doc_search") {
@@ -624,12 +624,63 @@ describe("custom document tabs", () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    return render(
+    const view = render(
       <QueryClientProvider client={qc}>
-        <DocumentPane sessionId="s1" sessionPhase="apply" />
+        <DocumentPane sessionId="s1" sessionPhase="apply" documents={documents} />
       </QueryClientProvider>,
     );
+    return { ...view, qc };
   }
+
+  it.each(["Cancel", "Save"])("ends the draft hold after same-name recreation and %s", async (finish) => {
+    const { qc } = renderDocs();
+    const key = ["session_doc_search", { sessionId: "s1" }];
+    fireEvent.click(await screen.findByRole("tab", { name: "tasks.md" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Edit tasks.md" }), { target: { value: "mine" } });
+    const archived = docs.map(d => d.id === 2 ? { ...d, slug: "tasks.md@1" } : d);
+    qc.setQueryData(key, archived);
+    await screen.findByText(/put away while you were editing/i);
+    const recreated = [...archived, { ...docs[1], id: 4, body: "new" }];
+    mockInvoke.mockImplementation(async (cmd) => cmd === "session_doc_search" ? recreated : []);
+    qc.setQueryData(key, recreated);
+    await waitFor(() => expect(screen.queryByText(/put away while you were editing/i)).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: finish }));
+    await screen.findByRole("button", { name: "Edit" });
+    qc.setQueryData(key, archived);
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "tasks.md" })).toBeNull());
+  });
+
+  it.each(["tabs", "menu"] as const)("keeps unsaved words when an open document is put away (%s)", async (mode) => {
+    const { qc } = renderDocs([], mode);
+    const key = ["session_doc_search", { sessionId: "s1" }];
+    await screen.findByText("apply doc");
+    if (mode === "tabs") fireEvent.click(screen.getByRole("tab", { name: "tasks.md" }));
+    else fireEvent.change(screen.getByRole("combobox"), { target: { value: "tasks.md" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const editor = screen.getByRole("textbox", { name: "Edit tasks.md" });
+    fireEvent.change(editor, { target: { value: "my unsaved answer" } });
+    qc.setQueryData(key, docs.map(d => d.id === 2 ? { ...d, body: "another version" } : d));
+    await waitFor(() => expect(editor).toHaveValue("my unsaved answer"));
+    qc.setQueryData(key, docs.map(d => d.id === 2 ? { ...d, slug: "tasks.md@1" } : d));
+    expect(await screen.findByText(/put away while you were editing/i)).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Edit tasks.md" })).toHaveValue("my unsaved answer");
+    if (mode === "tabs") {
+      mockInvoke.mockRejectedValueOnce(new Error("Save failed"));
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await screen.findByText(/Save failed/);
+      expect(editor).toHaveValue("my unsaved answer");
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("session_doc_save", {
+        sessionId: "s1", slug: "tasks.md", body: "my unsaved answer",
+      }));
+    } else {
+      fireEvent.change(editor, { target: { value: docs[1].body } }); // Undo must leave Save and Cancel available.
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    }
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Edit tasks.md" })).toBeNull());
+    expect(screen.queryByText(/put away while you were editing/i)).toBeNull();
+  });
 
   it("keeps a settled document in its own classic tab without a badge, with a human-only return", async () => {
     renderDocs(["s1", "s2"].map((session_id, id) => ({

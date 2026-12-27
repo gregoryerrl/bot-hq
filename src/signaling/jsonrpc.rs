@@ -186,7 +186,18 @@ pub async fn dispatch(
             // error.
             let mut result = if watch.as_ref().is_some_and(crate::storage::CommitFence::was_refused) {
                 tracing::info!(session_id = %caller.session_id, agent = %caller.agent, tool = %name, "tool call fenced out: the session was paused while it ran");
-                crate::signaling::protocol::ToolCallResult::error(crate::storage::COMMIT_FENCE_REFUSAL)
+                // Each archived document commits independently. Keep the
+                // refusal and the receipts for the moves that preceded it.
+                let mut message = crate::storage::COMMIT_FENCE_REFUSAL.to_owned();
+                if name == "session_doc_archive" {
+                    if let Ok(batch) = &ran {
+                        for crate::signaling::protocol::ToolContentBlock::Text { text } in &batch.content {
+                            message.push_str("\nArchive results in input order:\n");
+                            message.push_str(text);
+                        }
+                    }
+                }
+                crate::signaling::protocol::ToolCallResult::error(message)
             } else {
                 ran?
             };
@@ -1835,13 +1846,7 @@ async fn call_tool(
                         written.map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}")))?;
                     let mut note = retired.then(|| RETIRED_NOTE.to_string());
                     if user_action {
-                        if let Some(storage) = bridge.storage_handle().await {
-                            storage
-                                .set_session_document_kind(&caller.session_id, &slug, Some(crate::storage::DOC_KIND_USER_ACTION))
-                                .await
-                                .map_err(internal_err_no_prefix)?;
-                            bridge.notify_doc_changed(&caller.session_id, None);
-                        }
+                        bridge.mark_written_as_action(session, &slug, writer, id).await.map_err(internal_err_no_prefix)?;
                         note = Some(USER_ACTION_NOTE.to_string());
                     }
                     if note.is_none() {
@@ -6584,6 +6589,46 @@ mod tests {
         // A small doc is still returned whole, as before.
         tool(&bridge, caller(), "session_doc_write", json!({"slug": "notes", "body": "short"})).await.unwrap();
         assert_eq!(parsed(&tool(&bridge, caller(), "session_doc_read", json!({"slug": "notes"})).await.unwrap())["body"], json!("short"));
+    }
+
+    #[tokio::test]
+    async fn session_doc_archive_keeps_receipts_through_pause_and_resume() {
+        let (bridge, s) = two_role_session().await;
+        let tracker = crate::core::activity::ActivityTracker::new("s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()]);
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        for name in ["first","second","third"] {
+            s.write_session_document("s1", name, "text", None, Some("hands")).await.unwrap();
+        }
+        let pause = tracker.clone();
+        bridge.at("after document archive", move || {
+            pause.set_paused(true);
+            pause.set_paused(false);
+        });
+        let ask = req("tools/call", json!({"name":"session_doc_archive", "arguments":{"slugs":["first","second","third"]}}), 1);
+        let response = dispatch(ask, &caller(), &bridge).await.unwrap().unwrap();
+        let result = serde_json::to_value(response).unwrap()["result"].clone();
+        assert_eq!(result["isError"], true);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(crate::storage::COMMIT_FENCE_REFUSAL) && text.contains("first@1"), "{text}");
+        assert!(doc_body(&s,"first").await.is_none());
+        for name in ["first@1","second","third"] { assert!(doc_body(&s,name).await.is_some(), "{name}"); }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_doc_archive_cannot_redirect_an_action_mark_to_a_new_row() {
+        let (bridge, s) = two_role_session().await;
+        let other = s.clone();
+        bridge.at("before action mark", move || {
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(async {
+                sqlx::query("UPDATE session_documents SET slug='draft@1' WHERE slug='draft'").execute(other.pool()).await.unwrap();
+                other.write_session_document("s1","draft","new",None,Some("hands")).await.unwrap();
+            }));
+        });
+        let reply = tool(&bridge, caller(), "session_doc_write", json!({"slug":"draft","body":"mine","kind":"user_action"})).await;
+        assert!(reply.unwrap_err().message.contains("not marked"));
+        for name in ["draft","draft@1"] {
+            assert!(s.session_document_by_slug("s1",name).await.unwrap().unwrap().kind.is_none());
+        }
     }
 
     #[tokio::test]

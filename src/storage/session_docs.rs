@@ -389,6 +389,17 @@ impl Storage {
         }
     }
 
+    pub(crate) async fn mark_written_as_action(&self, session: &str, slug: &str, writer: &str, id: i64) -> Result<()> {
+        let updated = self.fenced_execute(
+            sqlx::query("UPDATE session_documents SET kind = ?, dismissed_at = NULL \
+                WHERE session_id = ? AND slug = ? AND id = ? AND last_writer = ? AND phase IS NULL")
+                .bind(DOC_KIND_USER_ACTION).bind(session).bind(slug).bind(id).bind(writer)
+        ).await?;
+        anyhow::ensure!(updated.rows_affected() == 1,
+            "The document was written but changed or moved before it could be listed. It was not marked FOR YOU. Read it again.");
+        Ok(())
+    }
+
     /// Mark a document as one of the user's action items (0099, feedback
     /// #89) — or clear the mark with `None`. Either way the user's Done goes:
     /// a document marked again is asked again, and an unmarked one has none.

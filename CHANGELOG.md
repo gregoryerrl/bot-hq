@@ -113,7 +113,10 @@ inbox gives the time of the earliest answer waiting in its own session.
 **Put away several document tabs at once.** A participant can archive up
 to 50 of its own custom documents in one call. Each result gives the
 archive name or explains why the tab stayed open. The text remains
-readable and a new document can reuse the original name.
+readable and a new document can reuse the original name. If a tab is
+put away while you edit it, your unsaved text stays in the editor.
+Save writes it under the same name. If Pause interrupts a batch,
+the reply still shows which documents moved.
 
 **Compaction snapshots show unfinished approved commands.** The snapshot
 distinguishes a scheduled command, a live run and an unconfirmed result.

@@ -153,12 +153,24 @@ export const DocumentPane = memo(function DocumentPane({
     isFetching: docsFetching,
     isSuccess: docsRead,
   } = useTauriQuery<SessionDocumentView[]>("session_doc_search", { sessionId });
-  const customDocs = useMemo(
+  const liveCustomDocs = useMemo(
     () =>
       allDocs
         .filter((d) => d.phase == null && !isArchivedVersion(d.slug))
         .sort((a, b) => a.created_at.localeCompare(b.created_at)),
     [allDocs],
+  );
+  // Keep the keyed editor mounted when a refresh removes its tab. The
+  // textarea still owns the draft. Leaving this tab ends the edit as usual.
+  const [dirtyDoc, setDirtyDoc] = useState<SessionDocumentView | null>(null);
+  const editingHere = dirtyDoc?.session_id === sessionId && dirtyDoc.slug === customSlug && !showTray;
+  useEffect(() => {
+    if (!editingHere && dirtyDoc) setDirtyDoc(null);
+  }, [editingHere, dirtyDoc]);
+  const putAway = editingHere && !liveCustomDocs.some((d) => d.slug === customSlug);
+  const customDocs = useMemo(
+    () => putAway && dirtyDoc ? [...liveCustomDocs, dirtyDoc] : liveCustomDocs,
+    [liveCustomDocs, putAway, dirtyDoc],
   );
   const customDoc = useMemo(
     () =>
@@ -467,6 +479,12 @@ export const DocumentPane = memo(function DocumentPane({
             key={customDoc.slug}
             doc={customDoc}
             newest={newestOf(customDoc)}
+            putAway={putAway}
+            onDirty={(dirty) => setDirtyDoc((previous) => {
+              if (dirty) return customDoc;
+              return previous?.session_id === sessionId && previous.slug === customDoc.slug
+                ? null : previous;
+            })}
             onSave={(body) => saveDoc(customDoc.slug, body)}
             onDelete={() => setDeleteTarget(customDoc.slug)}
           />
@@ -516,7 +534,7 @@ export const DocumentPane = memo(function DocumentPane({
 });
 
 /** A phase-doc REPLACE archives the previous body as `<slug>@<n>` (see
- *  `bridge/session_docs.rs::archive_superseded_doc`) — untagged, and history
+ *  `storage/session_docs.rs::replace_document_if_current`) — untagged, and history
  *  rather than a document of its own. */
 export function isArchivedVersion(slug: string): boolean {
   return /@\d+$/.test(slug);
@@ -555,10 +573,14 @@ function toPlace(article: HTMLElement | undefined, place: DocPlace) {
 function DocArticle({
   doc,
   newest,
+  putAway,
+  onDirty,
   onSave,
   onDelete,
 }: {
   doc: SessionDocumentView;
+  putAway?: boolean;
+  onDirty?: (dirty: boolean) => void;
   /** Under `openNewest` alone: the part appended last is drawn apart, with a
    *  button that leads to it. `land`: the pane opened on this document, and
    *  shows that part, or else the document, from its top. */
@@ -632,9 +654,17 @@ function DocArticle({
       </header>
       {editing && onSave ? (
         <div className="flex flex-col gap-2">
+          {putAway && (
+            <p role="status" className="text-sm text-on-surface">
+              This document was put away while you were editing. Save restores it under the same name. The earlier text stays in the archive.
+            </p>
+          )}
           <textarea
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              onDirty?.(putAway || e.target.value !== doc.body);
+            }}
             aria-label={`Edit ${doc.slug}`}
             rows={Math.min(24, Math.max(6, draft.split("\n").length + 1))}
             className="w-full resize-y rounded border border-outline-variant bg-surface-container px-2 py-1 font-code-sm text-code-sm text-on-surface"
@@ -648,7 +678,10 @@ function DocArticle({
                 setSaving(true);
                 void onSave(draft).then((ok) => {
                   setSaving(false);
-                  if (ok) setEditing(false);
+                  if (ok) {
+                    onDirty?.(false);
+                    setEditing(false);
+                  }
                 });
               }}
             >
@@ -661,6 +694,7 @@ function DocArticle({
               disabled={saving}
               onClick={() => {
                 setDraft(doc.body);
+                onDirty?.(false);
                 setEditing(false);
               }}
             >
