@@ -44,6 +44,14 @@ interface TrayStagingStore {
   markBox: (sessionId: string, staged: boolean) => void;
   returned: Record<string, number>;
   tookBack: (sessionId: string) => void;
+  /** The staged response, by its id, whose message is on its way from the slot
+   *  into the message box that takes it back. Until it is there (`moved`), the
+   *  session composer's box holds the same words and is not edited. */
+  moving: Record<string, string | null>;
+  /** The last one whose message such a box has: the composer's no longer. */
+  gone: Record<string, { id: string | null }>;
+  move: (sessionId: string, stagedId: string | null) => void;
+  moved: (sessionId: string, there: boolean) => void;
 }
 
 const NO_PICKS: Record<string, string> = {};
@@ -67,6 +75,14 @@ export const useTrayStaging = create<TrayStagingStore>((set) => ({
     stagedBox: { ...s.stagedBox, [id]: false },
     returned: { ...s.returned, [id]: (s.returned[id] ?? 0) + 1 },
   })),
+  moving: {},
+  gone: {},
+  move: (id, stagedId) => set((s) => ({ moving: { ...s.moving, [id]: stagedId } })),
+  moved: (id, there) => set((s) => {
+    if (!(id in s.moving)) return s;
+    const { [id]: stagedId, ...moving } = s.moving;
+    return { moving, gone: there ? { ...s.gone, [id]: { id: stagedId } } : s.gone };
+  }),
   staged: {},
   held: {},
   stage: (sessionId, choiceId, picked, held = false) =>

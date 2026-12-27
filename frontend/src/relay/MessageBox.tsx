@@ -1,6 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type SyntheticEvent } from "react";
+import { flushSync } from "react-dom";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import { usePromptcodes } from "../hooks/usePromptcodes";
@@ -161,8 +162,11 @@ export function MessageBox({
             staged.text.trim()
               ? () =>
                   void act("Not taken back", async () => {
-                    const was = await takeBack(null);
-                    setText((now) => [was, now].filter((t) => t.trim()).join("\n\n"));
+                    await takeBack(null, (was) => {
+                      // Drawn before it is said to be here.
+                      if (field.current) flushSync(() => setText((now) => [was, now].filter((t) => t.trim()).join("\n\n")));
+                      return !!field.current;
+                    });
                   })
               : undefined
           }

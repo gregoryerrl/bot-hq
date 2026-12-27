@@ -112,6 +112,20 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
   );
   const [localTick, setDeliveredTick] = useState(0);
   const deliveredTick = localTick + useTrayStaging((s) => s.delivered[sessionId] ?? 0);
+  // Words that another box of this window took back leave this one, where it
+  // shows that very response; two can hold the same words. No delivery: what
+  // is staged beside them stays as it is.
+  const [movedTick, setMovedTick] = useState(0);
+  const shown = useRef<{ sessionId: string; id: string | null } | null>(null);
+  useEffect(() => {
+    if (stagedResp) shown.current = { sessionId, id: stagedResp.id ?? null };
+  }, [sessionId, stagedResp]);
+  const gone = useTrayStaging((s) => s.gone[sessionId]);
+  useEffect(() => {
+    if (!gone || shown.current?.sessionId !== sessionId || shown.current.id !== gone.id) return;
+    shown.current = null;
+    setMovedTick((t) => t + 1);
+  }, [sessionId, gone]);
   // Picks staged AFTER the message was staged must ride too: re-stage with
   // the same text whenever the pick set changes while staged, so the backend
   // snapshot always equals what the tray shows as staged.
@@ -231,7 +245,8 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
     onlyYou: onlyYou[0],
     staged: !!stagedResp,
     stagedText: stagedResp?.text ?? null,
-    deliveredTick,
+    // The box empties at either.
+    deliveredTick: deliveredTick + movedTick,
     onStage: async (text: string) => {
       // Snapshot the currently staged tray picks with the message — the same
       // set a Send would carry (rc3 D34); the effect above re-stages if the

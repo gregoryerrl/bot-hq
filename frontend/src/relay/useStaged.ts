@@ -72,8 +72,13 @@ export function useStaged(sessionId: string) {
         await read.refetch();
       }),
     /** Takes one part out of the slot, a card's answer or (`null`) the message,
-     *  and hands back its words; the rest stays staged. */
-    takeBack: (choiceId: string | null): Promise<string> =>
+     *  and hands back its words; the rest stays staged.
+     *
+     *  The session page's box holds the message's words too. `adopt` puts them
+     *  where they were taken back to and says whether they are there: only then
+     *  does that box let them go. A box that was closed meanwhile leaves them
+     *  to the session's own, as its draft. */
+    takeBack: (choiceId: string | null, adopt: (words: string) => boolean = () => true): Promise<string> =>
       inTurn(sessionId, async () => {
         const now = await inSlot();
         const words = choiceId === null ? now?.text.trim() : now?.picks.find((p) => p.choice_id === choiceId)?.picked;
@@ -84,13 +89,29 @@ export function useStaged(sessionId: string) {
         }
         const left = choiceId === null ? { ...now, text: "" } : { ...now, picks: now.picks.filter((p) => p.choice_id !== choiceId) };
         const empty = !left.text.trim() && left.picks.length === 0;
-        if (empty) await change("unstage_user_response", {}, now);
-        else await change("stage_user_response", { text: left.text, picks: left.picks }, now);
-        if (choiceId === null || empty) useTrayStaging.getState().tookBack(sessionId);
-        const current = empty ? null : (await read.refetch()).data;
-        await show(current ?? null, () => {
-          if (choiceId !== null) useTrayStaging.getState().unstage(sessionId, choiceId);
-        });
+        const { move, moved } = useTrayStaging.getState();
+        let there = false;
+        if (choiceId === null) {
+          // Every reader sees which response it is before it goes.
+          queryClient.setQueryData(key, now);
+          move(sessionId, now.id ?? null);
+        }
+        try {
+          if (empty) await change("unstage_user_response", {}, now);
+          else await change("stage_user_response", { text: left.text, picks: left.picks }, now);
+          if (choiceId === null || empty) useTrayStaging.getState().tookBack(sessionId);
+          const current = empty ? null : (await read.refetch()).data;
+          await show(current ?? null, () => {
+            if (choiceId !== null) useTrayStaging.getState().unstage(sessionId, choiceId);
+          });
+          if (choiceId === null) {
+            there = adopt(words);
+            const draft = draftKeyFor(sessionId);
+            if (!there) localStorage.setItem(draft, [words, localStorage.getItem(draft)].filter((t) => t?.trim()).join("\n\n"));
+          }
+        } finally {
+          if (choiceId === null) moved(sessionId, there);
+        }
         return words;
       }),
   };

@@ -1,6 +1,7 @@
 import { createElement, type ReactNode } from "react";
-import { act, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -8,7 +9,9 @@ import { ChatInput } from "../components/ChatInput";
 import { useSessionComposer } from "./useSessionComposer";
 import type { StagedRead, StagedResponseView } from "../lib/bindings";
 import { inTurn } from "../lib/staging";
+import { MessageBox } from "../relay/MessageBox";
 import { useStaged } from "../relay/useStaged";
+import { useActivityStore } from "../stores/activity";
 import { useTrayStaging } from "../stores/trayStaging";
 import type { TrayRow } from "../components/HaltBanner";
 
@@ -365,6 +368,161 @@ describe("useSessionComposer", () => {
       await settled();
       await act(() => at.current.page.inputProps.onUnstage());
       expect(slot).toBeNull();
+    });
+
+    // The session's page and the station's message box, as they stand beside
+    // one another, over a backend that names each staged response.
+    describe("with the station's message box", () => {
+      const draft = "bothq:draft:s-one";
+      let named = 0;
+      const open = (first = { page: true, station: true }) => {
+        named = 0;
+        const name = (): StagedResponseView | null => slot && { ...slot, id: `r-${named}` };
+        mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+          const { text, picks, read } = (args ?? {}) as StagedResponseView & { read?: StagedRead };
+          if (cmd.endsWith("_search")) return [];
+          await new Promise((r) => setTimeout(r, 3));
+          if (cmd === "get_staged_response") return name();
+          if (cmd !== "stage_user_response" && cmd !== "unstage_user_response") return null;
+          if (JSON.stringify(read?.held) !== JSON.stringify(name())) throw new Error("what is staged has changed");
+          slot = cmd === "unstage_user_response" ? null : { text, picks };
+          named += 1;
+          return null;
+        });
+        localStorage.clear();
+        useActivityStore.setState({ bySession: { "s-one": "busy" }, busyBySession: { "s-one": { hands: true } } });
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        const Page = () =>
+          createElement(ChatInput, { ...useSessionComposer("s-one", [row("c-1", "question")]).inputProps, activity: "busy" });
+        const at = ({ page, station }: typeof first) =>
+          createElement(
+            MemoryRouter,
+            null,
+            createElement(
+              QueryClientProvider,
+              { client },
+              page && createElement("section", { key: "p", "aria-label": "page" }, createElement(Page)),
+              station &&
+                createElement(
+                  "section",
+                  { key: "s", "aria-label": "station" },
+                  createElement(MessageBox, {
+                    sessionId: "s-one",
+                    whose: "This Driver",
+                    label: "Message this Driver",
+                    sendLabel: "Send",
+                    placeholder: "",
+                    effect: null,
+                  }),
+                ),
+            ),
+          );
+        const view = render(at(first));
+        const field = (where: string) => within(view.getByRole("region", { name: where })).getByRole("textbox") as HTMLTextAreaElement;
+        const shows = (where: string) => [field(where).value, field(where).readOnly];
+        return {
+          show: (now: typeof first) => view.rerender(at(now)),
+          field,
+          shows,
+          takeBack: async () => fireEvent.click(await view.findByRole("button", { name: "Take it back" })),
+          stage: (where: string) =>
+            fireEvent.click(within(view.getByRole("region", { name: where })).getByRole("button", { name: /^Stage/ })),
+          staged: () => waitFor(() => expect(shows("page")).toEqual(["later", true])),
+        };
+      };
+
+      it.each(["the page", "the station"])("moves a message staged at %s into the station's box, and keeps it in no other", async (from) => {
+        slot = null;
+        const at = open();
+        await settled();
+        const where = from.slice(4);
+        fireEvent.change(at.field(where), { target: { value: "later" } });
+        at.stage(where);
+        await at.staged();
+        await settled();
+        await at.takeBack();
+        await settled();
+        expect(slot).toBeNull();
+        expect(at.shows("station")).toEqual(["later", false]);
+        expect(at.shows("page")).toEqual(["", false]);
+        expect(localStorage.getItem(draft)).toBeNull();
+      });
+
+      it("leaves the staged answers staged", async () => {
+        slot = { text: "later", picks: [pick("c-1", "No")] };
+        tray("c-1");
+        const at = open();
+        await at.staged();
+        await at.takeBack();
+        await settled();
+        expect(slot).toEqual({ text: "", picks: [pick("c-1", "No")] });
+        expect(store().staged).toEqual({ "c-1": "No" });
+        expect([at.shows("station"), at.shows("page")]).toEqual([["later", false], ["", true]]);
+      });
+
+      it("keeps the words in the page's box where the station was closed before it had them", async () => {
+        slot = { text: "later", picks: [] };
+        const at = open();
+        await at.staged();
+        await at.takeBack();
+        at.show({ page: true, station: false });
+        await settled();
+        expect(slot).toBeNull();
+        expect(at.shows("page")).toEqual(["later", false]);
+        expect(localStorage.getItem(draft)).toBe("later");
+      });
+
+      it("makes them the page's draft where neither stands any more, before one that is there", async () => {
+        slot = { text: "later", picks: [] };
+        const at = open({ page: false, station: true });
+        await at.takeBack();
+        at.show({ page: false, station: false });
+        localStorage.setItem(draft, "typed since");
+        await settled();
+        expect(localStorage.getItem(draft)).toBe("later\n\ntyped since");
+      });
+
+      it("leaves a response staged that has changed since the station read it", async () => {
+        slot = { text: "later", picks: [] };
+        const at = open();
+        await at.staged();
+        const answer = mockInvoke.getMockImplementation()!;
+        mockInvoke.mockImplementation(async (cmd, args) => {
+          if (cmd === "unstage_user_response") named += 1;
+          return answer(cmd, args);
+        });
+        await at.takeBack();
+        await settled();
+        expect(slot).toEqual({ text: "later", picks: [] });
+        expect(at.shows("page")).toEqual(["later", true]);
+        expect(at.shows("station")).toEqual(["", false]);
+        expect(useTrayStaging.getState().moving).toEqual({});
+      });
+
+      it("shows the same words again when they are staged anew right after", async () => {
+        slot = { text: "later", picks: [] };
+        const at = open();
+        await at.staged();
+        await at.takeBack();
+        await waitFor(() => expect(at.shows("station")).toEqual(["later", false]));
+        at.stage("station");
+        await settled();
+        expect(slot).toEqual({ text: "later", picks: [] });
+        expect([at.shows("station"), at.shows("page")]).toEqual([["", false], ["later", true]]);
+      });
+
+      it("keeps the page's box as it is while its words are on their way", async () => {
+        slot = null;
+        const at = open();
+        await settled();
+        fireEvent.change(at.field("page"), { target: { value: "later" } });
+        act(() => useTrayStaging.getState().move("s-one", "r-9"));
+        expect(at.shows("page")).toEqual(["later", true]);
+        // Another response's words than those this box showed as staged.
+        act(() => useTrayStaging.getState().moved("s-one", true));
+        await settled();
+        expect(at.shows("page")).toEqual(["later", false]);
+      });
     });
   });
 });

@@ -399,7 +399,9 @@ export function ChatInput({
   };
   // The press has handed off this value. Keep it intact through the reply
   // and refetch, even if the turn ends and Stage becomes Send meanwhile.
-  const boxReadOnly = staging || staged;
+  // The same while its staged words are on their way into another box.
+  const moving = useTrayStaging((s) => !!sessionId && sessionId in s.moving);
+  const boxReadOnly = staging || staged || moving;
   // A staged delivery consumed the message: clear the draft. Ref-guarded so
   // the mount value never wipes a draft.
   const prevTickRef = useRef(deliveredTick);
@@ -428,7 +430,7 @@ export function ChatInput({
   }, [staged, stagedText]);
 
   const handleStage = async () => {
-    if (!onStage || staging || staged) return;
+    if (!onStage || boxReadOnly) return;
     const text = value.trim();
     if (!text && stagedAnswers === 0) return;
     setStaging(true);
@@ -703,7 +705,7 @@ export function ChatInput({
   // keyboard path can call it with its own event and no cast.
   const handleSubmit = async (e: { preventDefault(): void }) => {
     e.preventDefault();
-    if (staging) return;
+    if (staging || moving) return;
     // While the ring runs, submit means STAGE — nothing ever sends mid-turn.
     if (locked) {
       await handleStage();
@@ -1018,6 +1020,7 @@ export function ChatInput({
                   (!value.trim() && stagedAnswers === 0) ||
                   !onStage ||
                   staging ||
+                  moving ||
                   activity === "cancelling"
                 }
                 className="min-w-[5.5rem]"
@@ -1031,7 +1034,7 @@ export function ChatInput({
               type="submit"
               onClick={pressSubmit}
               variant="primary"
-              disabled={(!value.trim() && stagedAnswers === 0) || sending || staging}
+              disabled={(!value.trim() && stagedAnswers === 0) || sending || staging || moving}
               // Fixed min-width so the label cycle (Send → Sending… → Send)
               // doesn't dance the layout on every submit.
               className="min-w-[5.5rem]"
