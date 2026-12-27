@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Option values no longer cut a command short.** When an option value looks like a shell or publishing tool, the reader also checks the remaining arguments for restricted operations, scripts and text to publish.
+
 **Review follows more commands through wrappers.** The reader checks commands piped to `parallel` and literal split strings given to `env`. It distinguishes ordinary data arguments from input that supplies a command.
 
 **Review follows a pipe onto the next line.** A shell reading a command from a pipe receives the same checks even when blank lines or comments follow the pipe.

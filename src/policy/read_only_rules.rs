@@ -257,7 +257,9 @@ fn denials(command: &str, for_claude: bool) -> Vec<Denial> {
         let change = gh_commands::change(&run);
         // A redirection's file is no word of the command. Read with it too:
         // that refuses no less than before.
+        let full: Vec<_> = run.words.iter().map(|word| word.text.clone()).collect();
         let rule = rule_for(&run.tool, &run.args, 0)
+            .or_else(|| rule_for(&run.tool, &full, 0))
             .or_else(|| rule_for(&run.tool, &run.args_and_targets, 0))
             .or_else(|| change.as_ref().map(|c| c.said.clone()))?;
         let hint = match rule.as_str() {
@@ -388,6 +390,10 @@ fn git_read(run: &RunCommand) -> Result<(), String> {
     let Some(args) = &run.written_args else {
         return Err("a word the shell computes".to_string());
     };
+    // Never grant the exception from a truncated argument list.
+    if args.len() != run.words.len() {
+        return Err("an ambiguous program name".to_string());
+    }
     let mut words = args.iter().map(String::as_str);
     let verb = loop {
         match words.next() {

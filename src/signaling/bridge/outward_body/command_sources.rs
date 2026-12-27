@@ -11,6 +11,15 @@ pub(super) fn wrapper(words: &[Word], primary: usize, name: &str) -> Option<usiz
         .into_iter()
         .find(|&k| basename(&words[k].text) == name)?;
     if let Some(program) = words.get(primary).map(|w| basename(&w.text)) {
+        // A trailing name after an interpreter's script operand is an
+        // argument to the script. It does not launch a second stdin reader.
+        if k > primary
+            && k + 1 == words.len()
+            && super::SCRIPT_RUNNERS.contains(&program)
+            && !super::script_files(program, &own_words(&words[primary + 1..k]), &[]).is_empty()
+        {
+            return None;
+        }
         if k > primary && (GATE_DATA_TOOLS.contains(&program) || READ_ONLY_TOOLS.contains(&program))
         {
             return None;

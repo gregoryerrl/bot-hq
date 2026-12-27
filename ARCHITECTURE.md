@@ -3281,6 +3281,10 @@ three stays refused, and so does every form the check does not know.
   call is a read only when its noun and reading verb are written out, and no
   `gh api` call is one. A shell reading a pipe keeps its producer across
   newlines, blank lines and comments, including a producer with a heredoc.
+  A word naming a shell or outward tool can also be an option value.
+  Listed reads, read-only restrictions, keywords, script paths and published
+  bodies account for later words too. The wrapper itself still ends before
+  the nested program when checking what else could write a body file.
   The reader follows quoted commands, listed jobs and literal standard input
   to `parallel`, and simple literal split strings given to `env`. When input
   supplies the command and the reader cannot resolve it (including a job

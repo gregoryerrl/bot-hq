@@ -550,7 +550,10 @@ const MAX_NESTING: usize = 4;
 struct Cmd {
     tool: String,
     program: String,
+    // Keep the shorter reading too. What looks like the next program
+    // may actually be an option value of this one.
     args: Vec<Word>,
+    all_targets: Vec<String>,
     opaque: bool,
     /// See [`RunCommand::prefix`].
     prefix: Vec<String>,
@@ -740,10 +743,14 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
             if depth < MAX_NESTING {
                 match tool.as_str() {
                     t if SHELLS.contains(&t) => {
-                        match shell_script(&args, seg, idx, &segs) {
-                            ShellScript::Text(script) => out.extend(chained_commands(&script, depth + 1, walk, &within(walk.last_chain, ShellKind::Child))),
-                            ShellScript::Opaque => opaque = true,
-                            ShellScript::None => {}
+                        let short = shell_script(&args, seg, idx, &segs);
+                        let full = (end < words.len()).then(|| shell_script(&words[k + 1..], seg, idx, &segs));
+                        for input in std::iter::once(&short).chain(full.as_ref().filter(|v| **v != short)) {
+                            match input {
+                                ShellScript::Text(script) => out.extend(chained_commands(script, depth + 1, walk, &within(walk.last_chain, ShellKind::Child))),
+                                ShellScript::Opaque => opaque = true,
+                                ShellScript::None => {}
+                            }
                         }
                     }
                     "eval" => {
@@ -772,6 +779,7 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
                 tool,
                 program: words[k].text.clone(),
                 args,
+                all_targets: texts_and_targets(&words[k + 1..]),
                 opaque,
                 prefix: own_texts(&words[..k]),
                 prefix_and_targets: texts_and_targets(&words[..k]),
@@ -788,6 +796,7 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
 
 mod command_sources;
 
+#[derive(PartialEq, Eq)]
 enum ShellScript {
     /// The script is readable: parse it as commands.
     Text(String),
@@ -937,7 +946,14 @@ fn gh_api_get(c: &Cmd) -> Option<GhApiGet> {
         return None;
     }
     // Not a redirection's target: gh is not given it.
-    let own = own_words(&c.args);
+    let short = own_words(&c.args);
+    if short.len() != c.words.len() {
+        gh_api_from_words(&short)?;
+    }
+    gh_api_from_words(&c.words)
+}
+
+fn gh_api_from_words(own: &[Word]) -> Option<GhApiGet> {
     let args: Vec<&Word> = own.iter().collect();
     if args.first().map(|w| w.text.as_str()) != Some("api") {
         return None;
@@ -1129,7 +1145,7 @@ fn sets_home(command: &str) -> bool {
     assigned
         || simple_commands(command, 0)
             .iter()
-            .any(|c| matches!(c.tool.as_str(), "unset" | "read") && c.args.iter().any(|w| w.text == "HOME"))
+            .any(|c| matches!(c.tool.as_str(), "unset" | "read") && c.words.iter().any(|w| w.text == "HOME"))
 }
 
 /// The body files of `command` that a relative path names after a `cd` bot-hq
@@ -1147,7 +1163,7 @@ pub(crate) fn body_files_out_of_reach(command: &str) -> Vec<String> {
             "gh" | "curl" if standing == Standing::Unknown || !own_home => {
                 // A form the extractor refuses is refused by its own caller.
                 let mut bodies = OutwardBodies::default();
-                let _ = extract_one(&c.tool, &c.args, &mut bodies);
+                let _ = extract_one(&c.tool, &c.words, &mut bodies);
                 out.extend(bodies.files.into_iter().filter(|f| {
                     if f.starts_with("~/") { !own_home } else { standing == Standing::Unknown && !is_fixed_path(f) }
                 }));
@@ -1213,13 +1229,14 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
         let args = own_words(&c.args);
         let tool = c.tool.as_str();
         if SHELLS.contains(&tool) || SCRIPT_RUNNERS.contains(&tool) {
-            for w in script_files(tool, &args, &c.input) {
+            let more = (args.len() != c.words.len()).then(|| script_files(tool, &c.words, &c.input));
+            for w in script_files(tool, &args, &c.input).into_iter().chain(more.into_iter().flatten()) {
                 if !w.dynamic && looks_like_file(&w.text) {
                     note(standing, &w.text);
                 }
             }
         } else if tool == "source" || tool == "." {
-            if let Some(w) = args.first() {
+            if let Some(w) = c.words.first() {
                 if !w.dynamic && looks_like_file(&w.text) {
                     note(standing, &w.text);
                 }
@@ -1549,9 +1566,13 @@ fn extract_with_cause(command: &str) -> Result<OutwardBodies, ExtractionError> {
     // With the program an argument was given to: only of a redirection does
     // bot-hq know that it writes (#175).
     let mut written: Vec<(String, Option<&str>)> = walk.written.into_iter().map(|file| (file, None)).collect();
-    for Cmd { tool, args, .. } in &commands {
+    for Cmd { tool, args, words, .. } in &commands {
         if matches!(tool.as_str(), "gh" | "curl") {
-            extract_one(tool, args, &mut out)?;
+            if args.len() < words.len() {
+                // A longer reading cannot undo a refusal of the shorter one.
+                extract_one(tool, args, &mut OutwardBodies::default())?;
+            }
+            extract_one(tool, words, &mut out)?;
             continue;
         }
         if SHELLS.contains(&tool.as_str())
@@ -1560,6 +1581,7 @@ fn extract_with_cause(command: &str) -> Result<OutwardBodies, ExtractionError> {
         {
             continue;
         }
+        // The wrapper itself is not a second writer of its child's body.
         written.extend(args.iter().filter(|w| !w.op).map(|w| (w.text.clone(), Some(tool.as_str()))));
     }
     // A body file this same command line writes (`cat > b.md <<EOF … && gh
@@ -1885,9 +1907,9 @@ pub(crate) fn gate_surface(command: &str) -> GateSurface {
         .flat_map(|c| {
             let line = |prefix: &[String], args: Vec<String>| [prefix.to_vec(), vec![c.tool.clone()], args].concat();
             // A redirection's target does not come between a keyword's words.
-            let redirects = c.args.iter().any(|w| w.op) || c.prefix.len() != c.prefix_and_targets.len();
-            let own = redirects.then(|| line(&c.prefix, own_texts(&c.args)));
-            [Some(line(&c.prefix_and_targets, texts_and_targets(&c.args))), own]
+            let redirects = c.words.len() != c.all_targets.len() || c.prefix.len() != c.prefix_and_targets.len();
+            let own = redirects.then(|| line(&c.prefix, own_texts(&c.words)));
+            [Some(line(&c.prefix_and_targets, c.all_targets.clone())), own]
         })
         .flatten()
         .collect();
@@ -1934,7 +1956,7 @@ fn relaxable(command: &str, cmds: &[Cmd]) -> bool {
                 p.split_once('=')
                     .is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
             })
-            && c.args.iter().filter(|w| !w.op).all(|w| !names_an_action(&w.text))
+            && c.words.iter().all(|w| !names_an_action(&w.text))
     })
 }
 
@@ -1952,7 +1974,7 @@ pub(crate) struct RunCommand {
     /// The words the program itself is given, redirections left out; `None`
     /// when the shell computes one of them (a value, a glob, a brace, `~`).
     pub written_args: Option<Vec<String>>,
-    /// `args` with the files that redirections among them name.
+    /// The entire suffix, including every redirection target.
     pub args_and_targets: Vec<String>,
     /// The words of its simple command before this command's own: assignments
     /// like `PGHOST=…`, wrappers.
@@ -2030,7 +2052,7 @@ pub(crate) fn commands_run(command: &str) -> Vec<RunCommand> {
             program: c.program,
             written_args: written_args(&c.args),
             args: own_texts(&c.args),
-            args_and_targets: texts_and_targets(&c.args),
+            args_and_targets: c.all_targets,
             prefix: c.prefix,
             prefix_and_targets: c.prefix_and_targets,
         })
@@ -2565,7 +2587,7 @@ pub(crate) fn write_word(command: &str) -> Option<String> {
     if let Some(word) = bq_query_write(&first) {
         return Some(word);
     }
-    for word in first.args.iter().filter(|w| !w.op && !w.text.starts_with('-')) {
+    for word in first.words.iter().filter(|w| !w.op && !w.text.starts_with('-')) {
         let text = word.text.trim();
         if text.chars().any(char::is_whitespace) {
             let lead = text
@@ -2596,7 +2618,7 @@ fn bq_query_write(cmd: &Cmd) -> Option<String> {
     if cmd.tool != "bq" {
         return None;
     }
-    let words: Vec<&str> = cmd.args.iter().filter(|w| !w.op).map(|w| w.text.as_str()).collect();
+    let words: Vec<&str> = cmd.words.iter().filter(|w| !w.op).map(|w| w.text.as_str()).collect();
     let at = words.iter().position(|w| *w == "query")?;
     for flag in words.iter().filter(|w| w.starts_with("--")) {
         let name = flag.trim_start_matches('-').split('=').next().unwrap_or("");
@@ -2732,7 +2754,7 @@ pub(crate) fn gh_publish(command: &str) -> Result<GhPublish, String> {
                 .to_string(),
         );
     }
-    let args = own_words(&cmd.args);
+    let args = own_words(&cmd.words);
     let mut positional = args.iter().filter(|w| !w.text.starts_with('-'));
     let (group, sub) = (
         positional.next().map(|w| w.text.as_str()).unwrap_or(""),
@@ -2830,7 +2852,7 @@ pub(crate) fn gh_publish(command: &str) -> Result<GhPublish, String> {
 pub(crate) fn replaces_a_body(command: &str) -> bool {
     const BODY: [&str; 4] = ["--body", "--body-file", "-b", "-F"];
     simple_commands(command, 0).iter().filter(|cmd| cmd.tool == "gh").any(|cmd| {
-        let words = own_texts(&cmd.args);
+        let words = own_texts(&cmd.words);
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let named: Vec<&str> = words.iter().copied().filter(|w| !w.starts_with('-')).collect();
         named.windows(2).any(|w| matches!(w, ["issue" | "pr", "edit"]))
@@ -2844,6 +2866,33 @@ pub(crate) fn replaces_a_body(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_argument_is_not_a_job_runner() {
+        assert!(!is_outward("python3 example.py parallel"));
+        assert!(is_outward("timeout 10 parallel"));
+        assert!(is_outward("parallel < jobs"));
+        assert!(is_outward("xargs -I% sh -c 'echo \"%\"'"));
+        assert!(!is_outward("xargs -I% sh -c 'echo \"$1\"' name %"));
+    }
+
+    #[test]
+    fn an_option_value_that_names_a_program_keeps_the_remaining_arguments() {
+        use crate::policy::{data_reads, read_only_rules, Policy};
+        let policy = Policy { production_reads: vec!["reader run prod".into()], ..Policy::default() };
+        for name in ["sh", "gh", "curl", "ssh", "eval"] {
+            let read = format!("reader -p {name} run >result prod");
+            assert!(data_reads::match_command(&policy, &read).is_some(), "{read}");
+            let git = format!("git -C {name} commit -m text");
+            assert!(read_only_rules::command_denial(&git).is_some(), "{git}");
+            assert!(read_only_rules::claude_denial(&git, true).is_some(), "{git}");
+            assert_eq!(write_word(&format!("reader -p {name} run delete item")).as_deref(), Some("delete"));
+            assert!(executed_scripts_split(&format!("bash --rcfile {name} check.sh")).0.contains(&"check.sh".to_string()));
+        }
+        assert!(is_outward("bash --rcfile sh -c 'gh pr ready 1'"));
+        assert!(is_outward("timeout 2 sh -c 'gh pr ready 1'"));
+        assert_eq!(ok("gh issue comment 5 -R sh --body-file note.md").files, ["note.md"]);
+    }
 
     #[test]
     fn command_sources_are_distinct_from_data_arguments() {
