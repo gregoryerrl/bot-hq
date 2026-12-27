@@ -3279,7 +3279,9 @@ three stays refused, and so does every form the check does not know.
   comment`); a line with several is held for the first that no keyword names.
   Behind `xargs` or `parallel`, which add words that the line does not show, a
   call is a read only when its noun and reading verb are written out, and no
-  `gh api` call is one. The quoted command of `parallel` is read behind any
+  `gh api` call is one. A shell reading a pipe keeps its producer across
+  newlines, blank lines and comments, including a producer with a heredoc.
+  The quoted command of `parallel` is read behind any
   wrapper, and with none the words that it runs in its place. Not seen: what
   `parallel` or a shell reads as commands from a file or from a program's output,
   the words that `parallel` runs in a command's place behind an option that takes

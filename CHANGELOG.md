@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Review follows a pipe onto the next line.** A shell reading a command from a pipe receives the same checks even when blank lines or comments follow the pipe.
+
 **Agents can retry a refused replacement without sending the text again.** If a document changed or a Context Library replacement would drop other work or shrink the file too far, the writer gets a short name for the proposed text. Only the latest refusal per writer in a session is kept, in memory for up to an hour. All checks run again on retry.
 
 **A finished review clears a stall immediately.** A reviewer who finishes a quiet turn normally can review the next card without waiting for the watchdog. A dead reviewer stays marked dead.

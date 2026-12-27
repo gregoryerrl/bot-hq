@@ -222,7 +222,11 @@ fn segments(command: &str) -> Vec<Segment> {
                 finish(&mut cur, &mut word, &mut started, &mut seg);
                 // `||` at a line's end goes on in the next one.
                 let or_goes_on = next_or && seg.words.is_empty();
-                end_segment(&mut seg, &mut segs, false, &mut next_piped, &mut next_or);
+                // A line break before the consumer is not another stage.
+                // Still collect pending heredocs on their original producer.
+                if !next_piped || !seg.words.is_empty() {
+                    end_segment(&mut seg, &mut segs, false, &mut next_piped, &mut next_or);
+                }
                 next_or = or_goes_on;
                 i += 1;
                 // Heredoc bodies start on the line after their operator; each
@@ -2860,6 +2864,22 @@ pub(crate) fn replaces_a_body(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pipe_keeps_its_producer_across_newlines() {
+        for join in ["|\n", "|&\n", "|\n\n  ", "| # continue\n  # still here\n"] {
+            let line = format!("echo 'gh pr ready 1' {join}sh");
+            assert!(is_outward(&line), "{line}");
+            assert!(crate::policy::tool_gate::match_keyword("Bash", &line, &[]).is_some());
+            assert!(crate::policy::read_only_rules::command_denial(&line).is_some());
+            assert!(is_outward(&format!("producer {join}bash")));
+            assert!(!is_outward(&format!("echo 'echo ready' {join}bash")));
+        }
+        let here = "cat <<'END' |\ngh issue comment 5 --body-file note.md\nEND\nsh";
+        assert_eq!(ok(here).files, ["note.md"]);
+        assert!(!is_outward("echo 'gh pr ready 1' | cat\nsh"));
+        assert!(!is_outward("echo 'gh pr ready 1' ||\nsh"));
+    }
 
     fn texts(command: &str) -> Vec<Vec<String>> {
         segments(command)
