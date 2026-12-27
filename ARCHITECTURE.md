@@ -3292,6 +3292,8 @@ three stays refused, and so does every form the check does not know.
   to `parallel`, and simple literal split strings given to `env`. When input
   supplies the command and the reader cannot resolve it (including a job
   file), the outward check treats it like an unreadable shell program.
+  That includes a fixed shell whose command string contains a job
+  replacement. A replacement only in an argument after that string is data.
   `xargs` defaults to echo. A replacement supplying its executable or shell
   text can instead mean an outward command. This classification by itself
   does not add a gate keyword. The reader does not open script files or

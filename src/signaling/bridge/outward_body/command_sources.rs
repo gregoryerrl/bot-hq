@@ -139,6 +139,40 @@ pub(super) fn xargs_program(args: &[Word]) -> bool {
     false
 }
 
+/// A fixed shell executable can still take its command text from the
+/// input. Use the shell's option cursor, so values and positionals after
+/// the command string are not mistaken for executable text.
+fn parallel_shell_input(words: &[Word], replacement: Option<&str>) -> bool {
+    let replaced = |s: &str| {
+        replacement.is_some_and(|key| !key.is_empty() && s.contains(key))
+            || s.split_once('{')
+                .is_some_and(|(_, rest)| rest.contains('}'))
+    };
+    let checks = |args: &[Word]| {
+        args.iter().enumerate().any(|(i, word)| {
+            let tool = basename(&word.text);
+            if !SHELLS.contains(&tool) {
+                return false;
+            }
+            match super::shell_program(tool, &args[i + 1..], &mut Vec::new()) {
+                super::Program::Text(Some(program)) => replaced(&program.text),
+                super::Program::Text(None) => true,
+                _ => false,
+            }
+        })
+    };
+    if checks(words) {
+        return true;
+    }
+    // The complete shell invocation may be one quoted template.
+    words.first().is_some_and(|w| {
+        w.text.contains(char::is_whitespace)
+            && super::segments(&w.text)
+                .iter()
+                .any(|seg| checks(&own_words(&seg.words)))
+    })
+}
+
 /// The words `parallel` may hand to a shell as they are, of all that stand
 /// behind it: its quoted command, or with none in front of the first `:::` each
 /// word behind one. Which word is the command and which an option's value
@@ -197,6 +231,7 @@ pub(super) fn parallel_scripts(
     let (front, inputs) = own.split_at(inputs);
     let mut at = 0;
     let mut uncertain = false;
+    let mut replacement = None;
     let mut file = inputs.iter().any(|w| w.starts_with("::::"));
     while let Some(&word) = front.get(at) {
         if !word.starts_with('-') {
@@ -207,6 +242,14 @@ pub(super) fn parallel_scripts(
             break;
         }
         file |= word.starts_with("-a") || word == "--arg-file" || word.starts_with("--arg-file=");
+        if word == "-I" {
+            replacement = front.get(at).copied();
+        } else if let Some(key) = word
+            .strip_prefix("-I")
+            .or_else(|| word.strip_prefix("--replace="))
+        {
+            replacement = Some(key);
+        }
         if WITH_VALUE.contains(&word) {
             at += 1;
         } else if !matches!(
@@ -238,7 +281,8 @@ pub(super) fn parallel_scripts(
     let program = front.get(at);
     let from_input = program.is_none() || program.is_some_and(|p| p.starts_with('{')) || uncertain;
     if !from_input {
-        return (scripts, words[at].dynamic);
+        let shell_input = parallel_shell_input(&words[at..front.len()], replacement);
+        return (scripts, words[at].dynamic || shell_input);
     }
     let mut opaque = file || uncertain || program.is_some();
     let mut listed = false;

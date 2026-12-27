@@ -2974,6 +2974,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parallel_replacements_can_supply_shell_programs() {
+        for command in [
+            "parallel sh -c {} :::: jobs",
+            "parallel -j4 bash -ec '{1}' :::: jobs",
+            "parallel 'sh -c {}' :::: jobs",
+            "parallel -I % sh -c 'echo %' :::: jobs",
+            "parallel -I% sh -c % :::: jobs",
+            "parallel --replace=JOB bash -o pipefail -c JOB :::: jobs",
+            "producer | parallel sh -c {}",
+        ] {
+            assert!(is_outward(command), "{command}");
+        }
+        for command in [
+            "parallel sh -c 'echo ok' {} :::: jobs",
+            "parallel echo {} :::: jobs",
+            "parallel -I % sh -c 'echo \"$1\"' name % :::: jobs",
+        ] {
+            assert!(!is_outward(command), "{command}");
+        }
+    }
+
+    #[test]
     fn wrapper_directory_applies_only_to_its_child() {
         for prefix in ["env -C sub", "env -Csub", "env --chdir=sub", "/usr/bin/env --chdir sub",
             "sudo -D sub", "sudo -Dsub", "sudo --chdir=sub", "/usr/bin/sudo --chdir sub"] {

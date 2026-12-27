@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Review checks shell templates in parallel jobs.** A fixed shell name no longer hides a command supplied by job input. Extra arguments to a fixed shell program stay data.
+
 **Gates ask for absolute paths when a wrapper changes folders.** A file in the session folder can no longer stand in for a relative script or publication file used in the other folder. The check also applies to waiting cards.
 
 **SSH options no longer hide a remote push.** A port or jump host before a variable destination no longer prevents review of the literal command that follows.
