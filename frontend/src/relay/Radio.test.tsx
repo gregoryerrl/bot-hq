@@ -702,7 +702,7 @@ describe("the Driver radio", () => {
     // s-1's approval and the Driver's own question, named before its latest line.
     // The cards' part is one of its own: they wait on the user, the rest may not.
     expect(within(station).getByRole("button", { name: "2 open cards" })).toHaveClass("rl-linecards");
-    expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent("watching the queue");
+    expect(within(station).getByRole("button", { pressed: true })).toHaveAttribute("title", expect.stringContaining("watching the queue"));
     expect(within(station).getByRole("button", { name: "Yours 2" })).toBeInTheDocument();
     expect(within(station).getByRole("button", { name: "Watching 0" })).toBeInTheDocument();
     expect(radio().getByTitle("No Driver session open for beta")).toBeInTheDocument();
@@ -736,7 +736,7 @@ describe("the Driver radio", () => {
     const button = tune();
     fireEvent.click(button);
     expect(tune()).toBe(button);
-    expect(button).toHaveTextContent(/^gamma\s*gamma driver\s*Halted — Pick one\.\s*tuned in · last said/);
+    expect(button).toHaveTextContent(/^gamma\s*gamma driver\s*halted — your move\s*tuned in · last said/);
     expect(words().slice(1)).toEqual(["Yours 1", "Watching 1", "Parked 0"]);
     expect(alpha.queryByRole("button", { name: "Watching 0" })).toBeNull();
     // A turn that runs is said before the halt that is still on record.
@@ -755,7 +755,58 @@ describe("the Driver radio", () => {
     expect(radio().getByRole("button", { name: /^alpha\s*alpha at night/ })).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("shares the quiet heading and omits only the preview repeated in the visible chat", async () => {
+  it.each(["working", "timed", "halted", "resting", "paused", "failing", "refused"])(
+    "keeps the tuned header and tab position across every pane while %s",
+    async (state) => {
+      laidOut();
+      const id = "s-drv";
+      const reason = "Review the summary and check the weekly totals before opening the report. ".repeat(4).trim();
+      const at = "2026-12-21T10:00:00Z";
+      messages = [msg(8, "driver", "text", "The summary is ready for review.")];
+      controllers = [{ session_id: id, slugs: ["driver"], last: messages }];
+      forYou = [forYouDoc(7, id, "report")];
+      const failure = state === "failing" || state === "refused";
+      runtime = [state === "working" ? turnOf(id, 1) : {
+        ...turnOf(id, 1), activity: state === "paused" ? "paused" : "idle", slot0_busy: false,
+        busy_slots: [], busy_turns: [], failing: failure ? [{
+          agent: "driver", since: at, on: state === "refused" ? "refused" : "other",
+          line: "Could not finish.", account: "gateway example", row: null,
+        }] : [],
+      }];
+      if (["timed", "halted", "resting"].includes(state)) {
+        halts = [{ session_id: id, declared_by: state === "resting" ? "system" : "driver",
+          reason: state === "resting" ? "Every participant passed a full lap." : reason,
+          declared_at: at, wake_at: state === "timed" ? new Date(Date.now() + 3600000).toISOString() : null,
+          at_rest: state === "resting" }];
+      }
+      renderRelay();
+      const station = await radio().findByRole("region", { name: "Driver of alpha" });
+      await radio().findByRole("tab", { name: "Docs 1" });
+      const chat = within(radio().getByLabelText("Chat with this Driver"));
+      await chat.findByText("The summary is ready for review.");
+      if (state === "timed" || state === "halted") expect(chat.getByText(reason)).toBeInTheDocument();
+      const critical = radio().getByRole("region", { name: "Critical" });
+      const warning = state === "refused" ? /is refused by its provider/ : /its turns fail/;
+      if (failure) await waitFor(() => expect(critical).toHaveTextContent(warning));
+      const tabs = radio().getByRole("tablist", { name: "Driver panes" });
+      const buttons = within(tabs).getAllByRole("tab");
+      expect(buttons).toHaveLength(7);
+      const top = tabs.getBoundingClientRect().top;
+      const header = station.textContent;
+      for (const tab of [...buttons.slice(1), buttons[0]]) {
+        fireEvent.click(tab);
+        expect(tab).toHaveAttribute("aria-selected", "true");
+        expect(station.textContent).toBe(header);
+        expect(tabs.getBoundingClientRect().top).toBe(top);
+        if (failure) expect(critical).toHaveTextContent(warning);
+        if (tab.textContent === "Standing" && (state === "timed" || state === "halted")) {
+          expect(radio().getByText(reason)).toBeInTheDocument();
+        }
+      }
+    },
+  );
+
+  it("shares the quiet heading and keeps the preview off the station in every pane", async () => {
     messages = [msg(7, "driver", "text", "Check the weekly totals.")];
     controllers = [{ session_id: "s-drv", slugs: ["driver"], last: messages }];
     renderRelay();
@@ -769,7 +820,8 @@ describe("the Driver radio", () => {
     expect(quiet).toHaveClass("rl-quiet");
     expect(quiet).toHaveTextContent("Driver radio");
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
-    expect(station).toHaveTextContent("Check the weekly totals.");
+    expect(station).not.toHaveTextContent("Check the weekly totals.");
+    expect(within(station).getByTitle(/Check the weekly totals/)).toBeInTheDocument();
   });
 
   it("says in words what the rings mean, and how old its line is", async () => {
@@ -789,7 +841,7 @@ describe("the Driver radio", () => {
     controllers = [{ session_id: "s-drv", slugs: ["driver"], last: [haltCall(11, "The install is asked for.", { at: "2026-12-21T10:00:00Z" })] }];
     renderRelay();
     const station = await radio().findByRole("region", { name: "Driver of alpha" });
-    expect(await within(station).findByText("before this turn: The install is asked for.")).toBeInTheDocument();
+    expect(await within(station).findByTitle(/before this turn: The install is asked for/)).toBeInTheDocument();
     expect(station).toHaveTextContent("working now");
   });
 
@@ -816,7 +868,7 @@ describe("the Driver radio", () => {
     act(() => fire("agent:messages:batch", [msg(10, "driver", "tool_use", '{"name":"Bash"}')]));
     expect(calls("list_controller_sessions")).toHaveLength(before);
     act(() => fire("agent:messages:batch", [halt]));
-    await waitFor(() => expect(station).toHaveTextContent("Install is in; watching."));
+    expect(await within(station).findByTitle(/Install is in; watching/)).toBeInTheDocument();
     expect(within(station).getByRole("button", { name: "2 open cards" })).toBeInTheDocument();
     expect(station).toHaveTextContent("last said just now");
   });
@@ -853,7 +905,7 @@ describe("the Driver radio", () => {
     const station = await radio().findByRole("region", { name: "alpha driver, a Driver without a project" });
     expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent(/^alpha driver.*no project/);
     expect(within(station).getByRole("button", { name: "1 open card" })).toBeInTheDocument();
-    expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent(/At rest since .+ — watching the queue/);
+    expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent(/At rest since /);
     fireEvent.click(within(station).getByRole("button", { name: "Yours 1" }));
     expect(await radio().findByRole("button", { name: /Which slice next\?/ })).toBeInTheDocument();
     expect(radio().queryByRole("region", { name: "Watching" })).toBeNull();
@@ -871,7 +923,7 @@ describe("the Driver radio", () => {
     renderRelay();
     const station = await radio().findByRole("region", { name: "Driver of alpha" });
     expect(
-      await within(station).findByText(/^Halted, wakes by itself .+ — Provider limit: "You've hit your 5-hour limit"/),
+      await within(station).findByText(/^halted, wakes by itself /),
     ).toBeInTheDocument();
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
     expect(await radio().findByRole("heading", { name: /^Halted, wakes by itself / })).toBeInTheDocument();
@@ -922,7 +974,7 @@ describe("the Driver radio", () => {
     ];
     renderRelay();
     const station = await radio().findByRole("region", { name: "Driver of alpha" });
-    expect(within(station).getByText("Halted — Waiting on your card.")).toBeInTheDocument();
+    expect(within(station).getByText("halted — your move (its wake time has passed)")).toBeInTheDocument();
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
     expect(
       await radio().findByRole("heading", { name: "Halted — your move (its wake time has passed)" }),
@@ -940,7 +992,7 @@ describe("the Driver radio", () => {
     ];
     renderRelay();
     const station = await radio().findByRole("region", { name: "Driver of alpha" });
-    expect(within(station).getByText(/^At rest since .+ — watching the queue$/)).toBeInTheDocument();
+    expect(within(station).getByText(/^At rest since /)).toBeInTheDocument();
     expect(within(station).getByRole("button", { name: "Yours 0" })).toBeInTheDocument();
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
     expect(await radio().findByRole("heading", { name: "At rest" })).toBeInTheDocument();
@@ -953,7 +1005,7 @@ describe("the Driver radio", () => {
       watch({ request_id: id, condition: JSON.stringify({ kind: "time", at: inHours(hours) }), ...over });
     const resting = { session_id: "s-drv", declared_by: "system", reason: "a full lap", declared_at: "2026-12-21T10:00:00Z", wake_at: null, at_rest: true };
     const line = async () => within(await radio().findByRole("region", { name: "Driver of alpha" })).getByRole("button", { pressed: true });
-    const today = /At rest since [^,—]+ — watching the queue/;
+    const today = /At rest since/;
     beforeEach(() => {
       cardless = true;
       halts = [resting];
@@ -975,7 +1027,7 @@ describe("the Driver radio", () => {
       runtime = none ?? runtime;
       renderRelay();
       const at = formatShort(JSON.parse(String((watches[1] as { condition: string }).condition)).at, Date.now());
-      await waitFor(async () => expect(await line()).toHaveTextContent(`, wakes at ${at} — watching the queue`));
+      await waitFor(async () => expect(await line()).toHaveTextContent(`, wakes at ${at}`));
       fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
       expect(await radio().findByRole("heading", { name: `At rest, wakes at ${at}` })).toBeInTheDocument();
       expect(radio().getByText("Message to resume sooner.")).toBeInTheDocument();
@@ -1020,14 +1072,16 @@ describe("the Driver radio", () => {
           pending = [tray("s-drv", "approval", "Push the branch?")];
         },
       ],
-    ])("promises no wake that cannot come: %s", async (_, block) => {
+    ])("promises no wake that cannot come: %s", async (why, block) => {
       block();
       renderRelay();
-      expect(await line()).toHaveTextContent(/At rest since/);
+      const status = why === "held by its own Driver" ? /held at rest by its Driver/ : today;
+      expect(await line()).toHaveTextContent(status);
       // Its watches are not even asked for.
       await act(async () => void (await new Promise((r) => setTimeout(r, 50))));
       expect(calls("list_session_watches")).toEqual([]);
-      expect(await line()).toHaveTextContent(today);
+      expect(await line()).toHaveTextContent(status);
+      expect(await line()).not.toHaveTextContent(/wakes at/);
     });
 
     it("says no time once the read fails, though an older answer had one", async () => {
@@ -1037,6 +1091,7 @@ describe("the Driver radio", () => {
       fireEvent.click(radio().getByRole("tab", { name: "Watches" }));
       expect(await radio().findByRole("alert")).toHaveTextContent(/Could not read its watches/);
       expect(await line()).toHaveTextContent(today);
+      expect(await line()).not.toHaveTextContent(/wakes at/);
     });
   });
 
@@ -2220,12 +2275,12 @@ describe("the Driver radio", () => {
       /a name that wraps/,
     ],
     [
-      "the tuned station's own line has other words",
+      "the tuned station halts",
       () => {
-        controllers = [{ session_id: "s-drv", slugs: ["driver"], last: [msg(2, "driver", "text", "one of the two builds is red")] }, controllers[1]];
-        fire("session:created", { session_id: "s-new" });
+        halts = [{ session_id: "s-drv", declared_by: "driver", reason: "Pick one.", declared_at: "2026-12-21T10:00:00Z", wake_at: null }];
+        fire("session:awaiting_user", { session_id: "s-drv" });
       },
-      /one of the two builds is red/,
+      /halted — your move/,
     ],
     [
       "another station's line is older",

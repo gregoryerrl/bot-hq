@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**The station tabs stay put when you switch panes.** The tuned Driver
+shows the same status above every pane. Read a halt in Standing or Chat,
+or hover over the station for a preview. Opening a card still folds
+the stations.
+
 **Relay confirms a staged answer only on the card you answered.**
 During a turn, an unanswered card explains what will happen if you
 answer now. The message box tells you where to take back an answer.
@@ -56,9 +61,8 @@ shows the new answer and waits for another click. An earlier read can
 no longer bring a withdrawn answer back.
 
 **The radio leaves more room for Chat.** A quiet status shares the
-heading. Warnings keep their own line. The tuned station drops the
-preview when Chat shows the same message. Other stations keep their
-height when a wake time or activity changes.
+heading. Warnings keep their own line. Other stations keep their height when a
+wake time or activity changes.
 
 **A delivered message stays protected if its confirmation fails.**
 Both interfaces retry twice. If needed, **Check again** repeats the full

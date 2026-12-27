@@ -44,8 +44,6 @@ export interface Station {
   line: string;
   /** When the Driver last said something itself: a text, or a halt's reason. */
   saidAt: string | null;
-  /** Which Driver message supplies the preview, if any. */
-  previewId?: number;
   /** The halt the backend records for it, if any. */
   halt: OpenSessionHalt | null;
   /** That halt as every Relay surface says it (`lib/standing.ts`), and when a
@@ -53,7 +51,7 @@ export interface Station {
   haltWords: string | null;
   /** A watch or timed halt can wake this Driver without a message. */
   resumesItself?: boolean;
-  /** Keep the time in view when Chat takes the preview’s place. */
+  /** Keep the rest time in view above every pane. */
   restLine?: string;
   /** What stands under it. */
   items: WorkItem[];
@@ -258,7 +256,6 @@ export function stations(input: {
             wakes,
           ),
           saidAt: said?.at ?? null,
-          previewId: said?.id,
           halt,
           restLine: halt?.at_rest && !wakesLater(halt, now) && !halt.driver?.held ? restLine(halt, now, wakes) : undefined,
           resumesItself: !paused(c.session_id) && !!(wakes || timed),

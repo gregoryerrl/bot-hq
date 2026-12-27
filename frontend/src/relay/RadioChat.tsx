@@ -43,10 +43,9 @@ const AT_END_PX = 80;
  * What sending does to a Driver that is halted, paused or at rest is said
  * beside the field, before the click.
  */
-export function RadioChat({ station, onPreview, expanded, position }: {
+export function RadioChat({ station, expanded, position }: {
   position: MutableRefObject<ChatPosition>;
   station: Station;
-  onPreview: (id: string | null) => void;
   expanded: boolean;
 }) {
   const sessionId = station.sessionId;
@@ -81,14 +80,6 @@ export function RadioChat({ station, onPreview, expanded, position }: {
     (h) => !h.at_rest && !station.slugs.includes(h.declared_by) && h.declared_at !== station.halt?.declared_at,
   );
   const { rows, standing } = chat ? withHalt(withReleased(chat.rows, released, chat.cut), halt) : { rows: [], standing: null };
-  // Do not hide the station's preview while its chat is unreadable,
-  // loading, or still missing the newest Driver message.
-  const repeats = rows.some((r) => r.slug !== null && r.id === station.previewId);
-  useLayoutEffect(() => {
-    if (!repeats) return;
-    onPreview(sessionId);
-    return () => onPreview(null);
-  }, [onPreview, repeats, sessionId]);
   const by = (slug: string) => haltAuthor(slug, (s) => authorLabel(s, names)) || "This Driver's session";
   // The chat opens at its newest line and follows new ones, as the classic
   // chat does, until the user scrolls up to read; back at the end, it follows

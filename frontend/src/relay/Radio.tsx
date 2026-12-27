@@ -75,9 +75,8 @@ const stationName = (s: Station) => (s.project === null ? s.title : projectName(
  * none, drawn only while there is such a session or task. Every open card is
  * answered here, in the Cards pane, and every open document for the user read
  * and marked done in Docs, which is drawn while there is one.
- * A station says what its session's record says — a Pause, its halt as
- * declared (a provider limit's included, with its wake time), or its latest
- * line — so the user sees why a Driver is silent without opening it.
+ * A tuned Driver shows the same state, activity and time over every pane.
+ * The tuning button keeps its preview on hover.
  * `onTuned` is told the tuned station's project.
  */
 export function Radio({ onTuned, expanded, onExpand }: {
@@ -88,7 +87,6 @@ export function Radio({ onTuned, expanded, onExpand }: {
   const desk = useDesk();
   const critical = useCritical(desk);
   const quiet = !critical.pending && !critical.rows.length && !critical.unread.length;
-  const [previewInChat, setPreviewInChat] = useState<string | null>(null);
   const { state, stood, list, rest, docs, working, now } = useStations(desk);
   const { tuned, pane, title, lost, cardId, spread, wanted } = useRadio();
   // The document a tile's link asked for, open in the Docs pane.
@@ -288,9 +286,7 @@ export function Radio({ onTuned, expanded, onExpand }: {
                 />
                 {s === place ? (
                   <>
-                    {previewInChat === s.sessionId && (expanded || pane === "chat") ? (
-                      <ChatStatus station={s} />
-                    ) : <PlaceLine place={s} />}
+                    <StationStatus station={s} />
                     {/* What the two rings mean, in words. */}
                     <small className="rl-ringwords">
                       {working(s.sessionId) && <b>working now · </b>}
@@ -384,7 +380,6 @@ export function Radio({ onTuned, expanded, onExpand }: {
               {back}
             </header>
           ) : null}
-          onPreview={setPreviewInChat}
           panes={setPanes}
           docs={docs}
           link={link}
@@ -428,13 +423,14 @@ function CardCount({ place, onOpen }: { place: Station | Undriven; onOpen: (p: S
   );
 }
 
-function PlaceLine({ place }: { place: Station | Undriven }) {
+function PlaceLine({ place }: { place: Undriven }) {
   const [, rest] = lineParts(place);
   return rest ? <small>{rest.replace(/^ · /, "")}</small> : null;
 }
 
-/** The preview is already in Chat. Pause and wake remain visible. */
-function ChatStatus({ station }: { station: Station }) {
+/** Every pane keeps the same status above its tabs. The full reason is in
+ * Chat and Standing, and the preview remains on the tuning button's title. */
+function StationStatus({ station }: { station: Station }) {
   const state = [station.state === "paused" && "Paused", station.restLine ?? station.haltWords].filter(Boolean).join(" · ");
   return state ? <small className="rl-chatstatus">{state}</small> : null;
 }
@@ -501,7 +497,6 @@ function Tuned({
   station,
   pane: asked,
   wide,
-  onPreview,
   onPane,
   card,
   docs,
@@ -517,7 +512,6 @@ function Tuned({
   pane: Pane;
   wide: ReactNode;
   onPane: (p: Pane) => void;
-  onPreview: (id: string | null) => void;
   card: OpenCard;
   docs: StationDocsRead;
   /** The document a tile's link asked for. */
@@ -602,7 +596,7 @@ function Tuned({
       {station && (wide || pane === "chat") && (
         <div className={wide ? "rl-conversation rl-expanded" : "rl-conversation"} id={wide ? "rl-expanded-chat" : undefined}>
           {wide}
-          <RadioChat station={station} onPreview={onPreview} expanded={!!wide} position={position} />
+          <RadioChat station={station} expanded={!!wide} position={position} />
         </div>
       )}
       {station && pane === "log" && <RadioLog station={station} />}
