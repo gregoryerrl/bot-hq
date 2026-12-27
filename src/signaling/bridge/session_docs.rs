@@ -616,34 +616,6 @@ impl SignalingBridge {
         }
     }
 
-    /// Archive the current body of `slug` as an untagged scratch doc
-    /// (`{slug}@{n}`) before a phase-keyed rewrite replaces it. Phase docs are
-    /// deliberately single-slot (one rewritable doc per IPAV phase), which in
-    /// the 2026-07-27 archive study destroyed a session's primary deliverable:
-    /// a 23-finding audit lived in the `apply` doc and four later batch writes
-    /// erased it. Archives are untagged so they stay out of the IPAV tabs and
-    /// `phase=`-filtered searches, but remain reachable via plain
-    /// `session_doc_search` / `session_doc_read`. Returns the archive slug when
-    /// one was written. Only called for phase-tagged writes — untagged scratch
-    /// docs are caller-managed and rewriting them is routine, not data loss.
-    async fn archive_superseded_doc(
-        storage: &crate::storage::Storage,
-        session_id: &str,
-        slug: &str,
-        new_body: &str,
-        cap: u32,
-    ) -> Option<String> {
-        let existing = storage
-            .session_document_by_slug(session_id, slug)
-            .await
-            .ok()
-            .flatten()?;
-        if existing.body == new_body {
-            return None;
-        }
-        Self::archive_doc_body(storage, session_id, slug, &existing.body, cap).await
-    }
-
     /// [`Self::archive_doc_body`] at an untagged document's cap.
     pub(crate) async fn archive_untagged_doc_body(
         storage: &crate::storage::Storage,
@@ -818,7 +790,7 @@ impl SignalingBridge {
             let cap = if phase.is_some() { MAX_DOC_ARCHIVES } else { MAX_UNTAGGED_DOC_ARCHIVES };
             self.reached("before guarded document write");
             let Some((written, previous, retired)) = storage.replace_document_if_current(
-                session_id, key, current.as_ref(), body, phase, writer, retire.then_some(USER_WRITER), cap,
+                session_id, key, current.as_ref(), body, phase, writer, retire.then_some(USER_WRITER), Some(cap),
             ).await? else {
                 anyhow::bail!("Document `{key}` changed during the replace. Read it again. Nothing was changed.");
             };
@@ -1046,15 +1018,6 @@ impl SignalingBridge {
              or change only your part with session_doc_edit, or add to it with mode: \"append\". This call's \
              text was not kept: save it to a file now, and the next call takes it with content_path.",
         ))
-    }
-
-    /// Mark the writer's view of the version it just wrote current: for a write
-    /// of the whole body or of a version the writer had seen whole. A blind
-    /// append or edit leaves the writer's view where it was.
-    async fn note_own_write_seen(&self, storage: &crate::storage::Storage, session_id: &str, slug: &str, writer: &str) {
-        if let Ok(Some(doc)) = storage.session_document_by_slug(session_id, slug).await {
-            self.note_doc_seen_whole(session_id, writer, &doc).await;
-        }
     }
 
     /// `participant` has seen `doc` whole — a whole read, a search reply that
@@ -1337,16 +1300,16 @@ impl SignalingBridge {
             Some(name) => format!("### Review findings — {name}"),
             None => "### Review findings".to_string(),
         };
-        let (id, previous, storage) = {
-            let Some(storage) = self.storage.lock().await.clone() else {
-                return Err(anyhow::anyhow!("storage not configured"));
-            };
-            let current = storage.session_document_by_slug(session_id, &slug).await.ok().flatten();
+        let storage = self.storage.lock().await.clone().ok_or_else(|| anyhow::anyhow!("storage not configured"))?;
+        let mut attempts = 0;
+        let (id, previous) = loop {
+            attempts += 1;
+            let current = storage.session_document_by_slug(session_id, &slug).await?;
             let mark_seen = match (&current, append) {
                 (Some(c), true) => self.doc_seen_version(session_id, author_slug, &slug).await == Some(doc_version(c)),
                 _ => true,
             };
-            let existing = if append { current.map(|d| d.body) } else { None };
+            let existing = if append { current.as_ref().map(|d| &d.body) } else { None };
             let composed = match existing {
                 // The heading is already at the top of the existing doc; an
                 // appended slice goes under the separator, not under a second
@@ -1357,18 +1320,18 @@ impl SignalingBridge {
                 ),
                 None => format!("{heading}\n\n{body}"),
             };
-            let previous = if append {
-                None
-            } else {
-                Self::archive_superseded_doc(&storage, session_id, &slug, &composed, MAX_DOC_ARCHIVES).await
+            self.reached("before review document write");
+            let Some((written, previous, _)) = storage.replace_document_if_current(
+                session_id, &slug, current.as_ref(), &composed, Some(phase), author_slug, None,
+                (!append).then_some(MAX_DOC_ARCHIVES),
+            ).await? else {
+                anyhow::ensure!(append && attempts < 3, "Review document `{slug}` changed during the write. Read it again. Nothing was changed.");
+                continue;
             };
-            let id = storage
-                .write_session_document(session_id, &slug, &composed, Some(phase), Some(author_slug))
-                .await?;
             if mark_seen {
-                self.note_own_write_seen(&storage, session_id, &slug, author_slug).await;
+                self.note_doc_seen_whole(session_id, author_slug, &written).await;
             }
-            (id, previous, storage)
+            break (written.id, previous);
         };
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
@@ -1526,7 +1489,7 @@ impl SignalingBridge {
             let mark_seen = self.doc_seen_version(session_id, writer, slug).await == Some(doc_version(&doc));
             self.reached("before guarded document write");
             let Some((written, archived_as, retired)) = storage.replace_document_if_current(
-                session_id, slug, Some(&doc), &edited, doc.phase.as_deref(), writer, retire.then_some(USER_WRITER), cap,
+                session_id, slug, Some(&doc), &edited, doc.phase.as_deref(), writer, retire.then_some(USER_WRITER), Some(cap),
             ).await? else {
                 anyhow::ensure!(attempts < 3, "Document `{slug}` kept changing during the edit. Nothing was changed.");
                 continue;
@@ -1696,6 +1659,37 @@ mod tests {
         let review = storage.session_document_by_slug("s1", "plan-eyes").await.unwrap().unwrap();
         assert!(review.body.starts_with("the review") && review.body.contains("one more point"), "{}", review.body);
         assert_eq!(review.phase.as_deref(), Some("plan"), "and it keeps its phase tag");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_review_write_checks_the_version_it_composed_from() {
+        for append in [true, false] {
+            let bridge = SignalingBridge::new();
+            let storage = crate::storage::Storage::memory().await.unwrap();
+            bridge.set_storage(storage.clone()).await;
+            storage.create_session("s1", "t", None).await.unwrap();
+            bridge.session_doc_write_eyes("s1", "plan", "first", "eyes", false).await.unwrap();
+            let seen = bridge.doc_seen_version("s1", "eyes", "plan-eyes").await;
+            let other = storage.clone();
+            bridge.at("before review document write", move || {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(
+                        other.write_session_document("s1", "plan-eyes", "new review", Some("plan"), Some("another"))
+                    ).unwrap();
+                });
+            });
+            let write = bridge.session_doc_write_eyes("s1", "plan", "second", "eyes", append).await;
+            let row = storage.session_document_by_slug("s1", "plan-eyes").await.unwrap().unwrap();
+            if append {
+                assert!(write.unwrap().previous.is_none());
+                assert!(row.body.starts_with("new review\n") && row.body.ends_with("\nsecond"), "{}", row.body);
+            } else {
+                assert!(write.unwrap_err().to_string().contains("changed"));
+                assert_eq!(row.body, "new review");
+            }
+            assert_eq!(bridge.doc_seen_version("s1", "eyes", "plan-eyes").await, seen);
+            assert!(storage.session_document_by_slug("s1", "plan-eyes@1").await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]

@@ -279,7 +279,7 @@ impl Storage {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn replace_document_if_current(
         &self, session: &str, slug: &str, expected: Option<&SessionDocument>,
-        body: &str, phase: Option<&str>, writer: &str, retire_for: Option<&str>, cap: u32,
+        body: &str, phase: Option<&str>, writer: &str, retire_for: Option<&str>, archive_cap: Option<u32>,
     ) -> Result<Option<(SessionDocument, Option<String>, bool)>> {
         let mut tx = self.fenced_writer().await?;
         let current = sqlx::query_as::<_, SessionDocument>(&format!(
@@ -295,7 +295,7 @@ impl Storage {
                 anyhow::bail!("{}. Nothing was changed.", not_its_to_retire(slug, &last));
             }
         }
-        let archive = if let Some(old) = current.filter(|d| d.body != body) {
+        let archive = if let (Some(cap), Some(old)) = (archive_cap, current.filter(|d| d.body != body)) {
             let occupied = Self::archive_slots_on(&mut tx, session, slug).await?;
             let n = match (1..=cap).find(|n| !occupied.contains(n)) {
                 Some(free) => free,
