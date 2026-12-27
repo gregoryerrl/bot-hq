@@ -628,6 +628,31 @@ async fn user_wait_moves_past_delivered_answers_to_newer_answers_and_stages() {
     }
 }
 
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn watch_news_remembers_the_state_actually_previewed() {
+    let (h, runtime) = watching(false, true).await;
+    let core = &h.f.state;
+    let storage = core.storage.clone();
+    storage.insert_tray_entry("worker", "race", "hands", crate::storage::QuestionKind::Approval,
+        "Proceed?", None, None, None).await.unwrap();
+    sqlx::query("UPDATE session_tray SET status = 'queued', urgent_reason = 'incident' WHERE choice_id = 'race'")
+        .execute(storage.pool()).await.unwrap();
+    news(&h, "gate_urgent", Some("race")).await;
+    core.bridge.at("before news preview", move || {
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(async {
+            sqlx::query("UPDATE session_tray SET status = 'pending' WHERE choice_id = 'race'")
+                .execute(storage.pool()).await.unwrap();
+        }));
+    });
+    let claim = || core.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current"));
+    let shown = claim().await;
+    assert!(shown.contains("Proceed?") && !shown.contains("queued"), "{shown}");
+    core.bridge.age_news_for_test("s1");
+    news(&h, "gate_urgent", Some("race")).await;
+    assert!(claim().await.is_empty(), "already shown as pending");
+    h.f.end().await;
+}
+
 #[tokio::test]
 async fn watch_news_after_a_queued_read_announces_the_answerable_gate() {
     for whole in [false, true] {

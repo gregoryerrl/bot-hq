@@ -132,6 +132,11 @@ impl Reading<'_> {
 }
 
 impl SignalingBridge {
+    #[cfg(test)]
+    pub(crate) fn age_news_for_test(&self, session: &str) {
+        self.lines.news.lock().get_mut(session).unwrap().last = None;
+    }
+
     // A stage has no channel row yet. A recorded human answer has one, but
     // its ordinary delivery is still owed. Keep only times and a receipt id.
     pub(crate) async fn offer_user_wait(&self, session: &str, answer: Option<i64>) {
@@ -280,7 +285,9 @@ impl SignalingBridge {
                 WakeDue::Now => ready.push(event),
             }
         }
-        let line = news_line(&storage, &ready).await?;
+        self.reached("before news preview");
+        let mut shown: HashMap<_, _> = ready.iter().filter_map(card_key).collect();
+        let line = news_line(&storage, &ready, &mut shown).await?;
         if line.len() > budget { return empty(); }
         self.reached("news checked");
         self.line_allowed(&storage, session, &turn, None).await?;
@@ -296,7 +303,7 @@ impl SignalingBridge {
         }
         if !line.is_empty() {
             w.seen.extend(ready.iter().map(|e| e.id));
-            w.cards.extend(ready.iter().filter_map(card_key));
+            w.cards.extend(shown);
             slot.last = Some(Instant::now());
         }
         Ok(line)
@@ -307,7 +314,7 @@ fn is_card(event: &ControlEvent) -> bool {
     matches!(event.kind.as_str(), "decision_pending" | "gate_urgent")
 }
 
-async fn news_line(storage: &Storage, events: &[ControlEvent]) -> Result<String> {
+async fn news_line(storage: &Storage, events: &[ControlEvent], shown: &mut HashMap<String, bool>) -> Result<String> {
     if events.is_empty() { return Ok(String::new()); }
     let mut counts = BTreeMap::new();
     let mut cards = HashSet::new();
@@ -340,7 +347,11 @@ async fn news_line(storage: &Storage, events: &[ControlEvent]) -> Result<String>
     let mut detail = format!("{target}: {}", event.kind);
     if is_card(event) {
         if let Some(id) = &event.ref_id {
+            // The preview reads later than the standing check. Remember
+            // only the state this read showed, even if the first failed.
+            shown.remove(id);
             if let Some(card) = storage.get_tray_entry(id).await?.filter(|c| card_stands(event, &c.session_id, &c.status)) {
+                shown.insert(id.clone(), card.status == "queued");
                 let review = if card.status == "queued" {
                     format!(", {QUEUED_REVIEW}")
                 } else if crate::storage::review_state(&card) == crate::storage::ReviewState::Reviewed {
