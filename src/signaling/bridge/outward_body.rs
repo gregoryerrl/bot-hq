@@ -3040,6 +3040,8 @@ mod tests {
         for command in [
             "parallel sh -c 'echo ok' {} :::: jobs",
             "parallel echo {} :::: jobs",
+            "parallel echo sh -c {} :::: jobs",
+            "parallel 'printf %s sh -c {}' :::: jobs",
             "parallel -I % sh -c 'echo \"$1\"' name % :::: jobs",
         ] {
             assert!(!is_outward(command), "{command}");

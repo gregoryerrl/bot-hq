@@ -149,6 +149,20 @@ fn parallel_shell_input(words: &[Word], replacement: Option<&str>) -> bool {
                 .is_some_and(|(_, rest)| rest.contains('}'))
     };
     let checks = |args: &[Word]| {
+        // In a plain display template these are operands, not a shell
+        // invocation. Keep checking any compound or computed template.
+        if args
+            .first()
+            .is_some_and(|w| matches!(basename(&w.text), "echo" | "printf"))
+            && args.iter().all(|w| {
+                !w.dynamic
+                    && !w
+                        .text
+                        .contains([';', '&', '|', '`', '$', '\n', '(', ')', '<', '>'])
+            })
+        {
+            return false;
+        }
         args.iter().enumerate().any(|(i, word)| {
             let tool = basename(&word.text);
             if !SHELLS.contains(&tool) {
