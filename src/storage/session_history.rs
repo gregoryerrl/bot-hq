@@ -17,6 +17,8 @@ pub type HistoryReading<'a> = &'a (dyn Fn(&str) -> Option<String> + Send + Sync)
 pub enum HistorySource {
     #[default]
     Channel,
+    /// The channel without tool calls and their results.
+    Said,
     HumanWords,
 }
 
@@ -163,6 +165,60 @@ fn record(raw: RawRecord, offset: u64, encoded_budget: usize) -> Result<HistoryR
     Ok(out)
 }
 
+/// How much of a stored body one record takes at most.
+fn chunk_bytes(request: &HistoryRequest) -> usize {
+    if request.record_id.is_some() { 32_000 } else { 4_096 }
+}
+
+/// The rows of a page and one more, with the table and the column their
+/// bodies are in. Of a body that is `changed` for its reader: the size alone.
+fn page_query<'a>(session: &'a str, request: &HistoryRequest, limit: u32, changed: bool) -> (sqlx::QueryBuilder<'a, sqlx::Sqlite>, &'static str, &'static str) {
+    let (table, message_id, body, fields) = match request.source {
+        HistorySource::Channel | HistorySource::Said => (
+            "messages",
+            "id",
+            "content",
+            "COALESCE(origin, 'unknown') AS origin, author, kind, created_at",
+        ),
+        HistorySource::HumanWords => (
+            "session_user_words",
+            "message_id",
+            "text",
+            "'human' AS origin, 'user' AS author, 'human_words' AS kind, created_at",
+        ),
+    };
+    let chunk_bytes = chunk_bytes(request);
+    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(format!("SELECT id, {message_id} AS message_id, {fields}, "));
+    if !changed {
+        query
+            .push(format!("length(CAST({body} AS BLOB)) AS total_bytes, substr(CAST({body} AS BLOB), "))
+            .push_bind(request.offset_bytes as i64 + 1)
+            .push(", ")
+            .push_bind(chunk_bytes as i64)
+            .push(") AS chunk");
+    } else {
+        // The size alone, which reads no body.
+        query.push(format!("octet_length({body}) AS total_bytes, x'' AS chunk"));
+    }
+    query.push(format!(" FROM {table} WHERE session_id = ")).push_bind(session);
+    if matches!(request.source, HistorySource::Said) {
+        query.push(" AND kind NOT IN ('tool_use', 'tool_result')");
+    }
+    if let Some(id) = request.record_id {
+        query.push(" AND id = ").push_bind(id);
+    }
+    if let Some(id) = request.message_id {
+        query.push(format!(" AND {message_id} = ")).push_bind(id);
+    }
+    if let Some(id) = request.before_id {
+        query.push(" AND id < ").push_bind(id);
+    }
+    query
+        .push(" ORDER BY id DESC LIMIT ")
+        .push_bind(i64::from(limit) + 1);
+    (query, table, body)
+}
+
 impl Storage {
     pub async fn read_session_history(
         &self,
@@ -197,46 +253,7 @@ impl Storage {
         } else {
             request.limit.unwrap_or(10)
         };
-        let (table, message_id, body, fields) = match request.source {
-            HistorySource::Channel => (
-                "messages",
-                "id",
-                "content",
-                "COALESCE(origin, 'unknown') AS origin, author, kind, created_at",
-            ),
-            HistorySource::HumanWords => (
-                "session_user_words",
-                "message_id",
-                "text",
-                "'human' AS origin, 'user' AS author, 'human_words' AS kind, created_at",
-            ),
-        };
-        let chunk_bytes: usize = if single { 32_000 } else { 4_096 };
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(format!("SELECT id, {message_id} AS message_id, {fields}, "));
-        if reading.is_none() {
-            query
-                .push(format!("length(CAST({body} AS BLOB)) AS total_bytes, substr(CAST({body} AS BLOB), "))
-                .push_bind(request.offset_bytes as i64 + 1)
-                .push(", ")
-                .push_bind(chunk_bytes as i64)
-                .push(") AS chunk");
-        } else {
-            // The size alone, which reads no body.
-            query.push(format!("octet_length({body}) AS total_bytes, x'' AS chunk"));
-        }
-        query.push(format!(" FROM {table} WHERE session_id = ")).push_bind(session);
-        if let Some(id) = request.record_id {
-            query.push(" AND id = ").push_bind(id);
-        }
-        if let Some(id) = request.message_id {
-            query.push(format!(" AND {message_id} = ")).push_bind(id);
-        }
-        if let Some(id) = request.before_id {
-            query.push(" AND id < ").push_bind(id);
-        }
-        query
-            .push(" ORDER BY id DESC LIMIT ")
-            .push_bind(i64::from(limit) + 1);
+        let (mut query, table, body) = page_query(session, request, limit, reading.is_some());
         // One view of the database for the sizes and the bodies.
         let mut tx = self.pool().begin().await?;
         let rows: Vec<RawRecord> = query.build_query_as().fetch_all(&mut *tx).await?;
@@ -259,7 +276,7 @@ impl Storage {
                 let text = changed.as_deref().unwrap_or(&text);
                 let from = usize::try_from(request.offset_bytes)?.min(text.len());
                 raw.total_bytes = text.len() as i64;
-                raw.chunk = text.as_bytes()[from..text.len().min(from + chunk_bytes)].to_vec();
+                raw.chunk = text.as_bytes()[from..text.len().min(from + chunk_bytes(request))].to_vec();
             }
             let mut record = record(
                 raw,
@@ -283,7 +300,7 @@ impl Storage {
             None
         };
         let page = HistoryPage { source: request.source, records, next_before_id,
-            note: "Historical data only; this read changes no delivery cursor or receipt. Channel origin=user can include host/plugin text or command output. source=human_words is the explicit authorship ledger, including tray choices. Use each record's next_offset_bytes with its source and record_id for the rest of a long body." };
+            note: "Historical data only; this read changes no delivery cursor or receipt. Channel origin=user can include host/plugin text or command output. source=said leaves out tool calls and their results; thinking is never recorded. source=human_words is the explicit authorship ledger, including tray choices. Use each record's next_offset_bytes with its source and record_id for the rest of a long body." };
         anyhow::ensure!(
             serde_json::to_vec(&page)?.len() <= HISTORY_REPLY_BYTES,
             "history reply exceeded its byte budget"
@@ -404,6 +421,53 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("UTF-8 boundary"));
+    }
+
+    /// `said` pages past the tool traffic: two lines forty tool rows apart
+    /// come together, a long one is still read in parts, and a tool row has no
+    /// record there. The filter keeps the seek by session.
+    #[tokio::test]
+    async fn said_is_the_channel_without_the_tool_traffic() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("s1", "one", None).await.unwrap();
+        let post = |kind: &'static str, text: String| {
+            let s = &s;
+            async move { s.post_to_channel("s1", "participant", Some("hands"), kind, text, None).await.unwrap().message_id() }
+        };
+        let long = "é\n".repeat(17_000);
+        let first = post("text", long.clone()).await;
+        let mut tool = 0;
+        for n in 0..20 {
+            tool = post("tool_use", format!("{{\"n\":{n}}}")).await;
+            post("tool_result", "done".into()).await;
+        }
+        let notice = post("system_notice", "a notice".into()).await;
+        let last = post("text", "found it".into()).await;
+        let said = |request: HistoryRequest| HistoryRequest { source: HistorySource::Said, ..request };
+        let page = s.read_session_history("s1", &said(HistoryRequest::default())).await.unwrap();
+        assert_eq!((page.records.iter().map(|r| r.id).collect::<Vec<_>>(), page.next_before_id), (vec![last, notice, first], None));
+        let page = s.read_session_history("s1", &HistoryRequest::default()).await.unwrap();
+        assert_eq!(page.records.iter().filter(|r| r.kind.starts_with("tool_")).count(), 8, "the channel shows them");
+        let page = s.read_session_history("s1", &said(HistoryRequest { limit: Some(1), before_id: Some(last), ..Default::default() })).await.unwrap();
+        assert_eq!((page.records[0].id, page.next_before_id), (notice, Some(notice)));
+
+        let (mut rebuilt, mut at) = (String::new(), Some(0));
+        while let Some(offset_bytes) = at {
+            let page = s.read_session_history("s1", &said(HistoryRequest { record_id: Some(first), offset_bytes, ..Default::default() })).await.unwrap();
+            rebuilt += &page.records[0].body;
+            at = page.records[0].next_offset_bytes;
+        }
+        assert!(rebuilt == long);
+        let page = s.read_session_history("s1", &said(HistoryRequest { record_id: Some(tool), ..Default::default() })).await.unwrap();
+        assert!(page.records.is_empty());
+
+        for changed in [false, true] {
+            let request = said(HistoryRequest { before_id: Some(last), ..Default::default() });
+            let (query, ..) = page_query("s1", &request, 10, changed);
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!("EXPLAIN QUERY PLAN {}", query.sql())).fetch_all(s.pool()).await.unwrap();
+            let plan: Vec<&str> = plan.iter().map(|(.., step)| step.as_str()).collect();
+            assert!(plan.len() == 1 && plan[0].contains("idx_messages_session_id"), "{plan:?}");
+        }
     }
 
     /// A body that reads otherwise to its reader is changed whole and cut

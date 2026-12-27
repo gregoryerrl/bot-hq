@@ -6297,6 +6297,10 @@ mod tests {
         assert_eq!(human["records"][0]["origin"], "human");
         let absent = parsed(&tool(&bridge, caller(), "session_history", json!({"record_id":foreign})).await.unwrap());
         assert_eq!(absent["records"], json!([]));
+        let said = parsed(&tool(&bridge, caller(), "session_history", json!({"source":"said"})).await.unwrap());
+        assert_eq!((said["records"].as_array().unwrap().len(), &said["records"][0]["body"]), (1, &json!("raw wrapper")));
+        let absent = parsed(&tool(&bridge, caller(), "session_history", json!({"source":"said","record_id":foreign})).await.unwrap());
+        assert_eq!(absent["records"], json!([]));
         assert_eq!(tool(&bridge, caller(), "session_history", json!({"session_id":"other"})).await.unwrap_err().code, JsonRpcError::INVALID_PARAMS);
         for args in [json!({"offset_bytes":1}), json!({"record_id":id,"before_id":id}), json!({"limit":11}), json!({"record_id":0})] {
             assert_eq!(tool(&bridge, caller(), "session_history", args).await.unwrap_err().code, JsonRpcError::INVALID_PARAMS);

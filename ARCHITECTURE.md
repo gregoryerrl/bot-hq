@@ -2091,7 +2091,10 @@ ungated, as before.
 
 `session_history` requires `read_channel` and fixes its scope to the
 authenticated caller's session. It returns raw channel rows or explicit
-human-word ledger records, newest first (10 per page,48KB encoded). Long bodies
+human-word ledger records, newest first (10 per page,48KB encoded).
+`source=said` is the channel without `tool_use` and `tool_result` rows, for a
+reader who wants what was said and not how it was done; thinking is no row at
+all, so no source shows it. Long bodies
 use source-record IDs and resumable UTF-8 byte offsets; a channel message ID can
 select multiple human-ledger records. It never advances ring cursors or records
 delivery. Metadata clipping is marked; wrappers are never re-labelled as human

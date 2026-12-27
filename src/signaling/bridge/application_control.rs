@@ -1220,6 +1220,20 @@ mod tests {
         assert!(!page.to_string().contains("secret-plan") && !page.to_string().contains("their file"), "{page}");
     }
 
+    /// What was said is masked for a controller like the whole channel.
+    #[tokio::test]
+    async fn what_was_said_comes_without_the_tool_traffic_and_masked() {
+        let r = super::super::control_conditions::tests::rig().await;
+        r.storage.note_account_address("me@example.com").await.unwrap();
+        r.storage.post_to_channel("t", "participant", Some("hands"), "text", "billed to me@example.com", None).await.unwrap();
+        for _ in 0..12 {
+            r.storage.post_to_channel("t", "participant", Some("hands"), "tool_use", "{}", None).await.unwrap();
+        }
+        let page = asked(&r, json!({"action": "history", "session_id": "t", "query": {"source": "said"}})).await.unwrap();
+        assert_eq!((page["records"].as_array().unwrap().len(), &page["records"][0]["body"]), (1, &json!("billed to [address]")));
+        assert!(page["next_before_id"].is_null() && page["note"].as_str().unwrap().contains("thinking is never recorded"), "{page}");
+    }
+
     /// A page of long texts stays inside a reply, its markers with it; the row
     /// left out opens the next page, and one far too long is cut.
     #[tokio::test]
