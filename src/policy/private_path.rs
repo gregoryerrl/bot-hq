@@ -130,7 +130,7 @@ fn read_command(command: &str) -> Reading {
             if !is_assignment {
                 if KEYWORDS.contains(&w.as_str()) {
                     r.mark("a loop or a conditional");
-                } else if RUNNERS.contains(&w.as_str()) {
+                } else if RUNNERS.contains(&w.as_str()) || matches!(w.rsplit('/').next(), Some("env" | "parallel" | "xargs")) {
                     r.mark("a command that runs another command (`eval`, `xargs`, `env`, …)");
                 }
                 let cmd = w.rsplit('/').next().unwrap_or(&w).to_string();

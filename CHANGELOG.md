@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Review follows more commands through wrappers.** The reader checks commands piped to `parallel` and literal split strings given to `env`. It distinguishes ordinary data arguments from input that supplies a command.
+
 **Review follows a pipe onto the next line.** A shell reading a command from a pipe receives the same checks even when blank lines or comments follow the pipe.
 
 **Agents can retry a refused replacement without sending the text again.** If a document changed or a Context Library replacement would drop other work or shrink the file too far, the writer gets a short name for the proposed text. Only the latest refusal per writer in a session is kept, in memory for up to an hour. All checks run again on retry.

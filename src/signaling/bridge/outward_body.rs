@@ -702,22 +702,38 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
                 starts.push(k);
             }
         }
-        starts.sort_unstable();
-        starts.dedup();
-        // `parallel 'cmd {}' ::: a b` runs its quoted command in a shell; the
-        // shell's own words do not say that they come from `parallel`.
-        if let Some(k) = parallel_at(words, primary).filter(|_| depth < MAX_NESTING) {
-            let shell = Around { words: own_texts(&words[..=k]), floor: walk.last_chain, chain: own_chain, kind: ShellKind::Child };
-            let around = [around, &[shell]].concat();
-            for script in parallel_scripts(&own_texts(&words[k + 1..])) {
-                out.extend(chained_commands(script, depth + 1, walk, &around));
+        // Wrappers can receive their entire command through an input.
+        let mut unknown = false;
+        for name in ["parallel", "env", "xargs"] {
+            let Some(k) = command_sources::wrapper(words, primary, name) else { continue };
+            let args = &words[k + 1..];
+            let mut prefix = own_texts(&words[..=k]);
+            let (scripts, opaque) = match name {
+                "parallel" => command_sources::parallel_scripts(seg, k, idx, &segs),
+                "env" => match command_sources::env_split(args, &mut prefix) {
+                    ShellScript::Text(script) => (vec![script], false),
+                    ShellScript::Opaque => (vec![], true),
+                    ShellScript::None => continue,
+                },
+                _ => (vec![], command_sources::xargs_program(args)),
+            };
+            unknown |= opaque || (depth >= MAX_NESTING && !scripts.is_empty());
+            if unknown && starts.is_empty() { starts.push(k); }
+            if depth < MAX_NESTING && !scripts.is_empty() {
+                let shell = Around { words: prefix, floor: walk.last_chain, chain: own_chain, kind: ShellKind::Child };
+                let around = [around, &[shell]].concat();
+                for script in scripts {
+                    out.extend(chained_commands(&script, depth + 1, walk, &around));
+                }
             }
         }
+        starts.sort_unstable();
+        starts.dedup();
         for (n, &k) in starts.iter().enumerate() {
             let end = starts.get(n + 1).copied().unwrap_or(words.len());
             let tool = basename(&words[k].text).to_string();
             let args: Vec<Word> = words[k + 1..end].to_vec();
-            let mut opaque = false;
+            let mut opaque = unknown && n == 0;
             let within = |floor: usize, kind: ShellKind| {
                 [around, &[Around { words: own_texts(&words[..k]), floor, chain: own_chain, kind }]].concat()
             };
@@ -770,43 +786,7 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
     out
 }
 
-/// Where `parallel` runs among a simple command's words, whatever wrapper
-/// stands before it. Only the first counts: each would read the same words
-/// again. `primary` is the simple command's own program; what a tool prints or
-/// looks at runs nothing.
-fn parallel_at(words: &[Word], primary: usize) -> Option<usize> {
-    let k = own_positions(words).into_iter().find(|&k| basename(&words[k].text) == "parallel")?;
-    let program = basename(&words.get(primary)?.text);
-    let is_text = k > primary && (GATE_DATA_TOOLS.contains(&program) || READ_ONLY_TOOLS.contains(&program));
-    (!is_text).then_some(k)
-}
-
-/// The words `parallel` may hand to a shell as they are, of all that stand
-/// behind it: its quoted command, or with none in front of the first `:::` each
-/// word behind one. Which word is the command and which an option's value
-/// (`--colsep ' '`) is not told apart.
-fn parallel_scripts(own: &[String]) -> Vec<&str> {
-    const WITH_VALUE: &[&str] = &[
-        "-j", "-P", "-a", "-S", "-N", "-n", "-L", "-l", "-I", "-C", "-d", "-E", "-s", "--jobs", "--arg-file", "--sshlogin",
-        "--max-args", "--max-lines", "--colsep", "--delimiter", "--delay", "--timeout", "--retries", "--joblog", "--results",
-        "--tagstring", "--workdir", "--wd", "--env", "--load", "--memfree", "--halt", "--tmpdir", "--shuf-n", "--block",
-        "--nice", "--basefile",
-    ];
-    let inputs = own.iter().position(|w| w.starts_with(":::")).unwrap_or(own.len());
-    let (front, inputs) = own.split_at(inputs);
-    let is_value = |at: usize| at > 0 && WITH_VALUE.contains(&front[at - 1].as_str());
-    let has_command = front.iter().enumerate().any(|(at, w)| !w.starts_with('-') && !is_value(at));
-    let mut listed = false;
-    let inputs = inputs.iter().filter(|w| {
-        // Behind `::::` stand names of files.
-        if w.starts_with(":::") {
-            listed = !w.starts_with("::::");
-        }
-        listed && !has_command
-    });
-    let scripts: Vec<&str> = front.iter().chain(inputs).map(String::as_str).collect();
-    scripts.into_iter().filter(|w| w.contains(char::is_whitespace)).collect()
-}
+mod command_sources;
 
 enum ShellScript {
     /// The script is readable: parse it as commands.
@@ -2864,6 +2844,43 @@ pub(crate) fn replaces_a_body(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_sources_are_distinct_from_data_arguments() {
+        let runs = commands_run("env -C sub -S 'git push'");
+        let push = runs.iter().find(|run| run.tool == "git").unwrap();
+        assert_eq!(push.around[0].words, ["env", "-C", "sub"]);
+        for c in [
+            "echo 'gh pr ready 1' | parallel",
+            "parallel <<'END'\ngh pr ready 1\nEND",
+            "env -S 'gh pr ready 1'",
+            "env -Sgh pr ready 1",
+            "env --split-string='gh pr ready' 1",
+            "timeout 3 /usr/bin/env -iS 'gh pr ready 1'",
+        ] {
+            assert!(is_outward(c), "{c}");
+            assert!(crate::policy::tool_gate::match_keyword("Bash", c, &[]).is_some(), "{c}");
+            assert!(crate::policy::read_only_rules::command_denial(c).is_some(), "{c}");
+        }
+        for c in [
+            "producer | parallel", "parallel :::: jobs", "parallel -a jobs",
+            "parallel < jobs", "parallel --arg-file=jobs", "parallel --unknown n :::: jobs",
+            "parallel {} :::: jobs", "env -S \"$commands\"", "producer | xargs sh -c",
+            "xargs -I{} sh -c '{}' < jobs",
+        ] {
+            assert!(is_outward(c), "{c}");
+        }
+        for c in [
+            "producer | xargs", "xargs -n 1 echo < jobs", "producer | parallel echo",
+            "parallel -a jobs echo {}", "parallel echo :::: jobs",
+            "env -S 'echo hello'", "env -S 'python3 -u' check.py", "echo parallel",
+        ] {
+            assert!(!is_outward(c), "{c}");
+        }
+        for c in ["parallel 'cat .env' ::: one", "/usr/bin/env -S 'cat .env'", "parallel :::: .env"] {
+            assert!(crate::policy::private_path::private_path_refusal(c, None, None, None, None, true).is_some(), "{c}");
+        }
+    }
 
     #[test]
     fn a_pipe_keeps_its_producer_across_newlines() {

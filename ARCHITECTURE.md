@@ -3281,12 +3281,14 @@ three stays refused, and so does every form the check does not know.
   call is a read only when its noun and reading verb are written out, and no
   `gh api` call is one. A shell reading a pipe keeps its producer across
   newlines, blank lines and comments, including a producer with a heredoc.
-  The quoted command of `parallel` is read behind any
-  wrapper, and with none the words that it runs in its place. Not seen: what
-  `parallel` or a shell reads as commands from a file or from a program's output,
-  the words that `parallel` runs in a command's place behind an option that takes
-  a value and that the check does not know, a `gh` inside a script file or an
-  interpreter's text, and a program that gh itself starts (a pager, an extension).
+  The reader follows quoted commands, listed jobs and literal standard input
+  to `parallel`, and simple literal split strings given to `env`. When input
+  supplies the command and the reader cannot resolve it (including a job
+  file), the outward check treats it like an unreadable shell program.
+  `xargs` defaults to echo. A replacement supplying its executable or shell
+  text can instead mean an outward command. This classification by itself
+  does not add a gate keyword. The reader does not open script files or
+  inspect code run inside an interpreter, pager or extension.
 - **Pushes past the hook** (`policy/push_check.rs`; same date). The push gate is
   a git hook, and a repository inside the session's folder has none of bot-hq's.
   Before a line with a push runs, git is asked which hooks each push in it uses
