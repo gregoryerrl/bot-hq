@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**The task list says how many places are taken.** Drivers see the count
+used by the project limit. Finished tasks whose sessions are gone get a
+short row. `task_read` still shows their details.
+
 **Machine state is short by default.** Drivers get up to 4 KB unless they
 ask for full detail with `whole: true` or `brief: false`.
 

@@ -737,6 +737,8 @@ impl Unseen {
 /// What else of a project holds a place: see [`Runner::others_in`].
 struct Others {
     running: i64,
+    /// Finished runs whose session has disappeared and holds no place.
+    gone: Vec<i64>,
     in_checkout: Option<i64>,
     /// Who holds the places that are counted: task number and what the
     /// list shows of its session, for saying why there is no room.
@@ -1533,16 +1535,23 @@ impl Runner {
     /// session was set going is then not known, so it is taken to be now,
     /// and written down as now. The doubt lasts its full time, and ends.
     async fn going(&self, run: &Run) -> Result<Going> {
+        let state = self.going_as_read(run);
+        if state == Going::SinceNobodyKnowsWhen {
+            self.set_going(run.id).await?;
+        }
+        Ok(state)
+    }
+
+    fn going_as_read(&self, run: &Run) -> Going {
         let Some(at) = run.set_going_at.as_deref() else {
-            return Ok(Going::No);
+            return Going::No;
         };
         let Ok(at) = chrono::DateTime::parse_from_rfc3339(at) else {
-            self.set_going(run.id).await?;
-            return Ok(Going::SinceNobodyKnowsWhen);
+            return Going::SinceNobodyKnowsWhen;
         };
         // A time ahead of the clock (the clock was set back) is as good as now.
         let just = chrono::Utc::now().signed_duration_since(at).to_std().map_or(true, |since| since < self.waits.settle);
-        Ok(if just { Going::Just } else { Going::No })
+        if just { Going::Just } else { Going::No }
     }
 
     /// The area's database, as this runner writes it.
@@ -1844,7 +1853,20 @@ impl Runner {
     /// And one that is not counted still keeps others out of the checkout it
     /// was in while a removal of it is not settled.
     async fn others_in(&self, name: &str, project: &Project, listed: &Lists, except: Option<i64>) -> Result<Others> {
-        let mut others = Others { running: 0, in_checkout: None, holders: Vec::new(), unseen: Vec::new() };
+        self.count_places(name, project, listed, except, true).await
+    }
+
+    /// Give tasks_list the limit's own count without settling any start
+    /// markers. The same look tells which finished sessions are gone.
+    pub(crate) async fn places_taken(&self, name: &str) -> Result<(i64, Vec<i64>)> {
+        let project = self.project(name).await?.context("project unavailable")?;
+        let listed = self.listed_for(name, &[]).await?;
+        let places = self.count_places(name, &project, &listed, None, false).await?;
+        Ok((places.running, places.gone))
+    }
+
+    async fn count_places(&self, name: &str, project: &Project, listed: &Lists, except: Option<i64>, reconcile: bool) -> Result<Others> {
+        let mut others = Others { running: 0, gone: Vec::new(), in_checkout: None, holders: Vec::new(), unseen: Vec::new() };
         for other in self.live_runs_in(name).await? {
             if Some(other.id) == except {
                 continue;
@@ -1869,7 +1891,7 @@ impl Runner {
             }
             // Each run's session in that run's own folder's list: a project's room is counted across folders.
             let sight = other.session.as_deref().map_or(Sight::Unknown, |session| registry::sight_in(Some(listed), other.folder(), session));
-            if sight.is_alive() {
+            if reconcile && sight.is_alive() {
                 self.caught_up(&other).await?;
             }
             // No process, or no row at all: no place is held, unless something may still set the
@@ -1884,7 +1906,9 @@ impl Runner {
             // in a terminal that is not settled (its client may still launch the worker); and a
             // view that is on record as open, with no such opening.
             let (set_going_by_us, opening, viewed) = if asleep || retired {
-                (self.wake_unsettled(other.id).await? || self.going(&other).await? != Going::No, self.attach_unsettled(other.id).await?, other.attached)
+                let going = self.wake_unsettled(other.id).await? ||
+                    (if reconcile { self.going(&other).await? } else { self.going_as_read(&other) }) != Going::No;
+                (going, self.attach_unsettled(other.id).await?, other.attached)
             } else {
                 (false, false, false)
             };
@@ -1892,6 +1916,9 @@ impl Runner {
             // In a place of its own only when the list says where it is, and that is not the checkout.
             let in_a_place_of_its_own = in_a_place_of_its_own(listed, &other, &sight, &project.checkout_path);
             if holds_no_place {
+                if !reconcile && sight == Sight::Gone && other.finished() {
+                    others.gone.push(other.id);
+                }
                 // It is not counted. But a removal of it that is not settled
                 // may still reach the place it was in, and what a removal
                 // takes away there is not known: if that place is the

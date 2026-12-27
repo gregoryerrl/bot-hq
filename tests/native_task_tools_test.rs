@@ -368,7 +368,7 @@ async fn a_task_is_made_read_and_revised_under_the_word_driver() {
 
     let listed = did(&w.tools, "tasks_list", json!({})).await;
     assert_eq!(listed["tasks"], json!([{"task": task, "number": 1, "title": "Fix the export button", "status": "idea"}]), "{listed}");
-    assert_eq!((listed["project"].as_str(), listed["tasks_in_all"].as_u64(), listed["running_now"].as_u64()), (Some(PROJECT), Some(1), Some(0)), "{listed}");
+    assert_eq!((listed["project"].as_str(), listed["tasks_in_all"].as_u64(), listed["places_taken"].as_u64()), (Some(PROJECT), Some(1), Some(0)), "{listed}");
     assert_eq!(did(&w.tools, "tasks_list", json!({"status": "agreed"})).await["tasks"], json!([]));
 
     let read = did(&w.tools, "task_read", json!({"task": task})).await;
@@ -532,6 +532,9 @@ struct Pushed {
 }
 
 impl Area for Pushed {
+    fn places_taken<'a>(&'a self, project: &'a str) -> BoxFuture<'a, anyhow::Result<(i64, Vec<i64>)>> {
+        self.area.places_taken(project)
+    }
     fn withdraw_start<'a>(&'a self, project: &'a str, request: i64) -> BoxFuture<'a, anyhow::Result<bot_hq::native::deferred::Cancelled>> {
         self.area.withdraw_start(project, request)
     }
@@ -879,7 +882,7 @@ async fn the_tools_archive_and_restore_a_done_task_as_the_window_does() {
     assert!(listed["tasks"].as_array().unwrap().iter().all(|row| row["task"] != task), "{listed}");
     let live = &listed["archived_with_a_session_not_over"];
     assert_eq!((live[0]["task"].as_i64(), live[0]["run"]["run"].as_i64(), live[0]["archived"]["by"].as_str()), (Some(task), Some(run), Some("driver")), "{listed}");
-    assert_eq!(listed["running_now"].as_u64(), Some(1));
+    assert_eq!(listed["places_taken"].as_u64(), Some(1));
     assert!(did(&w.tools, "tasks_list", json!({"archived": true})).await.get("archived_with_a_session_not_over").is_none());
     w.end().await;
 }
@@ -1007,6 +1010,36 @@ async fn a_started_task(w: &World, title: &str) -> (i64, i64, PathBuf) {
     let own: Option<String> = sqlx::query_scalar("SELECT own_worktree FROM runs WHERE id = ?").bind(run).fetch_one(&db).await.unwrap();
     db.close().await;
     (task, run, PathBuf::from(own.expect("the run's own worktree is on record")).join("REPORT.md"))
+}
+
+#[tokio::test]
+async fn the_task_list_counts_places_and_shortens_finished_gone_sessions() {
+    let w = world().await;
+    let (task, run, _) = a_started_task(&w, "Count this").await;
+    did(&w.tools, "task_mark", json!({"task":task,"status":"done"})).await;
+    let db = w.db().await;
+    sqlx::query("UPDATE runs SET set_going_at = '2000-01-01T00:00:00Z' WHERE id = ?")
+        .bind(run).execute(&db).await.unwrap();
+    let working = did(&w.tools, "tasks_list", json!({})).await;
+    assert_eq!(working["places_taken"], 1);
+    assert!(working["tasks"][0]["run"].get("sight").is_some());
+    // A read cannot clear the start marker on the runner's behalf.
+    let marker: String = sqlx::query_scalar("SELECT set_going_at FROM runs WHERE id = ?")
+        .bind(run).fetch_one(&db).await.unwrap();
+    assert_eq!(marker, "2000-01-01T00:00:00Z");
+    w.list.rows.lock().unwrap().clear();
+    let gone = did(&w.tools, "tasks_list", json!({})).await;
+    assert_eq!(gone["places_taken"], 0, "{gone}");
+    assert!(gone.get("running_now").is_none());
+    assert_eq!(gone["tasks"][0], json!({"task":task,"number":1,"title":"Count this","status":"done","run":{"run":run}}));
+    assert_eq!(did(&w.tools, "task_read", json!({"task":task})).await["run"]["current"], true);
+    sqlx::query("UPDATE runs SET set_going_at = 'unreadable' WHERE id = ?").bind(run).execute(&db).await.unwrap();
+    assert_eq!(did(&w.tools, "tasks_list", json!({})).await["places_taken"], 1);
+    let marker: String = sqlx::query_scalar("SELECT set_going_at FROM runs WHERE id = ?")
+        .bind(run).fetch_one(&db).await.unwrap();
+    assert_eq!(marker, "unreadable");
+    db.close().await;
+    w.end().await;
 }
 
 /// A run's report is the file `REPORT.md` in the root of that run's own
@@ -1267,7 +1300,7 @@ async fn a_task_is_marked_started_and_written_to_through_the_runner() {
         assert!(!shown.to_string().contains(kept_back), "a run's `{kept_back}` is shown to the caller: {shown}");
     }
     let listed = did(&w.tools, "tasks_list", json!({"status": "running"})).await;
-    assert_eq!((listed["tasks"][0]["run"]["run"].as_i64(), listed["tasks"][0]["run"]["asks"].as_bool(), listed["running_now"].as_u64()), (Some(run), Some(true), Some(1)), "{listed}");
+    assert_eq!((listed["tasks"][0]["run"]["run"].as_i64(), listed["tasks"][0]["run"]["asks"].as_bool(), listed["places_taken"].as_u64()), (Some(run), Some(true), Some(1)), "{listed}");
 
     // A message is for the run the caller was shown: without one, or for another, it is not saved.
     let why = refused(&w.tools, "task_follow_up", json!({"task": task, "text": "Also update the README."})).await;

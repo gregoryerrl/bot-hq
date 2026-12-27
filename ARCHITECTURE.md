@@ -5104,6 +5104,14 @@ folder; its runs are in the Context Library's notes, not here.
   at most; past that `archive_history_in_all` and where the rest is). A
   no-op archive or restore answers with success and `changed: false`, as an
   unchanged `task_mark` does.
+
+  `tasks_list` reports `places_taken` beside `may_run_at_once`. It uses
+  the runner's limit calculation with a fresh look at the sessions, without
+  clearing or repairing start markers. A run with no end on record can
+  hold no place. If a done or dropped task's session is gone and holds
+  no place, its list entry keeps the task id, number, visible title, status
+  and run id. `task_read` still gives the details. The separate list of
+  archived sessions preserves its archive information.
 - **A task's read keeps room for the task's own file** (`task_read`,
   `FILE_FLOOR`, 7 KiB of JSON for the brief and the decisions together).
   The file gets what the rest of the 24 KiB answer leaves; when that would

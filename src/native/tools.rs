@@ -197,6 +197,7 @@ pub trait Area: Send + Sync + 'static {
     /// The project a task is of: `None` when there is no such task.
     fn whose(&self, task: i64) -> BoxFuture<'_, Result<Option<String>>>;
     fn board<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<Option<Board>>>;
+    fn places_taken<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<(i64, Vec<i64>)>>;
     /// A task's page, with its file's own text from the same read.
     fn page(&self, task: i64) -> BoxFuture<'_, Result<Option<(TaskPage, Option<String>)>>>;
     fn create<'a>(&'a self, project: &'a str, title: &'a str, source: Option<&'a str>, brief: &'a str) -> BoxFuture<'a, Result<Created>>;
@@ -239,6 +240,9 @@ impl Area for ForController {
     }
     fn board<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<Option<Board>>> {
         Box::pin(async move { self.0.admit()?.board(project).await })
+    }
+    fn places_taken<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<(i64, Vec<i64>)>> {
+        Box::pin(async move { self.0.admit()?.runner.places_taken(project).await })
     }
     fn page(&self, task: i64) -> BoxFuture<'_, Result<Option<(TaskPage, Option<String>)>>> {
         Box::pin(async move { self.0.admit()?.page_with_text(task).await })
@@ -1144,6 +1148,7 @@ impl TaskTools {
             Some(_) => bail!("`archived` is true or false"),
         };
         let board = self.area.board(&self.project).await?.context("this project is not enabled for native tasks")?;
+        let (places, gone) = self.area.places_taken(&self.project).await?;
         let hidden = self.hidden().await?;
         // Archiving stops nothing: the default list names the archived tasks whose session is not
         // over, with what bot-hq last saw of it, so that session stays in sight. They take their
@@ -1166,7 +1171,15 @@ impl TaskTools {
             .filter(|task| task.archived_at.is_some() == archived && task.number > after && status.is_none_or(|status| task.status == status))
             .collect();
         for task in &wanted {
-            let row = row_shown(task, hidden.path(&task.file_path));
+            let mut row = row_shown(task, hidden.path(&task.file_path));
+            if matches!(task.status.as_str(), "done" | "dropped") {
+                if let Some(run) = task.run.as_ref().filter(|run| gone.contains(&run.id)) {
+                    // Keep the task id (distinct from its number) and the
+                    // hidden-file rule. task_read still gives the detail.
+                    row.as_object_mut().unwrap().retain(|k, _| matches!(k.as_str(), "task" | "number" | "title" | "hidden" | "status"));
+                    row["run"] = json!({"run":run.id});
+                }
+            }
             used += row.to_string().len() + 1;
             if used > BODY_BYTES && !rows.is_empty() {
                 more_after = rows.last().and_then(|row: &Value| row["number"].as_i64());
@@ -1186,7 +1199,7 @@ impl TaskTools {
             }
         }
         answer.insert("listed".into(), json!(if archived { "the archived tasks" } else { "the tasks that are not archived" }));
-        answer.insert("running_now".into(), json!(board.project.running));
+        answer.insert("places_taken".into(), json!(places));
         answer.insert("may_run_at_once".into(), json!(board.project.max_running));
         answer.insert("tasks".into(), json!(rows));
         if let Some(number) = more_after {
