@@ -550,7 +550,7 @@ pub fn settle_unposted(path: &Path, told: &Unposted) {
 pub fn unposted_text(chars: u64) -> String {
     format!(
         "[bot-hq] {} characters you wrote arrived as thinking and were NOT posted: neither the user nor \
-         your peers saw them. If they matter, say them in your turn's closing text or the halt reason.",
+         your peers saw them. If they matter, say them with `say`, in your turn's closing text or in the halt reason.",
         crate::core::pump::group_thousands(chars)
     )
 }
