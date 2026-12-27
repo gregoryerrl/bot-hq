@@ -9,6 +9,7 @@ pub(super) struct DriverLog {
     pub audit: i64,
     pub why: String,
     attempted: AtomicBool,
+    file_replaced: AtomicBool,
     repeated: AtomicBool,
     mask: super::account_mask::AccountMask,
 }
@@ -19,7 +20,7 @@ impl DriverLog {
             !why.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
             "why must be one line of 1 to 600 characters");
         let why = crate::policy::secret_scan::redact_string(why.trim().into());
-        Ok(Self { audit, why: mask.string(&why).unwrap_or(why), mask, attempted: false.into(), repeated: false.into() })
+        Ok(Self { audit, why: mask.string(&why).unwrap_or(why), mask, attempted: false.into(), file_replaced: false.into(), repeated: false.into() })
     }
 
     // Keep the full timestamp on the document and shorten only the visible line.
@@ -70,6 +71,10 @@ impl DriverLog {
         self.attempted.store(true, Ordering::Relaxed);
     }
 
+    pub(super) fn file_replaced(&self) {
+        self.file_replaced.store(true, Ordering::Relaxed);
+    }
+
     pub(super) fn repeated(&self) {
         self.repeated.store(true, Ordering::Relaxed);
     }
@@ -80,6 +85,8 @@ impl DriverLog {
         if self.repeated.load(Ordering::Relaxed) { return Some("repeated"); }
         let reply = match result {
             Ok(value) => &value["result"],
+            // A later hash or audit error cannot roll back the file.
+            Err(_) if self.file_replaced.load(Ordering::Relaxed) => return Some("outcome unknown"),
             Err(_) if !self.attempted.load(Ordering::Relaxed) => return None,
             Err(error) => {
                 let text = error.to_string().to_ascii_lowercase();

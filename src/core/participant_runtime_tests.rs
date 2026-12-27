@@ -987,6 +987,34 @@ async fn driver_admin_cli_settings_changes_require_explicit_credential_intent() 
 }
 
 #[tokio::test]
+async fn driver_admin_log_is_uncertain_after_a_file_change_with_a_failed_record() {
+    use serde_json::json;
+    let f = driver_fixture(false).await;
+    let db = &f.state.storage;
+    let scope = json!({"kind":"global"});
+    // The policy is replaced before its hash cache can be written.
+    std::fs::create_dir_all(&f.state.paths.policy_hashes_path).unwrap();
+    let policy = json!({"operation":"set_policy","scope":scope,"policy":{"forbidden_in_commits":["sample"]}});
+    assert!(driver_rpc(&f.state, json!({"action":"admin","request":policy,"why":"try policy"})).await.is_err());
+    let current = admin_rpc(&f.state, json!({"operation":"policy","scope":scope})).await.unwrap();
+    assert_eq!(current["forbidden_in_commits"], json!(["sample"]));
+
+    // Tool Gate records its file in the audit transaction, which can still fail.
+    sqlx::query("CREATE TRIGGER refuse_detail BEFORE UPDATE OF detail ON application_control_audit \
+        WHEN OLD.operation='set_tool_gate' AND NEW.outcome='started' BEGIN SELECT RAISE(ABORT,'no detail'); END")
+        .execute(db.pool()).await.unwrap();
+    let keywords = json!([{"keyword":"example","mode":"gate"}]);
+    let gate = json!({"operation":"set_tool_gate","scope":scope,"keywords":keywords});
+    assert!(driver_rpc(&f.state, json!({"action":"admin","request":gate,"why":"try gate"})).await.is_err());
+    assert_eq!(admin_rpc(&f.state, json!({"operation":"tool_gate","scope":scope})).await.unwrap(), keywords);
+    let log = db.session_document_by_slug("s1", "driver-log").await.unwrap().unwrap();
+    for operation in ["set_policy", "set_tool_gate"] {
+        assert!(log.body.contains(&format!("{operation} · outcome unknown")), "{}", log.body);
+    }
+    f.end().await;
+}
+
+#[tokio::test]
 async fn driver_admin_logs_only_changes_with_a_reason_and_no_payload() {
     use serde_json::json;
     let f = driver_fixture(false).await;

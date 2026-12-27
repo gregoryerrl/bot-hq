@@ -1570,6 +1570,8 @@ pause, hold, close, reopen, change_participant, a real restart, an admin
 change or a native change records the outcome after the act. The line belongs to the caller,
 including on a replay. Admin reads reject `why`. For changes the log names
 the operation and session or configuration scope, without a request excerpt.
+After a policy or Tool Gate file is replaced, an error recording the hash or
+audit leaves the file in place. The Driver log reports `outcome unknown`.
 Request identity and delivery exclude the reason.
 A refusal before an attempt writes no line. The separate, bounded write
 appends the line and adds `driver_reason` and `driver_outcome` to the audit

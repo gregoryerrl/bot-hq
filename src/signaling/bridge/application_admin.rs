@@ -155,6 +155,10 @@ impl SignalingBridge {
         };
         let mut tx = self.begin_session_control(claim, &target).await?;
         let mut file_write = false;
+        let mut replaced = || {
+            file_write = true;
+            if let Some(log) = &claim.log { log.file_replaced(); }
+        };
         let (result, object) = match request {
             SaveModel { model: patch, clear_auth_token } => {
                 let id = patch.get("id").and_then(Value::as_str).context("model id is required")?;
@@ -255,15 +259,17 @@ impl SignalingBridge {
                         let tool_gate = policy::session_policy::read_session_policy(dd, session_id)?.map(|s|s.tool_gate).unwrap_or_else(|| policy::tool_gate::load(dd));
                         claim.attempting();
                         policy::session_policy::write_session_policy(dd, session_id, &SessionPolicy { policy, tool_gate })?;
+                        replaced();
                     }
                     _ => {
                         let path = path.as_ref().unwrap();
                         claim.attempting();
                         policy::write_policy_file(path, &policy)?;
+                        replaced();
                         policy::audit::record_policy_write(dd, path)?;
                     }
                 }
-                file_write = true; (json!({"saved":true}), json!({"resource":"policy","scope":scope}))
+                (json!({"saved":true}), json!({"resource":"policy","scope":scope}))
             }
             SetToolGate { scope, keywords } => {
                 let dd = self.data_dir().context("data directory is unavailable")?;
@@ -282,7 +288,8 @@ impl SignalingBridge {
                     }
                     ConfigScope::Project { .. } => anyhow::bail!("Tool Gate has global and session scopes, not a project scope"),
                 }
-                file_write = true; (json!({"saved":true}), object)
+                replaced();
+                (json!({"saved":true}), object)
             }
             SetSessionRelay { session_id, accepts } => {
                 claim.attempting();
