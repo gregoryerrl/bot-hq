@@ -14,7 +14,8 @@ station keeps its rest time when Chat shows its last message.
 
 **Expand chat on the Desk** gives the tuned Driver’s conversation the
 centre of the window. Read a card or document alongside it, or follow
-another station. **Back to Desk** restores the grid, its filter and your
+another station. With Chat expanded, open a worker’s session to reply
+to it. **Back to Desk** restores the grid, its filter and your
 place. Relay remembers the layout for this run. Other pages and small
 windows keep the regular radio.
 

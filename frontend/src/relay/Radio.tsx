@@ -574,6 +574,7 @@ function Tuned({
             </p>
           )}
           <Moves
+            chatBeside={!!wide}
             place={place}
             station={station}
             desk={desk}
@@ -664,6 +665,7 @@ function DriverRecord({ station, now }: { station: Station; now: number }) {
  *  `record` is as long as its halt's words: it stands on top, and under what
  *  waits on the user while a card does, so that no halt hides a card. */
 function Moves({
+  chatBeside,
   place,
   station,
   desk,
@@ -683,6 +685,7 @@ function Moves({
   onDocs: () => void;
   onChat: () => void;
   record: ReactNode;
+  chatBeside: boolean;
 }) {
   const navigate = useNavigate();
   const { marked } = useStagedCards(place.yours.cards);
@@ -797,7 +800,9 @@ function Moves({
               sessionRow(
                 who,
                 elsewhere(who.project),
-                <HaltedBox
+                chatBeside ? (
+                  <p>Open the session to reply. The message box beside it goes to the Driver.</p>
+                ) : <HaltedBox
                   who={who}
                   halted={desk.halts.some((h) => h.session_id === who.id)}
                   directed={!!station && !!desk.driverOf[who.id]}

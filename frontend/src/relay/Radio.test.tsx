@@ -449,11 +449,33 @@ describe("the Driver radio", () => {
       await waitFor(() => expect(calls("broadcast_message").map(([, a]) => a)).toEqual([{ sessionId: "s-b", text: "for beta" }]));
       fireEvent.click(radio().getByRole("button", { name: /^alpha/, pressed: false }));
       expect(field()).toHaveValue("for alpha");
+      fireEvent.keyDown(field(), { key: "Enter" });
+      await waitFor(() => expect(calls("broadcast_message").map(([, a]) => a)).toEqual([
+        { sessionId: "s-b", text: "for beta" },
+        { sessionId: "s-drv", text: "for alpha" },
+      ]));
       controllers = controllers.slice(1);
       act(() => fire("session:participant_changed", { session_id: "s-drv", agent: "driver" }));
       await waitFor(() => expect(screen.queryByLabelText("Message this Driver")).toBeNull());
-      expect(calls("broadcast_message")).toHaveLength(1);
+      expect(document.querySelectorAll(".rl-outbox")).toHaveLength(0);
+      expect(calls("broadcast_message")).toHaveLength(2);
       expect(calls("resolve_choice")).toHaveLength(0);
+    });
+
+    it("keeps exactly one message composer with a halted worker beside the Driver", async () => {
+      cardless = true;
+      drivers = [{ session_id: "s-1", driver: "s-drv" }];
+      halts = [{ session_id: "s-1", declared_by: "hands", reason: "Pick a format.",
+        declared_at: "2026-12-21T10:00:00Z", wake_at: null, at_rest: false, driver: null }];
+      renderRelay();
+      await expand();
+      fireEvent.click(await radio().findByRole("button", { name: /^fix the parser #7/ }));
+      await radio().findByRole("region", { name: "Its halt" });
+      expect(document.querySelectorAll(".rl-outbox")).toHaveLength(1);
+      expect(screen.queryByLabelText("Message fix the parser #7")).toBeNull();
+      expect(field()).toHaveAttribute("placeholder", "Message alpha's Driver…");
+      expect(radio().getByRole("link", { name: "Open the session" })).toHaveAttribute("href", "/relay/sessions/s-1");
+      expect(calls("broadcast_message")).toHaveLength(0);
     });
 
     it("keeps the same part of a message when the lines reflow", async () => {

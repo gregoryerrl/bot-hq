@@ -88,7 +88,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
     if (value) deskTop.current = scroller.current?.scrollTop ?? 0;
     const { pane, cardId } = useRadio.getState();
     // A card or document already being read stays beside the conversation.
-    const keep = pane === "docs" || (pane === "cards" && cardId !== null);
+    const keep = pane === "standing" || pane === "docs" || (pane === "cards" && cardId !== null);
     useRadio.setState({ expanded: value, pane: value && !keep ? "chat" : pane });
   };
 
