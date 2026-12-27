@@ -461,8 +461,8 @@ describe("the last step on a card for the user alone, in both interfaces", () =>
       await screen.findByTestId("staged-caption");
       refused = true;
       stage("c-1", "Yes", true);
-      await waitFor(() => expect(picks("stage_user_response")).toEqual([["c-1"]]));
       await settled();
+      expect(picks("stage_user_response")).toEqual([["c-1"], ["c-1"], ["c-1"]]);
       delivered();
       expect(useTrayStaging.getState().staged["s-1"]).toEqual({ "c-1": "Yes" });
     });
@@ -475,16 +475,20 @@ describe("the last step on a card for the user alone, in both interfaces", () =>
       compose({ working: true });
       await screen.findByTestId("staged-caption");
       const answer = mockInvoke.getMockImplementation()!;
-      let failed = false;
+      // A read failure ends the run. Refuse every write of this press,
+      // including both retries, then let the queued press through.
+      const limit = failing === "stage_user_response" ? 3 : 1;
+      let failed = 0;
       mockInvoke.mockImplementation(async (command, args) => {
-        if (failed || command !== failing) return answer(command, args);
-        failed = true;
+        if (failed === limit || command !== failing) return answer(command, args);
+        failed++;
         throw new Error("no answer");
       });
       stage("c-1", "Yes", true);
       // One that waits its turn meanwhile, and one made after it.
       stage("c-2", "No", false);
       await settled();
+      expect(failed).toBe(limit);
       expect(slot).toEqual({ text: "later", picks: [{ choice_id: "c-2", picked: "No" }] });
       stage("c-2", "Yes", false);
       await settled();
