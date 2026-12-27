@@ -426,7 +426,15 @@ and the response taken for delivery under one mutex. Each change writes the
 remaining text to `sessions.staged_message` under the same lock. The send runs
 outside it. The earlier message comes first, with a blank line between the two
 when both have text. The paste limit applies to that combination. Taking back
-the second leaves the first in storage. Success removes only what was sent.
+the second leaves the first in storage. After a successful send, the stage
+lock protects one more change before the ring learns whether to deliver again.
+The next response loses picks for cards confirmed answered by the first
+delivery's status read. If that read fails for a card, its pick stays.
+If only whitespace and no picks remain, the slot is emptied. A changed response that
+remains gets a fresh id so an edit based on the old read cannot restore those
+picks. The first recorded answer stands. A different pick made too late is
+discarded without a separate notice.
+
 Failure restores the first with its original id if it stands alone. Otherwise
 the two become one stage with a new id. The newer pick wins for a card named
 twice. Editing the second stage does not replenish the first one's retry budget.

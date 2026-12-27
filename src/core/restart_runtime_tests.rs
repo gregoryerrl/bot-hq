@@ -827,6 +827,102 @@ async fn stage_delivery_names_only_the_cards_that_were_answered() {
     f.end().await;
 }
 
+#[tokio::test]
+async fn successor_with_only_an_answered_card_is_not_delivered_again() {
+    check_successor("  ", false).await;
+    check_successor("", false).await;
+}
+
+#[tokio::test]
+async fn successor_with_another_card_delivers_only_that_answer() {
+    check_successor("", true).await;
+}
+
+#[tokio::test]
+async fn successor_with_words_delivers_them_once_without_the_answered_card() {
+    check_successor("second message", false).await;
+}
+
+async fn check_successor(text: &str, another: bool) {
+    use crate::signaling::SignalingEvent;
+    let mut f = driver_fixture(true).await;
+    let s = &f.state;
+    for id in ["A", "B"] {
+        s.storage.insert_tray_entry("s1", id, "hands", crate::storage::QuestionKind::Choice,
+            id, Some(&["Yes".into(), "No".into()]), None, None).await.unwrap();
+    }
+    let mut events = s.bridge.subscribe();
+    let pick = |id: &str, answer: &str| (id.to_string(), answer.to_string());
+    s.stage_user_response("s1", "first message", vec![pick("A", "Yes")], None).await.unwrap();
+    let finished = next_staged_delivery(&mut events).await;
+    // Keep the first message inside its send while the next stage arrives.
+    let hold = s.sessions.lock().await;
+    let send = tokio::spawn({
+        let s = s.clone();
+        async move { s.deliver_staged("s1").await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.staged_response("s1").await.is_some() { tokio::task::yield_now().await; }
+    }).await.unwrap();
+    let mut picks = vec![pick("A", "No")];
+    if another { picks.push(pick("B", "Yes")); }
+    s.stage_user_response("s1", text, picks, Some(None)).await.unwrap();
+    let old = s.staged_response("s1").await.unwrap();
+    drop(hold);
+    send.await.unwrap();
+    s.bridge.finish_staged_delivery("s1", finished).await;
+    assert_eq!(s.storage.get_tray_entry("A").await.unwrap().unwrap().picked_option.as_deref(), Some("Yes"));
+    let slot = s.staged_response("s1").await;
+    let remains = another || !text.trim().is_empty();
+    assert_eq!(slot.is_some(), remains, "{slot:?}");
+    if let Some(slot) = slot {
+        assert_eq!(slot.picks, if another { vec![pick("B", "Yes")] } else { vec![] });
+        assert_eq!(slot.text, text);
+        assert_ne!(slot.id, old.id);
+    }
+    assert!(s.unstage_user_response("s1", Some(Some(old))).await.is_err());
+    assert_eq!(s.storage.staged_message("s1").await.unwrap().as_deref(), (!text.trim().is_empty()).then_some(text));
+
+    // Cross the real boundary. The drain acknowledges all earlier commands
+    // so a missing delivery can be checked without sleeping.
+    let mut events = s.bridge.subscribe();
+    let turn = tokio::time::timeout(Duration::from_secs(5), f.seats[0].input.recv()).await.unwrap().unwrap();
+    assert!(turn.message.content.contains("first message"));
+    let epoch = {
+        let sessions = s.sessions.lock().await;
+        sessions["s1"].activity.set_busy_slug(&f.rows[0].slug, false);
+        sessions["s1"].participants[0].turn_epoch.as_ref().unwrap().load(Ordering::Acquire)
+    };
+    f.ring.send(SequencerCommand::TurnComplete {
+        participant_id: f.rows[0].id, epoch, ending: crate::core::sequencer::TurnEnding::Passed,
+    }).await.unwrap();
+    let (ack, drained) = oneshot::channel();
+    f.ring.send(SequencerCommand::RestartDrain(ack)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), drained).await.unwrap().unwrap();
+    if remains {
+        let finished = next_staged_delivery(&mut events).await;
+        s.deliver_staged("s1").await;
+        s.bridge.finish_staged_delivery("s1", finished).await;
+    }
+    let mut tried = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            SignalingEvent::StagedDeliveryDue { .. } => panic!("unexpected extra delivery"),
+            SignalingEvent::ChoiceResolved { choice_id, .. } => tried.push(choice_id),
+            _ => {}
+        }
+    }
+    assert_eq!(tried, if another { vec!["B".to_string()] } else { vec![] });
+    assert!(s.staged_response("s1").await.is_none());
+    assert!(s.storage.staged_message("s1").await.unwrap().is_none());
+    let b = s.storage.get_tray_entry("B").await.unwrap().unwrap();
+    assert_eq!(b.picked_option.as_deref(), another.then_some("Yes"));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE session_id = 's1' AND origin = 'user' AND kind = 'text' AND content = 'second message'")
+        .fetch_one(s.storage.pool()).await.unwrap();
+    assert_eq!(count, i64::from(!text.trim().is_empty()));
+    f.end().await;
+}
+
 /// Hold the first send at its lookup of the live roster, after it took the
 /// slot. The worker never holds the stage lock across that lookup.
 #[tokio::test]

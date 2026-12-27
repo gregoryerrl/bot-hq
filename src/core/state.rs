@@ -3257,6 +3257,18 @@ impl AppState {
         stages.taken.remove(session_id);
         match result {
             Ok(()) => {
+                // The window could still pick the same card during the send.
+                // Retire it here too, before persisting or rearming the slot.
+                if let Some(next) = stages.slots.get_mut(session_id) {
+                    let before = next.picks.len();
+                    next.picks.retain(|(choice, _)| !choice_ids.contains(choice));
+                    if next.picks.is_empty() && next.text.trim().is_empty() {
+                        stages.slots.remove(session_id);
+                    } else if next.picks.len() != before {
+                        // A write based on the old id could put the pick back.
+                        next.id = Some(uuid::Uuid::new_v4().to_string());
+                    }
+                }
                 let next = stages.slots.get(session_id).map(|b| b.text.as_str());
                 if let Err(e) = self.storage.set_staged_message(session_id, next).await {
                     tracing::warn!(?e, session_id, "a restart could replay the delivered message");

@@ -309,6 +309,30 @@ describe("Providers — the slot-shaped runtime wire", () => {
     },
   );
 
+  it("unlocks a successor whose only card the first delivery answered", async () => {
+    const { useTrayStaging } = await import("./stores/trayStaging");
+    const sessionId = "successor";
+    const second = { id: "second", text: "", picks: [{ choice_id: "A", picked: "No" }] };
+    let slot: typeof second | null = second;
+    mockInvoke.mockImplementation(async (cmd) => cmd === "get_staged_response" ? slot : []);
+    useTrayStaging.getState().stage(sessionId, "A", "No");
+    function Box() {
+      const { inputProps } = useSessionComposer(sessionId, []);
+      return <ChatInput {...inputProps} activity="busy" busy={{ hands: true }} />;
+    }
+    const page = render(<Providers><Box /></Providers>);
+    await page.findByRole("button", { name: "Staged" });
+    slot = null;
+    await act(async () => {
+      emit("session:stage_delivered", { session_id: sessionId, id: "first", choice_ids: ["A"] });
+      await inTurn(sessionId, async () => {});
+    });
+    await waitFor(() => expect(page.getByRole("textbox")).not.toHaveAttribute("readonly"));
+    expect(page.getByRole("button", { name: "Stage" })).toBeDisabled();
+    expect(useTrayStaging.getState().staged[sessionId]).toBeUndefined();
+    expect(mockInvoke).not.toHaveBeenCalledWith("stage_user_response", expect.anything());
+  });
+
   it("clears a delivered session's persisted draft even when no view for it is mounted", async () => {
     localStorage.setItem("bothq:draft:s2", "queued while they work");
     localStorage.setItem("bothq:draft:s1", "still being typed");

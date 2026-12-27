@@ -199,7 +199,9 @@ reseeds. Gate rows are recognised by `is_gate_options`/`GATE_OPTIONS_JSON`
 `session_tray.kind` is `'choice'` for questions AND approvals (round 7 A8, T2).
 In `core/state.rs`, `Stages` keeps the slot and the response taken by
 `deliver_staged` under one mutex. `joined_stage_text` keeps their words
-in order in `sessions.staged_message`. A failed send uses `StagedResponse::followed_by`
+in order in `sessions.staged_message`. On success, `deliver_staged` removes
+answered cards from the next stage before saving its text, emitting
+`StageDelivered` and setting the ring's flag. A failed send uses `StagedResponse::followed_by`
 if another stage exists and always emits `StageMerged` after restoration.
 CL `notes.md` "Session runtime" for the interrupt model.
 
