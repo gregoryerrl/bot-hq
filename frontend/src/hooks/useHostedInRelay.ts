@@ -9,8 +9,8 @@ export const HostedInRelay = createContext(false);
  *  says whose move a halt is as Relay does (`lib/standing.ts`). `null` in the
  *  classic UI, where nothing is read and nothing changes, and until the read
  *  has answered. */
-export function useRelayDrivers(): ReadonlySet<string> | null {
+export function useRelayDrivers(): ControllerSessionView[] | null {
   const hosted = useContext(HostedInRelay);
   const { data } = useTauriQuery<ControllerSessionView[]>("list_controller_sessions", {}, { enabled: hosted });
-  return hosted && data ? new Set(data.map((c) => c.session_id)) : null;
+  return hosted && data ? data : null;
 }

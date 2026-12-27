@@ -59,7 +59,8 @@ export function readState(reads: [string, Q][]): ReadState {
  * it has answered, no wake is promised.
  */
 export function useNeeds() {
-  const runtime = useRuntimes().data;
+  const runtimeRead = useRuntimes();
+  const runtime = runtimeRead.data;
   const tray = useTauriQuery<SessionTrayView[]>("list_pending_tray", {});
   const haltRead = useSessionHalts();
   const pending = tray.data;
@@ -77,6 +78,7 @@ export function useNeeds() {
   }, [pending, halts, now, runtime]);
   return {
     ...derived,
+    runtimeRead,
     reads: [
       ["the tray", tray],
       ["the halts", haltRead],

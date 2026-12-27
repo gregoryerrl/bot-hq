@@ -85,7 +85,7 @@ describe("SessionTile", () => {
     today.setHours(14, 5, 0, 0);
     renderTile({ needs: { ...NONE, wakesAt: today.toISOString() } });
     expect(screen.queryByTestId("needs-you")).not.toBeInTheDocument();
-    expect(screen.getByTestId("wakes-at")).toHaveTextContent("wakes 14:05");
+    expect(screen.getByTestId("wakes-at")).toHaveTextContent("wakes by itself at 14:05");
   });
 
   it("carries the phase-tinted hover border as a literal class Tailwind can emit", () => {

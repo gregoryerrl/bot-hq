@@ -8,10 +8,12 @@ import {
   ATTENTION_IDLE_UNFLAGGED,
   needsYou,
   needsYouParts,
-  wakesLabel,
   type NeedsYou,
 } from "../lib/attention";
-import type { SessionInfo } from "../lib/bindings";
+import { stationLine, wakesWords } from "../relay/stations";
+import { wakingWords } from "../lib/standing";
+import { parseUtcMs } from "../lib/time";
+import type { OpenSessionHalt, SessionInfo } from "../lib/bindings";
 import { haltAuthor } from "../lib/heldBy";
 import { SessionPhaseChip, phaseTintClasses } from "./SessionPhaseChip";
 import { useHealthStore, worstHealth } from "../stores/health";
@@ -24,6 +26,8 @@ import { Chip } from "./ui/Chip";
 
 interface SessionTileProps {
   session: SessionInfo;
+  halt?: OpenSessionHalt | undefined;
+  watchWake?: string | undefined;
   /** What this session is waiting on the user for, by kind — questions,
    *  approval gates, a halt (the user, 2026-09-25). The tile only INDICATES;
    *  the user answers inside the session. */
@@ -49,6 +53,8 @@ function SessionTileImpl({
   session,
   needs,
   quiet = null,
+  halt,
+  watchWake,
   phase = null,
   authorLabels = NO_LABELS,
   authorHues,
@@ -66,9 +72,18 @@ function SessionTileImpl({
   // Idle-unflagged watchdog: the session sat idle past grace with no question
   // or halt parked — it probably needs direction.
   const attention = useHealthStore((s) => s.attentionBySession[session.id]);
-  // Slot 8 Quickview: first line of the latest text message, without Markdown's
-  // marks ("" until one exists).
-  const quickview = plainLine(session.last_message ?? "");
+  // The hosted tile can omit a Driver's halt from needs. Compare against
+  // the original record, independently of whose move it is.
+  const messageAt = parseUtcMs(session.last_message_at ?? "");
+  const haltAt = parseUtcMs(halt?.declared_at ?? "");
+  const latest = halt && Number.isFinite(haltAt) && (!Number.isFinite(messageAt) || haltAt >= messageAt)
+    ? halt : null;
+  const at = latest?.declared_at ?? session.last_message_at;
+  const now = Date.now();
+  const waits = needs?.wakeWaits || quiet === "paused" || !!needs?.approvals;
+  const quickview = latest
+    ? stationLine(latest, false, null, now, 0, waits, watchWake).line
+    : plainLine(session.last_message ?? "");
   // …and who wrote it, as `ROLE · Model` (rc3 D10), tinted with the roster
   // hues the Dashboard threads in (round 8) — so a user-picked participant
   // colour (D20) reads the same on this byline as inside the session view.
@@ -183,13 +198,12 @@ function SessionTileImpl({
         )}
         {/* A temporary halt still ahead of its wake time waits on something
             external, not on the user — shown muted, never as "needs you". */}
-        {!needsInput && needs?.wakesAt && (
+        {!latest && (needs?.wakesAt || watchWake) && (
           <div
             className="mt-3 inline-flex items-center rounded border border-outline-variant px-2 py-1 font-label-caps text-label-caps text-on-surface-variant"
-            title="A temporary halt — the session wakes itself then"
             data-testid="wakes-at"
           >
-            {wakesLabel(needs.wakesAt)}
+            {needs?.wakesAt ? wakingWords(needs.wakesAt, now, waits) : wakesWords(watchWake!, now)}
           </div>
         )}
         {!needsInput && quiet && (
@@ -212,24 +226,22 @@ function SessionTileImpl({
         )}
       </div>
 
-      {/* Slot 8: Quickview footer — first line of the latest text message so a
-          session can be monitored from the dashboard without opening it. Falls
-          back to a generic phase hint until the session has a text message. */}
+      {/* Quickview dates the line separately from the opening age. */}
       <div className="border-t border-outline-variant/30 px-4 py-2">
         <div className="font-label-caps text-label-caps text-on-surface-variant">
-          Quickview
+          Quickview{quickview && at && <> · <RelativeTime iso={at} /></>}
         </div>
         {quickview ? (
           // Two lines: beside a long byline one line held a word or two.
           <div className="line-clamp-2 break-words font-code-sm text-code-sm text-on-surface">
-            <span
+            {!latest && <span
               className={cn(
                 "mr-1.5 font-semibold",
                 authorColorClass(quickviewAuthor, authorHues),
               )}
             >
               {quickviewAuthor}
-            </span>
+            </span>}
             {quickview}
           </div>
         ) : (

@@ -10,11 +10,11 @@ import {
 import { useSearchParams } from "react-router-dom";
 import { useTauriQuery, useTauriMutation, errorMessage } from "../hooks/useInvoke";
 import { SessionTile } from "../components/SessionTile";
-import { needsYouBySession, type NeedsYou } from "../lib/attention";
+import type { NeedsYou } from "../lib/attention";
 import { hostedTile } from "../lib/standing";
 import { useRelayDrivers } from "../hooks/useHostedInRelay";
-import { useNow } from "../hooks/useNow";
-import { useSessionHalts } from "../hooks/useSessionHalts";
+import { useNeeds } from "../relay/useRelayData";
+import { useDriverWakesFrom } from "../relay/useStations";
 import { usePointerSwap } from "../hooks/usePointerSwap";
 import { Button } from "../components/ui/Button";
 import { Input } from "../components/ui/Input";
@@ -25,7 +25,7 @@ import type {
   ProjectView,
   RoleView,
   SessionInfo,
-  SessionTrayView,
+  OpenSessionHalt,
 } from "../lib/bindings";
 import {
   EFFORT_LEVELS,
@@ -218,10 +218,14 @@ function SessionTileLoader({
   session,
   needs,
   quiet = null,
+  halt,
+  watchWake,
 }: {
   session: SessionInfo;
   needs: NeedsYou | undefined;
   quiet?: string | null;
+  halt: OpenSessionHalt | undefined;
+  watchWake: string | undefined;
 }) {
   const { data: phase = null } = useTauriQuery<string | null>(
     "get_session_phase",
@@ -233,6 +237,8 @@ function SessionTileLoader({
       session={session}
       needs={needs}
       quiet={quiet}
+      halt={halt}
+      watchWake={watchWake}
       phase={phase}
       authorLabels={labels}
       authorHues={hues}
@@ -292,18 +298,8 @@ export function Dashboard({
     [],
   );
 
-  // Durable pending-tray rows for all open sessions — the same source the
-  // header bell uses: questions and approval gates, surviving a restart.
-  const { data: pending = [] } = useTauriQuery<SessionTrayView[]>(
-    "list_pending_tray",
-    {},
-  );
-  // Every open session's halt (the user, 2026-09-25: a halted session showed
-  // "your move" nowhere on the dashboard). The clock re-reads temporary halts
-  // whose wake time passes without a wake — nothing announces that.
-  const { data: haltRows } = useSessionHalts();
-  const halts = useMemo(() => haltRows ?? [], [haltRows]);
-  const now = useNow(30_000);
+  const { bySession: needsBySession, halts, now, runtimeRead } = useNeeds();
+  const haltBySession = useMemo(() => new Map(halts.map(h => [h.session_id, h])), [halts]);
 
   // Project dropdown source for the New Session dialog. Refreshed live via the
   // `project:changed` event (project register/unregister) — no poll needed.
@@ -433,17 +429,11 @@ export function Dashboard({
     }
   >("create_session");
 
-  // What each session waits on the user for, by kind — questions, approval
-  // gates, a halt (the user's 2026-09-25 revision of rc3 D35 for these
-  // notifier surfaces; see `needsYouBySession`).
-  const needsBySession = useMemo(
-    () => needsYouBySession(pending, halts, now),
-    [pending, halts, now],
-  );
-
   // Hosted inside Relay, a halt that is a Driver's move is not called the
   // user's, as on every other Relay page; null in the classic UI.
-  const relayDrivers = useRelayDrivers();
+  const controllers = useRelayDrivers();
+  const relayDrivers = controllers && new Set(controllers.map(c => c.session_id));
+  const wakes = useDriverWakesFrom({ controllers: controllers ?? [], halts, needs: needsBySession, now }, runtimeRead);
   // What each session does, for the same tiles; the classic UI follows nothing.
   const activity = useActivityStore((s) => (relayDrivers ? s.bySession : null));
 
@@ -1340,6 +1330,8 @@ export function Dashboard({
             >
               <SessionTileLoader
                 session={s}
+                halt={haltBySession.get(s.id)}
+                watchWake={wakes[s.id]}
                 {...(relayDrivers
                   ? hostedTile(needsBySession[s.id], relayDrivers.has(s.id), activity?.[s.id], now)
                   : { needs: needsBySession[s.id] })}

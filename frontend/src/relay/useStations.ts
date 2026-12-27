@@ -66,10 +66,17 @@ function useWorks() {
  *  Agents: only where nothing holds the wake back, which a Pause, a Driver's
  *  hold or an open approval card does. One that does not run is started for it
  *  (`control_conditions.rs`). */
-export function useDriverWakes({ controllers, halts, needs, now }: Pick<Desk, "controllers" | "halts" | "needs"> & { now: number }) {
+export function useDriverWakes(input: Pick<Desk, "controllers" | "halts" | "needs"> & { now: number }) {
+  const runtime = useRuntimes();
+  return useDriverWakesFrom(input, runtime);
+}
+
+export function useDriverWakesFrom(
+  { controllers, halts, needs, now }: Pick<Desk, "controllers" | "halts" | "needs"> & { now: number },
+  runtime: ReturnType<typeof useRuntimes>,
+) {
   const activity = useActivityStore((s) => s.bySession);
   const working = useWorks();
-  const runtime = useRuntimes();
   const wakeable = halts.filter((h) => {
     const run = runtime.data?.find((r) => r.session_id === h.session_id);
     return (

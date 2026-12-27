@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Session previews show the latest update.** Quickview compares the last message with the current halt, shows how long ago it happened and includes scheduled wake times. In Relay it also shows when a watch will wake a resting Driver.
+
 **Taking a message back keeps its staged answers.** Even after a window reload, you can edit the message while its answers stay queued for delivery.
 
 **Save keeps intervening edits.** If someone writes to a document after you open the editor, Save keeps their text in an archive and shows who wrote it, when, and the archive name. Creating a document under an existing name also keeps the displaced text.

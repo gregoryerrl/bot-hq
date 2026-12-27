@@ -1199,7 +1199,10 @@ tile B trades exactly those two slots; the old last-activity order made tiles
 race each other). Each tile shows title, last
 activity, and a `[Need User Input · N]` pill (primary-tinted border) when
 questions, gates or approvals await the user — the tile INDICATES only; the
-answer surface is the session's Tray tab. Click tile → opens session view.
+answer surface is the session's Tray tab. Quickview dates the newer of the
+last message and the current halt, preferring the halt on a tie. It includes
+a timed wake and, in Relay, a resting Driver's eligible watch time using the
+same rules as its station. Click tile → opens session view.
 `+ New session` opens a modal dialog (roster editor) that creates the row +
 registers the session with the bridge.
 

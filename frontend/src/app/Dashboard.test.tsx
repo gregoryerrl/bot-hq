@@ -1181,6 +1181,49 @@ describe("Dashboard tiles — drag to SWAP (ideas.md 2026-08-24, tray c38a216b)"
     expect(within(second).getByTestId("needs-you")).toHaveTextContent("halted — your move");
   });
 
+  it("dates the newer message or halt and includes a Driver watch and a timed wake beside a card", async () => {
+    const now = Date.now();
+    const stamp = (minutes: number) => new Date(now + minutes * 60_000).toISOString();
+    const halt = { declared_at: stamp(-6), declared_by: "hands", reason: "Install passed", wake_at: null };
+    mockInvoke.mockImplementation(async cmd => {
+      switch (cmd) {
+        case "list_sessions": return ["first", "second", "third"].map((id, i) => ({
+          ...session(id, id), last_message: i ? "Install starting" : "New work", last_message_at: stamp(i ? -8 : -2),
+        }));
+        case "list_session_halts": return [
+          { ...halt, session_id: "first" },
+          { ...halt, session_id: "second", at_rest: true, reason: "automatic stop" },
+          { ...halt, session_id: "third", wake_at: stamp(30) },
+        ];
+        case "list_controller_sessions": return [{ session_id: "second" }];
+        case "list_session_watches": return [{ wake: true, condition: JSON.stringify({ kind: "time", at: stamp(45) }) }];
+        case "list_pending_tray": return [{ session_id: "third", kind: "question", options: ["Yes", "No"] }];
+        case "get_session_runtime": return [{ session_id: "third", activity: "idle" }];
+        case "get_session_phase": return null;
+        case "get_claude_overrides": return {};
+        case "claude_config_read": return { core_knobs: [] };
+        default: return [];
+      }
+    });
+    renderDashboard({ inRelay: true });
+    const first = within(await screen.findByTestId("tile-wrap-first"));
+    const second = within(screen.getByTestId("tile-wrap-second"));
+    const third = within(screen.getByTestId("tile-wrap-third"));
+    expect(await first.findByText("2m ago")).toBeInTheDocument();
+    expect(first.getByText(/New work/)).toBeInTheDocument();
+    expect(first.queryByText(/Install passed/)).toBeNull();
+    expect(await second.findByText(/wakes at/)).toBeInTheDocument();
+    expect(second.queryByText(/automatic stop/)).toBeNull();
+    expect(third.getByText("6m ago")).toBeInTheDocument();
+    expect(third.getByText(/Install passed/)).toBeInTheDocument();
+    expect(third.getByText(/wakes by itself/)).toBeInTheDocument();
+    expect(screen.queryByText(/Install starting/)).toBeNull();
+    mockInvoke.mockClear();
+    act(() => useActivityStore.getState().setActivity("second", "paused", {}));
+    await waitFor(() => expect(second.queryByText(/wakes at/)).toBeNull());
+    expect(mockInvoke.mock.calls.filter(([name]) => name === "get_session_runtime")).toHaveLength(1);
+  });
+
   // Relay calls a halt its Driver's move or a Driver at rest on every page; the
   // Sessions page it hosts must not call the same session "your move". The
   // classic window keeps its own words and does not even read who drives.

@@ -894,7 +894,7 @@ every other FE area imports.
 | `frontend/src/app/PresetOfferCard.tsx` | one-time starter-offer cards (gates/policy, literal-'pending' rule) + the flag-keyed Dashboard banner | S |
 | `frontend/src/app/Dashboard.tsx` | session list/filter/tiles + New Session dialog (`MAX_PARTICIPANTS = 4` dialog cap; backend 8); `dialogOnly` draws the dialog alone, for Relay's "+ Session", with the tuned station's project picked when the list has it | L |
 | `frontend/src/components/ClassicLink.tsx` | `ClassicLink` and `useClassicNavigate` send shared pages directly to the destination from `gateTarget` inside Relay, preserving the frame. Classic addresses stay unchanged in the classic shell. | S |
-| `frontend/src/components/SessionTile.tsx` | one tile with health, phase, attention, opening age (`RelativeTime` with `opened`) and Quickview | M |
+| `frontend/src/components/SessionTile.tsx` | one tile with health, phase, attention, opening age (`RelativeTime` with `opened`) and dated Quickview (`stationLine` for a newer halt, `useDriverWakes` in the hosted Dashboard) | M |
 | `frontend/src/app/Settings.tsx` | tab container (lazy-mount-then-keep); Policy/Archive/Updates live here; `rail="relay"` swaps the classic tab rail for Relay's over the same panels, titles the Tool Gate page and passes `wholeIds` to Models | M |
 | `frontend/src/app/RolesPanel.tsx` | role CRUD, capability grid, participation mode | L |
 | `frontend/src/app/ModelsPanel.tsx` | saved-model registry + connection test; `wholeIds` (Relay) wraps a model's id instead of cutting it | M |
