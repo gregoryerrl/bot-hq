@@ -35,9 +35,19 @@ export function CardWhat({ card }: { card: Card }) {
   );
 }
 
+export function StagedMark() {
+  return <small className="rl-staged">Staged · delivered when the turn ends</small>;
+}
+
 /** One open card as a row of four lines at most; a double click opens it and no
  *  more. `of`: whose it is, where that is not plain. */
-export function CardRow({ card, of, expanded, onClick }: { card: Card; of?: string; expanded?: boolean; onClick: () => void }) {
+export function CardRow({ card, of, expanded, staged, onClick }: {
+  card: Card;
+  of?: string;
+  expanded?: boolean;
+  staged?: boolean;
+  onClick: () => void;
+}) {
   return (
     <button
       type="button"
@@ -49,6 +59,7 @@ export function CardRow({ card, of, expanded, onClick }: { card: Card; of?: stri
         <CardWhat card={card} />
         {of && ` · ${of}`}
       </small>
+      {staged && <StagedMark />}
       {/* Its card stands whole under an open row, and where a closed one leads. */}
       <strong className={expanded ? "rl-clamp2" : "rl-clamp4"}>{cardRow(card).line}</strong>
     </button>

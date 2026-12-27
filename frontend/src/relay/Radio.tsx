@@ -29,6 +29,7 @@ import { RELAY_BASE } from "./shellSetting";
 import { NO_DRIVER, docsOf, lineParts, waitingAt, wakesLater, type Station, type Undriven } from "./stations";
 import { memberPath } from "./Tile";
 import { STATION_DOCS_MAX, useCritical, useDesk, type Desk, type StationDocsRead } from "./useRelayData";
+import { useStagedCards } from "./useStaged";
 import { useStations } from "./useStations";
 import { RowReason, When } from "./When";
 import { WorkerDetail, type SessionMember } from "./WorkerDetail";
@@ -613,6 +614,7 @@ function Moves({
   record: ReactNode;
 }) {
   const navigate = useNavigate();
+  const { marked } = useStagedCards(place.yours.cards);
   // A session opens in place, one at a time, wherever its row stands: it stays
   // open when its move changes. One the user answers (`answering`) keeps its
   // row, with what is typed to it, also when it is no longer their move.
@@ -702,7 +704,7 @@ function Moves({
             place.counts[m] === 0 && <p className="rl-empty">Nothing here.</p>
           )}
           {m === "yours" &&
-            place.yours.cards.map((c) => <CardRow key={c.choice_id} card={c} onClick={() => onCard(c.choice_id)} />)}
+            place.yours.cards.map((c) => <CardRow key={c.choice_id} card={c} staged={marked.has(c)} onClick={() => onCard(c.choice_id)} />)}
           {m === "yours" && station?.yours.ownHalt && (
             // Its reason stands whole in the record; the chat is where it is answered.
             <button type="button" className="rl-rcard rl-opens" onClick={onChat}>
@@ -872,6 +874,7 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
   const [viewFile, setViewFile] = useState<{ sessionId: string; path: string } | null>(null);
   const opened = open.all.find((c) => c.choice_id === open.id);
   const rows = opened && !cards.includes(opened) ? [opened, ...cards] : cards;
+  const { marked } = useStagedCards(rows);
   const { picked } = open;
   useEffect(() => {
     if (!open.id || picked.current !== open.id) return;
@@ -894,6 +897,7 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
         <Fragment key={c.choice_id}>
           <CardRow
             card={c}
+            staged={marked.has(c)}
             expanded={c === opened}
             onClick={() => open.onOpen(c === opened ? null : c.choice_id)}
           />
@@ -903,7 +907,7 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
               sessionTitle={open.titleOf(c.session_id)}
               onAnswered={(id, how) => setSettled((s) => ({ ...s, [id]: how }))}
               onViewFile={(path) => setViewFile({ sessionId: c.session_id, path })}
-              beside={[open.above, ...rows.slice(0, i).map((r) => r.choice_id)].join(" ")}
+              beside={[open.above, ...rows.slice(0, i + 1).map((r) => r.choice_id + marked.has(r))].join(" ")}
             />
           )}
         </Fragment>

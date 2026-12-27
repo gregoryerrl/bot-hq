@@ -373,6 +373,32 @@ describe("a question", () => {
     expect(calls("send_user_response")).toHaveLength(0);
   });
 
+  it("counts only backend picks on matching open cards and hides an uncertain subtotal", async () => {
+    pending = [card(), card({ choice_id: "second" }), card({ choice_id: "third" }),
+      card({ session_id: "other", choice_id: "fourth" })];
+    const original = mockInvoke.getMockImplementation()!;
+    let fail = false;
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd !== "get_staged_response") return original(cmd, args);
+      if ((args as { sessionId: string }).sessionId === "other") {
+        if (fail) throw new Error("offline");
+        return null;
+      }
+      return { text: "message", picks: ["c-1", "second", "third", "fourth", "gone"].map((choice_id) => ({ choice_id, picked: "Yes" })) };
+    });
+    renderQueue();
+    await screen.findByRole("button", { name: "Open · 4 (3 staged)" });
+    const list = within(screen.getByRole("navigation", { name: "Open cards" }));
+    expect(list.getAllByText(/Staged · delivered when the turn ends/)).toHaveLength(3);
+    expect(list.getAllByRole("button")[3]).not.toHaveTextContent("Staged");
+    fail = true;
+    await act(() => queryClient.invalidateQueries({ queryKey: ["get_staged_response", { sessionId: "other" }] }));
+    expect(await screen.findByRole("button", { name: "Open · 4" })).toBeInTheDocument();
+    expect(list.getAllByText(/Staged · delivered when the turn ends/)).toHaveLength(3);
+    expect(calls("send_user_response")).toHaveLength(0);
+    expect(calls("stage_user_response")).toHaveLength(0);
+  });
+
   it("stages the answer while the session is working, never over what is staged, and takes it back", async () => {
     useActivityStore.setState({ bySession: { "s-1": "busy" }, busyBySession: {}, pauseDetailBySession: {} });
     pending = [card({ options: ["main", "next"] })];
@@ -389,6 +415,7 @@ describe("a question", () => {
       ]),
     );
     expect(await within(cardEl).findByText("Answer: “next”")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Open · 1 (1 staged)" })).toBeInTheDocument();
     // The session's own page reads the same pick as staged.
     expect(useTrayStaging.getState().staged["s-1"]).toEqual({ "c-1": "next" });
     // One at a time, and no Discard under a staged answer.
@@ -399,6 +426,8 @@ describe("a question", () => {
     await waitFor(() => expect(within(cardEl).getByRole("button", { name: /main/ })).toBeEnabled());
     await waitFor(() => expect(useTrayStaging.getState().staged["s-1"]).toEqual({}));
     expect(slot).toBeNull();
+    expect(await screen.findByRole("button", { name: "Open · 1" })).toBeInTheDocument();
+    expect(screen.queryByText(/Staged · delivered when the turn ends/)).toBeNull();
     // Own words the same way; taken back, they stand in the field again.
     fireEvent.change(within(cardEl).getByRole("textbox"), { target: { value: "neither" } });
     fireEvent.click(within(cardEl).getByRole("button", { name: "Stage answer" }));
@@ -449,6 +478,24 @@ describe("a question", () => {
     fireEvent.mouseMove(window, { clientX: 300, clientY: 480 });
     fireEvent.click(option(), { detail: 1 });
     await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
+  });
+
+  it("withholds the subtotal when the remaining slot cannot be read after a take-back", async () => {
+    pending = [card()];
+    slot = { text: "keep this", picks: [{ choice_id: "c-1", picked: "Yes" }] };
+    const original = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "get_staged_response" && !slot?.picks.length) throw new Error("offline");
+      return original(cmd, args);
+    });
+    renderQueue();
+    await screen.findByRole("button", { name: "Open · 1 (1 staged)" });
+    fireEvent.click(await screen.findByRole("button", { name: "Take it back" }));
+    await waitFor(() => expect(slot?.picks).toHaveLength(0));
+    await waitFor(() => expect(screen.getByLabelText("Your own answer")).not.toHaveAttribute("readonly"));
+    expect(screen.getByRole("button", { name: "Open · 1" })).toBeInTheDocument();
+    expect(screen.queryByText(/Staged · delivered when the turn ends/)).toBeNull();
+    expect(slot?.text).toBe("keep this");
   });
 
   it("adds each card's answer to what is staged, shows a card its own only, and takes back only that", async () => {

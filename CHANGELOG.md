@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Staged answers are marked in the Queue and at the station.** Cards
+and Standing show which answers will be delivered when the turn ends.
+The Queue includes a staged count when every relevant session has
+answered. Drafts do not count.
+
 **Relay distinguishes a turn from a tool waiting for a result.** A
 timed halt stays visible while the session waits for a tool. When a
 Driver has a wake scheduled, Standing tells you a message can resume it

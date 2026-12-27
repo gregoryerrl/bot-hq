@@ -1299,6 +1299,24 @@ describe("the Driver radio", () => {
     expect(router.state.location.pathname).toBe("/relay");
   });
 
+  it("marks staged answers in Standing and Cards until delivery, ignoring a draft", async () => {
+    pending = [tray("s-drv", "choice", "Which slice next?")];
+    renderRelay("/relay?open=c-s-drv");
+    fireEvent.change(await radio().findByLabelText("Your own answer"), { target: { value: "later" } });
+    const mark = /Staged · delivered when the turn ends/;
+    expect(radio().queryByText(mark)).toBeNull();
+    slot = { text: "", picks: [{ choice_id: "c-s-drv", picked: "Yes" }] };
+    act(() => fire("session:stage_merged", { session_id: "s-drv" }));
+    expect(await radio().findByText(mark)).toBeInTheDocument();
+    fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+    expect(await radio().findByText(mark)).toBeInTheDocument();
+    slot = null;
+    act(() => fire("session:stage_delivered", { session_id: "s-drv", choice_ids: ["c-s-drv"] }));
+    await waitFor(() => expect(radio().queryByText(mark)).toBeNull());
+    expect(calls("stage_user_response")).toHaveLength(0);
+    expect(calls("send_user_response")).toHaveLength(0);
+  });
+
   it("says in Standing and in Cards which card only the user may answer", async () => {
     pending = [tray("s-1", "approval", "Push the branch?"), { ...tray("s-drv", "choice", "Which slice next?"), user_only_reason: "it spends money" }];
     renderRelay();

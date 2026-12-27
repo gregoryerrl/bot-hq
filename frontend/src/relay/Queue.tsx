@@ -7,7 +7,8 @@ import type { SessionInfo, SessionTrayView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { answerReason } from "../lib/cardNotes";
-import { CardWhat, OnlyYouMark } from "./CardRow";
+import { useStagedCards } from "./useStaged";
+import { CardWhat, OnlyYouMark, StagedMark } from "./CardRow";
 import {
   KIND_LABEL,
   askedWithoutRead,
@@ -183,6 +184,8 @@ function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: stri
  */
 export function Queue() {
   const { cards, reads } = useQueue();
+  const { marked, count } = useStagedCards(cards);
+  const subtotal = reads.state === "ready" && count ? ` (${count} staged)` : "";
   const { data: sessions } = useTauriQuery<SessionInfo[]>("list_sessions");
   const open = (sessions ?? []).filter((s) => !s.closed_at && !s.archived);
   // A decider's session can have closed since; its id is all that is left of
@@ -242,7 +245,7 @@ export function Queue() {
       <div className="rl-inbar">
         <h1>Queue</h1>
         <button type="button" aria-pressed={tab === "open"} onClick={() => setTab("open")}>
-          Open · {reads.state === "ready" ? cards.length : "…"}
+          Open · {reads.state === "ready" ? cards.length : "…"}{subtotal}
         </button>
         <button type="button" aria-pressed={tab === "answered"} onClick={() => setTab("answered")}>
           Answered
@@ -274,6 +277,7 @@ export function Queue() {
                 <small>
                   <CardWhat card={c} /> · <When at={c.asked_at} age />
                 </small>
+                {marked.has(c) && <StagedMark />}
                 <strong title={cardLine(c)}>{cardLine(c)}</strong>
                 <small>{titleOf(c.session_id)}</small>
               </button>
@@ -285,6 +289,7 @@ export function Queue() {
               <QueueCard
                 key={selected.choice_id}
                 card={selected}
+                beside={subtotal}
                 sessionTitle={titleOf(selected.session_id)}
                 onAnswered={onAnswered}
                 onViewFile={(path) => setViewFile({ sessionId: selected.session_id, path })}

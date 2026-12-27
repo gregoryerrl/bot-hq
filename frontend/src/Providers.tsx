@@ -88,7 +88,11 @@ export function StageDeliverySync() {
       // An answered card is settled even when the draft belongs to a later press.
       useTrayStaging.getState().clear(sessionId, { choiceIds: delivered, clearBox });
       void client.invalidateQueries({ queryKey: ["list_session_tray", { sessionId }] });
-    }).catch(() => {}); // A failed read authorizes no cleanup.
+    }).catch(() => {
+      // A failed delivery read authorizes no cleanup. Refresh visible slots
+      // so a previously cached staged count is not shown as confirmed.
+      void client.invalidateQueries({ queryKey: key });
+    });
   };
   useTauriEvent<{ session_id: string; choice_ids: string[] }>("session:stage_delivered", (p) => refresh(p.session_id, p.choice_ids ?? []), [client]);
   useTauriEvent<{ session_id: string }>("session:stage_merged", (p) => refresh(p.session_id), [client]);

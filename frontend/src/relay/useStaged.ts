@@ -1,11 +1,33 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { draftKeyFor } from "../components/ChatInput";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { StagedPick, StagedRead, StagedResponseView } from "../lib/bindings";
 import { inTurn } from "../lib/staging";
 import { isLocked, useActivityStore } from "../stores/activity";
+import type { Card } from "./cards";
 import { useTrayStaging } from "../stores/trayStaging";
+
+/** The same backend slots as the open card and composer, one per session.
+ * Local tray picks and drafts are not evidence of a staged answer. Keep
+ * known rows marked but withhold the subtotal if any read is uncertain. */
+export function useStagedCards(cards: readonly Card[]) {
+  const ids = [...new Set(cards.map((c) => c.session_id))];
+  const slots = useQueries({
+    queries: ids.map((sessionId) => ({
+      queryKey: ["get_staged_response", { sessionId }],
+      queryFn: () => invoke<StagedResponseView | null>("get_staged_response", { sessionId }),
+    })),
+  });
+  const picks = new Map<string, Set<string>>();
+  slots.forEach((slot, i) => {
+    if (!slot.isSuccess || slot.fetchStatus !== "idle") return;
+    if (slot.data !== null && !Array.isArray(slot.data?.picks)) return;
+    picks.set(ids[i], new Set(slot.data?.picks.map((p) => p.choice_id)));
+  });
+  const marked = new Set(cards.filter((c) => picks.get(c.session_id)?.has(c.choice_id)));
+  return { marked, count: picks.size === ids.length ? marked.size : null };
+}
 
 /** Does a turn run in the session? What the user sends would cut it, so it is
  *  staged for the turn's end instead (the classic composer's lock). */
@@ -44,9 +66,12 @@ export function useStaged(sessionId: string) {
   // every reader has seen that: the session page's composer puts back what it
   // still sees staged when the picks change, and would stage a delivered
   // message anew. A change that waits its turn begins after both.
-  const show = (slot: StagedResponseView | null, dropPicks: () => void) => {
-    queryClient.setQueryData(key, slot);
-    return new Promise<void>((done) => setTimeout(() => done(dropPicks()), 0));
+  const show = async (empty: boolean, dropPicks: () => void) => {
+    if (empty) queryClient.setQueryData(key, null);
+    // A refetch already updates the cache. On failure its data can be the
+    // old slot. Writing that back would mark a stale answer as confirmed.
+    else await read.refetch();
+    await new Promise<void>((done) => setTimeout(() => done(dropPicks()), 0));
   };
   // Each card and the message box has a hook of its own, over the one slot: two
   // changes asked for at the same moment go one after the other.
@@ -105,8 +130,7 @@ export function useStaged(sessionId: string) {
           if (empty) await change("unstage_user_response", {}, now);
           else await change("stage_user_response", { text: left.text, picks: left.picks }, now);
           if (choiceId === null || empty) useTrayStaging.getState().tookBack(sessionId);
-          const current = empty ? null : (await read.refetch()).data;
-          await show(current ?? null, () => {
+          await show(empty, () => {
             if (choiceId !== null) useTrayStaging.getState().unstage(sessionId, choiceId);
           });
           if (choiceId === null) {
