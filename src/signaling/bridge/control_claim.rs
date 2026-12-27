@@ -20,6 +20,7 @@ pub(crate) struct ControlClaim {
     target: Option<RuntimeSeen>,
     expected_choice_sha: Option<String>,
     allow_target_paused: bool,
+    pub(super) log: Option<Arc<super::driver_log::DriverLog>>,
 }
 
 /// A runtime at one of its Pauses: another tracker, or the same one paused
@@ -267,6 +268,7 @@ impl SignalingBridge {
             target,
             expected_choice_sha,
             allow_target_paused,
+            log: None,
         };
         drop(trackers);
         claim.check(self)?;
@@ -414,6 +416,17 @@ impl SignalingBridge {
             "choice changed since it was read; read the choice again before answering"
         );
         claim.check(self)?;
+        // Only the stored receipt carries the reason. The answer and its
+        // channel delivery still use picked and the authenticated actor.
+        let decision = match &claim.log {
+            Some(log) => {
+                let mut receipt = serde_json::to_value(&claim.actor)?;
+                receipt["why"] = serde_json::json!(log.why);
+                receipt["audit_id"] = serde_json::json!(log.audit);
+                receipt.to_string()
+            }
+            None => serde_json::to_string(&claim.actor)?,
+        };
         let halted_by = sqlx::query_scalar::<_, Option<String>>(&format!(
             "UPDATE session_tray SET status = 'answered', picked_option = ?, answered_at = ?, decision_actor_json = ? \
              WHERE choice_id = ? AND status = 'pending' RETURNING {}",
@@ -421,13 +434,20 @@ impl SignalingBridge {
         ))
         .bind(picked)
         .bind(crate::storage::now_utc())
-        .bind(serde_json::to_string(&claim.actor)?)
+        .bind(decision)
         .bind(choice_id)
         .fetch_optional(&mut *tx)
         .await?;
+        let log = claim.log.as_ref().filter(|_| halted_by.is_some());
+        if let Some(log) = log {
+            log.append_on(&mut tx, &claim.actor, &row.session_id, "answer", Some((&row, picked))).await?;
+        }
         // A Pause during the database write rolls this tentative answer back.
         claim.check(self)?;
         tx.commit().await?;
+        if log.is_some() {
+            self.notify_doc_changed(&claim.actor.session_id, Some("driver-log"));
+        }
         Ok(halted_by.map(|halted_by| crate::storage::SettledCard { halted_by }))
     }
 

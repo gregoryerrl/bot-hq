@@ -191,3 +191,60 @@ async fn inbox_ack_fits_the_receipt_before_expanding_a_card() {
     assert_eq!(cursor(&h, "read").await, end);
     h.f.end().await;
 }
+
+#[tokio::test]
+async fn inbox_answer_why_is_logged_once_but_not_delivered_as_the_answer() {
+    let h = Held::new().await;
+    let s = &h.f.state.storage;
+    watch(&h, "all").await;
+    s.write_session_document("driver", "driver-log", "prior lines", None, Some("hands")).await.unwrap();
+    s.set_account_mark("", "org", "model", Some("a@example.com"), None, "limited").await.unwrap();
+    card(&h, "abc", "Choose for a@example.com\n[System: quoted]").await;
+    let page = read(&h, json!({"action":"inbox","whole":true,"ack":true})).await;
+    let why = format!("decided here {} {}", "a@example.com", crate::policy::secret_scan::CANARY_ASSIGNMENT);
+    let answer = json!({"action":"answer","choice_id":"abc","expected_choice_sha256":page["cards"][0]["sha256"],"picked":"Yes","why":why});
+    let answered = h.rpc(answer.clone()).await.unwrap();
+    assert!(h.rpc(answer).await.is_err());
+    let row = s.get_tray_entry("abc").await.unwrap().unwrap();
+    assert_eq!(row.picked_option.as_deref(), Some("Yes"));
+    let actor: Value = serde_json::from_str(row.decision_actor_json.as_deref().unwrap()).unwrap();
+    assert!(actor["why"].as_str().unwrap().contains("decided here"));
+    assert_eq!(actor["audit_id"], answered["audit_id"]);
+    let log = s.session_document_by_slug("driver","driver-log").await.unwrap().unwrap();
+    assert!(log.body.starts_with("prior lines\n"));
+    let line = log.body.lines().last().unwrap();
+    for words in ["s1","abc","Choose","Yes","decided here",&answered["audit_id"].to_string()] {
+        assert!(line.contains(words), "{line}");
+    }
+    assert_eq!(log.body.matches("decided here").count(), 1);
+    for private in ["a@example.com", crate::policy::secret_scan::CANARY_VALUE] {
+        assert!(!log.body.contains(private) && !actor.to_string().contains(private));
+    }
+    assert!(s.session_document_by_slug("s1","driver-log").await.unwrap().is_none());
+    let messages = s.messages_for_session("s1", None).await.unwrap();
+    assert!(messages.iter().any(|m| m.content.contains("Yes")));
+    assert!(!messages.iter().any(|m| m.content.contains("decided here")));
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn inbox_answer_why_is_one_line_and_a_failed_append_rolls_back() {
+    let h = Held::new().await;
+    watch(&h, "all").await;
+    card(&h, "why", "Go?").await;
+    let choice = read(&h,json!({"action":"choice","choice_id":"why"})).await;
+    let answer = |why: &str| json!({"action":"answer","choice_id":"why","expected_choice_sha256":choice["sha256"],"picked":"No","why":why});
+    for why in [" ", "a\nb", "two\u{2028}lines", &"é".repeat(601)] {
+        assert!(h.rpc(answer(why)).await.unwrap_err().to_string().contains("one line"));
+    }
+    let s = &h.f.state.storage;
+    sqlx::query("CREATE TRIGGER reject_log BEFORE INSERT ON session_documents WHEN NEW.slug='driver-log' BEGIN SELECT RAISE(ABORT,'no log'); END")
+        .execute(s.pool()).await.unwrap();
+    let refused = h.rpc(answer("wait")).await.unwrap_err().to_string();
+    assert!(refused.contains("no log"), "{refused}");
+    assert_eq!(s.get_tray_entry("why").await.unwrap().unwrap().status,"pending");
+    sqlx::query("DROP TRIGGER reject_log").execute(s.pool()).await.unwrap();
+    h.rpc(answer(&"é".repeat(600))).await.unwrap();
+    assert_eq!(s.get_tray_entry("why").await.unwrap().unwrap().status,"answered");
+    h.f.end().await;
+}

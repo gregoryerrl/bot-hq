@@ -17,7 +17,7 @@ document {session_id, slug, offset_bytes? or heading?/lines?/grep?} — read a p
 halt {session_id, halt_id?, offset_bytes?} — read the named or latest halt, including released ones. +halt
 tray {session_id, before_id?} — page decision summaries.
 choice {choice_id, offset_bytes?} — card, hash, explanation and permitted notes. +choice
-answer {choice_id, expected_choice_sha256, picked, confirm_stale?} — resolve once, get status. Only exact Approve approves a gate. To reject, use Reject — <reason>. +answer
+answer {choice_id, expected_choice_sha256, picked, confirm_stale?, why?} — resolve once, get status. Only exact Approve approves a gate. To reject, use Reject — <reason>. why logs your reason separately. +answer
 note {choice_id, pick?, text} — leave the user a recommendation on another session’s card. No decision. +note
 audit {session_id?, before_id?} — page controller operations and outcomes.
 send {session_id, request_id, text, deliver?} — queue a message, get message_id. now can start or resume. next_tool offers an early copy. +delivery
@@ -86,6 +86,7 @@ pub(super) fn help(topic: Option<&str>) -> anyhow::Result<Value> {
         }
         let extra = match topic {
             "rules" => RULES,
+            "answer" => "Optional why is one line up to 600 characters for the answered card and your driver-log. It is visible in the record but never sent as part of the answer. Keep a rejection reason in picked.",
             "create" => "Each participant needs roleId. Optional modelId selects a saved model, effort and ultracode set thinking, color and label set its appearance.",
             "history" => "query selects source (channel, said without tools, or human_words), before_id, limit (1–10), message_id, record_id and offset_bytes.",
             "document" => "heading selects a section, lines a 1-based range and grep matching lines. Leave offset_bytes out for a part.",

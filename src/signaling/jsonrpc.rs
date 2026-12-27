@@ -2739,7 +2739,7 @@ mod tests {
             json!({"action":"send","session_id":"target","request_id":"send","text":"continue","deliver":"now"}),
             json!({"action":"send","session_id":"target","request_id":"line","text":"continue","deliver":"next_tool"}),
             json!({"action":"message_status","session_id":"target","message_id":1}),
-            json!({"action":"answer","choice_id":"choice","picked":"Approve","expected_choice_sha256":"hash","confirm_stale":true}),
+            json!({"action":"answer","choice_id":"choice","picked":"Approve","expected_choice_sha256":"hash","confirm_stale":true,"why":"reviewed"}),
             json!({"action":"note","choice_id":"choice","pick":"Approve","text":"the smaller change"}),
             json!({"action":"sessions","before_id":"target","include_closed":true}),
             json!({"action":"action_items","before_id":40}),

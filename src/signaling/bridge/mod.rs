@@ -40,6 +40,7 @@ pub(crate) mod application_control;
 pub(crate) mod application_admin;
 mod account_mask;
 mod card_note;
+mod driver_log;
 pub(crate) mod control_claim;
 pub(crate) mod control_events;
 pub(crate) mod control_watches;

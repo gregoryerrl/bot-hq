@@ -1441,6 +1441,14 @@ The host checks both and the seven-day cutoff under the writer. Neither
 command is available to plugins or agents. After seven days the item stays
 off the list and its session keeps it.
 
+`answer` accepts an optional `why`, one line of at most 600 characters.
+Only the winning answer writes it. The actor record holds the masked reason
+and audit id. The same transaction appends one line to the caller's
+`driver-log` with the time, target, card, first words of the question,
+answer, reason and audit id. A failed append rolls the answer back. The
+reason is visible in the record. It never becomes part of the delivered
+answer. A rejection that tells the asker why still uses `Reject — <reason>`.
+
 `answer` uses the existing core/bridge
 resolution path. Its claim holds a database writer transaction, rereads current
 role/snapshot authority, verifies the choice hash and checks the authenticated

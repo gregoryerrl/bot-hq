@@ -46,6 +46,7 @@ pub(crate) enum AppControlRequest {
     Answer {
         choice_id: String,
         picked: String,
+        why: Option<String>,
         expected_choice_sha256: String,
         #[serde(default)]
         confirm_stale: bool,
@@ -446,7 +447,7 @@ impl SignalingBridge {
         };
         // Capture the runtime/Pause ticket before even the audit INSERT can
         // queue behind another writer. A later Resume cannot renew this call.
-        let claim = match &request {
+        let mut claim = match &request {
             AppControlRequest::Restart(o) if !o.dry_run => Some(self.control_message_ticket(actor.clone(), proof, source_session.to_owned()).await?),
             AppControlRequest::RestartCancel {..} => Some(self.control_message_ticket(actor.clone(), proof, source_session.to_owned()).await?),
             AppControlRequest::ChangeParticipant { session_id, .. } | AppControlRequest::CancelParticipantChange { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
@@ -492,6 +493,15 @@ impl SignalingBridge {
         let audit = storage
             .start_control_audit(&actor, target.as_deref(), operation)
             .await?;
+        if let AppControlRequest::Answer { why: Some(why), .. } = &request {
+            match super::driver_log::DriverLog::new(&storage, audit, why).await {
+                Ok(log) => claim.as_mut().unwrap().log = Some(Arc::new(log)),
+                Err(e) => {
+                    storage.finish_control_audit(audit, Some(&e.to_string())).await?;
+                    return Err(e);
+                }
+            }
+        }
         let _admission = match &request {
             AppControlRequest::Inbox { ack: true, .. } |
             AppControlRequest::SettleDocument { .. } |
