@@ -872,6 +872,7 @@ impl AppState {
         let _lifecycle = lifecycle.lock().await;
         // A controller may have waited behind another startup/lifecycle action.
         if let Some(claim) = claim { self.bridge.authorize_control_effect(claim).await?; }
+        if let Some(claim) = claim { claim.attempting(); }
         // So may a start the host decided on: what owed it is read again here.
         if let Some(recheck) = recheck { recheck().await?; }
         // **A stored Pause holds a session that is not running** (#199): a
@@ -1323,6 +1324,7 @@ impl AppState {
         let _admission = self.bridge.restart_barrier.admit()?;
         self.bridge.authorize_control_effect(claim).await?;
         let text = format!("Session resumed by delegated controller {} of {}. Continue the recorded task and queued directions.", claim.actor.slug, claim.actor.session_id);
+        claim.attempting();
         self.broadcast_as_inner(session_id, &text, UserSend::Staged, Authored::ByController, Some(controlled)).await?;
         #[cfg(unix)]
         self.bridge.release_restart_pause(session_id).await?;

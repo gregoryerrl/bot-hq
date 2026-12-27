@@ -407,6 +407,7 @@ mod tests {
         let storage = Storage::memory().await.unwrap();
         let actor = ControlActor { session_id: "c".into(), participant_id: 1, slug: "driver".into() };
         let opts = Options {
+            why: None,
             commit: String::new(), branch: String::new(), review: String::new(),
             also_wake: vec![], after_delivered: vec![], alarm: Some(false),
             max_wait_secs: None, request_id: None, dry_run: true,

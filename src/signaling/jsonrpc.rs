@@ -2798,6 +2798,14 @@ mod tests {
         for sample in &samples {
             serde_json::from_value::<AppControlRequest>(sample.clone()).unwrap_or_else(|e| panic!("{sample}: {e}"));
             check(schema, sample, "app_control");
+            if matches!(sample["action"].as_str(), Some("send" | "note" | "create" | "start" | "resume" | "pause"
+                | "hold" | "close" | "reopen" | "change_participant" | "native" | "restart")) {
+                let mut logged = sample.clone();
+                logged["why"] = json!("ready");
+                if logged["action"] == "restart" { logged["dry_run"] = json!(false); }
+                check(schema, &logged, "app_control");
+                serde_json::from_value::<AppControlRequest>(logged.clone()).unwrap_or_else(|e| panic!("{logged}: {e}"));
+            }
         }
         assert_eq!(advertised, rust_actions, "advertise every Rust action, and no others");
         for cursor in ["since_id", "up_to"] {

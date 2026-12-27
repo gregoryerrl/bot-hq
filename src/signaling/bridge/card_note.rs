@@ -51,6 +51,7 @@ impl SignalingBridge {
             let options: Vec<String> = card.options_json.as_deref().and_then(|o| serde_json::from_str(o).ok()).unwrap_or_default();
             anyhow::ensure!(options.iter().any(|o| o == pick), "pick is not one of the card's options; leave it out, or pass one verbatim");
         }
+        claim.attempting();
         Storage::write_card_note_on(&mut tx, audit, choice_id, &card, pick, &text).await?;
         claim.check(self)?;
         tx.commit().await?;

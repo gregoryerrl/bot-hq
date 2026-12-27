@@ -11,9 +11,10 @@ use serde_json::{json, Value};
 pub(crate) enum AppControlRequest {
     Help { topic: Option<String> },
     Admin { request: super::application_admin::AdminRequest },
-    ChangeParticipant { session_id: String, request_id: String, revision: i64, request: crate::storage::ParticipantChangeRequest },
+    ChangeParticipant { why: Option<String>, session_id: String, request_id: String, revision: i64, request: crate::storage::ParticipantChangeRequest },
     CancelParticipantChange { session_id: String, request_id: String },
     Create {
+        why: Option<String>,
         session_id: String,
         title: String,
         repo_path: Option<String>,
@@ -21,17 +22,18 @@ pub(crate) enum AppControlRequest {
         participants: Vec<crate::tauri_cmd::sessions::ParticipantPick>,
         use_worktree: Option<bool>,
     },
-    Start { session_id: String },
-    Resume { session_id: String },
-    Pause { session_id: String },
+    Start { why: Option<String>, session_id: String },
+    Resume { why: Option<String>, session_id: String },
+    Pause { why: Option<String>, session_id: String },
     /// Keep a session the caller directs at rest under the caller's own halt
     /// (`bridge::control_hold`).
-    Hold { session_id: String, reason: String },
+    Hold { why: Option<String>, session_id: String, reason: String },
     /// `delete_ignored_files`: the controller's word that the files git ignores
     /// go with the session's worktree (`core::worktree_close`).
-    Close { session_id: String, #[serde(default)] archive: bool, #[serde(default)] delete_ignored_files: bool },
-    Reopen { session_id: String },
+    Close { why: Option<String>, session_id: String, #[serde(default)] archive: bool, #[serde(default)] delete_ignored_files: bool },
+    Reopen { why: Option<String>, session_id: String },
     Send {
+        why: Option<String>,
         session_id: String,
         request_id: String,
         text: String,
@@ -54,6 +56,7 @@ pub(crate) enum AppControlRequest {
     /// The caller's read on another session's card, for the user beside it;
     /// it answers nothing (`bridge::card_note`).
     Note {
+        why: Option<String>,
         choice_id: String,
         pick: Option<String>,
         text: String,
@@ -171,13 +174,40 @@ pub(crate) enum AppControlRequest {
     },
     /// The native planner (`bridge::native_control`): `request` is
     /// `{operation, project, …}`, read by that operation itself.
-    Native { request: Value },
+    Native { why: Option<String>, request: Value },
     Restart(crate::restart::Options),
     RestartStatus {restart_id: Option<String>, before_step: Option<usize>},
     RestartCancel {restart_id: String},
 }
 
 impl AppControlRequest {
+    /// The target and excerpt come only from fields appropriate to the
+    /// operation. In particular, terminal input never goes in a log.
+    fn reason(&self) -> Result<Option<(&str, &str, &str)>> {
+        let (why, scope, text) = match self {
+            Self::Create { why, title, .. } => (why, "", title.as_str()),
+            Self::Send { why, text, .. } | Self::Note { why, text, .. } => (why, "", text.as_str()),
+            Self::Hold { why, reason, .. } => (why, "", reason.as_str()),
+            Self::Start { why, .. } | Self::Resume { why, .. } | Self::Pause { why, .. }
+            | Self::Close { why, .. } | Self::Reopen { why, .. } | Self::ChangeParticipant { why, .. } => (why, "", ""),
+            Self::Restart(o) => {
+                anyhow::ensure!(o.why.is_none() || !o.dry_run, "why is for a restart, not a dry run");
+                (&o.why, "host", o.branch.as_str())
+            }
+            Self::Native { why, request } => {
+                anyhow::ensure!(why.is_none() || super::native_control::changes(request), "why is for a native change");
+                let text = match request["operation"].as_str() {
+                    Some("task_follow_up") => request["text"].as_str(),
+                    Some("task_write") => request["title"].as_str(),
+                    _ => None,
+                };
+                (why, request["project"].as_str().unwrap_or("planner"), text.unwrap_or_default())
+            }
+            _ => return Ok(None),
+        };
+        Ok(why.as_deref().map(|why| (why, scope, text)))
+    }
+
     fn identity(&self) -> (&'static str, Option<&str>) {
         match self {
             Self::Help { .. } => ("help", None),
@@ -185,12 +215,12 @@ impl AppControlRequest {
             Self::ChangeParticipant { session_id, .. } => ("change_participant", Some(session_id)),
             Self::CancelParticipantChange { session_id, .. } => ("cancel_participant_change", Some(session_id)),
             Self::Create { session_id, .. } => ("create", Some(session_id)),
-            Self::Start { session_id } => ("start", Some(session_id)),
-            Self::Resume { session_id } => ("resume", Some(session_id)),
-            Self::Pause { session_id } => ("pause", Some(session_id)),
+            Self::Start { session_id, .. } => ("start", Some(session_id)),
+            Self::Resume { session_id, .. } => ("resume", Some(session_id)),
+            Self::Pause { session_id, .. } => ("pause", Some(session_id)),
             Self::Hold { session_id, .. } => ("hold", Some(session_id)),
             Self::Close { session_id, .. } => ("close", Some(session_id)),
-            Self::Reopen { session_id } => ("reopen", Some(session_id)),
+            Self::Reopen { session_id, .. } => ("reopen", Some(session_id)),
             Self::Send { session_id, .. } => ("send", Some(session_id)),
             Self::MessageStatus { session_id, .. } => ("message_status", Some(session_id)),
             Self::Answer { .. } => ("answer", None),
@@ -213,7 +243,7 @@ impl AppControlRequest {
             Self::Since { session_id, .. } => ("since", Some(session_id)),
             Self::Inbox { .. } => ("inbox", None),
             Self::MachineState { .. } => ("machine_state", None),
-            Self::Native { request } => (super::native_control::audit_name(request), None),
+            Self::Native { request, .. } => (super::native_control::audit_name(request), None),
             Self::Restart(_) => ("restart",None),
             Self::RestartStatus {..} => ("restart_status",None),
             Self::RestartCancel {..} => ("restart_cancel",None),
@@ -324,6 +354,22 @@ pub(crate) fn audit_rows_shown(rows: Vec<crate::storage::ControlAudit>, actor: &
             if let Some(why) = withheld {
                 shown["detail"] = Value::Null;
                 shown["detail_withheld"] = json!(why);
+            } else if row.source_participant != actor.participant_id || row.source_session != actor.session_id {
+                // Other controllers can audit the operation, including its
+                // ordinary receipt. Never deliver the caller's private fields
+                // through an audit on the recipient's session.
+                if let Some(detail) = row.detail.as_deref().filter(|d| d.contains("\"driver_reason\"")) {
+                    shown["detail"] = match serde_json::from_str::<Value>(detail) {
+                        Ok(Value::Object(mut fields)) => {
+                            fields.remove("driver_reason");
+                            fields.remove("driver_outcome");
+                            if fields.is_empty() { Value::Null }
+                            else if fields.len() == 1 && fields.contains_key("record") { fields.remove("record").unwrap() }
+                            else { Value::String(Value::Object(fields).to_string()) }
+                        }
+                        _ => Value::Null,
+                    };
+                }
             }
             shown
         })
@@ -422,7 +468,7 @@ impl SignalingBridge {
             AppControlRequest::Events { .. } => Some("page of events"),
             _ => None,
         };
-        let review = matches!(&request, AppControlRequest::Native { request } if super::native_control::answers_a_review(request));
+        let review = matches!(&request, AppControlRequest::Native { request, .. } if super::native_control::answers_a_review(request));
         // Boxed: a request's futures stay out of this frame.
         let acknowledging = matches!(request, AppControlRequest::Inbox { ack: true, .. });
         let result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof, &before)).await;
@@ -474,10 +520,10 @@ impl SignalingBridge {
             AppControlRequest::RestartCancel {..} => Some(self.control_message_ticket(actor.clone(), proof, source_session.to_owned()).await?),
             AppControlRequest::ChangeParticipant { session_id, .. } | AppControlRequest::CancelParticipantChange { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
             AppControlRequest::Admin { request } if request.identity().2 => Some(self.control_message_ticket(actor.clone(), proof, request.identity().1.unwrap_or(source_session).to_string()).await?),
-            AppControlRequest::Pause { session_id } | AppControlRequest::Close { session_id, .. } | AppControlRequest::Reopen { session_id } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
+            AppControlRequest::Pause { session_id, .. } | AppControlRequest::Close { session_id, .. } | AppControlRequest::Reopen { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
             AppControlRequest::Create { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
             AppControlRequest::SettleDocument { session_id, .. } |
-            AppControlRequest::Start { session_id } | AppControlRequest::Resume { session_id } | AppControlRequest::Hold { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
+            AppControlRequest::Start { session_id, .. } | AppControlRequest::Resume { session_id, .. } | AppControlRequest::Hold { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
             AppControlRequest::Send { session_id, .. } => Some(
                 self.control_message_ticket(actor.clone(), proof, session_id.clone())
                     .await?,
@@ -489,7 +535,7 @@ impl SignalingBridge {
             ),
             // The planner is no session: a native change's ticket names the controller's own,
             // so that its Pause, its replacement and a revoked grant stop the change.
-            AppControlRequest::Native { request } if super::native_control::changes(request) => Some(
+            AppControlRequest::Native { request, .. } if super::native_control::changes(request) => Some(
                 self.control_message_ticket(actor.clone(), proof, source_session.to_string()).await?,
             ),
             AppControlRequest::Answer {
@@ -512,12 +558,24 @@ impl SignalingBridge {
             sqlx::query_scalar::<_, i64>("SELECT id FROM session_documents WHERE session_id = ? AND slug = ?")
                 .bind(session_id).bind(slug).fetch_optional(storage.pool()).await?
         } else { None };
+        let reason = request.reason()?;
         let audit = storage
             .start_control_audit(&actor, target.as_deref(), operation)
             .await?;
-        if let AppControlRequest::Answer { why: Some(why), .. } = &request {
-            match super::driver_log::DriverLog::new(&storage, audit, why).await {
-                Ok(log) => claim.as_mut().unwrap().log = Some(Arc::new(log)),
+        // Answer owns its log line inside the decision transaction. All
+        // other operations report their result before attempting the line.
+        let why = match &request {
+            AppControlRequest::Answer { why, .. } => why.as_deref(),
+            _ => reason.map(|(why, _, _)| why),
+        };
+        let mut record = None;
+        if let Some(why) = why {
+            match super::driver_log::DriverLog::new(before.clone(), audit, why) {
+                Ok(log) => {
+                    let log = Arc::new(log);
+                    claim.as_mut().context("a logged act needs a ticket")?.log = Some(log.clone());
+                    record = reason.map(|(_, scope, text)| (log, target.as_deref().unwrap_or(scope).to_owned(), text.to_owned()));
+                }
                 Err(e) => {
                     storage.finish_control_audit(audit, Some(&e.to_string())).await?;
                     return Err(e);
@@ -544,8 +602,8 @@ impl SignalingBridge {
             return reply;
         }
         let noting = matches!(request, AppControlRequest::Note { .. });
-        let result = match request {
-            AppControlRequest::Note { choice_id, pick, text } => {
+        let mut result = match request {
+            AppControlRequest::Note { choice_id, pick, text, .. } => {
                 self.control_note(&choice_id, pick.as_deref(), &text, claim.as_ref().unwrap(), audit).await
             }
             AppControlRequest::Restart(o) => self.control_restart(&storage,&actor,o,claim.as_ref(),audit).await,
@@ -553,7 +611,7 @@ impl SignalingBridge {
             op @ (AppControlRequest::ChangeParticipant { .. } | AppControlRequest::CancelParticipantChange { .. }) => self.control_participants(op, claim.as_ref().unwrap()).await,
             AppControlRequest::Admin { request } => self.control_admin(&storage, request, claim.as_ref(), audit).await,
             op @ (AppControlRequest::Pause { .. } | AppControlRequest::Close { .. } | AppControlRequest::Reopen { .. }) => self.control_lifecycle(&storage, op, claim.as_ref().unwrap(), audit).await,
-            AppControlRequest::Create { session_id, title, repo_path, project, participants, use_worktree } => {
+            AppControlRequest::Create { session_id, title, repo_path, project, participants, use_worktree, .. } => {
                 self.control_create(crate::tauri_cmd::sessions::SessionCreateInput {
                     id: session_id, title, repo_path, project, multi_participant: None,
                     slot0_model_id: None, slot1_model_id: None,
@@ -562,21 +620,21 @@ impl SignalingBridge {
                     },
                 }, claim.as_ref().unwrap()).await
             }
-            AppControlRequest::Start { session_id } => {
+            AppControlRequest::Start { session_id, .. } => {
                 self.control_start(&session_id, claim.as_ref().unwrap()).await
             }
-            AppControlRequest::Resume { session_id } => {
+            AppControlRequest::Resume { session_id, .. } => {
                 let core = self.app_state.get().and_then(Weak::upgrade);
                 match core {
                     Some(core) => core.resume_session_controlled(&session_id, claim.as_ref().unwrap()).await.map(|_|json!({"status":"resume_requested", "session_id":session_id})),
                     None => Err(anyhow::anyhow!("application control is not connected to the runtime")),
                 }
             }
-            AppControlRequest::Hold { session_id, reason } => self.control_hold(&session_id, reason, claim.as_ref().unwrap()).await,
+            AppControlRequest::Hold { session_id, reason, .. } => self.control_hold(&session_id, reason, claim.as_ref().unwrap()).await,
             AppControlRequest::SettleDocument { slug, updated_at, why, .. } =>
                 self.control_settle_document(claim.as_ref().unwrap(), audit, document_id, &slug, &updated_at, &why).await,
             // A start's futures stay out of the stack frame of every RPC.
-            AppControlRequest::Send { session_id, request_id, text, deliver: Some(super::control_deliver::Deliver::Now) } => {
+            AppControlRequest::Send { session_id, request_id, text, deliver: Some(super::control_deliver::Deliver::Now), .. } => {
                 Box::pin(self.control_send_now(&storage, &session_id, &request_id, &text, claim.as_ref().unwrap(), audit)).await
             }
             AppControlRequest::Send {
@@ -584,6 +642,7 @@ impl SignalingBridge {
                 request_id,
                 text,
                 deliver,
+                ..
             } => {
                 Box::pin(self.control_send(
                     &storage,
@@ -638,7 +697,7 @@ impl SignalingBridge {
                     .map(|removed| json!({"status": if removed {"removed"} else {"absent"}, "request_id": request_id})),
             },
             // Keep the planner's nested lifecycle futures out of the stack frame of every RPC.
-            AppControlRequest::Native { request } => Box::pin(self.control_native(&storage, &actor, request, claim.as_ref(), audit)).await,
+            AppControlRequest::Native { request, .. } => Box::pin(self.control_native(&storage, &actor, request, claim.as_ref(), audit)).await,
             AppControlRequest::Watches => storage
                 .control_watches_for(actor.participant_id)
                 .await
@@ -664,13 +723,16 @@ impl SignalingBridge {
         if let (true, Ok(_), Some(session)) = (noting, &result, &target) {
             self.card_noted(session);
         }
+        if let Some((log, scope, text)) = record {
+            log.record(&storage, &actor, &scope, operation, &text, &mut result).await;
+        }
         result
     }
 
     async fn control_participants(&self, request: AppControlRequest, claim: &crate::signaling::ControlClaim) -> Result<Value> {
         let core = self.app_state.get().and_then(Weak::upgrade).context("application control is not connected to the runtime")?;
         match request {
-            AppControlRequest::ChangeParticipant { session_id, request_id, revision, request } => {
+            AppControlRequest::ChangeParticipant { session_id, request_id, revision, request, .. } => {
                 let row = core.change_participant_controlled(&session_id, &request_id, revision, request, claim.clone()).await?;
                 serde_json::to_value(crate::tauri_cmd::participant_changes::ParticipantChangeView::try_from(row)?).map_err(Into::into)
             }
@@ -683,17 +745,17 @@ impl SignalingBridge {
         let core = self.app_state.get().and_then(Weak::upgrade)
             .context("application control is not connected to the runtime")?;
         match request {
-            AppControlRequest::Pause { session_id } => {
+            AppControlRequest::Pause { session_id, .. } => {
                 anyhow::ensure!(storage.get_session(&session_id).await?.is_some(), "target session does not exist");
                 let paused = core.pause_session_controlled(&session_id, claim, audit).await?;
                 Ok(json!({"session_id":session_id, "status":if paused {"pause_requested"} else {"not_running"}}))
             }
-            AppControlRequest::Close { session_id, archive, delete_ignored_files } => {
+            AppControlRequest::Close { session_id, archive, delete_ignored_files, .. } => {
                 let worktree = core.close_session_controlled(&session_id, archive, delete_ignored_files, claim, audit).await?;
                 let row = storage.get_session(&session_id).await?.context("target session no longer exists")?;
                 Ok(json!({"session_id":session_id,"status":if row.closed_at.is_some() {"closed"} else {"close_requested"},"closed_at":row.closed_at,"archived":row.archived != 0,"worktree":worktree.json()}))
             }
-            AppControlRequest::Reopen { session_id } => {
+            AppControlRequest::Reopen { session_id, .. } => {
                 let (moved, startup_error) = core.reopen_session_controlled(&session_id, claim).await?;
                 Ok(json!({"session_id":session_id,"status":if moved {"reopened"} else {"already_open"},
                     "startup": {"status":if !moved {"unchanged"} else if startup_error.is_some() {"failed"} else {"started"},

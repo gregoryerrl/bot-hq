@@ -121,6 +121,7 @@ impl SignalingBridge {
                 anyhow::bail!("the session's halt has a countdown and wakes its declarer at {at}; it is not replaced");
             }
         }
+        claim.attempting();
         sqlx::query(
             "UPDATE sessions SET halt_declared_by = ?, halt_reason = ?, halt_declared_at = ?, halt_wake_at = NULL, halt_id = ?, halt_held_for = NULL WHERE id = ?",
         )

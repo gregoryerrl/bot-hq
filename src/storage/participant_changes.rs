@@ -208,12 +208,12 @@ impl Storage {
     /// request invariant atomic across independent callers/connections.
     pub async fn request_participant_change(&self, session_id: &str, id: &str, expected_revision: i64, request: ParticipantChangeRequest, origin: ParticipantChangeOrigin) -> Result<ParticipantChange> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let result = Self::request_participant_change_on(&mut tx, session_id, id, expected_revision, request, origin).await?;
+        let result = Self::request_participant_change_on(&mut tx, session_id, id, expected_revision, request, origin, |_| ()).await?;
         tx.commit().await?;
         Ok(result)
     }
 
-    pub(crate) async fn request_participant_change_on(conn: &mut SqliteConnection, session_id: &str, id: &str, expected_revision: i64, mut request: ParticipantChangeRequest, origin: ParticipantChangeOrigin) -> Result<ParticipantChange> {
+    pub(crate) async fn request_participant_change_on(conn: &mut SqliteConnection, session_id: &str, id: &str, expected_revision: i64, mut request: ParticipantChangeRequest, origin: ParticipantChangeOrigin, on_attempt: impl FnOnce(bool)) -> Result<ParticipantChange> {
         if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
             anyhow::bail!("invalid participant change request ID");
         }
@@ -227,6 +227,7 @@ impl Storage {
                 || existing.request_json != request_json || existing.origin_json != origin_json {
                 anyhow::bail!("request ID already belongs to a different participant change");
             }
+            on_attempt(true);
             return Ok(existing);
         }
         validate_request(conn, session_id, expected_revision, &request).await?;
@@ -235,6 +236,7 @@ impl Storage {
             "SELECT EXISTS(SELECT 1 FROM session_participant_changes WHERE session_id = ? AND status IN ('pending', 'applying'))",
         ).bind(session_id).fetch_one(&mut *conn).await?;
         if busy { anyhow::bail!("this session already has a pending participant change; finish or cancel it first"); }
+        on_attempt(false);
         sqlx::query("INSERT INTO session_participant_changes (id, session_id, expected_revision, selection_fingerprint, request_json, origin_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
             .bind(id).bind(session_id).bind(expected_revision).bind(fingerprint).bind(request_json).bind(origin_json).bind(now_utc())
             .execute(&mut *conn).await?;

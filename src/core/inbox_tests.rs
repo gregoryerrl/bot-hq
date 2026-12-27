@@ -348,3 +348,86 @@ async fn guarded_document_replace_refuses_a_race_and_rolls_back_the_archive_on_f
     assert!(s.session_document_by_slug("driver", "driver-log@1").await.unwrap().is_none());
     h.f.end().await;
 }
+
+#[tokio::test]
+async fn driver_log_send_records_attempts_without_changing_delivery_or_retry() {
+    let h = Held::new().await;
+    let s = &h.f.state.storage;
+    let log = || s.session_document_by_slug("driver", "driver-log");
+    h.room("room").await;
+    assert!(log().await.unwrap().is_none());
+    let send = |id: &str, why: &str| json!({"action":"send","session_id":"room","text":"review [this]", "request_id":id, "why":why});
+    for bad in ["", "   ", "two\nlines", &"é".repeat(601)] {
+        assert!(h.rpc(send("once",bad)).await.is_err());
+    }
+    assert!(h.rpc(json!({"action":"native","request":{"operation":"health"},"why":"no"})).await.is_err());
+    assert!(h.rpc(send("","no")).await.is_err());
+    assert!(log().await.unwrap().is_none());
+    s.note_account_address("me@example.com").await.unwrap();
+    let first = h.rpc(send("once","private reason me@example.com")).await.unwrap();
+    let second = h.rpc(send("once","reply lost")).await.unwrap();
+    assert_eq!(first["result"]["message_id"], second["result"]["message_id"]);
+    let body = log().await.unwrap().unwrap().body;
+    assert_eq!(body.lines().count(), 2);
+    assert!(body.contains("review \\[this\\]") && body.contains("private reason") && !body.contains("me@example.com"), "{body}");
+    assert!(body.lines().last().unwrap().contains("repeat") && body.contains("reply lost"), "{body}");
+    for reply in [first, second] {
+        assert!(body.contains(&format!("audit {}",reply["audit_id"])));
+    }
+    let delivered: String = sqlx::query_scalar("SELECT content FROM messages WHERE session_id='room' ORDER BY id DESC LIMIT 1")
+        .fetch_one(s.pool()).await.unwrap();
+    assert!(delivered.ends_with("review [this]") && !delivered.contains("private reason"));
+    for (id, error, expected) in [("fail", "write failed", "failed"), ("timeout", "timed out", "outcome unknown")] {
+        let trigger = format!("CREATE TRIGGER reject_send BEFORE INSERT ON delegated_messages BEGIN SELECT RAISE(ABORT,'{error}'); END");
+        sqlx::query(&trigger).execute(s.pool()).await.unwrap();
+        assert!(h.rpc(send(id,"try")).await.is_err());
+        sqlx::query("DROP TRIGGER reject_send").execute(s.pool()).await.unwrap();
+        let log = log().await.unwrap().unwrap().body;
+        assert!(log.lines().last().unwrap().contains(expected), "{log}");
+    }
+    let body = log().await.unwrap().unwrap().body;
+    sqlx::query("CREATE TRIGGER reject_log BEFORE INSERT ON session_documents WHEN NEW.slug='driver-log' BEGIN SELECT RAISE(ABORT,'no log'); END")
+        .execute(s.pool()).await.unwrap();
+    let sent = h.rpc(send("another","still sent")).await.unwrap();
+    assert!(sent["result"]["message_id"].is_number() && sent["log_warning"].is_string(), "{sent}");
+    assert_eq!(log().await.unwrap().unwrap().body, body);
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn driver_log_reasons_stay_out_of_the_recipient_controllers_audit() {
+    let h = Held::new().await;
+    let s = &h.f.state.storage;
+    sqlx::query("UPDATE session_participants SET capabilities = json_insert(capabilities, '$[#]', 'control_bot_hq') WHERE session_id = 's1' AND slug = 'hands'")
+        .execute(s.pool()).await.unwrap();
+    h.f.state.bridge.register_mcp_token("s1", "hands", "recipient");
+    let sent = h.rpc(json!({"action":"send","session_id":"s1","request_id":"once","text":"Go on","why":"private reason"})).await.unwrap();
+    let query = json!({"action":"audit","session_id":"s1"});
+    let own = h.rpc(query.clone()).await.unwrap();
+    assert!(own.to_string().contains("private reason"));
+    let audit = super::rpc_as(&h.f.state, "s1", "recipient", query).await.unwrap();
+    let row = audit["result"]["rows"].as_array().unwrap().iter().find(|r| r["id"] == sent["audit_id"]).unwrap();
+    let detail: Value = serde_json::from_str(row["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["message_id"], sent["result"]["message_id"]);
+    assert!(detail.get("driver_reason").is_none() && detail.get("driver_outcome").is_none());
+    assert!(!audit.to_string().contains("private reason"));
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn driver_log_records_a_failed_participant_change_insert_after_validation() {
+    let h = Held::new().await;
+    let s = &h.f.state.storage;
+    let revision = s.roster_revision("s1").await.unwrap();
+    sqlx::query("CREATE TRIGGER reject_change BEFORE INSERT ON session_participant_changes BEGIN SELECT RAISE(ABORT,'insert failed'); END")
+        .execute(s.pool()).await.unwrap();
+    let change = |rev| json!({"action":"change_participant","session_id":"s1","request_id":"remove","revision":rev,
+        "request":{"kind":"remove","participant_id":h.f.rows[1].id},"why":"test change"});
+    assert!(h.rpc(change(revision + 1)).await.is_err());
+    assert!(s.session_document_by_slug("driver", "driver-log").await.unwrap().is_none());
+    let error = h.rpc(change(revision)).await.unwrap_err();
+    assert!(error.to_string().contains("insert failed"), "{error}");
+    let log = s.session_document_by_slug("driver", "driver-log").await.unwrap().unwrap();
+    assert!(log.body.contains("failed") && log.body.contains("test change"));
+    h.f.end().await;
+}

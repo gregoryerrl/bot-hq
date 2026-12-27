@@ -545,7 +545,7 @@ impl SignalingBridge {
                 let _ = sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ? AND outcome = 'started'").bind(Value::Object(detail).to_string()).bind(audit).execute(storage.pool()).await;
                 // What the first call recorded of itself, as it is: its ids and the words of its outcome.
                 let mut recorded = first_detail.as_object().cloned().unwrap_or_default();
-                for own in ["request_id", "request_sha", "error"] {
+                for own in ["request_id", "request_sha", "error", "driver_reason", "driver_outcome"] {
                     recorded.remove(own);
                 }
                 let first_made = (outcome == "ok").then(|| was_made(&first_detail));
@@ -562,6 +562,7 @@ impl SignalingBridge {
             sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ? AND outcome = 'started'").bind(Value::Object(detail.clone()).to_string()).bind(audit).execute(storage.pool()).await.context("the request's id could not be written down: nothing was asked")?;
         }
         let (asked_under, owner_of) = (may.clone(), &owner);
+        if let Some(claim) = claim { claim.attempting(); }
         let asking = async move {
             let answered = match by {
                 By::Tools => self.native_by_tools(actor, operation, args, owner_of, &mut detail, asked_under.as_ref()).await,
@@ -1760,13 +1761,20 @@ mod chain {
         let messages = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM follow_ups").fetch_one(&planner).await.unwrap() };
         let message = |id: &str, text: &str| json!({"operation": "task_follow_up", "project": "pilot", "task": task, "run": 1, "text": text, "request_id": id});
 
-        let first = w.ask(message("m-1", "Go on.")).await.unwrap();
+        let with_reason = |request: Value, why: &str| {
+            let request: AppControlRequest = serde_json::from_value(json!({"action":"native","request":request,"why":why})).unwrap();
+            w.bridge.app_control("s1", "hands", request, w.proof.as_ref())
+        };
+        let first = with_reason(message("m-1", "Go on."), "first attempt").await.unwrap()["result"].clone();
         let tag = first["answer"]["tag"].as_str().expect("the message's tag").to_string();
         let (_, _, detail) = w.audited().await;
         assert_eq!((detail["request_id"].clone(), detail["tag"].clone()), (json!("m-1"), json!(tag)), "{detail}");
         let first_audit: i64 = sqlx::query_scalar("SELECT MAX(id) FROM application_control_audit").fetch_one(w.storage.pool()).await.unwrap();
         // The same fields in another order are the same request.
-        let again = w.ask(json!({"request_id": "m-1", "text": "Go on.", "run": 1, "task": task, "project": "pilot", "operation": "task_follow_up"})).await.unwrap();
+        let again = with_reason(json!({"request_id": "m-1", "text": "Go on.", "run": 1, "task": task, "project": "pilot", "operation": "task_follow_up"}), "retry reason").await.unwrap()["result"].clone();
+        let log = w.storage.session_document_by_slug("s1", "driver-log").await.unwrap().unwrap().body;
+        assert!(log.contains("first attempt") && log.contains("retry reason") && log.contains("repeat"), "{log}");
+        assert!(!again.to_string().contains("first attempt"));
         assert_eq!((again["repeated"].clone(), again["first_audit_id"].clone(), again["first_outcome"].clone(), again["first_made"].clone(), again["first_result"]["tag"].clone()), (json!(true), json!(first_audit), json!("ok"), json!(true), json!(tag)), "{again}");
         assert_eq!(messages().await, 1, "a repeated request was made again");
         assert_eq!(w.audited().await.2["repeat_of"], json!(first_audit));

@@ -11,7 +11,7 @@ use serde_json::Value;
 const MASK: &str = "[address]";
 
 /// The recorded addresses, in ASCII lower case, the longest first.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct AccountMask(Vec<String>);
 
 impl AccountMask {

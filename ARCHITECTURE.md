@@ -1466,6 +1466,16 @@ document. A failed log append rolls the answer back. The
 reason is visible in the record. It never becomes part of the delivered
 answer. A rejection that tells the asker why still uses `Reject — <reason>`.
 The window's `SessionTrayView.answer_why` gives the reason on answered cards.
+
+The same optional top-level `why` on send, note, create, start, resume,
+pause, hold, close, reopen, change_participant, a real restart or a native
+change records the outcome after the act. The line belongs to the caller,
+including on a replay. Request identity and delivery exclude the reason.
+A refusal before an attempt writes no line. The separate, bounded write
+appends the line and adds `driver_reason` and `driver_outcome` to the audit
+detail. A failed or unconfirmed write reports a warning without rolling
+back the act. No terminal input or raw error text goes in a line.
+
 Relay shows it in the Queue’s Answered list. Classic folds those cards under
 Driver answers in the Tray, outside the pending count.
 

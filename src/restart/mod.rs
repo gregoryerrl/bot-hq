@@ -45,6 +45,9 @@ pub(crate) fn launched_by() -> Option<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Options {
+    /// For the calling Driver alone. Never part of the replay fingerprint.
+    #[serde(skip_serializing)]
+    pub why: Option<String>,
     pub commit: String,
     pub branch: String,
     pub review: String,

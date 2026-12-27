@@ -485,6 +485,7 @@ impl SignalingBridge {
                             first_detail["request_sha"] == sha,
                             "request_id already names a different restart"
                         );
+                        claim.replaying();
                         set_audit(storage, audit, &json!({"repeat_of":first})).await?;
                         if let Some(answer) = first_detail.get("result") {
                             return Ok(answer.clone());
@@ -593,6 +594,7 @@ impl SignalingBridge {
             claim.check(self)?;
             // No await between publishing the request and handing it to the
             // reserved worker. A client disconnect cannot strand a schedule.
+            claim.attempting();
             let record = owner.schedule(&request)?;
             let mut answer = json!({"status":"scheduled","restart_id":record.id,"commit":request.revision.commit,"main_head":request.main_from,
                 "running_build":request.running_build,"schema":preview.schemas,

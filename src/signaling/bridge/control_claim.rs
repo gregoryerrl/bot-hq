@@ -72,6 +72,14 @@ pub(crate) struct Sent {
 }
 
 impl ControlClaim {
+    pub(crate) fn attempting(&self) {
+        if let Some(log) = &self.log { log.attempted(); }
+    }
+
+    pub(super) fn replaying(&self) {
+        if let Some(log) = &self.log { log.repeated(); }
+    }
+
     /// The session the claim acts on.
     pub(crate) fn target(&self) -> &str {
         &self.target_session
@@ -217,6 +225,7 @@ impl SignalingBridge {
         let actor = Storage::controller_actor_on(&mut tx, &claim.actor.session_id, &claim.actor.slug).await?;
         anyhow::ensure!(actor == claim.actor, "controller identity changed");
         claim.check(self)?;
+        claim.attempting();
         Storage::insert_session_on(&mut tx, id, title, working).await?;
         let notice = format!("Session created by delegated controller {} of {}.", actor.slug, actor.session_id);
         sqlx::query("INSERT INTO messages (session_id, origin, kind, content, author, created_at) VALUES (?, 'system', 'system_notice', ?, 'user', ?)")
@@ -298,6 +307,7 @@ impl SignalingBridge {
 
     pub(crate) async fn close_controlled_session_row(&self, claim: &ControlClaim, id: &str, archive: bool, audit: i64) -> Result<()> {
         let mut tx = self.begin_session_control(claim, id).await?;
+        claim.attempting();
         Storage::close_session_on(&mut tx, id, archive).await?;
         if archive {
             sqlx::query("UPDATE sessions SET archived = 1 WHERE id = ? AND closed_at IS NOT NULL")
@@ -317,6 +327,7 @@ impl SignalingBridge {
 
     pub(crate) async fn reopen_controlled_session_row(&self, claim: &ControlClaim, id: &str) -> Result<bool> {
         let mut tx = self.begin_session_control(claim, id).await?;
+        claim.attempting();
         let moved = Storage::reopen_session_on(&mut tx, id).await?;
         claim.check(self)?;
         tx.commit().await?;
@@ -325,6 +336,7 @@ impl SignalingBridge {
 
     pub(crate) async fn record_controlled_pause(&self, claim: &ControlClaim, id: &str, audit: i64) -> Result<()> {
         let mut tx = self.begin_session_control(claim, id).await?;
+        claim.attempting();
         let notice = format!("Pause requested by delegated controller {} of {}.", claim.actor.slug, claim.actor.session_id);
         sqlx::query("INSERT INTO messages (session_id, origin, kind, content, author, created_at) VALUES (?, 'system', 'system_notice', ?, 'user', ?)")
             .bind(id).bind(notice).bind(crate::storage::now_utc()).execute(&mut *tx).await?;
@@ -338,7 +350,9 @@ impl SignalingBridge {
     pub(crate) async fn request_controlled_participant_change(&self, claim: &ControlClaim, session: &str, id: &str, revision: i64, request: crate::storage::ParticipantChangeRequest) -> Result<crate::storage::ParticipantChange> {
         let mut tx = self.begin_session_control(claim, session).await?;
         let origin = crate::storage::ParticipantChangeOrigin::Agent { session_id: claim.actor.session_id.clone(), participant_id: claim.actor.participant_id };
-        let row = Storage::request_participant_change_on(&mut tx, session, id, revision, request, origin).await?;
+        let row = Storage::request_participant_change_on(&mut tx, session, id, revision, request, origin, |retry| {
+            if retry { claim.replaying(); } else { claim.attempting(); }
+        }).await?;
         claim.check(self)?;
         tx.commit().await?;
         Ok(row)
@@ -516,6 +530,7 @@ impl SignalingBridge {
             );
             claim.check(self)?;
             tx.rollback().await?;
+            claim.replaying();
             // A send of an earlier build wrote none down.
             let first = storage.called_by_send(&actor.session_id, actor.participant_id, &target, id).await?;
             return Ok(Sent { id, called: first.unwrap_or(called), line: None });
@@ -529,6 +544,7 @@ impl SignalingBridge {
                 "Only one pressing line a minute may be sent to this session.");
             Some(rate)
         } else { None };
+        claim.attempting();
         let body = crate::policy::secret_scan::redact_string(format!(
             "Delegated message from {} of {}:\n{}",
             actor.slug, actor.session_id, text
