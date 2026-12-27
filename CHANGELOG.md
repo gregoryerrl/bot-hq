@@ -45,6 +45,13 @@ tool call can carry a short summary of new work on its waking watches,
 at most once a minute. Pending urgent gates lead the preview and wake
 immediately. Settled gates no longer wake a Driver.
 
+**A refused account is known at once.** When a provider refuses an account
+(the plan ended, a payment is due, the sign-in is gone), its participant
+stops at the first failed turn, with no retry. The row, the halt and the
+Driver's event name the account by its folder, quote the provider and say
+whose move it is. The whole account stays marked until a clean turn on it.
+bot-hq now reads the CLI's own word for the error, not only its wording.
+
 **A Driver can record why it answered a card.** The optional reason stays
 with the answer and goes into the Driver's log in the same call. The asking
 session receives the answer on its own. Read the reason in the Queue under

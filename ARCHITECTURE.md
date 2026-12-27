@@ -229,7 +229,13 @@ spawn: set from the CLI's own limit message for a subscription-billed
 participant, shown as "limited until …" on the Models list and the New Session
 dialog for that model's rows, and cleared by a clean turn on that account and
 model that started after it, or by the user — advisory, never a refusal and
-never a re-route. `init`'s `apiKeySource` is read on every spawn: a
+never a re-route. A mark with an empty model says that the provider refuses
+the whole account (signed out, unpaid, not allowed). The pump sets it from the
+class the CLI itself names (`agents::api_error`: Claude Code's `error` field,
+Codex's `codexErrorInfo`), never from wording, at the first failed turn, with
+one row, one `provider_limit` event ("refused: …") and a halt without a time
+(`halt_refused`); any clean turn on the account that started after it clears
+it, whatever the model (`clear_account_marks_before`). `init`'s `apiKeySource` is read on every spawn: a
 subscription participant reporting anything but `none` (the measured
 subscription value; `/login managed key` is the Console key) gets one notice,
 and a dir whose `authMethod` is not `claude.ai` is treated as a Console login
@@ -1699,7 +1705,7 @@ put back by the user, or marked done or not done by the user
 (`SignalingEvent::UserActionChanged`, sent once the change is
 stored: who did it as `agent`, slug as `ref_id`, which change in the detail; like `native_turn_end`, it wakes
 only a watch that names it), a `provider_limit` row when the pump halts a
-participant at its provider's limit and one at its first clean turn after it
+participant at its provider's limit or refusal and one at its first clean turn after it
 (`SignalingEvent::ProviderLimit`; the account is named by its folder,
 `core::provider_limits`, never by an email address or an organisation; a
 default watch wakes on it, and since that watch skips a session that holds a

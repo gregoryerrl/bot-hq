@@ -1326,11 +1326,64 @@ async fn mark_account_limited(storage: &Storage, cfg: &PumpConfig, line: &str) {
     }
 }
 
-/// Clear the mark for this participant's account + model when a turn that
-/// STARTED after the mark completed cleanly — that model answered again on
-/// that account. A turn already in flight when the mark was set (another
-/// session's request) proves nothing about the limit and leaves it standing.
-/// Returns when the mark it cleared was set.
+/// The whole account is refused, whatever the model: a mark with an empty
+/// model and no reset. A row with its own key names no account and marks none.
+async fn mark_account_refused(storage: &Storage, cfg: &PumpConfig, line: &str) {
+    let Some(dir) = cfg.account_dir.as_deref().filter(|_| cfg.bills_subscription) else { return };
+    let org = cfg.account_org.as_deref().unwrap_or("");
+    if let Err(e) = storage.set_account_mark(dir, org, "", None, None, line).await {
+        warn!(agent = %cfg.slug, ?e, "marking the account refused failed");
+    }
+}
+
+/// Whose move a refusal is, for the channel, the halt and the event. bot-hq
+/// itself has none: it signs nobody in and switches no account.
+fn refusal_move(cfg: &PumpConfig) -> &'static str {
+    match (cfg.bills_subscription, cfg.runtime) {
+        (false, _) => "the user checks the key and the balance of that model row, or a controller takes another row",
+        (true, crate::agents::runtime::Runtime::ClaudeCode) => {
+            "the user pays, renews or signs in there, or a controller takes a model row of another account"
+        }
+        (true, crate::agents::runtime::Runtime::Codex) => {
+            "the user signs in there again (`codex login` with that folder as CODEX_HOME), or a controller takes a model row of another account"
+        }
+    }
+}
+
+/// Stop at a refusal: the account's mark, one row for the channel, one event
+/// for controllers and the session's halt. The halt opens as a limit's does,
+/// so that a refused Driver's watches wait instead of waking it into the next
+/// refusal; what follows says that it is none. It names no time and nothing
+/// resumes it.
+async fn halt_refused(storage: &Storage, cfg: &PumpConfig, line: &str) {
+    let (slug, account, next) = (&cfg.slug, cfg.provider_account(), refusal_move(cfg));
+    warn!(agent = %slug, %account, %line, "the provider refuses the account; halting the participant");
+    mark_account_refused(storage, cfg, line).await;
+    let row = format!(
+        "⚠ [bot-hq] {slug} is stopped: the provider refuses {account}: \"{line}\". This is no usage limit and bot-hq \
+         does not try again. Next: {next}. Do not expect replies from {slug}, and do not take over their work."
+    );
+    let kind = MessageKind::SystemNotice;
+    crate::core::post_system_notice(storage, cfg.bridge.as_deref(), &cfg.session_id, kind, row, None).await;
+    let Some(bridge) = &cfg.bridge else { return };
+    // Whose move it is first: the journal keeps the first 200 bytes.
+    bridge.notify_provider_limit(&cfg.session_id, slug, &account, format!("refused: {next}; \"{line}\""));
+    bridge.notify_agent_health(cfg.session_id.to_string(), slug, "stalled");
+    let prefix = crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
+    let reason = format!(
+        "{prefix} the provider refuses {account}, no limit was reached: \"{line}\". Next: {next}. \
+         A message then lets {slug} try again."
+    );
+    let _ = bridge
+        .mark_awaiting_user_for_incarnation(cfg.session_id.to_string(), slug.to_string(), reason, &cfg.incarnation)
+        .await;
+}
+
+/// Clear the marks of this participant's account when a turn that STARTED
+/// after them completed cleanly: the one of its model, which answered again,
+/// and a refusal of the account. A turn already in flight when a mark was set
+/// (another session's request) proves nothing and leaves it standing. Returns
+/// when the oldest it cleared was set.
 async fn clear_account_mark_after(
     storage: &Storage,
     cfg: &PumpConfig,
@@ -1338,22 +1391,12 @@ async fn clear_account_mark_after(
 ) -> Option<chrono::DateTime<chrono::Utc>> {
     let dir = cfg.account_dir.as_deref()?;
     let org = cfg.account_org.as_deref().unwrap_or("");
-    let Ok(Some(mark)) = storage.get_account_mark(dir, org, &cfg.model_name).await else {
-        return None;
-    };
-    let marked_at = chrono::DateTime::parse_from_rfc3339(&mark.marked_at)
-        .map(|t| t.with_timezone(&chrono::Utc))
-        .ok();
-    if marked_at.is_some_and(|m| m >= turn_started_at) {
-        debug!(agent = %cfg.slug, "the turn predates the account mark; leaving it");
-        return None;
-    }
-    match storage.clear_account_mark(dir, org, &cfg.model_name).await {
-        Ok(true) => {
+    match storage.clear_account_marks_before(dir, org, &cfg.model_name, turn_started_at).await {
+        Ok(cleared) => {
+            let oldest = cleared.iter().min()?;
             debug!(agent = %cfg.slug, "account answered again; mark cleared");
-            marked_at
+            chrono::DateTime::parse_from_rfc3339(oldest).ok().map(|t| t.with_timezone(&chrono::Utc))
         }
-        Ok(false) => None,
         Err(e) => {
             warn!(agent = %cfg.slug, ?e, "clearing the account mark failed");
             None
@@ -1514,6 +1557,10 @@ pub async fn pump_agent(
     let mut turn_had_notice = false;
     // The last failure the CLI named in this turn (`AgentEvent::ApiError`).
     let mut last_api_error: Option<String> = None;
+    // The refusal among them, until the turn ends. The participant's next text
+    // or tool call takes it away: the CLI was let in again (a sign-in renewed
+    // under way).
+    let mut refusal: Option<String> = None;
     // D3: has THIS stray turn already asked to be stopped? Once per turn; reset
     // at completion with the other per-turn flags.
     let mut stray_stop_asked = false;
@@ -1588,6 +1635,9 @@ pub async fn pump_agent(
                 stray_stop_asked = false;
                 turn_had_notice = false;
                 last_api_error = None;
+                if let Some(line) = refusal.take() {
+                    post_cli_line(&storage, &cfg, &line).await;
+                }
                 limit_line = None;
                 limit_from_notice = false;
                 halt_tool = None;
@@ -2157,6 +2207,14 @@ pub async fn pump_agent(
                 }
             }
         }
+        let let_in = match &event {
+            AgentEvent::Text(text) => !text.trim().is_empty(),
+            AgentEvent::ToolUse { .. } => true,
+            _ => false,
+        };
+        if let Some(line) = refusal.take_if(|_| let_in) {
+            post_cli_line(&storage, &cfg, &line).await;
+        }
         match event {
             // Handled before the turn logic, which they must never reach.
             AgentEvent::RuntimeIdle(_)
@@ -2229,13 +2287,18 @@ pub async fn pump_agent(
                 // Codex names a failure in its `error` and again at the turn's
                 // end: one row for both.
                 let repeated = class.is_some() && last_api_error.as_ref() == Some(&text);
-                if !repeated {
+                // A refusal waits for the turn's end, which says whether the
+                // turn failed on it; its row is posted there.
+                let refused = class == Some(ApiErrorClass::Refused);
+                if refused {
+                    refusal = Some(text.clone());
+                } else if !repeated {
                     post_cli_line(&storage, &cfg, &text).await;
                 }
                 // The CLI's own line wins over a candidate from the agent's
                 // prose earlier in the turn (#198, EYES `097c050a`): only it
                 // can name a reset bot-hq resumes at, or mark the account.
-                if !limit_from_notice {
+                if !limit_from_notice && !refused {
                     if let Some(line) = detect_cli_limit_notice(&text)
                         .or_else(|| detect_provider_limit(&text))
                         .or_else(|| (class == Some(ApiErrorClass::RateLimit)).then(|| line_with_a_reset(&text)).flatten())
@@ -2621,6 +2684,40 @@ pub async fn pump_agent(
                         warn!(agent = %cfg.slug, "the context threshold notice was not posted");
                     }
                 }
+                // **A turn bot-hq itself aborted is not a failed turn.**
+                // claude-code ends an interrupted turn `is_error:true` (a
+                // `result` with `terminal_reason:"aborted_streaming"`), so a
+                // user Pause, a typed-Send preempt or the agent's OWN halt
+                // (D35 interrupts the declarer) all arrive here looking like
+                // an API error. Counting them turned steering a session into
+                // "back-to-back errors": the banner below fired 3× on
+                // 2026-08-17, every one over ordinary prose, and each time it
+                // REPLACED the reason the agent had just declared. The stamp
+                // is compared to THIS turn's epoch — an interrupt with no
+                // turn in flight stamps the epoch last completed with, which
+                // the next completion cannot carry, so a stale stamp cannot
+                // hide a genuine error (a bare flag could).
+                let live_epoch = cfg.turn_epoch.as_ref().map(|c| c.load(Ordering::Acquire));
+                let this_turn = turn_epoch.or(live_epoch);
+                let stamp = cfg.interrupted_epoch.load(Ordering::Acquire);
+                let host_interrupted = interrupted_completion
+                    || (gate_blocked && !gate_unconfirmed)
+                    || (stamp != crate::agents::NO_INTERRUPT_EPOCH && Some(stamp) == this_turn);
+                // The provider refuses the account and this turn failed on it:
+                // no retry and no second failing turn, whatever the wording. A
+                // turn that was stopped, or one of an earlier deal, says
+                // nothing of the kind.
+                if let Some(line) = refusal.take() {
+                    if is_error && !gate_blocked && !host_interrupted && this_turn == live_epoch {
+                        limit_line = None;
+                        limit_from_notice = false;
+                        limit_halted_turn = true;
+                        halt_refused(&storage, &cfg, &line).await;
+                        limit_told = cfg.bridge.is_some();
+                    } else {
+                        post_cli_line(&storage, &cfg, &line).await;
+                    }
+                }
                 // Provider limit hit this turn: surface it as a real state
                 // instead of letting it pass as agent speech. Peer notice FIRST
                 // (the awaiting flag set below latches the ring — this one row
@@ -2824,31 +2921,6 @@ pub async fn pump_agent(
                     // above for UI visibility; the buffer is drained rather than
                     // handed anywhere, because bouncing an error line to a peer
                     // was an unbounded error-spam loop (2026-05-29).
-                    //
-                    // **A turn bot-hq itself aborted is not a failed turn.**
-                    // claude-code ends an interrupted turn `is_error:true` (a
-                    // `result` with `terminal_reason:"aborted_streaming"`), so a
-                    // user Pause, a typed-Send preempt or the agent's OWN halt
-                    // (D35 interrupts the declarer) all arrive here looking like
-                    // an API error. Counting them turned steering a session into
-                    // "back-to-back errors": the banner below fired 3× on
-                    // 2026-08-17, every one over ordinary prose, and each time it
-                    // REPLACED the reason the agent had just declared. The stamp
-                    // is compared to THIS turn's epoch — an interrupt with no
-                    // turn in flight stamps the epoch last completed with, which
-                    // the next completion cannot carry, so a stale stamp cannot
-                    // hide a genuine error (a bare flag could).
-                    let this_turn = turn_epoch.or_else(|| {
-                        cfg.turn_epoch
-                            .as_ref()
-                            .map(|c| c.load(std::sync::atomic::Ordering::Acquire))
-                    });
-                    let stamp = cfg
-                        .interrupted_epoch
-                        .load(std::sync::atomic::Ordering::Acquire);
-                    let host_interrupted = interrupted_completion
-                        || (gate_blocked && !gate_unconfirmed)
-                        || (stamp != crate::agents::NO_INTERRUPT_EPOCH && Some(stamp) == this_turn);
                     // The errored turn's last line — what the halt banner
                     // quotes, and (round 12) what the retry ladder classifies.
                     // Feedback #18: an errored turn with no text used to read
@@ -3348,6 +3420,10 @@ pub async fn pump_agent(
 
     cfg.incarnation.stop_commands("parent event stream ended",None,true);
     let Some(_incarnation_lease) = cfg.incarnation.enter().await else { return };
+    // The process went before the turn's end could say what a refusal meant.
+    if let Some(line) = refusal.take() {
+        post_cli_line(&storage, &cfg, &line).await;
+    }
     // Pump terminated (channel closed — the supervisor suppresses per-incarnation
     // Exited events, so a closed channel is the reliable "agent stopped" signal).
     // Clear its busy unconditionally so a crashed/stopped agent can't strand the
@@ -8517,6 +8593,232 @@ mod tests {
             let rows = storage.messages_for_session("s1", None).await.unwrap();
             let told = rows.iter().filter(|m| m.content == format!("⚠ hands — {line}")).count();
             assert_eq!(told, 1, "one row for one failure: {rows:?}");
+        }
+    }
+
+    const REFUSED: &str = "Claude Code can't use your Claude subscription, usually because your plan has ended or a \
+                           payment is past due \u{b7} Pay or renew at example.com";
+
+    fn refusal_event() -> AgentEvent {
+        AgentEvent::api_error(ApiErrorClass::Refused, Some(403), REFUSED.into())
+    }
+
+    /// What is left of the turns of one pump: its rows, the halt, the marks
+    /// (`folder|organisation|model: line`), what controllers were told and how
+    /// many times the ring was asked to deal this participant again.
+    struct Left {
+        rows: Vec<String>,
+        halt: Option<(String, Option<String>)>,
+        marks: Vec<String>,
+        told: Vec<String>,
+        summons: usize,
+    }
+
+    async fn after_turns(shape: impl FnOnce(&mut PumpConfig), events: Vec<AgentEvent>) -> Left {
+        let (storage, state) = setup().await;
+        let id = seed_marked_participant(&storage).await;
+        let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+        cfg.participant_id = Some(id);
+        on_account(&mut cfg);
+        cfg.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(1)));
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        cfg.bridge = Some(Arc::clone(&bridge));
+        shape(&mut cfg);
+        let mut told = bridge.subscribe();
+        let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+        for event in events {
+            ev_tx.send(event).await.unwrap();
+        }
+        handled(&ev_tx).await;
+        // Longer than the ladder of `fast_cfg` waits before a retry.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let wake = storage.session_halt_wake_at("s1").await.unwrap();
+        let halt = storage.session_halt("s1").await.unwrap().map(|(_, reason, _)| (reason, wake));
+        drop(ev_tx);
+        task.await.unwrap();
+        let mut summons = 0;
+        while let Ok(command) = ring_rx.try_recv() {
+            summons += usize::from(matches!(runtime_command(command), crate::core::sequencer::SequencerCommand::Summon { .. }));
+        }
+        let marks = storage.list_account_marks().await.unwrap();
+        Left {
+            rows: storage.messages_for_session("s1", None).await.unwrap().into_iter().map(|m| m.content).collect(),
+            halt,
+            marks: marks.iter().map(|m| format!("{}|{}|{}: {}", m.config_dir, m.org_id, m.model_name, m.limited_text)).collect(),
+            told: limits_told(&mut told),
+            summons,
+        }
+    }
+
+    /// The refusal of December 25 stops its participant at the first failed
+    /// turn: one row, one halt without a time, one event and the mark of the
+    /// whole account, each with the folder, the line and whose move it is, and
+    /// none with an address. A model row with a key of its own marks nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_account_halts_at_the_first_failed_turn() {
+        use crate::agents::runtime::Runtime;
+        for (runtime, dir, subscription, account, whose) in [
+            (Runtime::ClaudeCode, "/srv/accounts/work", true, "claude /srv/accounts/work", "the user pays, renews or signs in there"),
+            (Runtime::ClaudeCode, r"D:\accounts\work", true, r"claude D:\accounts\work", "the user pays, renews or signs in there"),
+            (Runtime::Codex, "/srv/codex", true, "codex /srv/codex", "`codex login` with that folder as CODEX_HOME"),
+            (Runtime::ClaudeCode, "", false, "gateway claude-fable-5-1", "the key and the balance of that model row"),
+        ] {
+            let text = format!("someone@example.com: {REFUSED}");
+            let line = format!("[address]: {REFUSED}");
+            // Words of a limit before it, and the failure named twice.
+            let left = after_turns(
+                |cfg| {
+                    cfg.runtime = runtime;
+                    cfg.account_dir = Some(dir.into());
+                    cfg.bills_subscription = subscription;
+                },
+                vec![
+                    AgentEvent::Text("You're out of usage credits.".into()),
+                    AgentEvent::api_error(ApiErrorClass::Refused, None, text.clone()),
+                    AgentEvent::api_error(ApiErrorClass::Refused, None, text),
+                    turn_complete(true),
+                ],
+            )
+            .await;
+            let about: Vec<_> = left.rows.iter().filter(|r| r.contains("can't use your Claude subscription")).collect();
+            assert_eq!(about.len(), 1, "one row: {:?}", left.rows);
+            assert_eq!(left.rows.len(), 2, "beside what it said itself: {:?}", left.rows);
+            let (halt, wake) = left.halt.expect("halted");
+            assert!(halt.starts_with("⚠ Provider limit: the provider refuses "), "{halt}");
+            assert_eq!(wake, None, "no time is named");
+            assert_eq!(left.told.len(), 1, "{:?}", left.told);
+            assert!(left.told[0].starts_with(&format!("hands · {account}: refused: ")), "{:?}", left.told);
+            for said in [about[0], &halt, &left.told[0]] {
+                for part in [account, &line, whose, "a controller takes"] {
+                    assert!(said.contains(part), "lacks {part}: {said}");
+                }
+                assert!(!said.contains("someone") && !said.contains("a@example.com"), "{said}");
+            }
+            let mark = subscription.then(|| format!("{dir}|org-1|: {line}"));
+            assert_eq!(left.marks, Vec::from_iter(mark));
+            assert_eq!(left.summons, 0, "nothing tries again");
+        }
+    }
+
+    /// A refusal counts only for the turn that failed on it. One that was
+    /// stopped, that belongs to an earlier deal or was let in again says it as
+    /// any notice of the CLI, and so does a participant that writes the words.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refusal_that_did_not_end_its_turn_is_one_plain_row() {
+        let cut = || AgentEvent::TurnComplete {
+            stop_reason: Some("aborted_streaming".into()),
+            subtype: None,
+            is_error: true,
+            api_error_status: None,
+            context: ContextReport::none(ContextVerdict::NoWindow),
+        };
+        let stopped = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        for (name, stamp, events) in [
+            ("cut off", None, vec![refusal_event(), cut()]),
+            ("stopped by bot-hq", Some(stopped), vec![refusal_event(), turn_complete(true)]),
+            ("answered at last", None, vec![refusal_event(), turn_complete(false)]),
+            ("renewed, then failed on another thing", None, vec![refusal_event(), AgentEvent::Text("back".into()), turn_complete(true)]),
+            ("the process went", None, vec![refusal_event()]),
+        ] {
+            let left = after_turns(
+                |cfg| {
+                    if let Some(stamp) = stamp {
+                        cfg.interrupted_epoch = stamp;
+                    }
+                },
+                events,
+            )
+            .await;
+            assert_eq!(left.rows.iter().filter(|r| **r == format!("⚠ hands — {REFUSED}")).count(), 1, "{name}: {:?}", left.rows);
+            assert_eq!(left.halt, None, "{name}");
+            assert_eq!((left.marks, left.told), (vec![], vec![]), "{name}");
+        }
+        let left = after_turns(|_| {}, vec![AgentEvent::Text(REFUSED.into()), turn_complete(true)]).await;
+        assert_eq!((left.halt, left.marks, left.told), (None, vec![], vec![]), "its own words");
+    }
+
+    /// A refusal of an earlier deal says nothing of the turn that runs now.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refusal_of_an_earlier_deal_halts_nothing() {
+        let (storage, state) = setup().await;
+        let id = seed_marked_participant(&storage).await;
+        let (mut cfg, _ring_rx) = cfg_with_ring("hands");
+        cfg.participant_id = Some(id);
+        on_account(&mut cfg);
+        let cell = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        cfg.turn_epoch = Some(Arc::clone(&cell));
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        cfg.bridge = Some(bridge);
+        let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+        ev_tx.send(refusal_event()).await.unwrap();
+        handled(&ev_tx).await;
+        cell.store(2, Ordering::Release);
+        ev_tx.send(turn_complete(true)).await.unwrap();
+        handled(&ev_tx).await;
+        assert!(storage.session_halt("s1").await.unwrap().is_none());
+        assert_eq!(storage.list_account_marks().await.unwrap(), vec![]);
+        drop(ev_tx);
+        task.await.unwrap();
+    }
+
+    /// What is no refusal keeps its way: a network failure the CLI names is
+    /// retried, with no mark and no event.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_named_network_failure_is_retried_as_before() {
+        let text = "API Error: Unable to connect to API (ENOTFOUND)";
+        let left = after_turns(|_| {}, vec![AgentEvent::api_error(ApiErrorClass::Server, None, text.into()), turn_complete(true)]).await;
+        assert!(left.rows.iter().any(|r| r.contains("retrying in")), "{:?}", left.rows);
+        assert_eq!(left.summons, 1);
+        assert_eq!((left.halt, left.marks, left.told), (None, vec![], vec![]));
+    }
+
+    /// Any model's clean turn on the account ends its refusal, for Codex as
+    /// for Claude, and says so. One set since the turn began stays, and one of
+    /// an account that is known to be another.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_clean_turn_on_any_model_ends_the_accounts_refusal() {
+        use crate::agents::runtime::Runtime;
+        for (runtime, account, org, newer, cleared) in [
+            (Runtime::ClaudeCode, "claude ~/.claude", "org-1", false, true),
+            (Runtime::Codex, "codex /srv/codex", "org-1", false, true),
+            (Runtime::ClaudeCode, "", "org-1", true, false),
+            (Runtime::ClaudeCode, "", "org-2", false, false),
+        ] {
+            let dir = if runtime == Runtime::Codex { "/srv/codex" } else { "" };
+            let (storage, state) = setup().await;
+            let id = seed_marked_participant(&storage).await;
+            storage.set_account_mark(dir, org, "", None, None, REFUSED).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let (mut cfg, _ring_rx) = cfg_with_ring("hands");
+            cfg.participant_id = Some(id);
+            on_account(&mut cfg);
+            cfg.runtime = runtime;
+            cfg.account_dir = Some(dir.into());
+            cfg.model_name = "another-model".into();
+            cfg.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(1)));
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            cfg.bridge = Some(Arc::clone(&bridge));
+            let mut told = bridge.subscribe();
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+            ev_tx.send(AgentEvent::Text("back".into())).await.unwrap();
+            handled(&ev_tx).await;
+            if newer {
+                // Another session was refused while this turn ran.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                storage.set_account_mark(dir, org, "", None, None, REFUSED).await.unwrap();
+            }
+            ev_tx.send(turn_complete(false)).await.unwrap();
+            drop(ev_tx);
+            task.await.unwrap();
+            assert_eq!(storage.list_account_marks().await.unwrap().is_empty(), cleared, "{runtime:?} {org} newer={newer}");
+            let over = cleared.then(|| format!("hands · {account}: works again"));
+            assert_eq!(limits_told(&mut told), Vec::from_iter(over), "{runtime:?} {org} newer={newer}");
         }
     }
 
