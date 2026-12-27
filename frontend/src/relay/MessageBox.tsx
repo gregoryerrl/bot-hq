@@ -149,7 +149,7 @@ export function MessageBox({
           (`useHelpWhileFocused`). */}
       {helping && (
         <small id={helpId} className="rl-help">
-          Enter sends, Shift+Enter starts a new line; a /promptcode is sent as its prompt. Only a card&apos;s own
+          Enter {working ? "stages" : "sends"}, Shift+Enter starts a new line; a /promptcode is sent as its prompt. Only a card&apos;s own
           controls answer a card; a message never does. Sending starts the session if it is not running.
         </small>
       )}

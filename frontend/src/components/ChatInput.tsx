@@ -960,7 +960,7 @@ export function ChatInput({
             }}
             disabled={sending || activity === "cancelling"}
             readOnly={boxReadOnly}
-            title="Enter to send · Shift+Enter for a newline"
+            title={`Enter to ${locked ? "stage" : "send"} · Shift+Enter for a newline`}
             className={cn(
               "relative w-full resize-none bg-transparent",
               staged && "opacity-80",

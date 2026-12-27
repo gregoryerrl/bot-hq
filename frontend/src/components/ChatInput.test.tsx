@@ -119,6 +119,15 @@ describe("ChatInput turn-status + Stop", () => {
     expect(screen.getByText("is working")).toBeInTheDocument();
   });
 
+  it.each([
+    ["busy", "Stage", "Enter to stage · Shift+Enter for a newline"],
+    ["idle", "Send", "Enter to send · Shift+Enter for a newline"],
+  ] as const)("says of Enter what the button beside it says: %s", (activity, button, title) => {
+    render(<ChatInput activity={activity} onSend={() => {}} onStage={() => {}} />);
+    expect(screen.getByRole("button", { name: button })).toBeInTheDocument();
+    expect(screen.getByRole("textbox")).toHaveAttribute("title", title);
+  });
+
   it("puts the status and the buttons on ONE footer row under the box, never beside it", () => {
     // Round 11 (the user: "an empty space above Stage and Pause"). The buttons
     // sat beside the auto-growing textarea, bottom-aligned, so every extra
