@@ -289,3 +289,28 @@ async fn pressing_line_group_waits_if_a_word_is_staged_between_checks() {
     assert!(got.contains("Wait for my change.") && !got.contains("Then continue."), "{got}");
     h.f.end().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pressing_line_hint_survives_a_new_offer_during_removal() {
+    let (h, runtime) = working().await;
+    offered(&h).await;
+    let bridge = &h.f.state.bridge;
+    let hint = crate::agents::handoff::line_hint(bridge.data_dir().unwrap(), "s1", "hands").unwrap();
+    bridge.age_line_for_test("s1").await;
+    let core = h.f.state.clone();
+    bridge.at("before line hint removal", move || {
+        let request = press("s1", "second", "Then continue.");
+        let reply = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(rpc_as(&core, "driver", "token-driver", request)).unwrap()
+        });
+        assert_eq!(reply["result"]["rides"], true);
+    });
+    let first = bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current")).await;
+    assert!(first.contains("Wait for my change."));
+    assert!(bridge.line_waiting("s1", "hands"));
+    assert!(hint.exists(), "the new offer lost its hint");
+    let second = bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current")).await;
+    assert!(second.contains("Then continue."));
+    assert!(!hint.exists());
+    h.f.end().await;
+}

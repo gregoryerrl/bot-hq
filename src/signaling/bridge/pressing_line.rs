@@ -193,13 +193,15 @@ impl SignalingBridge {
     fn refresh_line_hint(&self, session: &str, slug: &str) {
         let Some(dir) = self.data_dir() else { return };
         let Some(path) = crate::agents::handoff::line_hint(dir, session, slug) else { return };
-        if self.line_waiting(session, slug) {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-                let _ = std::fs::File::create_new(path);
-            }
-        } else {
-            let _ = std::fs::remove_file(path);
+        if !self.line_waiting(session, slug) {
+            self.reached("before line hint removal");
+            let _ = std::fs::remove_file(&path);
+            // A new offer could have put its hint in place before removal.
+            if !self.line_waiting(session, slug) { return; }
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            let _ = std::fs::File::create_new(path);
         }
     }
 

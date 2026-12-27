@@ -1456,7 +1456,8 @@ a restart. The offers, rate and marks live in memory and go at restart.
 
 The claim is the last check. A user's word or a Pause in those milliseconds
 can race it. Another Claude hook can refuse the tool and swallow the early
-copy. Carried means the app handed the line to the hook, without proof that
+copy, and Claude's hint shares the reminder's 96-byte session id limit.
+Carried means the app handed the line to the hook, without proof that
 the model read it. Codex sees it when its step returns, which can take over
 a minute. A process with the user's own rights can ask in a participant's
 name and take the one early copy of a line the ordinary batch still brings.
