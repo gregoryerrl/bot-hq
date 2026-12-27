@@ -157,3 +157,37 @@ async fn inbox_ack_removes_only_a_finished_condition() {
     assert_eq!(read(&h, json!({"action":"inbox","ack":true})).await["marks"], json!({}));
     h.f.end().await;
 }
+
+#[tokio::test]
+async fn inbox_ack_fits_the_receipt_before_widening_a_long_halt() {
+    let h = Held::new().await;
+    watch(&h, "read").await;
+    let end = h.f.state.storage.insert_control_event(&NewControlEvent {
+        session_id:"s1".into(), kind:"halt_declared".into(), agent:Some("hands".into()),
+        ref_id:Some("halt-1".into()), detail:Some("wait ".repeat(1300)), ..Default::default()
+    }).await.unwrap();
+    let page = read(&h, json!({"action":"inbox","ack":true})).await;
+    assert!((4080..=4096).contains(&page.to_string().len()), "{}", page.to_string().len());
+    assert_eq!(page["marks"]["read"], end);
+    assert_eq!(cursor(&h, "read").await, end);
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn inbox_ack_fits_the_receipt_before_expanding_a_card() {
+    let h = Held::new().await;
+    watch(&h, "read").await;
+    let end = card(&h, "fits", "q").await;
+    let small = read(&h, json!({"action":"inbox","whole":true})).await;
+    // Fill the plain full-card page, allowing for total_bytes growing by two digits.
+    let length = 16384 - small.to_string().len() - 3;
+    sqlx::query("UPDATE session_tray SET prompt = ? WHERE choice_id = 'fits'")
+        .bind("q".repeat(length)).execute(h.f.state.storage.pool()).await.unwrap();
+    let full = read(&h, json!({"action":"inbox","whole":true})).await;
+    assert!((16378..=16384).contains(&full.to_string().len()), "{}", full.to_string().len());
+    let page = read(&h, json!({"action":"inbox","whole":true,"ack":true})).await;
+    assert!(page.to_string().len() <= 16384);
+    assert_eq!(page["whole_count"].as_u64().unwrap() + page["summary_count"].as_u64().unwrap(), 1);
+    assert_eq!(cursor(&h, "read").await, end);
+    h.f.end().await;
+}
