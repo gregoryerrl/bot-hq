@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { wakesLabel, type NeedsYou } from "../lib/attention";
-import { criticalHead, criticalRows, criticalWords, unreadDrivers, type CriticalInput } from "./critical";
+import type { FailingOn, TurnsFailing } from "../lib/bindings";
+import { criticalHead, criticalRows, criticalWords, unreadDrivers, type CriticalInput, type CriticalRow } from "./critical";
 import { silentSince, span } from "./silence";
 
 const NOW = Date.parse("2026-12-24T12:00:00Z");
@@ -23,6 +24,7 @@ const read = (over: Partial<CriticalInput> = {}) =>
     cards: [],
     runtime: [run("d"), run("w")],
     drivers: new Set(["d"]),
+    driverOf: { w: "d" },
     stuck: [],
     needs: {},
     restart: null,
@@ -78,6 +80,109 @@ describe("what is critical", () => {
     // The user wrote to it last: its halt is the user's, and says so itself.
     expect(said({ stuck, needs: { w: halt } })).toEqual([]);
     expect(said({ stuck, needs: { w: directed("other") } })).toEqual([]);
+  });
+
+  describe("turns that fail", () => {
+    const at = (hour: number) => new Date(2026, 11, 24, hour, 5).toISOString();
+    const now = new Date(2026, 11, 24, 20).getTime();
+    const fails = (on: FailingOn, over: Partial<TurnsFailing> = {}) => ({
+      failing: [{ agent: "hands", since: at(9), on, line: "the CLI's line", account: "claude ~/.claude", ...over }],
+    });
+    const sessions = ["w2", "w1", "d2", "d1"].map((id) => ({ id, title: `title ${id}` }));
+    /** Drivers `d1` (over `w1`) and `d2` (over `w2`); what is not named runs well. */
+    const rows = (failing: Record<string, object>, over: Partial<CriticalInput> = {}) =>
+      read({
+        sessions,
+        drivers: new Set(["d1", "d2"]),
+        driverOf: { w1: "d1", w2: "d2" },
+        runtime: sessions.map(({ id }) => run(id, failing[id])),
+        now,
+        ...over,
+      });
+    const short = (r: CriticalRow[]) => r.map((x) => [x.key, x.counted, x.step?.id]);
+
+    it("names a refused account once for all its sessions, with what the user can do", () => {
+      const refused = fails("refused", { account: "claude ~/.claude-2" });
+      const later = fails("refused", { account: "claude ~/.claude-2", since: at(11) });
+      expect(rows({ w1: later, w2: refused, d2: refused })).toEqual([
+        {
+          key: "account claude ~/.claude-2",
+          title: null,
+          what:
+            "claude ~/.claude-2 is refused by its provider since 09:05: pay, renew or sign in there, or pick a model of another account, then write to its 3 sessions",
+          counted: true,
+          step: { kind: "driver", id: "d2" },
+        },
+      ]);
+      // Two accounts are two lines, and a session under a Driver counts here.
+      const other = rows({ w1: refused, w2: fails("refused", { account: "codex ~/.codex" }) });
+      expect(short(other)).toEqual([
+        ["account claude ~/.claude-2", true, "w1"],
+        ["account codex ~/.codex", true, "w2"],
+      ]);
+      expect(other[1].what).toContain("sign in there again, or pick a model of another account, then write to its session");
+      expect(rows({ w1: fails("refused", { account: "gateway some-model" }) })[0].what).toContain("check the key and the balance");
+      // Its limit halt adds no second line.
+      expect(short(rows({ d1: refused }, { stuck: [{ session_id: "d1", kind: "provider_limit", why: "x" }] }))).toHaveLength(1);
+    });
+
+    it("names a network that several sessions fail on once, and leads to a Driver", () => {
+      const cut = fails("network");
+      const all = rows({ w1: fails("network", { since: at(7) }), w2: cut, d1: cut, d2: cut });
+      expect(all).toEqual([
+        { key: "network", title: null, what: "4 sessions fail on the network since 07:05: a message tries again", counted: true, step: { kind: "driver", id: "d1" } },
+      ]);
+      // Under Drivers that can act it is only named; a Driver among them, or
+      // one that cannot act, makes it count.
+      expect(short(rows({ w1: cut, w2: cut }))).toEqual([["network", false, "w1"]]);
+      expect(short(rows({ w1: cut, d2: cut }))).toEqual([["network", true, "d2"]]);
+      expect(short(rows({ w1: cut, w2: cut }, { driverOf: { w1: "d1" } }))).toEqual([["network", true, "w1"]]);
+      expect(short(rows({ w1: cut, w2: cut }, { drivers: new Set(["w2"]) }))).toEqual([["network", true, "w2"]]);
+      // One that is refused is in its account's line, whatever else fails there.
+      const both = { failing: [...fails("refused").failing, ...cut.failing] };
+      expect(short(rows({ w1: cut, w2: both }))).toEqual([["account claude ~/.claude", true, "w2"], ["w1", false, "w1"]]);
+    });
+
+    it("counts a Driver whose turns fail and leads to its chat", () => {
+      expect(rows({ d1: fails("network") }, { stuck: [{ session_id: "d1", kind: "failing", why: "x" }] })).toEqual([
+        {
+          key: "d1",
+          title: "title d1",
+          what: "its turns fail on the network since 09:05, a message tries again: the CLI's line",
+          counted: true,
+          step: { kind: "driver", id: "d1" },
+        },
+      ]);
+      expect(rows({ d1: fails("provider") })[0].what).toContain("its turns fail at the provider since");
+      expect(rows({ d1: fails("other") })[0].what).toContain("its turns fail since");
+    });
+
+    it("counts a session only without a Driver that can act", () => {
+      const failing = { w1: fails("other") };
+      const counted = (over: Partial<CriticalInput> = {}, more: object = {}) =>
+        rows({ ...failing, ...more }, over).find((r) => r.key === "w1")?.counted;
+      expect(counted()).toBe(false);
+      expect(counted({ driverOf: {} })).toBe(true);
+      expect(counted({ driverOf: { w1: "gone" } })).toBe(true);
+      expect(counted({ stuck: [{ session_id: "d1", kind: "no_watch", why: "x" }] })).toBe(true);
+      expect(counted({}, { d1: { activity: "paused" } })).toBe(true);
+      expect(counted({}, { d1: { slot0_health: "dead" } })).toBe(true);
+      expect(counted({}, { d1: fails("other") })).toBe(true);
+      expect(counted({}, { d1: { activity: "busy" } })).toBe(false);
+    });
+
+    it("says nothing where none runs, under a Pause and while a turn tries again", () => {
+      const refused = fails("refused");
+      expect(rows({}, { runtime: [run("d1")] })).toEqual([]);
+      for (const activity of ["paused", "busy", "cancelling"]) expect(rows({ w1: { ...refused, activity } })).toEqual([]);
+    });
+
+    it("comes after an urgent approval and a dead participant, which say more", () => {
+      const cards = [{ choice_id: "c", session_id: "w1", urgent_reason: "now", user_only_reason: null }];
+      const all = rows({ w1: fails("refused"), w2: { ...fails("refused"), slot1_health: "dead" }, d1: fails("refused") }, { cards });
+      expect(short(all)).toEqual([["w2", true, "w2"], ["w1", true, "c"], ["account claude ~/.claude", true, "d1"]]);
+      expect(all[2].what).toContain("then write to its session");
+    });
   });
 
   it("hears of every participant, not only the first two", () => {

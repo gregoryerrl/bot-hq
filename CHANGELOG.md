@@ -55,6 +55,15 @@ A Driver that puts a session, a participant or a task on such an account is
 told so with the answer, and its machine read shows the refusal. The Models
 list and the New Session dialog show it on every row of the account.
 
+**The critical line names turns that fail.** When bot-hq has halted a session
+after failed turns, Relay's critical line says so until a turn works: a Driver
+whose turns fail, with a way into its chat; one line for a network that several
+sessions fail on; one line for each refused account, with what to do about it.
+A session under a Driver that can act is named and not counted. A Driver's
+machine read lists a controller whose turns fail in `cannot_be_woken`, also
+when a watch would wake it. Nothing is retried, woken or switched by itself
+that was not before.
+
 **A Driver can record why it answered a card.** The optional reason stays
 with the answer and goes into the Driver's log in the same call. The asking
 session receives the answer on its own. Read the reason in the Queue under

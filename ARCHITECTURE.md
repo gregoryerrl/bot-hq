@@ -1093,7 +1093,10 @@ A reading without an id is compared by its content)
 and never while
 the session's own composer keeps an unsent draft; over the stations, what is
 critical (`relay/critical.ts`, from the tray, `get_session_runtime` — a runtime
-that lives and is silent only after ten minutes of it —,
+that lives and is silent only after ten minutes of it, and turns that fail:
+one line for a refused account, one for several sessions that fail on the
+network, one for any other, which counts for a Driver or where no Driver can
+act —,
 `list_stuck_drivers` — the reasons of `cannot_be_woken` with their kind — and
 `get_restart_trouble`, the newest restart record's outcome in words, needing
 the user only in the process that restart launched), in one line that is always

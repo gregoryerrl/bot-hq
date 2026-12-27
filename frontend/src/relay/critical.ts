@@ -7,23 +7,30 @@
  * 1. an approval its session marked urgent;
  * 2. a participant's runtime that stopped after errors (the halt that says the
  *    same death adds no second line);
- * 3. a Driver at its provider's limit, or one nothing wakes while a session's
+ * 3. turns that fail (`SessionRuntime.failing`), while none runs:
+ *    - an account its provider refuses: one line for all its sessions;
+ *    - two sessions or more that fail on the network: one line for them;
+ *    - a Driver, or a session with no Driver that can act: a line of its own;
+ * 4. a Driver at its provider's limit, or one nothing wakes while a session's
  *    halt is its move (a halt that is the user's own is not);
  *
  * and, of bot-hq itself, a last restart that left it short of something. More
  * is named and not counted, because it is often nothing or is somebody else's:
- * a restart that failed and changed nothing (for a day), a turn with ten
- * minutes of no visible work, and a session that went idle and asked for
- * nothing. Agents separately shows the runtime's shorter silence.
+ * a restart that failed and changed nothing (for a day), failing turns under a
+ * Driver that can act, a turn with ten minutes of no visible work, and a
+ * session that went idle and asked for nothing. Agents separately shows the
+ * runtime's shorter silence.
  *
  * Not critical: a Pause, any other halt, a card that is not urgent, a session
- * or a Driver that is simply not running.
+ * or a Driver that is simply not running, so an account that stays refused is
+ * no standing alarm.
  */
 import { ATTENTION_IDLE_UNFLAGGED, wakesLabel, type NeedsYou } from "../lib/attention";
-import type { RestartTroubleView, SessionInfo, StuckDriverView } from "../lib/bindings";
-import { parseUtcMs } from "../lib/time";
+import type { FailingOn, RestartTroubleView, SessionInfo, StuckDriverView, TurnsFailing } from "../lib/bindings";
+import { formatShort, parseUtcMs } from "../lib/time";
 import { anyHealth, type SessionRuntime } from "../stores/runtime";
 import type { Card } from "./cards";
+import type { DriverOf } from "./stations";
 
 /** Where a row leads: its card, its Driver's chat (a message starts it
  *  again), or its session's page. */
@@ -31,7 +38,8 @@ export type CriticalStep = { kind: "card" | "driver" | "session"; id: string };
 
 export interface CriticalRow {
   key: string;
-  /** The session's title; `null` for bot-hq itself. */
+  /** The session's title; `null` for bot-hq itself and for a line of several
+   *  sessions. */
   title: string | null;
   what: string;
   /** Part of the number; the others are only named. */
@@ -44,8 +52,10 @@ export interface CriticalInput {
   sessions: Pick<SessionInfo, "id" | "title">[];
   /** Every open card, in the queue's order. */
   cards: Pick<Card, "choice_id" | "session_id" | "urgent_reason" | "user_only_reason">[];
-  runtime: Pick<SessionRuntime, "session_id" | "activity" | "slot0_health" | "slot1_health" | "rest_health" | "attention" | "no_visible_work_ms">[];
+  runtime: Pick<SessionRuntime, "session_id" | "activity" | "slot0_health" | "slot1_health" | "rest_health" | "attention" | "no_visible_work_ms" | "failing">[];
   drivers: ReadonlySet<string>;
+  /** Which open Driver last instructed each session. */
+  driverOf: DriverOf;
   stuck: StuckDriverView[];
   needs: Record<string, NeedsYou>;
   restart: RestartTroubleView | null;
@@ -58,25 +68,107 @@ const SILENT_MS = 10 * 60_000;
 /** How long a failed restart that changed nothing is named. */
 const TOLD_MS = 24 * 3_600_000;
 
-function ofSession(id: string, title: string, input: CriticalInput): CriticalRow | null {
-  const isDriver = input.drivers.has(id);
-  const row = (what: string, counted = true, step?: CriticalStep): CriticalRow => ({
-    key: id,
-    title,
-    what,
-    counted,
-    step: step ?? { kind: isDriver ? "driver" : "session", id },
-  });
-  const urgent = input.cards.find((c) => c.session_id === id && c.urgent_reason);
+type Session = CriticalInput["sessions"][number];
+
+const runOf = (id: string, input: CriticalInput) => input.runtime.find((r) => r.session_id === id);
+const stuckOf = (id: string, input: CriticalInput) => input.stuck.find((d) => d.session_id === id);
+
+const stepTo = (id: string, input: CriticalInput): CriticalStep => ({ kind: input.drivers.has(id) ? "driver" : "session", id });
+
+const rowOf = ({ id, title }: Session, input: CriticalInput, what: string, counted = true, step = stepTo(id, input)): CriticalRow => ({
+  key: id,
+  title,
+  what,
+  counted,
+  step,
+});
+
+/** An urgent approval, or a participant that is dead. */
+function urgentOrDead(s: Session, input: CriticalInput): CriticalRow | null {
+  const urgent = input.cards.find((c) => c.session_id === s.id && c.urgent_reason);
   if (urgent) {
     const only = urgent.user_only_reason ? ", only you" : "";
-    return row(`urgent approval${only}: ${urgent.urgent_reason}`, true, { kind: "card", id: urgent.choice_id });
+    return rowOf(s, input, `urgent approval${only}: ${urgent.urgent_reason}`, true, { kind: "card", id: urgent.choice_id });
   }
-  const run = input.runtime.find((r) => r.session_id === id);
   // A Pause ends the runtimes itself: a dead one says nothing under it.
+  const run = runOf(s.id, input);
+  if (run?.activity === "paused") return null;
+  const dead = (run && anyHealth(run, "dead")) || stuckOf(s.id, input)?.kind === "dead";
+  return dead ? rowOf(s, input, "a participant stopped after errors") : null;
+}
+
+/** Whose turns fail in a session that stands still for it: one that runs a
+ *  turn is trying again. */
+function failingIn(id: string, input: CriticalInput): TurnsFailing[] {
+  const run = runOf(id, input);
+  return !run || ["paused", "busy", "cancelling"].includes(run.activity) ? [] : (run.failing ?? []);
+}
+
+/** Whether the Driver of a session can act on it by itself: it runs, does not
+ *  fail and is not stuck. */
+function driverCanAct(id: string, input: CriticalInput): boolean {
+  const driver = input.driverOf[id];
+  const run = driver === undefined ? undefined : runOf(driver, input);
+  return !!run && run.activity !== "paused" && !anyHealth(run, "dead") && !run.failing?.length && !stuckOf(run.session_id, input);
+}
+
+/** What the user can do about an account that is refused. */
+function remedy(account: string): string {
+  if (account.startsWith("gateway ")) return "check the key and the balance of that model row, or pick another";
+  const there = account.startsWith("codex ") ? "sign in there again" : "pay, renew or sign in there";
+  return `${there}, or pick a model of another account`;
+}
+
+const WHERE: Partial<Record<FailingOn, string>> = { network: " on the network", provider: " at the provider" };
+
+/** One line for each refused account, one for a network that several sessions
+ *  fail on, then the others by themselves; `said` are the sessions in them. */
+function failingRows(sessions: Session[], input: CriticalInput): { rows: CriticalRow[]; said: Set<string> } {
+  const failing = sessions
+    .map((s) => ({ s, on: failingIn(s.id, input) }))
+    .filter((f) => f.on.length > 0)
+    // By id, so that a line of several keeps where it leads.
+    .sort((a, b) => (a.s.id < b.s.id ? -1 : 1));
+  const oldest = (all: TurnsFailing[]) => formatShort(all.map((f) => f.since).sort()[0], input.now);
+  const first = (ids: string[]) => stepTo(ids.find((id) => input.drivers.has(id)) ?? ids[0], input);
+  const rows: CriticalRow[] = [];
+  const said = new Set<string>();
+
+  const refused = failing.flatMap(({ s, on }) => on.filter((f) => f.on === "refused").map((f) => ({ id: s.id, f })));
+  for (const account of [...new Set(refused.map((r) => r.f.account))].sort()) {
+    const of = refused.filter((r) => r.f.account === account);
+    const ids = [...new Set(of.map((r) => r.id))];
+    ids.forEach((id) => said.add(id));
+    const then = `then write to ${ids.length > 1 ? `its ${ids.length} sessions` : "its session"}`;
+    const what = `${account} is refused by its provider since ${oldest(of.map((r) => r.f))}: ${remedy(account)}, ${then}`;
+    rows.push({ key: `account ${account}`, title: null, what, counted: true, step: first(ids) });
+  }
+
+  const cut = failing.filter(({ s, on }) => !said.has(s.id) && on.some((f) => f.on === "network"));
+  if (cut.length > 1) {
+    const ids = cut.map(({ s }) => s.id);
+    ids.forEach((id) => said.add(id));
+    const since = oldest(cut.flatMap(({ on }) => on.filter((f) => f.on === "network")));
+    const counted = ids.some((id) => input.drivers.has(id) || !driverCanAct(id, input));
+    const what = `${ids.length} sessions fail on the network since ${since}: a message tries again`;
+    rows.push({ key: "network", title: null, what, counted, step: first(ids) });
+  }
+
+  for (const { s, on } of failing.filter((f) => !said.has(f.s.id))) {
+    said.add(s.id);
+    const counted = input.drivers.has(s.id) || !driverCanAct(s.id, input);
+    const fails = `its turns fail${WHERE[on[0].on] ?? ""} since ${oldest([on[0]])}`;
+    rows.push(rowOf(s, input, `${fails}, a message tries again: ${on[0].line}`, counted));
+  }
+  return { rows, said };
+}
+
+function ofSession(s: Session, input: CriticalInput): CriticalRow | null {
+  const { id } = s;
+  const row = (what: string, counted = true) => rowOf(s, input, what, counted);
+  const run = runOf(id, input);
   const paused = run?.activity === "paused";
-  const stuck = paused ? undefined : input.stuck.find((d) => d.session_id === id);
-  if ((run && !paused && anyHealth(run, "dead")) || stuck?.kind === "dead") return row("a participant stopped after errors");
+  const stuck = paused ? undefined : stuckOf(id, input);
   if (stuck?.kind === "provider_limit") {
     const need = input.needs[id];
     const next = need?.wakesAt
@@ -96,7 +188,12 @@ function ofSession(id: string, title: string, input: CriticalInput): CriticalRow
 /** The list, what counts first. */
 export function criticalRows(input: CriticalInput): CriticalRow[] {
   const { restart: r, now } = input;
-  const rows = input.sessions.flatMap((s) => ofSession(s.id, s.title, input) ?? []);
+  const first = input.sessions.flatMap((s) => urgentOrDead(s, input) ?? []);
+  const failing = failingRows(input.sessions.filter((s) => !first.some((x) => x.key === s.id)), input);
+  const own = input.sessions.map((s) => first.find((x) => x.key === s.id) ?? (failing.said.has(s.id) ? null : ofSession(s, input)));
+  // Failing turns come behind the last urgent or dead one.
+  own.splice(Math.max(0, ...own.map((x, i) => (x && first.includes(x) ? i + 1 : 0))), 0, ...failing.rows);
+  const rows = own.filter((x) => x !== null);
   if (r && (r.needs_you || now - parseUtcMs(r.at) < TOLD_MS))
     rows.unshift({ key: "restart", title: null, what: `The last restart: ${r.what}`, counted: r.needs_you, step: null });
   return [...rows.filter((x) => x.counted), ...rows.filter((x) => !x.counted)];

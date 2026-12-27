@@ -130,6 +130,7 @@ export function useCritical(desk: Desk): Critical {
     cards: desk.cards,
     runtime: runtimes.data ?? [],
     drivers: new Set(desk.controllers.map((c) => c.session_id)),
+    driverOf: desk.driverOf,
     stuck: stuck.data ?? [],
     needs: desk.needs,
     restart: restart.data ?? null,

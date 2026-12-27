@@ -1,5 +1,6 @@
 import type { AgentBusy, PauseDetail, SessionActivity, TurnStarts } from "./activity";
 import type { AgentHealth } from "./health";
+import type { TurnsFailing } from "../lib/bindings";
 import { slotKey } from "../lib/participants";
 
 /** One live session's runtime snapshot from the backend `get_session_runtime`
@@ -26,6 +27,9 @@ export interface SessionRuntime {
   rest_health?: string[];
   /** Set by the watchdog only after ten minutes of no visible work. */
   no_visible_work_ms?: number | null;
+  /** The participants whose turns fail, from the halt that says it until a
+   *  turn works. */
+  failing?: TurnsFailing[];
   attention: string | null;
 }
 
