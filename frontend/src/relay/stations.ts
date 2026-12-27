@@ -46,7 +46,8 @@ export interface Station {
   saidAt: string | null;
   /** The halt the backend records for it, if any. */
   halt: OpenSessionHalt | null;
-  /** That halt as every Relay surface says it (`lib/standing.ts`). */
+  /** That halt as every Relay surface says it (`lib/standing.ts`), and when a
+   *  watch of its own wakes it. */
   haltWords: string | null;
   /** What stands under it. */
   items: WorkItem[];
@@ -57,6 +58,9 @@ export interface Station {
 /** Is a temporary halt still ahead of its wake? */
 export const wakesLater = (h: Pick<OpenSessionHalt, "wake_at">, now: number) =>
   !!h.wake_at && parseUtcMs(h.wake_at) > now;
+
+/** When a watch of its own wakes a Driver at rest, in words. */
+export const wakesWords = (at: string, now: number): string => `wakes at ${formatShort(at, now)}`;
 
 /** What a station says: its open cards first, then a Pause, then its halt (as
  *  declared, with its wake time while it is ahead), then the Driver's own last
@@ -80,7 +84,7 @@ export function stationLine(
     : waking
       ? `H${wakingWords(halt.wake_at!, now, wakeWaits).slice(1)} — ${plainLine(halt.reason)}`
       : halt.at_rest
-        ? `At rest since ${formatShort(halt.declared_at, now)}${wakes ? `, wakes at ${formatShort(wakes, now)}` : ""}${said ? ` — ${said}` : ""}`
+        ? `At rest since ${formatShort(halt.declared_at, now)}${wakes ? `, ${wakesWords(wakes, now)}` : ""}${said ? ` — ${said}` : ""}`
         : `Halted — ${plainLine(halt.reason)}`;
   if (paused) return { state: "paused", line: line("Paused", halted) };
   if (halt) return { state: waking ? "waking" : halt.at_rest ? "resting" : "halted", line: line(halted) };
@@ -225,6 +229,8 @@ export function stations(input: {
       const items = stationItems({ sessionId: c.session_id, project }, input.items, driverOf);
       const yours = stationYours({ sessionId: c.session_id, needs: needs[c.session_id], cards, docs, items });
       const said = newestOwn(c.last, c.slugs, input.turn(c.session_id));
+      const wakes = input.wakes?.[c.session_id];
+      const stands = haltWords(needs[c.session_id], true, now);
       return [
         {
           sessionId: c.session_id,
@@ -238,11 +244,11 @@ export function stations(input: {
             now,
             yours.cards.length,
             needs[c.session_id]?.wakeWaits,
-            input.wakes?.[c.session_id],
+            wakes,
           ),
           saidAt: said?.at ?? null,
           halt,
-          haltWords: haltWords(needs[c.session_id], true, now),
+          haltWords: stands && wakes ? `${stands}, ${wakesWords(wakes, now)}` : stands,
           items,
           yours,
           counts: countsOf(yours, items),

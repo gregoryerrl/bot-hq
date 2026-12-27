@@ -10,7 +10,7 @@ import { Fold } from "./Fold";
 import { asLine, FINISHED, HELD, taskGroups, waitsForUser } from "./model";
 import { pauseWords } from "./pauseWords";
 import { relaySessionPath, relayTaskPath } from "./shellSetting";
-import { newestOwn } from "./stations";
+import { newestOwn, wakesWords } from "./stations";
 import {
   askingIn,
   projectWords,
@@ -27,6 +27,7 @@ import {
   useSilences,
   useTaskDrivers,
 } from "./useRelayData";
+import { useDriverWakes } from "./useStations";
 import { When } from "./When";
 import { startsBySlot } from "../stores/runtime";
 
@@ -111,6 +112,7 @@ export function Agents() {
   const native = useNativeBoards();
   const docs = useOpenDocs();
   const silent = useSilences();
+  const wakes = useDriverWakes({ controllers, halts: needs.halts, needs: needs.bySession, now: needs.now });
   useBatchRefresh(sessionRead.refetch);
 
   const drivers = new Set(controllers.map((c) => c.session_id));
@@ -145,6 +147,7 @@ export function Agents() {
           ),
           haltedAt: Object.fromEntries(needs.halts.map((h) => [h.session_id, h.declared_at])),
           haltReason: Object.fromEntries(needs.halts.map((h) => [h.session_id, h.reason])),
+          wakes: Object.fromEntries(Object.entries(wakes).map(([id, at]) => [id, at && wakesWords(at, needs.now)])),
           paused: Object.fromEntries([...pauses].map(([id, p]) => [id, pauseWords(p, titleOf, needs.now)])),
           silent,
         })

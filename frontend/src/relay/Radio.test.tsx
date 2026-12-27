@@ -636,6 +636,23 @@ describe("the Driver radio", () => {
       renderRelay();
       const at = formatShort(JSON.parse(String((watches[1] as { condition: string }).condition)).at, Date.now());
       await waitFor(async () => expect(await line()).toHaveTextContent(`, wakes at ${at} — watching the queue`));
+      fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+      expect(await radio().findByRole("heading", { name: `At rest, wakes at ${at}` })).toBeInTheDocument();
+    });
+
+    it("says it in the one line of a station that is not tuned in, and in Agents", async () => {
+      created = [session("s-new", "beta driver", "x")];
+      projectOfNew = Promise.resolve({ project: "beta", provenance: "explicit" });
+      controllers = [...controllers, { session_id: "s-new", slugs: ["driver"], last: [] }];
+      const router = renderRelay();
+      const at = formatShort(JSON.parse(String((watches[1] as { condition: string }).condition)).at, Date.now());
+      fireEvent.click(within(await radio().findByRole("region", { name: "Driver of beta" })).getByRole("button", { pressed: false }));
+      const alpha = within(radio().getByRole("region", { name: "Driver of alpha" }));
+      expect(await alpha.findByText(`at rest, wakes at ${at}`)).toBeInTheDocument();
+      await act(() => router.navigate("/relay/agents"));
+      const rests = within(await screen.findByRole("region", { name: "At rest" }));
+      const row = () => rests.getByRole("link", { name: /alpha driver/ }).querySelector(".rl-anote");
+      await waitFor(() => expect(row()).toHaveTextContent(`wakes at ${at} · 20m ago · watching the queue`));
     });
 
     it.each([

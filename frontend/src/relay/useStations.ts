@@ -54,6 +54,40 @@ function useWakes(ids: string[], now: number): Record<string, string | undefined
   );
 }
 
+/** Does its turn run: the message box's rule (`useWorking`). The one word for a
+ *  session's state can say that it waits while its turn still runs. */
+function useWorks() {
+  const activity = useActivityStore((s) => s.bySession);
+  const busy = useActivityStore((s) => s.busyBySession);
+  return (id: string) => isLocked(activity[id], busy[id]);
+}
+
+/** When a watch of its own wakes each Driver at rest, for a station and for
+ *  Agents: only where nothing holds the wake back, which a Pause, a Driver's
+ *  hold or an open approval card does. One that does not run is started for it
+ *  (`control_conditions.rs`). */
+export function useDriverWakes({ controllers, halts, needs, now }: Pick<Desk, "controllers" | "halts" | "needs"> & { now: number }) {
+  const activity = useActivityStore((s) => s.bySession);
+  const working = useWorks();
+  const runtime = useRuntimes();
+  const wakeable = halts.filter((h) => {
+    const run = runtime.data?.find((r) => r.session_id === h.session_id);
+    return (
+      h.at_rest &&
+      !h.wake_at &&
+      !h.driver?.held &&
+      // It lists the stored Pauses too: unread, one could stand.
+      runtime.isSuccess &&
+      run?.activity !== "paused" &&
+      activity[h.session_id] !== "paused" &&
+      !working(h.session_id) &&
+      !needs[h.session_id]?.approvals &&
+      controllers.some((c) => c.session_id === h.session_id)
+    );
+  });
+  return useWakes(wakeable.map((h) => h.session_id), now);
+}
+
 /**
  * The stations over the Desk's reads, for the radio and for Day: one list, so
  * the two cannot count a Driver's cards apart.
@@ -67,32 +101,10 @@ export function useStations(desk: Desk) {
   const docs = useStationDocs();
   const { projectOf, reads } = useSessionProjects(desk.controllers.map((c) => c.session_id));
   const activity = useActivityStore((s) => s.bySession);
-  const busyFlags = useActivityStore((s) => s.busyBySession);
   const starts = useActivityStore((s) => s.startedBySession);
   const now = useNow(30_000);
-  // The message box's rule (`useWorking`): the one word for a session's state
-  // can say that it waits while its turn still runs.
-  const working = (id: string) => isLocked(activity[id], busyFlags[id]);
-  // A watch wakes a Driver at rest alone where nothing holds the wake back: a
-  // Pause, a Driver's hold or an open approval card. One that does not run is
-  // started for it (`control_conditions.rs`).
-  const runtime = useRuntimes();
-  const wakeable = desk.halts.filter((h) => {
-    const run = runtime.data?.find((r) => r.session_id === h.session_id);
-    return (
-      h.at_rest &&
-      !h.wake_at &&
-      !h.driver?.held &&
-      // It lists the stored Pauses too: unread, one could stand.
-      runtime.isSuccess &&
-      run?.activity !== "paused" &&
-      activity[h.session_id] !== "paused" &&
-      !working(h.session_id) &&
-      !desk.needs[h.session_id]?.approvals &&
-      desk.controllers.some((c) => c.session_id === h.session_id)
-    );
-  });
-  const wakes = useWakes(wakeable.map((h) => h.session_id), now);
+  const working = useWorks();
+  const wakes = useDriverWakes({ ...desk, now });
   const state = desk.reads.state !== "ready" ? desk.reads : readState(reads);
   useEffect(() => note(desk.halts), [desk.halts]);
   const stood = useRef<{ list: Station[]; rest: Undriven | null } | null>(null);

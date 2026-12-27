@@ -94,6 +94,8 @@ export interface AgentInputs {
   haltedAt?: Record<string, string>;
   /** Why, as declared: `needs` keeps no reason of a halt still to wake. */
   haltReason?: Record<string, string>;
+  /** When a watch of its own wakes a Driver at rest, in words (`wakesWords`). */
+  wakes?: Record<string, string | undefined>;
   /** The Pause of each paused session, in words (`pauseWords`). */
   paused?: Record<string, string>;
   /** Since when a session's runtime is silent, where that is known. */
@@ -160,7 +162,12 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   if (row?.activity === "busy") return { ...make("busy", silent), said };
   if (row?.activity === "cancelling") return make("busy", runs);
   if (needs?.halt?.atRest) {
-    const rests = standing === "driver" ? make("idle", "its Driver's move", runs) : make("idle", row ? null : "a message starts it");
+    const wakes = input.wakes?.[session.id];
+    const rests =
+      standing === "driver"
+        ? make("idle", "its Driver's move", runs)
+        : // The watch starts one that does not run.
+          make("idle", wakes ? [wakes, runs].filter(Boolean).join(", ") : row ? null : "a message starts it");
     return { ...rests, said };
   }
   if (standing === "driver" || standing === "held") return halted("held", standing === "held" ? words : stopped);

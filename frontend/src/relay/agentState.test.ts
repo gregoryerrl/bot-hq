@@ -194,6 +194,10 @@ describe("agentRow", () => {
     const running = [live("a", "awaiting_user")];
     expect(agentRow(s, inputs({ ...rest, runtime: running }))).toMatchObject({ state: "idle", note: null, said: { text: "nothing said yet" } });
     expect(agentRow(s, inputs(rest))).toMatchObject({ state: "idle", note: "a message starts it", said: { text: "nothing said yet" } });
+    // A watch of its own wakes it, and starts it where it does not run.
+    const wakes = { a: "wakes at 14:05" };
+    expect(agentRow(s, inputs({ ...rest, wakes, runtime: running })).note).toBe("wakes at 14:05");
+    expect(agentRow(s, inputs({ ...rest, wakes })).note).toBe("wakes at 14:05, not running");
     expect(agentRow(s, inputs({ ...rest, runtime: running, asked: ["a"] }))).toMatchObject({
       state: "yours",
       note: "1 question · at rest",
