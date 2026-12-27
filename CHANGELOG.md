@@ -327,7 +327,7 @@ priority when the hook asks. The receipt says when the app handed it over.
 
 **Relay: small things from the eleventh look.** A halted session's row in Agents begins with how long ago it halted. A session's row in Control says "only you" before its reason, as the other rows do. Where only one kind of thing waits at a station, Standing says its number once. In a session's chat a participant's change of model or effort is drawn calm and by the participant's name, with its list behind "show the whole notice". A long log that is cut inside a code block marked with `~~~` is drawn right.
 
-**Relay: a message taken back stands in one box.** A staged message that you took back at a station stood in the session's own box too, ready to go out a second time. It moves to the box where you took it back. If that box closes before it has the words, the session's box keeps them, also when the answers that were staged with them are delivered.
+**Relay: a message taken back stands in one box.** A staged message that you took back at a station stood in the session's own box too, ready to go out a second time. It moves to the box where you took it back. Even if you leave the station before the words arrive, they stay in its draft in memory. The session page keeps its own draft.
 
 **A chat's yellow lines are its warnings.** Every line of bot-hq's own in a session's chat was yellow. Yellow is now only one that begins with a warning sign, in both interfaces, and it names the participant by its role.
 

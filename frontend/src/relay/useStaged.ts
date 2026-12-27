@@ -74,11 +74,9 @@ export function useStaged(sessionId: string) {
     /** Takes one part out of the slot, a card's answer or (`null`) the message,
      *  and hands back its words; the rest stays staged.
      *
-     *  The session page's box holds the message's words too. `adopt` puts them
-     *  where they were taken back to and says whether they are there: only then
-     *  does that box let them go. A box that was closed meanwhile leaves them
-     *  to the session's own, as its draft. */
-    takeBack: (choiceId: string | null, adopt: (words: string) => boolean = () => true): Promise<string> =>
+     *  A station take-back always goes to its in-memory draft, even if
+     *  the field closes. Only then does the session page let the words go. */
+    takeBack: (...[choiceId, adopt]: [string] | [null, (words: string) => void]): Promise<string> =>
       inTurn(sessionId, async () => {
         const now = await inSlot();
         const words = choiceId === null ? now?.text.trim() : now?.picks.find((p) => p.choice_id === choiceId)?.picked;
@@ -112,9 +110,8 @@ export function useStaged(sessionId: string) {
             if (choiceId !== null) useTrayStaging.getState().unstage(sessionId, choiceId);
           });
           if (choiceId === null) {
-            there = adopt(words);
-            const draft = draftKeyFor(sessionId);
-            if (!there) localStorage.setItem(draft, [words, localStorage.getItem(draft)].filter((t) => t?.trim()).join("\n\n"));
+            adopt(words);
+            there = true;
           }
         } finally {
           if (choiceId === null) moved(sessionId, there);

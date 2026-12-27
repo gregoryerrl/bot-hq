@@ -49,7 +49,9 @@ it("stages a message and an answer that come at the same moment, both", async ()
 it("takes a message back while an answer is staged, and keeps the answer", async () => {
   slots["s-1"] = { text: "Stop that.", picks: [] };
   const { box, card } = await two();
-  const [words] = await act(() => Promise.all([box.current.takeBack(null), card.current.stage("", [pick])]));
+  const adopt = vi.fn<(text: string) => void>();
+  const [words] = await act(() => Promise.all([box.current.takeBack(null, adopt), card.current.stage("", [pick])]));
+  expect(adopt).toHaveBeenCalledExactlyOnceWith("Stop that.");
   expect(words).toBe("Stop that.");
   expect(slots["s-1"]).toEqual({ text: "", picks: [pick] });
 });

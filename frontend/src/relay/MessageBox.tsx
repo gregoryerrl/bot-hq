@@ -159,13 +159,7 @@ export function MessageBox({
             staged.text.trim()
               ? () =>
                   void act("Not taken back", async () => {
-                    await takeBack(null, (was) => {
-                      // Join a station draft even offscreen. If its empty
-                      // box closed, keep the session composer's fallback.
-                      if (!field.current && !text) return false;
-                      draft.restore(was);
-                      return true;
-                    });
+                    await takeBack(null, draft.restore);
                   })
               : undefined
           }

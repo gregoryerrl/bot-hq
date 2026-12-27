@@ -473,7 +473,7 @@ describe("useSessionComposer", () => {
         expect([at.shows("station"), at.shows("page")]).toEqual([["later", false], ["", true]]);
       });
 
-      it("keeps the words in the page's box where the station was closed before it had them", async () => {
+      it("keeps a station take-back in memory when its empty box closes before it receives the words", async () => {
         slot = { text: "later", picks: [] };
         const at = open();
         await at.staged();
@@ -481,8 +481,10 @@ describe("useSessionComposer", () => {
         at.show({ page: true, station: false });
         await settled();
         expect(slot).toBeNull();
-        expect(at.shows("page")).toEqual(["later", false]);
-        expect(localStorage.getItem(draft)).toBe("later");
+        expect(at.shows("page")).toEqual(["", false]);
+        expect(localStorage.getItem(draft)).toBeNull();
+        at.show({ page: true, station: true });
+        expect(at.shows("station")).toEqual(["later", false]);
       });
 
       it.each([
@@ -497,14 +499,15 @@ describe("useSessionComposer", () => {
         at.show({ page, station: false });
         await settled();
         expect(slot).toEqual({ text: "", picks: [pick("c-1", "No")] });
-        expect(localStorage.getItem(draft)).toBe("later");
-        if (page) expect(at.shows("page")).toEqual(["later", true]);
+        expect(localStorage.getItem(draft)).toBeNull();
+        if (page) expect(at.shows("page")).toEqual(["", true]);
         await at.deliver(["c-1"]);
-        expect(localStorage.getItem(draft)).toBe("later");
+        expect(localStorage.getItem(draft)).toBeNull();
         expect(store().staged).toEqual({});
-        at.show({ page: true, station: false });
+        at.show({ page: true, station: true });
         await settled();
-        expect(at.shows("page")).toEqual(["later", false]);
+        expect(at.shows("station")).toEqual(["later", false]);
+        expect(at.shows("page")).toEqual(["", false]);
       });
 
       it("clears the page's box and draft at the delivery of a message with its answers", async () => {
@@ -518,14 +521,18 @@ describe("useSessionComposer", () => {
         expect(at.shows("page")).toEqual(["", false]);
       });
 
-      it("makes them the page's draft where neither stands any more, before one that is there", async () => {
+      it("keeps the returned words separate from a newer page draft when both boxes close", async () => {
         slot = { text: "later", picks: [] };
         const at = open({ page: false, station: true });
         await at.takeBack();
         at.show({ page: false, station: false });
         localStorage.setItem(draft, "typed since");
         await settled();
-        expect(localStorage.getItem(draft)).toBe("later\n\ntyped since");
+        expect(localStorage.getItem(draft)).toBe("typed since");
+        at.show({ page: true, station: true });
+        await settled();
+        expect(at.shows("station")).toEqual(["later", false]);
+        expect(at.shows("page")).toEqual(["typed since", false]);
       });
 
       it("leaves a response staged that has changed since the station read it", async () => {
