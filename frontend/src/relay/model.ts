@@ -157,7 +157,7 @@ export interface WorkItem {
  *  wherever it is, or a halt that is theirs), then a Pause, then a halt that
  *  is its Driver's or wakes by itself, then its latest line. `paused` is the
  *  Pause in words (`pauseWords`), `null` without one; `times` when its oldest
- *  open card was asked and its halt declared; `turn` the starts of the turns
+ *  open card was asked and its halt declared, and why; `turn` the starts of the turns
  *  that run in it, `null` without one. */
 export function sessionMember(
   s: Pick<SessionInfo, "id" | "title" | "last_message" | "last_author" | "last_message_at" | "created_at">,
@@ -165,7 +165,7 @@ export function sessionMember(
   needs: NeedsYou | undefined,
   paused: string | null,
   now: number,
-  times: { asked?: string; halted?: string } = {},
+  times: { asked?: string; halted?: string; reason?: string } = {},
   turn: TurnStarts | null = null,
 ): Member {
   const base = { kind: "session" as const, id: s.id, title: s.title, project, openedAt: s.created_at };
@@ -182,7 +182,9 @@ export function sessionMember(
   // is needed (the tile shows its question).
   const tells = cards > 0 ? "" : atRest ? said.text : plainLine((needs?.halt ?? needs?.held)?.reason ?? "");
   const told = (before: string) => [before, tells].filter(Boolean).join(" — ");
-  const halt = (how: string) => (cards > 0 ? undefined : { how, tells, saidAt: atRest ? said.at : null, at: times.halted });
+  // The needs keep no reason of a halt that wakes by itself.
+  const why = tells || (standing === "waking" ? plainLine(times.reason ?? "") : "");
+  const halt = (how: string) => (cards > 0 ? undefined : { how, tells: why, saidAt: atRest ? said.at : null, at: times.halted });
   if (usersMove(needs, false)) {
     // "your move" is what the tile's mark says already.
     const plain = words === yourMoveWords(null, stoppedWord(atRest)) && !!tells;

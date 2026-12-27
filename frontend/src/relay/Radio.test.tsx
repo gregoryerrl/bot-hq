@@ -2422,6 +2422,28 @@ describe("the radio's Log and Control", () => {
     expect(rows(await radio().findByRole("region", { name: "Sessions here" }))).toEqual(told);
   });
 
+  it("says what a halt that wakes by itself waits for, in Standing and in Control", async () => {
+    cardless = true;
+    halts = [{
+      session_id: "s-1",
+      declared_by: "hands",
+      reason: "The build runs.",
+      declared_at: new Date(Date.now() - 3 * 60_000).toISOString(),
+      wake_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+      at_rest: false,
+      driver: null,
+    }];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    const told = /^halted 3m ago, .*wake.* — The build runs\.$/;
+    fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+    const parked = await radio().findByRole("region", { name: "Parked" });
+    await waitFor(() => expect(parked.querySelector(".rl-rcard > span")?.textContent).toMatch(told));
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    const here = await radio().findByRole("region", { name: "Sessions here" });
+    expect(here.querySelector(".rl-rcard > span")?.textContent).toMatch(told);
+  });
+
   it("controls the sessions that stand under no Driver too", async () => {
     pending = [tray("s-b", "choice", "Which colour?")];
     renderRelay();

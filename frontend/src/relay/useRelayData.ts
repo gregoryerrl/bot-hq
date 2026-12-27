@@ -394,8 +394,9 @@ export function useDesk(): Desk {
   const cards = queueOrder(needs.pending);
   const tasks = taskMembers(native.boards);
   const members: Member[] = [
-    ...deskSessions.map((s) =>
-      sessionMember(
+    ...deskSessions.map((s) => {
+      const halt = needs.halts.find((h) => h.session_id === s.id);
+      return sessionMember(
         s,
         projectOf[s.id],
         bySession[s.id],
@@ -403,11 +404,12 @@ export function useDesk(): Desk {
         now,
         {
           asked: cards.filter((c) => c.session_id === s.id).map((c) => c.asked_at).sort()[0],
-          halted: needs.halts.find((h) => h.session_id === s.id)?.declared_at,
+          halted: halt?.declared_at,
+          reason: halt?.reason,
         },
         isLocked(activity[s.id], busy[s.id]) ? (starts[s.id] ?? {}) : null,
-      ),
-    ),
+      );
+    }),
     ...tasks,
   ];
   const waitReads: [string, Q][] = [["the sessions", sessionRead], ["the Driver sessions", controllerRead], ...needs.reads];

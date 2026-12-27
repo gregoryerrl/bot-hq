@@ -122,6 +122,13 @@ describe("a session's move", () => {
     expect(row({ ...none, halt: { reason: "", declaredBy: "hands", driver: null } })).toBe("halted 3m ago — your move");
     expect(row(halted({ ...drv, cannot_be_woken: "paused" }))).toBe("halted 3m ago — its Driver cannot be woken: paused — r");
     expect(row({ ...none, wakesAt: "2026-12-21T12:30:00Z" })).toMatch(/^halted 3m ago, wakes by itself at \d\d:\d\d$/);
+    // The needs keep no reason of a halt that wakes by itself: it comes with its time.
+    const timed = (needs: NeedsYou, reason = "The **build** runs.") =>
+      sessionMember(sess("s-1", "t"), "p", needs, null, NOW, { halted: at, reason });
+    const waking: NeedsYou = { ...none, wakesAt: "2026-12-21T12:30:00Z" };
+    expect(rowWords(timed(waking) as never, NOW)).toMatch(/^halted 3m ago, wakes by itself at \d\d:\d\d — The build runs\.$/);
+    expect(rowWords(timed({ ...waking, questions: 1 }) as never, NOW)).toMatch(/^1 question · halted, wakes by itself at \d\d:\d\d$/);
+    expect(timed(waking).reason).toMatch(/^halted, wakes by itself at \d\d:\d\d$/); // the Desk's tile, as before
     // Its reason can begin with the word too: that one is no state.
     expect(row({ ...none, halt: { reason: "halted the build", declaredBy: "hands", driver: null } })).toBe("halted 3m ago — halted the build");
     // Nobody declared it: the line that is told has the age, as in Agents.
