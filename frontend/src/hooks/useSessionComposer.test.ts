@@ -356,10 +356,10 @@ describe("useSessionComposer", () => {
       // It shows them now.
       await settled();
       await takeBack();
-      expect(slot).toBeNull();
+      expect(slot).toEqual(text ? { text: "", picks: since } : null);
     });
 
-    it("takes everything back after a change that is on its way, once it is shown", async () => {
+    it("takes just the message back after a change that is on its way, once it is shown", async () => {
       slot = { text: "later", picks: [] };
       const at = await both();
       await act(async () => {
@@ -370,7 +370,7 @@ describe("useSessionComposer", () => {
       expect(slot).toEqual({ text: "later", picks: [pick("c-2")] });
       await settled();
       await act(() => at.current.page.inputProps.onUnstage());
-      expect(slot).toBeNull();
+      expect(slot).toEqual({ text: "", picks: [pick("c-2")] });
     });
 
     // The session's page and the station's message box, as they stand beside
@@ -428,6 +428,7 @@ describe("useSessionComposer", () => {
           show: (now: typeof first) => view.rerender(at(now)),
           field,
           shows,
+          edit: () => fireEvent.click(within(view.getByRole("region", { name: "page" })).getByRole("button", { name: "Staged" })),
           takeBack: async () => fireEvent.click(await view.findByRole("button", { name: "Take it back" })),
           stage: (where: string) =>
             fireEvent.click(within(view.getByRole("region", { name: where })).getByRole("button", { name: /^Stage/ })),
@@ -459,6 +460,78 @@ describe("useSessionComposer", () => {
         expect(at.shows("station")).toEqual(["later", false]);
         expect(at.shows("page")).toEqual(["", false]);
         expect(localStorage.getItem(draft)).toBeNull();
+      });
+
+      it("after reload takes back just the message and keeps the draft through answer delivery", async () => {
+        const picks = [pick("c-1", "No"), pick("c-2")];
+        slot = { text: "later", picks };
+        const at = open();
+        await at.staged();
+        expect(store().staged).toEqual({});
+        at.edit();
+        await settled();
+        expect(slot).toEqual({ text: "", picks });
+        expect(at.shows("page")).toEqual(["later", false]);
+        expect(store().staged).toEqual({});
+        fireEvent.change(at.field("page"), { target: { value: "edited" } });
+        await at.deliver(["c-1", "c-2"]);
+        expect(at.shows("page")).toEqual(["edited", false]);
+        expect(localStorage.getItem(draft)).toBe("edited");
+      });
+
+      it("keeps the returned draft through a failed refresh and later answer delivery", async () => {
+        slot = { text: "later", picks: [pick("c-1")] };
+        const at = open();
+        await at.staged();
+        const answer = mockInvoke.getMockImplementation()!;
+        mockInvoke.mockImplementation(async (cmd, args) => {
+          if (cmd === "get_staged_response") throw new Error("offline");
+          return answer(cmd, args);
+        });
+        at.edit();
+        await waitFor(() => expect(localStorage.getItem(draft)).toBe("later"));
+        expect(slot?.text).toBe("");
+        mockInvoke.mockImplementation(answer);
+        await at.deliver(["c-1"]);
+        expect(at.shows("page")).toEqual(["later", false]);
+        expect(localStorage.getItem(draft)).toBe("later");
+      });
+
+      it("opens the draft for editing again after remount with answers still staged", async () => {
+        slot = { text: "later", picks: [pick("c-1")] };
+        const at = open();
+        await at.staged();
+        at.edit();
+        await waitFor(() => expect(localStorage.getItem(draft)).toBe("later"));
+        at.show({ page: false, station: true });
+        at.show({ page: true, station: true });
+        await settled();
+        expect(at.shows("page")).toEqual(["later", false]);
+        expect(slot?.picks).toEqual([pick("c-1")]);
+      });
+
+      it("keeps the returned words when the answers leave during the refresh", async () => {
+        slot = { text: "later", picks: [pick("c-1")] };
+        const at = open();
+        await at.staged();
+        const answer = mockInvoke.getMockImplementation()!;
+        let written = false;
+        let sent: Promise<void> | undefined;
+        mockInvoke.mockImplementation(async (cmd, args) => {
+          if (cmd === "get_staged_response" && written && !sent) {
+            written = false;
+            sent = at.deliver(["c-1"]);
+          }
+          const reply = await answer(cmd, args);
+          if (cmd === "stage_user_response") written = true;
+          return reply;
+        });
+        at.edit();
+        await waitFor(() => expect(sent).toBeDefined());
+        await sent;
+        await settled();
+        expect(at.shows("page")).toEqual(["later", false]);
+        expect(localStorage.getItem(draft)).toBe("later");
       });
 
       it("leaves the staged answers staged", async () => {

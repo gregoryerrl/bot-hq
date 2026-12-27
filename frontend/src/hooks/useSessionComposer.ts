@@ -110,6 +110,14 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
   const { data: stagedResp = null, refetch: refetchStaged } = useTauriQuery<StagedResponseView | null>(
     "get_staged_response", { sessionId },
   );
+  // A draft restored beside staged answers stays editable after a reload.
+  // Answers staged on their own still have the existing Staged control.
+  const [editingBeside, setEditingBeside] = useState<string | null>(null);
+  useEffect(() => {
+    const restored = localStorage.getItem(draftKeyFor(sessionId));
+    setEditingBeside(previous => stagedResp && !stagedResp.text.trim() && (restored || previous === sessionId)
+      ? sessionId : null);
+  }, [sessionId, stagedResp]);
   const [localTick, setDeliveredTick] = useState(0);
   const deliveredTick = localTick + useTrayStaging((s) => s.delivered[sessionId] ?? 0);
   // Words that another box of this window took back leave this one, where it
@@ -244,7 +252,7 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
       }),
     stagedAnswers: stagedCount,
     onlyYou: onlyYou[0],
-    staged: !!stagedResp,
+    staged: !!stagedResp && (!!stagedResp.text.trim() || editingBeside !== sessionId),
     stagedText: stagedResp?.text ?? null,
     // The box empties at either.
     deliveredTick: deliveredTick + movedTick,
@@ -281,7 +289,23 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
           // words for a draft again when this ends well, and words that were
           // delivered would be sent twice, those staged since be lost.
           try {
-            await invoke("unstage_user_response", { sessionId, read: { held: stagedResp } });
+            const read = { held: stagedResp };
+            if (stagedResp?.text.trim() && stagedResp.picks.length) {
+              // After a reload these answers may exist only in the slot.
+              // Keep their original picks and timestamps there, including
+              // answers that only the user could give.
+              await invoke("stage_user_response", { sessionId, text: "", picks: stagedResp.picks, read });
+              // Retire the old message before a delivery or failed refresh
+              // can mistake the draft for delivered words. Only the backend
+              // knows the new slot id. Read it again in finally.
+              const key = ["get_staged_response", { sessionId }];
+              await queryClient.cancelQueries({ queryKey: key });
+              queryClient.setQueryData(key, null);
+              useTrayStaging.getState().tookBack(sessionId);
+              setEditingBeside(sessionId);
+              return;
+            }
+            await invoke("unstage_user_response", { sessionId, read });
           } catch (e) {
             const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
             if (now) throw e;
