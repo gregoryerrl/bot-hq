@@ -175,8 +175,13 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
 }
 
 /** Every open session's row, grouped in {@link AGENT_STATE_ORDER}; within a
- *  group, the newest session first. Empty groups are left out. */
+ *  group, the newest session first, and under its Driver's move the newest
+ *  halt (one whose time is not known after them). Empty groups are left out. */
 export function agentGroups(input: AgentInputs): { state: AgentState; rows: AgentRow[] }[] {
+  const haltedAt = (r: AgentRow) => {
+    const at = r.state === "held" && input.haltedAt?.[r.session.id];
+    return at ? parseUtcMs(at) : 0;
+  };
   const rows = input.sessions
     .filter((s) => !s.archived && !s.closed_at)
     .map((s) => agentRow(s, input));
@@ -184,6 +189,6 @@ export function agentGroups(input: AgentInputs): { state: AgentState; rows: Agen
     state,
     rows: rows
       .filter((r) => r.state === state)
-      .sort((a, b) => b.session.created_at.localeCompare(a.session.created_at)),
+      .sort((a, b) => haltedAt(b) - haltedAt(a) || b.session.created_at.localeCompare(a.session.created_at)),
   })).filter((g) => g.rows.length > 0);
 }

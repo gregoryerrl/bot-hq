@@ -229,4 +229,21 @@ describe("agentGroups", () => {
       ["dormant", ["new", "old"]],
     ]);
   });
+
+  it("puts the newest halt first under its Driver's move, and only there", () => {
+    const driver = { session_id: "d", held: false, cannot_be_woken: null };
+    const made = ["a", "b", "c", "d"].map((id, i) => session(id, `2026-12-2${i}T10:00:00Z`));
+    const order = (halts: ReturnType<typeof halt>[]) =>
+      agentGroups(
+        inputs({
+          sessions: made,
+          runtime: made.map((s) => live(s.id, "idle")),
+          halts,
+          haltedAt: { a: "2026-12-21T11:00:00Z", b: "2026-12-21T11:30:00Z", c: "2026-12-21T11:15:00Z" },
+        }),
+      ).map((g) => [g.state, g.rows.map((r) => r.session.id)]);
+    // The one whose time is not known comes last.
+    expect(order(made.map((s) => ({ ...halt(s.id), driver })))).toEqual([["held", ["b", "c", "a", "d"]]]);
+    expect(order(made.map((s) => halt(s.id)))).toEqual([["yours", ["d", "c", "b", "a"]]]);
+  });
 });
