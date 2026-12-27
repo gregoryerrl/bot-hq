@@ -1,4 +1,4 @@
-import { useRelayDrafts } from "../stores/relayDrafts";
+import { cardDraft, useRelayDrafts } from "../stores/relayDrafts";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -923,7 +923,8 @@ describe("the Driver radio", () => {
   it("prunes only unchanged card drafts on a successful resync", async () => {
     render(<Providers><div /></Providers>);
     const row = (text: string) => ({ text, busy: null, settled: false });
-    const before = new Map([["card:old", row("obsolete")], ["card:edited", row("before")], ["card:c-s-drv", row("pending")]]);
+    const current = cardDraft(tray("s-drv", "choice", "Which slice next?"));
+    const before = new Map([["card:old", row("obsolete")], ["card:edited", row("before")], [current, row("pending")]]);
     useRelayDrafts.setState({ drafts: before });
     const original = mockInvoke.getMockImplementation()!;
     let finish = () => {};
@@ -937,7 +938,7 @@ describe("the Driver radio", () => {
     expect(drafts().has("card:old")).toBe(false);
     expect(drafts().get("card:edited")?.text).toBe("after");
     expect(drafts().get("card:new")?.text).toBe("new");
-    expect(drafts().get("card:c-s-drv")?.text).toBe("pending");
+    expect(drafts().get(current)?.text).toBe("pending");
     mockInvoke.mockImplementation((cmd, args) => cmd === "list_pending_tray" ? Promise.reject("offline") : original(cmd, args));
     await act(async () => fire("session:resync", {}));
     expect(drafts().get("card:new")?.text).toBe("new");

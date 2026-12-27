@@ -82,7 +82,7 @@ export function QueueCard({
   const locked = gate && approveLocked(card);
   const review = gate ? reviewWords(card) : null;
 
-  const draft = useRelayDraft(cardDraft(card.choice_id));
+  const draft = useRelayDraft(cardDraft(card));
   const { busy, text } = draft;
   const [error, setError] = useState<string | null>(null);
   const [discarding, setDiscarding] = useState(false);
@@ -111,6 +111,7 @@ export function QueueCard({
       !!stale,
       discarding,
       !!error,
+      !!text,
       again,
       refused,
       card.user_only_reason,
@@ -438,6 +439,7 @@ export function QueueCard({
           {error}
         </p>
       )}
+      {text && <small className="rl-note">Drafts are lost on restart.</small>}
       <div className="rl-ctx">
         {linkSession && <Link to={relaySessionPath(card.session_id)}>Open the session</Link>}
         {!discarding && (

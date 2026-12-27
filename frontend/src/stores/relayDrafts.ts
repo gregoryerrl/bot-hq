@@ -5,7 +5,13 @@ import type { SessionTrayView } from "../lib/bindings";
 // Window memory only. Unsent words can contain secrets. The session page's
 // own composer has a separate lifecycle, even for the same staged message.
 const CARD = "card:";
-export const cardDraft = (id: string) => CARD + id;
+const cardPrefix = (id: string) => CARD + JSON.stringify(id) + ":";
+// The tray has no revision number. A repark can change asked_at and a
+// pending prompt can be amended in place. Notes and review status, on the
+// other hand, do not change the question the user was answering.
+type Question = Pick<SessionTrayView, "session_id" | "choice_id" | "id" | "asked_at" | "kind" | "prompt" | "options">;
+export const cardDraft = (c: Question & { command_text?: string | null }) =>
+  cardPrefix(c.choice_id) + JSON.stringify([c.session_id, c.id, c.asked_at, c.kind, c.prompt, c.options, c.command_text]);
 export const stationDraft = (id: string) => "station:" + id;
 
 const empty = { text: "", busy: null as string | null, settled: false };
@@ -48,9 +54,11 @@ export function useRelayDraft(key: string) {
 }
 
 export function settleCardDraft(id: string) {
-  const key = cardDraft(id);
+  const prefix = cardPrefix(id);
   // A late take-back must not restore a settled card.
-  if (read(key) !== empty) write(key, { text: "", settled: true });
+  for (const key of useRelayDrafts.getState().drafts.keys()) {
+    if (key.startsWith(prefix)) write(key, { text: "", settled: true });
+  }
 }
 
 /** Recover missed settlements on resync or close. A cached or failed tray
@@ -60,9 +68,9 @@ export async function pruneCardDrafts() {
   if (!candidates.length) return;
   try {
     const tray = await invoke<SessionTrayView[]>("list_pending_tray", {});
-    const open = new Set(tray.map((card) => cardDraft(card.choice_id)));
+    const open = new Set(tray.map(cardDraft));
     for (const [key, before] of candidates) {
-      if (!open.has(key) && read(key) === before) settleCardDraft(key.slice(CARD.length));
+      if (!open.has(key) && read(key) === before) write(key, { text: "", settled: true });
     }
   } catch {
     // Try again on the next resync.

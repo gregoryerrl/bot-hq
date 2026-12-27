@@ -353,6 +353,26 @@ describe("a question", () => {
     });
   });
 
+  it("shares a draft only with the same session and card revision", async () => {
+    pending = [card()];
+    renderQueue();
+    const field = await screen.findByLabelText("Your own answer");
+    fireEvent.change(field, { target: { value: "first answer" } });
+    const replace = async (over: Partial<Card>) => {
+      pending = [card(over)];
+      await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
+    };
+    await replace({ session_id: "other" });
+    await waitFor(() => expect(screen.getByLabelText("Your own answer")).toHaveValue(""));
+    await replace({ prompt: "A revised question?" });
+    await within(screen.getByRole("region", { name: /Question from/ })).findByText("A revised question?");
+    expect(screen.getByLabelText("Your own answer")).toHaveValue("");
+    await replace({});
+    await waitFor(() => expect(screen.getByLabelText("Your own answer")).toHaveValue("first answer"));
+    expect(screen.getByText(/Drafts are lost on restart/)).toBeInTheDocument();
+    expect(calls("send_user_response")).toHaveLength(0);
+  });
+
   it("stages the answer while the session is working, never over what is staged, and takes it back", async () => {
     useActivityStore.setState({ bySession: { "s-1": "busy" }, busyBySession: {}, pauseDetailBySession: {} });
     pending = [card({ options: ["main", "next"] })];

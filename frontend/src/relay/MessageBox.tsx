@@ -147,7 +147,7 @@ export function MessageBox({
       {helping && (
         <small id={helpId} className="rl-help">
           Enter {working ? "stages" : "sends"}, Shift+Enter starts a new line; a /promptcode is sent as its prompt. Only a card&apos;s own
-          controls answer a card; a message never does. Sending starts the session if it is not running.
+          controls answer a card; a message never does. Sending starts the session if it is not running. Drafts are lost on restart.
         </small>
       )}
       {staged && (
@@ -216,6 +216,7 @@ export function MessageBox({
             effect
           )}
         </span>{" "}
+        {text && !helping && "Drafts are lost on restart. "}
         <Link to={relaySessionPath(sessionId)}>Open the whole session</Link>
       </small>
     </form>
