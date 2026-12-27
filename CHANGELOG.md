@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Environment settings no longer hide a folder change.** An assigned value that looks like a program name no longer stops the reader before it checks the wrapper.
+
 **Gates refuse commands that change the filesystem root.** An absolute path inside a different root can point to a different file from the one reviewed.
 
 **The reader recognizes the BSD environment search path.** It follows a split command after the search path and still checks a script passed to an interpreter.

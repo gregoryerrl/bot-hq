@@ -537,10 +537,7 @@ fn skips_to_command(words: &[Word]) -> usize {
             i += 1;
             continue;
         }
-        let is_assignment = t
-            .split_once('=')
-            .is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-        if is_assignment {
+        if is_assignment(t) {
             i += 1;
             continue;
         }
@@ -561,6 +558,12 @@ fn skips_to_command(words: &[Word]) -> usize {
         break;
     }
     own.get(i).copied().unwrap_or(words.len())
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
 }
 
 // Includes BSD env's -P search path. The split-string reader and the
@@ -602,6 +605,7 @@ fn wrapper_folder(prefix: &[String]) -> Standing {
     let mut folder = Standing::Known;
     while let Some(word) = prefix.get(at) {
         at += 1;
+        if is_assignment(word) { continue; }
         let tool = basename(word);
         if GATE_DATA_TOOLS.contains(&tool) || READ_ONLY_TOOLS.contains(&tool) { break; }
         if !matches!(tool, "env" | "sudo" | "exec") { continue; }
@@ -2991,6 +2995,20 @@ pub(crate) fn replaces_a_body(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assignments_do_not_end_the_wrapper_walk() {
+        for setting in ["PAGER=/bin/cat", "A=1 B=/usr/bin/grep", "A=/bin/echo"] {
+            let script = format!("{setting} env -C sub sh task.sh");
+            assert!(wrapper_path_refusal(&script).is_some_and(|why| why.contains("absolute path")));
+            assert_eq!(executed_scripts_split(&script).1, ["task.sh"]);
+            let root = format!("{setting} sudo -R jail sh /fixed/task.sh");
+            assert!(wrapper_path_refusal(&root).is_some_and(|why| why.contains("without the wrapper")));
+            let body = format!("{setting} env -C sub gh issue comment 5 --body-file note.md");
+            assert_eq!(body_files_out_of_reach(&body), ["note.md"]);
+        }
+        assert_eq!(wrapper_path_refusal("PAGER=/bin/cat echo env -C sub sh task.sh"), None);
+    }
 
     #[test]
     fn changed_root_invalidates_absolute_paths_too() {
