@@ -888,8 +888,26 @@ impl WatchEngine {
             },
             None => format!("event #{pending} (no longer retained; its kind was {})", watch.pending_kind.as_deref().unwrap_or("unknown")),
         };
+        // Mask before cutting too: the cut can split an address or a secret.
+        let mask = match super::account_mask::AccountMask::read(storage).await {
+            Ok(mask) => mask,
+            Err(e) => {
+                tracing::warn!(?e, watch = watch.id, "watch wake notice could not be screened");
+                return None;
+            }
+        };
         let halt_note = match storage.session_halt(&watch.session_id).await.ok().flatten() {
-            Some((by, reason, _)) => format!(" This wake releases your halt (\"{reason}\", declared by {by}) unless a newer stop has landed. If everyone only passes, it stands again."),
+            Some((by, reason, _)) => {
+                let safe = crate::policy::secret_scan::redact(&reason);
+                let masked = mask.string(&safe);
+                let reason = masked.as_deref().unwrap_or(&safe);
+                let mut preview: String = reason.chars().take(200).collect();
+                let more = if preview.len() < reason.len() {
+                    preview.push('…');
+                    " `halt` reads it whole."
+                } else { "" };
+                format!(" This wake releases your halt ({}, declared by {by}) unless a newer stop has landed.{more} If everyone only passes, it stands again.", json!(preview))
+            }
             None => String::new(),
         };
         // The call as it is to be sent. It covers the one event this row
@@ -909,13 +927,7 @@ impl WatchEngine {
             },
         );
         // No account's address in it, whoever quoted one.
-        let text = match super::account_mask::AccountMask::read(storage).await {
-            Ok(mask) => mask.text(&text).unwrap_or(text),
-            Err(e) => {
-                tracing::warn!(?e, watch = watch.id, "watch wake notice could not be screened");
-                return None;
-            }
-        };
+        let text = mask.text(&text).unwrap_or(text);
         // Notice and link in one transaction: a second attempt's notice rolls
         // back when the link already exists, so no orphan is ever posted.
         let id = match storage.post_wake_notice(&watch.session_id, watch.participant_id, &format!("watch:{}:{pending}", watch.id), &text).await {
@@ -1529,6 +1541,23 @@ mod tests {
         let notice = r.storage.messages_for_session("c", None).await.unwrap().into_iter()
             .find(|m| m.content.contains("watch urgent woke")).unwrap();
         assert!(notice.content.contains("queued, the reviewer reads it first"), "{}", notice.content);
+    }
+
+    #[tokio::test]
+    async fn a_wake_quotes_only_two_hundred_characters_of_the_halt_it_releases() {
+        let r = rig().await;
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        r.bridge.control_watch_upsert(&r.storage, &actor, "short", None, None, true).await.unwrap();
+        let prefix = "é".repeat(200);
+        let reason = format!("{prefix}do not repeat");
+        r.storage.declare_session_halt_stamped("c", "hands", &reason).await.unwrap();
+        park_decision(&r.storage, "t", "wake").await;
+        r.journal.record(&decision("t", "wake")).await;
+        let notice = r.storage.messages_for_session("c", None).await.unwrap().into_iter()
+            .find(|m| m.content.contains("watch short woke")).unwrap();
+        assert!(notice.content.contains(&prefix));
+        assert!(!notice.content.contains("do not repeat"), "{}", notice.content);
+        assert!(notice.content.contains("`halt` reads it whole"), "{}", notice.content);
     }
 
     #[tokio::test]

@@ -2127,7 +2127,9 @@ wake row says its own event the same way (`wake_line`): a card's id, kind and
 changed after the wake check. It says whether a halt stands and when it wakes,
 then gives the same text in JSON quotes it cannot close (at most 600 B, which
 only a halt's reason and the end of the caller's own condition can pass). It carries the `ack` for that one event as
-the call to send, and names `inbox` for the rest.
+the call to send, and names `inbox` for the rest. A notice releasing the
+controller's own halt quotes at most the first 200 characters of its masked
+reason. When clipped, it points to `halt` for the rest.
 
 **Why a card went away** (#284). A withdrawal records time, actor and cause
 with the status change. `choice.explained.decision` gives the `withdrawal`

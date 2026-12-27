@@ -7,6 +7,9 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A shorter wake notice.** Drivers see the first 200 characters of the
+halt being released and can read the full reason with `halt`.
+
 **The task list says how many places are taken.** Drivers see the count
 used by the project limit. Finished tasks whose sessions are gone get a
 short row. `task_read` still shows their details.
