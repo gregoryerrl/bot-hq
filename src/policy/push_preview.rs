@@ -254,17 +254,32 @@ async fn details(
     Ok(lines)
 }
 
+const REWRITE: &str = " Non-fast-forward.";
+const DETAIL: &str = "  | ";
+
+/// Compare only the hook's question on a retry. Its preview can change
+/// between attempts, including when a local Git read times out.
+pub(crate) fn question(prompt: &str) -> &str {
+    let mut lines = prompt.split('\n');
+    let first = lines.next().unwrap_or_default();
+    if !first.starts_with("Allow `git push`") || !lines.all(|line| line.starts_with(DETAIL)) {
+        return prompt;
+    }
+    first.strip_suffix(REWRITE).unwrap_or(first)
+}
+
 /// The approval command stays in its own field. A subject cannot add a line
 /// to the question, even when the hook's request is malformed.
 pub(crate) fn add_to(question: &mut String, preview: &Value) {
     if preview["non_ff"] == true {
-        question.push_str(" Non-fast-forward.");
+        question.push_str(REWRITE);
     }
     let Some(lines) = preview["lines"].as_array() else {
         return;
     };
     for item in lines.iter().take(15).filter_map(Value::as_str) {
-        question.push_str("\n  | ");
+        question.push('\n');
+        question.push_str(DETAIL);
         question.push_str(&line(item, 660));
     }
 }

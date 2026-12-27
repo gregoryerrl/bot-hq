@@ -11,7 +11,7 @@ and in `docs/rebuild-archive/`.
 
 **Archived document numbers stay with their text.** Once an older version drops out of history, its number no longer points to another edit. A read of a dropped version names the oldest one kept.
 
-**Push cards show what would go out.** The Git hook adds the remote and its address without login details, a commit count, up to five recent subjects and a changed-file count. It flags non-fast-forward updates and names deletions. If local Git cannot supply a preview, the approval still works.
+**Push cards show what would go out.** The Git hook adds the remote and its address without login details, a commit count, up to five recent subjects and a changed-file count. It flags non-fast-forward updates and names deletions. If local Git cannot supply a preview, the approval still works. Retrying the same push replaces its pending card even when the preview changes.
 
 **Drivers can wake sooner for a card.** If a question is still open after five seconds, its own timer checks whether the Driver can wake. Cards, urgent gates, halts, lines for the Driver, closures, native turn and review endings and conditions can bypass the usual minute between wakes. The gap stays for controller sessions and after ten wakes on the same watch in ten minutes.
 

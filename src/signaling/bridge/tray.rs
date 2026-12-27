@@ -436,7 +436,7 @@ impl SignalingBridge {
         options: Vec<String>,
     ) -> Result<String> {
         let superseded = self
-            .auto_supersede_prior_pending(&session_id, &agent, &question)
+            .auto_supersede_prior_pending(&session_id, &agent, &question, false)
             .await;
         self.ask_user_choice_inner(
             session_id, agent, question, options, None, superseded, false, false,
@@ -504,7 +504,7 @@ impl SignalingBridge {
         gate: bool,
     ) -> Result<String> {
         let superseded = self
-            .auto_supersede_prior_pending(&session_id, &agent, &question)
+            .auto_supersede_prior_pending(&session_id, &agent, &question, gate && ctx.kind == crate::policy::ViolationKind::PushGate)
             .await;
         self.ask_user_choice_inner(
             session_id,
@@ -636,6 +636,7 @@ impl SignalingBridge {
         session_id: &str,
         agent: &str,
         prompt: &str,
+        push_gate: bool,
     ) -> Option<Superseded> {
         let storage = self.storage.lock().await.clone()?;
         let rows = storage.tray_entries_for_session(session_id).await.ok()?;
@@ -644,13 +645,21 @@ impl SignalingBridge {
         // the raw re-ask — a raw compare would never match a question that
         // carries a secret, and the G2 duplicates would come back (EYES E2).
         let prompt = crate::policy::secret_scan::redact(prompt);
-        // A push asked for again is the same question whether or not a late
-        // Approve would run it (#166): only that sentence can differ.
-        let asked = |p: &str| p.strip_suffix(crate::signaling::server::NO_LATE_PUSH).unwrap_or(p).to_string();
+        // A push retry can change both the preview and the late approval
+        // warning (#166). Keep the full comparison for ordinary questions.
+        fn asked(p: &str) -> &str {
+            crate::policy::push_preview::question(p.strip_suffix(crate::signaling::server::NO_LATE_PUSH).unwrap_or(p))
+        }
         let latest = rows.into_iter().rev().find(|q| {
-            q.agent == agent
-                && q.status == "pending"
-                && asked(&crate::policy::secret_scan::redact(&q.prompt)) == asked(&prompt)
+            if q.agent != agent || q.status != "pending" {
+                return false;
+            }
+            let prior = crate::policy::secret_scan::redact(&q.prompt);
+            if push_gate && crate::storage::is_gate_row(&q.kind, q.options_json.as_deref()) {
+                asked(&prior) == asked(&prompt)
+            } else {
+                prior == prompt
+            }
         })?;
         // Retired in the new row's own fenced write, and in memory — its
         // oneshot, its ring latch, the UI's state — only once that write
@@ -743,7 +752,7 @@ impl SignalingBridge {
         ctx: ApprovalContext,
     ) -> Result<GateDecision> {
         let superseded = self
-            .auto_supersede_prior_pending(&session_id, &agent, &question)
+            .auto_supersede_prior_pending(&session_id, &agent, &question, ctx.kind == crate::policy::ViolationKind::PushGate)
             .await;
         match self
             .ask_user_choice_decided(session_id, agent, question, options, Some(ctx), superseded, true, true, None, None)
@@ -788,7 +797,7 @@ impl SignalingBridge {
         };
         crate::storage::with_commit_fence(Some(claim), async move {
             let superseded = self
-                .auto_supersede_prior_pending(&session_id, &agent, &question)
+                .auto_supersede_prior_pending(&session_id, &agent, &question, ctx.kind == crate::policy::ViolationKind::PushGate)
                 .await;
             match self
                 .ask_user_choice_decided(session_id, agent, question, options, Some(ctx), superseded, true, true, Some(still_valid), None)
