@@ -5138,6 +5138,22 @@ mod tests {
         assert!(!row.prompt.contains("only writes text"), "{}", row.prompt);
     }
 
+    #[tokio::test]
+    async fn interpreter_script_after_an_option_is_rechecked_at_approval() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        let script = repo.path().join("report.py");
+        std::fs::write(&script, "print(1)").unwrap();
+        let command = "python3 -X dev report.py";
+        let reply = bridge.action_gate("s1".into(), "hands".into(), command.into(), true).await.unwrap();
+        let row = storage.get_tray_entry(&gate_id_in(&reply)).await.unwrap().unwrap();
+        assert!(pins_of(row.pinned_scripts.as_deref()).contains_key("report.py"));
+        std::fs::write(&script, "print(2)").unwrap();
+        let err = bridge.check_script_pins("s1", command, row.pinned_scripts.as_deref()).await.unwrap_err();
+        assert!(err.0.contains("changed after it was parked"));
+    }
+
     /// Feedback #55: a gated command that runs a local script pins the script
     /// by hash when it parks (the card says so); at approval the script is
     /// re-hashed and a changed one is refused ("NOT RUN: the script changed

@@ -85,6 +85,8 @@ struct Segment {
     words: Vec<Word>,
     heredocs: Vec<String>,
     piped_from_prev: bool,
+    /// Segment containing the nearest enclosing group’s redirects.
+    group_input: Option<usize>,
     /// It stands behind `||`, a line's end between them or not.
     behind_or: bool,
     end: SegmentEnd,
@@ -95,6 +97,8 @@ struct Segment {
 /// anything else.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum SegmentEnd {
+    Open,
+    Close,
     And,
     Background,
     #[default]
@@ -275,6 +279,8 @@ fn segments(command: &str) -> Vec<Segment> {
                 // A single `|` (or `|&`) pipes into the next segment; `||`,
                 // `&&`, `;`, `&` and parens do not.
                 let pipe = c == '|' && chars.get(i + 1) != Some(&'|');
+                if c == '(' { seg.end = SegmentEnd::Open; }
+                if c == ')' { seg.end = SegmentEnd::Close; }
                 if c == '&' {
                     seg.end = if chars.get(i + 1) == Some(&'&') { SegmentEnd::And } else { SegmentEnd::Background };
                 }
@@ -421,7 +427,49 @@ fn segments(command: &str) -> Vec<Segment> {
     }
     finish(&mut cur, &mut word, &mut started, &mut seg);
     end_segment(&mut seg, &mut segs, false, &mut next_piped, &mut next_or);
+    inherit_group_input(&mut segs);
     segs
+}
+
+fn input_files(words: &[Word]) -> impl Iterator<Item = &Word> {
+    words.windows(2).filter(|w| w[0].op && matches!(w[0].text.as_str(), "<" | "<>")).map(|w| &w[1])
+}
+
+/// A redirect following a closing group belongs to the group, not the
+/// next command. As with several input descriptors on a single command,
+/// keep every possible file. Only consumers of stdin use this list.
+fn inherit_group_input(segs: &mut [Segment]) {
+    let mut parens = Vec::new();
+    let mut braces = Vec::new();
+    let mut groups = Vec::new();
+    for (i, seg) in segs.iter().enumerate() {
+        for w in seg.words.iter().take_while(|w| w.unquoted_pattern) {
+            match w.text.as_str() {
+                "{" => braces.push(i),
+                "}" => if let Some(start) = braces.pop() { groups.push((start, i)); },
+                _ => break,
+            }
+        }
+        match seg.end {
+            SegmentEnd::Open => parens.push(i + 1),
+            SegmentEnd::Close => if let Some(start) = parens.pop() { groups.push((start, i + 1)); },
+            _ => {}
+        }
+    }
+    for (start, end) in groups {
+        let (before, tail) = segs.split_at_mut(end);
+        let Some(after) = tail.first() else { continue };
+        if !after.words.iter().any(|w| w.op && w.text.starts_with('<')) { continue; }
+        // Inner groups close first. Their closing segment points to the
+        // next outer group, so even a large heredoc is kept only once.
+        for consumer in &mut before[start..] {
+            consumer.group_input.get_or_insert(end);
+        }
+    }
+}
+
+fn input_sources<'a>(seg: &'a Segment, segs: &'a [Segment]) -> impl Iterator<Item = &'a Segment> {
+    std::iter::successors(Some(seg), |s| segs.get(s.group_input?))
 }
 
 /// The command texts inside a dynamic word's substitutions — `$(…)`,
@@ -743,8 +791,8 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
             if depth < MAX_NESTING {
                 match tool.as_str() {
                     t if SHELLS.contains(&t) => {
-                        let short = shell_script(&args, seg, idx, &segs);
-                        let full = (end < words.len()).then(|| shell_script(&words[k + 1..], seg, idx, &segs));
+                        let short = shell_script(t, &args, seg, idx, &segs);
+                        let full = (end < words.len()).then(|| shell_script(t, &words[k + 1..], seg, idx, &segs));
                         for input in std::iter::once(&short).chain(full.as_ref().filter(|v| **v != short)) {
                             match input {
                                 ShellScript::Text(script) => out.extend(chained_commands(script, depth + 1, walk, &within(walk.last_chain, ShellKind::Child))),
@@ -791,7 +839,7 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
                 behind: own_texts(&words[primary.min(k)..k]),
                 chain: own_chain,
                 around: around.to_vec(),
-                input: words.windows(2).filter(|w| w[0].op && matches!(w[0].text.as_str(), "<" | "<>")).map(|w| w[1].clone()).collect(),
+                input: input_sources(seg, &segs).flat_map(|s| input_files(&s.words)).cloned().collect(),
             });
         }
     }
@@ -799,6 +847,8 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
 }
 
 mod command_sources;
+mod script_args;
+use script_args::{script_files, shell_program, Program};
 
 #[derive(PartialEq, Eq)]
 enum ShellScript {
@@ -813,46 +863,26 @@ enum ShellScript {
 /// What script a shell invocation runs, from its args and stdin: `-c STRING`;
 /// else, with no script-file operand, stdin — a herestring, its own heredoc,
 /// or a literal producer piped into it.
-fn shell_script(args: &[Word], seg: &Segment, idx: usize, segs: &[Segment]) -> ShellScript {
-    let args = own_words(args);
-    let mut i = 0;
-    let mut script_file = false;
-    while i < args.len() {
-        let t = args[i].text.as_str();
-        if t.starts_with('-') && !t.starts_with("--") && t.len() > 1 && t.contains('c') {
-            return match args.get(i + 1) {
-                Some(s) if s.dynamic => ShellScript::Opaque,
-                Some(s) => ShellScript::Text(s.text.clone()),
-                None => ShellScript::None,
-            };
-        }
-        // Options that take a VALUE: `-o pipefail`, `-O extglob`, `+o …`,
-        // `-eo pipefail` (a cluster ending in o/O), `--rcfile f` — the value
-        // is not a script file (EYES 7cc26d55).
-        let cluster_takes_value = (t.starts_with('-') || t.starts_with('+'))
-            && !t.starts_with("--")
-            && t.len() > 1
-            && (t.ends_with('o') || t.ends_with('O'));
-        if cluster_takes_value || matches!(t, "--rcfile" | "--init-file") {
-            i += 2;
-            continue;
-        }
-        if !t.starts_with('-') && !t.starts_with('+') {
-            script_file = true;
-            break;
-        }
-        i += 1;
+fn shell_script(tool: &str, args: &[Word], seg: &Segment, idx: usize, segs: &[Segment]) -> ShellScript {
+    match shell_program(tool, &own_words(args), &mut Vec::new()) {
+        Program::Text(Some(s)) if s.dynamic => ShellScript::Opaque,
+        Program::Text(Some(s)) => ShellScript::Text(s.text.clone()),
+        Program::Text(None) | Program::File(_) => ShellScript::None,
+        Program::Input => stdin_script(seg, idx, segs),
     }
-    if script_file {
-        return ShellScript::None;
-    }
-    // Before the shell's own words or behind them.
+}
+
+fn inline_input(seg: &Segment) -> Option<ShellScript> {
     let herestring = seg.words.iter().rposition(|w| w.op && w.text == "<<<");
     if let Some(h) = herestring.and_then(|at| seg.words.get(at + 1)) {
-        return if h.dynamic { ShellScript::Opaque } else { ShellScript::Text(h.text.clone()) };
+        return Some(if h.dynamic { ShellScript::Opaque } else { ShellScript::Text(h.text.clone()) });
     }
-    if !seg.heredocs.is_empty() {
-        return ShellScript::Text(seg.heredocs.join("\n"));
+    (!seg.heredocs.is_empty()).then(|| ShellScript::Text(seg.heredocs.join("\n")))
+}
+
+fn stdin_script(seg: &Segment, idx: usize, segs: &[Segment]) -> ShellScript {
+    if let Some(text) = inline_input(seg) {
+        return text;
     }
     if seg.piped_from_prev {
         let Some(prev) = idx.checked_sub(1).and_then(|p| segs.get(p)) else {
@@ -873,7 +903,7 @@ fn shell_script(args: &[Word], seg: &Segment, idx: usize, segs: &[Segment]) -> S
             _ => ShellScript::Opaque,
         };
     }
-    ShellScript::None
+    input_sources(seg, segs).skip(1).find_map(inline_input).unwrap_or(ShellScript::None)
 }
 
 /// OUTWARD classifier: does the command line run `gh` or `curl` anywhere —
@@ -1237,9 +1267,9 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
         let tool = c.tool.as_str();
         if SHELLS.contains(&tool) || SCRIPT_RUNNERS.contains(&tool) {
             let more = (args.len() != c.words.len()).then(|| script_files(tool, &c.words, &c.input));
-            for w in script_files(tool, &args, &c.input).into_iter().chain(more.into_iter().flatten()) {
-                if !w.dynamic && looks_like_file(&w.text) {
-                    note(standing, &w.text);
+            for path in script_files(tool, &args, &c.input).into_iter().chain(more.into_iter().flatten()) {
+                if looks_like_file(&path) {
+                    note(standing, &path);
                 }
             }
         } else if tool == "source" || tool == "." {
@@ -1285,55 +1315,6 @@ fn shell_letters<'a>(tool: &str, letters: &'a str) -> (&'a str, usize) {
         };
     }
     (letters, letters.matches(['o', 'O']).count())
-}
-
-/// The files a shell or an interpreter runs, of its own words and those it
-/// reads. The two read their options differently: `-s` tells a shell to run
-/// what it reads and says nothing of the kind to an interpreter, and `-e` and
-/// `-m` give an interpreter its program and a shell a setting.
-fn script_files<'a>(tool: &str, args: &'a [Word], input: &'a [Word]) -> Vec<&'a Word> {
-    let shell = SHELLS.contains(&tool);
-    let mut files = Vec::new();
-    let mut runs_input = false;
-    let mut i = 0;
-    while let Some(option) = args.get(i).map(|w| w.text.as_str()) {
-        i += 1;
-        // A lone `-` ends a shell's options as `--` does. To an interpreter it
-        // is the program: what it reads, the words behind it are arguments.
-        if option == "--" || option == "-" {
-            runs_input |= option == "-" && !shell;
-            break;
-        }
-        if !option.starts_with('-') && !(shell && option.starts_with('+')) {
-            i -= 1;
-            break;
-        }
-        if !shell {
-            // The program stands on the line, or is a module.
-            if matches!(option, "-c" | "-m" | "-e" | "--command" | "--module") {
-                return files;
-            }
-        } else if option == "-c" {
-            return files;
-        } else if matches!(option, "--rcfile" | "--init-file") {
-            files.extend(args.get(i));
-            i += 1;
-        } else if !option.starts_with("--") {
-            let (letters, values) = shell_letters(tool, &option[1..]);
-            runs_input |= option.starts_with('-') && letters.contains('s');
-            i += values;
-        }
-    }
-    // These alone are what it reads: a script can lie in `/dev/shm`.
-    let is_input = |file: &str| {
-        let fd = file.strip_prefix("/dev/fd/").or_else(|| file.strip_prefix("/proc/self/fd/"));
-        matches!(file, "-" | "/dev/stdin") || fd.is_some_and(|fd| !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()))
-    };
-    match args.get(i) {
-        Some(file) if !runs_input && !is_input(&file.text) => files.push(file),
-        _ => files.extend(input),
-    }
-    files
 }
 
 /// Is `command` a pure `gh api` READ (feedback #83, the user's standing
@@ -2881,6 +2862,96 @@ pub(crate) fn replaces_a_body(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_here_strings_match_direct_shell_input() {
+        for program in ["sh", "(sh)", "{ sh; }", "(echo start; (sh))"] {
+            let command = format!("{program} <<< 'gh pr ready 1'");
+            assert!(is_outward(&command), "{command}");
+            assert!(crate::policy::tool_gate::match_keyword("Bash", &command, &[]).is_some());
+            assert!(is_outward(&format!("{program} <<< \"$text\"")));
+            assert!(!is_outward(&format!("{program} <<< 'echo ready'")));
+        }
+        assert!(!is_outward("(cat) <<< 'gh pr ready 1'; sh"));
+        assert!(is_outward("(cat | sh) <<< 'gh pr ready 1'"));
+    }
+
+    #[test]
+    fn script_options_preserve_the_file_and_its_directory() {
+        for (command, expected) in [
+            ("php --file=task.php data.txt", "task.php"),
+            ("php -ftask.php data.txt", "task.php"),
+            ("php --file=- arg.txt <task.php", "task.php"),
+            ("node --require=./hook.js task.js", "./hook.js"),
+            ("ruby -C sub task.rb", "sub/task.rb"),
+            ("ruby -Csub task.rb", "sub/task.rb"),
+            ("bun --cwd=sub run task.ts", "sub/task.ts"),
+            ("bun --cwd sub run task.ts", "sub/task.ts"),
+            ("ruby -C sub - arg.rb <task.rb", "task.rb"),
+        ] {
+            let (pins, _) = executed_scripts_split(command);
+            assert!(pins.iter().any(|p| p.replace('\\', "/") == expected), "{command}: {pins:?}");
+        }
+    }
+
+    #[test]
+    fn interpreter_options_do_not_replace_the_script() {
+        for (command, expected) in [
+            ("python3 -W ignore -X dev task.py", "task.py"),
+            ("python -uW ignore -Xdev task.py", "task.py"),
+            ("python3 --check-hash-based-pycs always task.py", "task.py"),
+            ("node --conditions debug task.js", "task.js"),
+            ("ruby -I lib -r json task.rb", "task.rb"),
+            ("perl -I lib task.pl", "task.pl"),
+            ("php -c config.ini -d name=value task.php", "task.php"),
+            ("php -f task.php -- argument.txt", "task.php"),
+            ("deno run --config build.json task.ts", "task.ts"),
+            ("bun --preload setup run task.ts", "task.ts"),
+            ("python3 -X dev - arg.txt <task.py", "task.py"),
+            ("node --input-type module - arg.txt <task.js", "task.js"),
+            ("php -f - arg.txt <task.php", "task.php"),
+        ] {
+            assert_eq!(executed_scripts_split(command).0, [expected], "{command}");
+        }
+        for command in [
+            "python3 -uc 'print(1)' arg.py", "python3 -um http.server arg.py",
+            "node --eval 'console.log(1)' arg.js", "perl -ne 'print' arg.pl",
+            "php -r 'echo 1;' arg.php", "bash -ec 'echo ok' arg.sh",
+        ] {
+            assert!(executed_scripts_split(command).0.is_empty(), "{command}");
+        }
+        assert_eq!(executed_scripts_split("node -r ./hook.js task.js").0, ["./hook.js", "task.js"]);
+    }
+
+    #[test]
+    fn shells_share_the_option_cursor_for_input_and_inline_programs() {
+        for command in [
+            "bash -oec pipefail 'gh pr ready 1'",
+            "bash -oe pipefail -c 'gh pr ready 1'",
+            "bash -oO pipefail extglob -c 'gh pr ready 1'",
+            "zsh -opipefail -c 'gh pr ready 1'",
+            "echo 'gh pr ready 1' | sh -s -- arg.sh",
+            "bash -s arg.sh <<'END'\ngh pr ready 1\nEND",
+        ] {
+            assert!(is_outward(command), "{command}");
+            assert!(crate::policy::tool_gate::match_keyword("Bash", command, &[]).is_some(), "{command}");
+            assert!(!executed_scripts_split(command).0.contains(&"arg.sh".into()), "{command}");
+        }
+    }
+
+    #[test]
+    fn group_redirects_reach_only_their_script_consumers() {
+        for command in [
+            "(bash) <job.sh", "{ bash; } <job.sh", "(echo start; (sh -s arg)) <job.sh",
+            "(python3 - arg.py) <job.sh", "(bash) 3<job.sh <&3",
+        ] {
+            assert_eq!(executed_scripts_split(command).0, ["job.sh"], "{command}");
+        }
+        assert_eq!(executed_scripts_split("(sh task.sh) <data.txt").0, ["task.sh"]);
+        assert!(executed_scripts_split("(cat) <data.txt; sh").0.is_empty());
+        assert!(is_outward("(sh) <<'END'\ngh pr ready 1\nEND"));
+        assert!(!is_outward("(cat) <<'END'\ngh pr ready 1\nEND\nsh"));
+    }
 
     #[test]
     fn redirects_do_not_hide_a_short_publication_reading() {

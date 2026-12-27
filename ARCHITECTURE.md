@@ -3651,6 +3651,12 @@ The 10-second tick compares the pinned scripts of waiting cards
 session, once per card. An Approve is refused either way. Only a regular file of
 at most 256 MiB is pinned (`script_hash`): a device, a pipe or a larger file in a
 script's place is not read, and the card names it as not pinned.
+Script selection uses the shell option reader that also locates inline
+commands. The interpreter tables distinguish separate option values,
+preloads, inline programs and standard input. The reader follows input
+redirects after parenthesized groups and brace groups to their possible
+consumers. It does not interpret script contents or attempt to resolve
+every runtime option, module search path or shell file descriptor.
 
 **A command that reached its time limit gives what it had printed** (feedback
 #161; `command_run::Stopped`, `tool_gate::timed_out`): both streams, without an

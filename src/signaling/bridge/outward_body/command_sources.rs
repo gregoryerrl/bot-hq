@@ -1,6 +1,6 @@
 //! Commands supplied as input to a wrapper. Never open an input file.
 use super::{
-    basename, own_words, quotes_balance, shell_script, Segment, ShellScript, Word, GATE_DATA_TOOLS,
+    basename, own_words, quotes_balance, stdin_script, Segment, ShellScript, Word, GATE_DATA_TOOLS,
     READ_ONLY_TOOLS, SHELLS,
 };
 
@@ -253,7 +253,7 @@ pub(super) fn parallel_scripts(
         }
     }
     if inputs.is_empty() && !file {
-        match shell_script(&[], seg, idx, segs) {
+        match stdin_script(seg, idx, segs) {
             ShellScript::Text(text) => scripts.push(text),
             ShellScript::Opaque | ShellScript::None => opaque = true,
         }

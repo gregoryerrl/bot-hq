@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Approval checks more script files for changes.** The reader follows input redirected to a group of commands and recognizes more interpreter options. It distinguishes an option value from the script that follows it.
+
 **Standalone GitHub CLI help skips publishing review.** The exception applies only to a literal help request for a built-in command. Explicit gate keywords still apply.
 
 **SSH push cards say where the push runs.** The card explains that approval binds no local commit or ref. A local push on the same line keeps its repository checks.
