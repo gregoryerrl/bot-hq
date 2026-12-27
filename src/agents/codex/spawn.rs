@@ -383,6 +383,8 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
     let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
 
     let mut cmd = build_codex_command(&cfg, &codex);
+    let hook_runtime = crate::agents::spawn::new_hook_runtime();
+    cmd.env(crate::agents::spawn::HOOK_RUNTIME_ENV, hook_runtime.load(std::sync::atomic::Ordering::Relaxed).to_string());
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(unix)]
     {
@@ -480,6 +482,7 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
     let mut handle = AgentHandle::from_parts(cfg.agent_name, cfg.session_id, event_rx, input_tx, control_tx, kill_tx)
         .with_stop_observer(stopped_rx);
     handle.effort_control = effort_control;
+    handle.hook_runtime = hook_runtime;
     Ok(handle)
 }
 

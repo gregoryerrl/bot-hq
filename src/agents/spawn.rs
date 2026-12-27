@@ -1392,6 +1392,9 @@ impl ParticipantInput {
 
 /// Driver handle for one running agent subprocess.
 pub struct AgentHandle {
+    /// Public process label for matching a hook to the child that called it.
+    /// It grants nothing. The supervisor updates it on each retry.
+    pub(crate) hook_runtime: Arc<std::sync::atomic::AtomicU64>,
     pub effort_control: super::effort::EffortControl,
     incarnation: Arc<crate::agents::incarnation::Incarnation>,
     stopped: Option<StopObserver>,
@@ -1531,6 +1534,7 @@ impl AgentHandle {
     ) -> Self {
         Self {
             name,
+            hook_runtime: new_hook_runtime(),
             effort_control: Default::default(),
             stopped: None,
             event_rx,
@@ -1604,7 +1608,15 @@ pub async fn spawn_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
     spawn_with_command(cfg, cmd).await
 }
 
+pub(crate) const HOOK_RUNTIME_ENV: &str = "BOT_HQ_RUNTIME_ID";
+
+pub(crate) fn new_hook_runtime() -> Arc<std::sync::atomic::AtomicU64> {
+    Arc::new(std::sync::atomic::AtomicU64::new(uuid::Uuid::new_v4().as_u64_pair().1))
+}
+
 async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentHandle> {
+    let hook_runtime = new_hook_runtime();
+    cmd.env(HOOK_RUNTIME_ENV, hook_runtime.load(std::sync::atomic::Ordering::Relaxed).to_string());
 
     let (event_tx, event_rx) = mpsc::channel::<AgentEvent>(256);
     let (input_tx, input_rx) = mpsc::channel::<OutgoingUserMessage>(64);
@@ -1717,6 +1729,7 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
 
     Ok(AgentHandle {
         name: cfg.agent_name,
+        hook_runtime,
         effort_control,
         stopped: Some(stopped_rx),
         event_rx,
@@ -1786,11 +1799,13 @@ pub async fn spawn_supervised_agent(cfg: SpawnConfig, policy: RetryPolicy) -> Re
     // so this is the input whose session id has to be right.
     let session_id: Arc<str> = Arc::from(cfg.session_id.as_str());
     let effort_control;
+    let hook_runtime;
     // The connector, by the model row's runtime (0102): the Codex driver
     // fills the same handle, so the supervisor and the pump never know which.
     match cfg.config.runtime() {
         crate::agents::runtime::Runtime::Codex => {
             let first = crate::agents::codex::spawn::spawn_codex_agent(cfg.clone()).await?;
+            hook_runtime = first.hook_runtime.clone();
             effort_control = first.effort_control.clone();
             let _ = effort_control.status().await;
             tokio::spawn(async move { let result = supervise(
@@ -1806,6 +1821,7 @@ pub async fn spawn_supervised_agent(cfg: SpawnConfig, policy: RetryPolicy) -> Re
         }
         crate::agents::runtime::Runtime::ClaudeCode => {
             let first = spawn_agent(cfg.clone()).await?;
+            hook_runtime = first.hook_runtime.clone();
             effort_control = first.effort_control.clone();
             let _ = effort_control.status().await;
             tokio::spawn(async move { let result = supervise(
@@ -1823,6 +1839,7 @@ pub async fn spawn_supervised_agent(cfg: SpawnConfig, policy: RetryPolicy) -> Re
 
     Ok(AgentHandle {
         name,
+        hook_runtime,
         effort_control,
         stopped: Some(stopped_rx),
         event_rx: out_event_rx,
@@ -1853,6 +1870,7 @@ async fn supervise<S, Fut>(
 {
     let agent = cfg.agent_name.clone();
     let effort_control = first.effort_control.clone();
+    let hook_runtime = first.hook_runtime.clone();
     let mut incarnation = first;
     let mut consecutive_transient: u32 = 0;
     let mut pending_nudge: Option<String> = None;
@@ -1972,6 +1990,7 @@ async fn supervise<S, Fut>(
             }
         }
 
+        hook_runtime.store(0, std::sync::atomic::Ordering::Release);
         incarnation.wait_stopped().await?;
         effort_control.disconnected().await;
         let transient = last_error_status
@@ -2004,6 +2023,7 @@ async fn supervise<S, Fut>(
             }
             match spawn_next(cfg.clone()).await {
                 Ok(next) => {
+                    hook_runtime.store(next.hook_runtime.load(std::sync::atomic::Ordering::Acquire), std::sync::atomic::Ordering::Release);
                     effort_control.replace_runtime(&next.effort_control).await;
                     incarnation = next;
                     let observed = interruptible!(effort_control.status());
@@ -4072,6 +4092,8 @@ mod tests {
     async fn confirmed_effort_survives_same_conversation_supervisor_retry() {
         use super::super::effort::{EffortControl, EffortPair};
         let (mut first, events, _inputs) = fake_incarnation();
+        let hook = first.hook_runtime.clone();
+        let original = hook.load(std::sync::atomic::Ordering::Acquire);
         first.effort_control = EffortControl::codex(Arc::new(Mutex::new(EffortPair { effort: "high".into(), ultracode: false })));
         let outer = first.effort_control.clone();
         outer.apply(&EffortPair { effort: "low".into(), ultracode: false }).await.unwrap();
@@ -4080,6 +4102,7 @@ mod tests {
         let (_control, controls) = mpsc::channel(1);
         let (_stop, stopped) = oneshot::channel();
         let (next, next_events, mut next_inputs) = fake_incarnation();
+        let replacement = next.hook_runtime.load(std::sync::atomic::Ordering::Acquire);
         let next = Arc::new(Mutex::new(Some(next)));
         let task = tokio::spawn(supervise(cfg(), instant_policy(1), first, out, inputs, controls, stopped, move |cfg| {
             assert_eq!(cfg.resume_session_id.as_deref(), Some("same-conversation"));
@@ -4100,12 +4123,15 @@ mod tests {
             }
         }).await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(20), next_inputs.recv()).await.is_err(), "no continuation before publication");
+        assert_ne!(original, replacement);
+        assert_eq!(hook.load(std::sync::atomic::Ordering::Acquire), replacement);
         acknowledged.send_replace(Some(Ok(true)));
         next_inputs.recv().await.unwrap();
         assert_eq!(outer.status().await.current.unwrap().effort, "low");
         outer.apply(&EffortPair { effort: "max".into(), ultracode: false }).await.unwrap();
         assert_eq!(outer.status().await.current.unwrap().effort, "max");
         drop(next_events); task.await.unwrap().unwrap();
+        assert_eq!(hook.load(std::sync::atomic::Ordering::Acquire), 0);
         assert!(!outer.status().await.available);
     }
 
@@ -4155,6 +4181,7 @@ mod tests {
         let (kill_tx, _kill_rx) = oneshot::channel::<()>();
         let handle = AgentHandle {
             name: "fake".into(),
+            hook_runtime: new_hook_runtime(),
             effort_control: Default::default(),
             // No OS process exists in this pure event-stream fixture.
             stopped: Some(tokio::sync::watch::channel(Some(Ok(()))).1),
