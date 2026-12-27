@@ -40,6 +40,10 @@ fn hook_with(
 
 /// [`hook_with`] on a payload as it stands.
 fn hook_on(data: &std::path::Path, sub: &str, flags: &[&str], shell: &str, payload: &str) -> (i32, String, String) {
+    hook_on_with_env(data, sub, flags, shell, payload, &[])
+}
+
+fn hook_on_with_env(data: &std::path::Path, sub: &str, flags: &[&str], shell: &str, payload: &str, env: &[(&str, &str)]) -> (i32, String, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_bot-hq"))
         .args(["policy-check", sub, "--data-dir", data.to_str().unwrap()])
         .args(flags)
@@ -49,6 +53,7 @@ fn hook_on(data: &std::path::Path, sub: &str, flags: &[&str], shell: &str, paylo
         .env_remove("CLAUDE_CODE_SHELL")
         // An agent-run `cargo test` inherits a real session id (round 8).
         .env_remove("BOT_HQ_SESSION_ID")
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -61,6 +66,74 @@ fn hook_on(data: &std::path::Path, sub: &str, flags: &[&str], shell: &str, paylo
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+/// Exercise the actual two hook processes. The local fixture records each
+/// claim, including any mistaken claim by a helper or a rejected tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pressing_lines_share_the_reminder_output_only_on_participant_calls() {
+    use bot_hq::{agents::handoff, paths::Paths, signaling::HOOK_TOKEN_HEADER};
+    use http_body_util::{BodyExt, Full};
+    use hyper::{body::{Bytes, Incoming}, Request, Response};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::for_data_dir(data.path().to_owned());
+    let dir = handoff::dir_under(&paths.local_dir);
+    std::fs::create_dir_all(dir.join("worker")).unwrap();
+    let ticket = paths.write_hook_token().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    paths.write_signaling_addr(listener.local_addr().unwrap()).unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let hits = count.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let service = hyper::service::service_fn(|req: Request<Incoming>| async {
+                assert_eq!(req.headers()[HOOK_TOKEN_HEADER], ticket.as_str());
+                let reply = if req.uri().path() == "/hooks/posture" {
+                    r#"{"edit_files":false,"line_waiting":true}"#
+                } else {
+                    assert_eq!(req.uri().path(), "/hooks/next-tool");
+                    let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body["runtime"], 17);
+                    assert_eq!(body["session_id"], "worker");
+                    assert_eq!(body["agent"], "hands");
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    "pressing line"
+                };
+                Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(reply.as_bytes()))))
+            });
+            let _ = hyper::server::conn::http1::Builder::new().keep_alive(false)
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service).await;
+        }
+    });
+    let run = |sub: &str, payload: &str| hook_on_with_env(data.path(), sub, &["--session", "worker"], "/bin/bash", payload,
+        &[("BOT_HQ_AGENT", "hands"), ("BOT_HQ_RUNTIME_ID", "17")]);
+    let call = r#"{"tool_name":"Read","tool_input":{}}"#;
+    assert_eq!(run("handoff-due", call).1, "", "no Claude hint");
+    std::fs::write(dir.join("worker/hands.line"), "").unwrap();
+    assert_eq!(run("codex-gate", r#"{"tool_name":"apply_patch","tool_input":{}}"#).0, 2);
+    for sub in ["handoff-due", "codex-gate"] {
+        let previous = count.load(Ordering::SeqCst);
+        assert_eq!(run(sub, r#"{"tool_name":"Read","agent_id":"helper"}"#).1, "");
+        assert_eq!(count.load(Ordering::SeqCst), previous);
+        for due in [false, true] {
+            let path = handoff::due_path(&dir, "worker", "hands").unwrap();
+            if due { std::fs::write(&path, "reminder").unwrap(); }
+            let mut expected = if due { "reminder\n\n".to_owned() } else { String::new() };
+            if due && sub == "handoff-due" {
+                handoff::add_unposted(&handoff::unposted_path(&dir, "worker", "hands").unwrap(), 32);
+                expected.push_str(&format!("{}\n\n", handoff::unposted_text(32)));
+            }
+            let (exit, out, error) = run(sub, call);
+            assert_eq!(exit, 0, "{sub} {error}");
+            assert_eq!(out, handoff::due_hook_output(&(expected + "pressing line")), "{sub}");
+            handoff::clear_due(&path);
+        }
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 4);
+    server.abort();
 }
 
 /// The reviewer's hook (feedback #96): silent on a pass, a blocking refusal

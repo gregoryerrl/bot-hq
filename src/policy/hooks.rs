@@ -397,11 +397,19 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
             // The same hook tells what was written and not posted (#244).
             let agent = hook_agent();
             let due = handoff_due_text(&data_dir, sid, &agent);
-            let unposted = unposted_claim_text(&data_dir, sid, &agent, a_helper_calls);
-            let parts: Vec<String> = due.into_iter().chain(unposted).collect();
-            if !parts.is_empty() {
-                print!("{}", crate::agents::handoff::due_hook_output(&parts.join("\n\n")));
+            // Read stdin once, and only if a count or an offer needs it.
+            let caller = std::cell::OnceCell::new();
+            let unposted = unposted_claim_text(&data_dir, sid, &agent,
+                || caller.get_or_init(hook_helper).unwrap_or(false));
+            let mut parts: Vec<String> = due.into_iter().chain(unposted).collect();
+            if let Some(session) = sid.filter(|s| crate::agents::handoff::line_hint(&data_dir, s, &agent).is_some_and(|p| p.exists())) {
+                if *caller.get_or_init(hook_helper) == Some(false) {
+                    if let Ok(rt) = hook_runtime() {
+                        rt.block_on(append_pressing_lines(&data_dir, session, &agent, &mut parts));
+                    }
+                }
             }
+            print_tool_context(parts);
             Ok(0)
         }
         "compact-handoff" => {
@@ -1195,17 +1203,51 @@ fn unposted_claim_text(
     handoff::claim_unposted(&path).map(handoff::unposted_text)
 }
 
-/// Does the PreToolUse payload on stdin come from a helper's tool call?
-/// claude-code names the helper in `agent_id`, which the participant's own
-/// calls do not carry. Anything unreadable reads as the participant's.
-fn a_helper_calls() -> bool {
+/// Unknown input cannot take a line. The unposted count keeps its old fallback.
+fn helper_in_payload(buf: &str) -> Option<bool> {
+    let v: serde_json::Value = serde_json::from_str(buf).ok()?;
+    match v.as_object()?.get("agent_id") {
+        Some(serde_json::Value::String(_)) => Some(true),
+        None | Some(serde_json::Value::Null) => Some(false),
+        _ => None,
+    }
+}
+
+fn hook_helper() -> Option<bool> {
     use std::io::{IsTerminal, Read};
     let mut stdin = std::io::stdin();
     let mut buf = String::new();
     if stdin.is_terminal() || stdin.read_to_string(&mut buf).is_err() {
-        return false;
+        return None;
     }
-    serde_json::from_str::<serde_json::Value>(&buf).is_ok_and(|v| v["agent_id"].is_string())
+    helper_in_payload(&buf)
+}
+
+fn print_tool_context(parts: Vec<String>) {
+    if !parts.is_empty() {
+        print!("{}", crate::agents::handoff::due_hook_output(&parts.join("\n\n")));
+    }
+}
+
+/// This optional read decides nothing about the tool. A missed line stays
+/// in the channel, and the existing reminders keep their place and budget.
+async fn append_pressing_lines(data: &Path, session: &str, agent: &str, parts: &mut Vec<String>) {
+    let Some(runtime) = std::env::var(crate::agents::spawn::HOOK_RUNTIME_ENV).ok()
+        .and_then(|id| id.parse::<u64>().ok()).filter(|id| *id != 0) else { return };
+    let Some(addr) = crate::paths::read_signaling_addr(data)
+        .and_then(|s| s.parse::<std::net::SocketAddr>().ok()).filter(|a| a.ip().is_loopback()) else { return };
+    let occupied: usize = parts.iter().map(|s| s.len() + 2).sum();
+    let budget = 9000usize.saturating_sub(occupied);
+    if budget == 0 { return; }
+    let Ok(client) = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(1)).build() else { return };
+    let body = serde_json::json!({"session_id":session, "agent":agent, "runtime":runtime, "budget":budget});
+    let Ok(reply) = with_hook_token(client.post(format!("http://{addr}/hooks/next-tool")), data)
+        .header("content-type", "application/json").body(body.to_string()).send().await else { return };
+    if !reply.status().is_success() || !reply.content_length().is_some_and(|n| n <= budget as u64) { return; }
+    if let Ok(text) = reply.text().await {
+        if !text.is_empty() && text.len() <= budget { parts.push(text); }
+    }
 }
 
 /// What the `compact-user-words` hook prints: the user's own words of the
@@ -2304,7 +2346,7 @@ fn run_codex_gate_phased(
         }
     };
     phases.enter("fetch-posture");
-    let posture = match rt.block_on(fetch_posture(data_dir, session_id, agent)) {
+    let (posture, line_waiting) = match rt.block_on(fetch_posture(data_dir, session_id, agent)) {
         Ok(p) => p,
         Err(reason) if reason.starts_with(POSTURE_PAUSED) => {
             eprintln!("bot-hq codex-gate: BLOCKED — {}", &reason[POSTURE_PAUSED.len()..]);
@@ -2379,9 +2421,11 @@ fn run_codex_gate_phased(
         // The mid-turn handoff reminder rides the same hook (B1e), on a pass
         // only: a refusal is the whole message.
         phases.enter("handoff-reminder");
-        if let Some(text) = handoff_due_text(data_dir, sid, agent) {
-            print!("{}", crate::agents::handoff::due_hook_output(&text));
+        let mut parts: Vec<_> = handoff_due_text(data_dir, sid, agent).into_iter().collect();
+        if line_waiting && helper_in_payload(&buf) == Some(false) {
+            rt.block_on(append_pressing_lines(data_dir, session_id, agent, &mut parts));
         }
+        print_tool_context(parts);
     }
     code
 }
@@ -2464,7 +2508,7 @@ const POSTURE_PAUSED: &str = "paused: ";
 
 /// `POST /hooks/posture` on the running app: which posture the caller holds.
 /// `Err(reason)` on every failure — the caller refuses with it.
-async fn fetch_posture(data_dir: &Path, session_id: &str, agent: &str) -> Result<CodexPosture, String> {
+async fn fetch_posture(data_dir: &Path, session_id: &str, agent: &str) -> Result<(CodexPosture, bool), String> {
     let Some(addr) = crate::paths::read_signaling_addr(data_dir) else {
         return Err("bot-hq is not running (no signaling address in the data dir)".to_string());
     };
@@ -2487,7 +2531,7 @@ async fn fetch_posture(data_dir: &Path, session_id: &str, agent: &str) -> Result
 /// Map a `(status, body)` from `/hooks/posture` onto a posture. Pure, so the
 /// mapping is testable without HTTP. Only a 2xx carrying `edit_files` as a
 /// bool answers; anything else is a reason to refuse.
-fn classify_posture_response(status: reqwest::StatusCode, body: &str) -> Result<CodexPosture, String> {
+fn classify_posture_response(status: reqwest::StatusCode, body: &str) -> Result<(CodexPosture, bool), String> {
     if status == reqwest::StatusCode::LOCKED {
         return Err(format!("{POSTURE_PAUSED}{}", body.trim()));
     }
@@ -2500,9 +2544,10 @@ fn classify_posture_response(status: reqwest::StatusCode, body: &str) -> Result<
     }
     let v: serde_json::Value = serde_json::from_str(body)
         .map_err(|_| "bot-hq's posture answer was not JSON".to_string())?;
+    let waiting = v["line_waiting"].as_bool().unwrap_or(false);
     match v.get("edit_files").and_then(|b| b.as_bool()) {
-        Some(true) => Ok(CodexPosture::EditFiles),
-        Some(false) => Ok(CodexPosture::ReadOnly),
+        Some(true) => Ok((CodexPosture::EditFiles, waiting)),
+        Some(false) => Ok((CodexPosture::ReadOnly, waiting)),
         None => Err("bot-hq's posture answer carried no edit_files".to_string()),
     }
 }

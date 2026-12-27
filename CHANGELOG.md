@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A Driver can send a pressing line during a turn.** One short direction per
+minute can reach a working participant with a tool call. It interrupts no
+command and stays in the next batch. The user’s input and session stops take
+priority when the hook asks. The receipt says when the app handed it over.
+
 **A second staged message survives the first one's delivery.** If the first sends, the second keeps its words and answers to other cards. A pick for a card already confirmed answered no longer triggers an empty retry. If you changed your pick too late, the recorded answer stands without a separate notice. If the first send fails, the messages retry together in order, with the newer pick on a card you picked twice. Before clearing a draft, both interfaces read what is still staged. A restart restores the words together. It loses staged picks and can repeat a message if the app stopped between sending it and clearing it.
 
 **Fewer unnecessary Driver turns.** A card must still be pending after five seconds to wake a Driver. Urgent alerts remain immediate. A worker's countdown stays quiet unless the halt still stands two minutes past its deadline. Plain halts, provider limits and dead runtimes still wake the Driver. When a countdown ends more than a minute late, the notice gives both times and the delay.
