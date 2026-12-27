@@ -69,7 +69,7 @@ const REARM_PAGE: usize = 500;
 pub const WAKE_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, PartialEq, Eq)]
-enum WakeDue {
+pub(super) enum WakeDue {
     Now,
     Later,
     Gone,
@@ -87,7 +87,7 @@ struct StandingHalt {
 /// the wake engine uses it: history, inbox and passive tracking stay intact.
 /// A failed read leaves that kind unfiltered, independently of the other.
 #[derive(Default)]
-struct Standing {
+pub(super) struct Standing {
     cards: Option<HashMap<String, (String, String)>>,
     halts: Option<HashMap<String, StandingHalt>>,
 }
@@ -95,7 +95,7 @@ struct Standing {
 impl Standing {
     // Live arm and claim need only one row. A replay (None) reads the
     // two sets once for the entire scan, however many pages it crosses.
-    async fn read(storage: &Storage, event: Option<&ControlEvent>) -> Self {
+    pub(super) async fn read(storage: &Storage, event: Option<&ControlEvent>) -> Self {
         let mut standing = Self::default();
         if event.is_none_or(|e| e.kind == "decision_pending") {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
@@ -122,7 +122,7 @@ impl Standing {
         standing
     }
 
-    fn due(&self, event: &ControlEvent, now: chrono::DateTime<chrono::Utc>) -> WakeDue {
+    pub(super) fn due(&self, event: &ControlEvent, now: chrono::DateTime<chrono::Utc>) -> WakeDue {
         use crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
         match event.kind.as_str() {
             "decision_pending" => {
@@ -404,6 +404,11 @@ impl WatchEngine {
             } else {
                 WakeDue::Now
             };
+            // A pending wake holds only one id. Later news still belongs to
+            // this running turn. Age and standing are checked at the hook.
+            for watch in watches.iter().filter(|w| w.wake && watch_matches(w, event, &controllers)) {
+                bridge.offer_news(watch, event).await;
+            }
             for watch in watches.iter().filter(|w| w.pending_since.is_none()) {
                 if (!watch.wake || due == WakeDue::Now) && watch_matches(watch, event, &controllers) {
                     // A passive watch has no fire to check its grant: it is

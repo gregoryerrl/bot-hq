@@ -1525,6 +1525,17 @@ the model read it. Codex sees it when its step returns, which can take over
 a minute. A process with the user's own rights can ask in a participant's
 name and take the one early copy of a line the ordinary batch still brings.
 
+**Watch news during a turn.** A running Driver can receive a one-line
+summary with its next eligible tool call, at most once a minute. The same
+hooks, turn evidence and user priority apply. The recipient must still be
+the controller that owns a waking watch. The journal offers ids even when
+an earlier row already holds the wake. The hook checks the current filters,
+cursors and what still stands, including the five-second delay on a card.
+An inbox, events page or acknowledgement in progress takes priority. Rows
+already shown this turn stay out of the summary. News is best effort and
+lives only in memory. It moves no cursor and leaves the wake after the turn
+unchanged.
+
 Retry tombstones survive message retention and refuse to recreate deleted content
 implicitly. `start` uses the native spawn/install path and rechecks authority after
 its startup/lifecycle locks; it never opens a closed session. `resume` is an

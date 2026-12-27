@@ -7,8 +7,11 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+mod news;
+
 #[derive(Default)]
 pub(super) struct Lines {
+    news: news::News,
     pub(super) accepted: Mutex<HashMap<String, Instant>>,
     by_session: std::sync::Mutex<HashMap<String, BTreeMap<i64, Line>>>,
 }
@@ -86,29 +89,27 @@ impl SignalingBridge {
         storage: &Storage,
         session: &str,
         turn: &Turn,
-        actor: &ControlActor,
-        proof: &McpTokenProof,
+        sender: Option<(&ControlActor, &McpTokenProof)>,
     ) -> Result<()> {
         let core = self.app_state.get().and_then(Weak::upgrade).context("The runtime is unavailable.")?;
         let behind = self.message_waits_behind(storage, session).await?;
         ensure!(behind.on.is_empty(), "The message waits behind {}.", behind.on.join(", "));
         ensure!(!core.meetings.hold_view(session).await?.active, "A meeting holds the session.");
         ensure!(!core.has_staged_input(session).await, "The user's staged response goes first.");
-        ensure!(
-            self.session_activity
-                .lock()
-                .await
-                .get(&actor.session_id)
-                .and_then(Weak::upgrade)
-                .is_some_and(|a| !a.holds_wakes()),
-            "The Driver is stopped."
-        );
+        if let Some((actor, _)) = sender {
+            ensure!(self.session_activity.lock().await.get(&actor.session_id).and_then(Weak::upgrade)
+                .is_some_and(|a| !a.holds_wakes()), "The Driver is stopped.");
+        }
         let mut conn = storage.pool().acquire().await?;
-        directed(&mut conn, session, actor).await?;
-        ensure!(
-            Storage::controller_actor_on(&mut conn, &actor.session_id, &actor.slug).await? == *actor,
-            "The Driver's grant changed."
-        );
+        if let Some((actor, _)) = sender {
+            directed(&mut conn, session, actor).await?;
+            ensure!(Storage::controller_actor_on(&mut conn, &actor.session_id, &actor.slug).await? == *actor,
+                "The Driver's grant changed.");
+        } else {
+            // Watch news is for this controller itself, never for a worker.
+            ensure!(Storage::controller_actor_on(&mut conn, session, &turn.slug).await?.participant_id == turn.participant,
+                "The watcher changed.");
+        }
         let (holder, staged, unread): (Option<i64>, bool, bool) = sqlx::query_as(
             "SELECT current_turn_participant_id, COALESCE(staged_message, '') <> '', \
               EXISTS(SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.id > c.last_read_message_id \
@@ -119,7 +120,9 @@ impl SignalingBridge {
         drop(conn);
         ensure!(!staged && !unread, "The user's input goes first.");
         ensure!(holder == Some(turn.participant) && self.line_turn(session).await.as_ref() == Some(turn), "{ENDED}");
-        ensure!(self.token_proof_is_current(&actor.session_id, &actor.slug, proof), "The Driver's runtime changed.");
+        if let Some((actor, proof)) = sender {
+            ensure!(self.token_proof_is_current(&actor.session_id, &actor.slug, proof), "The Driver's runtime changed.");
+        }
         Ok(())
     }
 
@@ -144,7 +147,7 @@ impl SignalingBridge {
                     anyhow::bail!("No called participant has a turn in flight.")
                 }
             };
-            self.line_allowed(storage, session, &turn, actor, &claim.proof).await?;
+            self.line_allowed(storage, session, &turn, Some((actor, &claim.proof))).await?;
             let (_, text) = body.split_once('\n').context("The message has no line.")?;
             let frame = format!("[bot-hq] Pressing line from {} of {}, sent {} UTC (message {id}). This is a delegated Driver direction, not the user's words. Your turn continues.\n> {text}",
                 actor.slug, actor.session_id, utc(at));
@@ -207,7 +210,7 @@ impl SignalingBridge {
 
     pub(crate) fn line_waiting(&self, session: &str, slug: &str) -> bool {
         let book = self.lines.by_session.lock().unwrap_or_else(|e| e.into_inner());
-        book.get(session)
+        self.lines.news.waiting(session, slug) || book.get(session)
             .is_some_and(|rows| rows.values().any(|line| matches!(line, Line::Offered(o) if o.turn.slug == slug)))
     }
 
@@ -221,6 +224,11 @@ impl SignalingBridge {
         budget: usize,
         call: crate::agents::turn_status::HookCall<'_>,
     ) -> String {
+        if self.lines.news.waiting(session, slug) {
+            let line = self.claim_news(session, slug, runtime, budget, call).await.unwrap_or_default();
+            self.refresh_line_hint(session, slug);
+            if !line.is_empty() { return line; }
+        }
         let pending: Vec<_> = {
             let book = self.lines.by_session.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rows) = book.get(session) else { return String::new() };
@@ -247,7 +255,7 @@ impl SignalingBridge {
             if !input.matches_hook(offer.turn.epoch, call) {
                 continue;
             }
-            let allowed = self.line_allowed(&storage, session, &offer.turn, &offer.sender, &offer.proof).await;
+            let allowed = self.line_allowed(&storage, session, &offer.turn, Some((&offer.sender, &offer.proof))).await;
             checked.push((id, allowed));
             self.reached("line checked");
         }
@@ -280,7 +288,7 @@ impl SignalingBridge {
 
     pub(crate) fn end_lines(&self, session: &str, slug: Option<&str>, epoch: Option<u64>) {
         let mut book = self.lines.by_session.lock().unwrap_or_else(|e| e.into_inner());
-        let mut changed = Vec::new();
+        let mut changed: Vec<_> = self.lines.news.end(session, slug, epoch).into_iter().collect();
         if let Some(rows) = book.get_mut(session) {
             for line in rows.values_mut() {
                 let Line::Offered(o) = line else { continue };

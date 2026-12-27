@@ -493,7 +493,7 @@ impl SignalingBridge {
 
 /// Text to show: cleaned whole, then cut — a secret cut in half would no
 /// longer be recognized.
-fn clean_line(text: &str, bytes: usize) -> String {
+pub(super) fn clean_line(text: &str, bytes: usize) -> String {
     line(&crate::policy::secret_scan::redact(text), bytes)
 }
 

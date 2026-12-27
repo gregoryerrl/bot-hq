@@ -92,7 +92,7 @@ pub(super) fn help(topic: Option<&str>) -> anyhow::Result<Value> {
             "document" => "heading selects a section, lines a 1-based range and grep matching lines. Leave offset_bytes out for a part.",
             "delivery" | "send" => "deliver: next_tool also offers one line of at most 600 characters to a running participant in a session you direct, once a minute per target. User input and all stops come first. Ordinary delivery stays queued. On Codex the step must return.",
             "inbox" => "With whole:true, cards includes current choices once each, urgent then oldest. Events link by choice_id. A complete card has the unpaged choice body and sha256 for answer. For summary:true read choice first. See whole_count, summary_count and cards_left_out. With ack:true, acknowledged means the returned marks moved together. If the reply was lost, find the inbox audit row and read events with since_id set to each old cursor in before. Stop at its after mark. This recovers retained events, not the original card snapshots.",
-            "watch" => "For event watches wake defaults to false. For conditions see help {topic: conditions}.",
+            "watch" => "For event watches wake defaults to false. During a running turn, a waking watch can also send one line of news with a tool call, once a minute across watches. This does not acknowledge the news or replace the wake. For conditions see help {topic: conditions}.",
             "restart" => "Use request_id for retries of the same installation request. max_wait_secs bounds the wait for quiet, 60–7200 seconds.",
             _ => "",
         };

@@ -388,6 +388,21 @@ impl SignalingBridge {
         request: AppControlRequest,
         proof: Option<&McpTokenProof>,
     ) -> Result<Value> {
+        let reading = match &request {
+            AppControlRequest::Inbox { .. } | AppControlRequest::Events { .. } | AppControlRequest::Ack { .. } =>
+                self.reading_news(source_session, source_slug).await,
+            _ => None,
+        };
+        let result = Box::pin(self.control_reply(source_session, source_slug, request, proof)).await;
+        if let (Some(reading), Ok(reply)) = (&reading, &result) {
+            reading.shown(reply);
+        }
+        result
+    }
+
+    async fn control_reply(
+        &self, source_session: &str, source_slug: &str, request: AppControlRequest, proof: Option<&McpTokenProof>,
+    ) -> Result<Value> {
         // The tool grant was checked in call_tool. Static help never reads
         // or acts on a session and needs neither an address list nor an audit.
         if let AppControlRequest::Help { topic } = &request {

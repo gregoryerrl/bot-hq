@@ -314,3 +314,160 @@ async fn pressing_line_hint_survives_a_new_offer_during_removal() {
     assert!(!hint.exists());
     h.f.end().await;
 }
+
+// A watcher is the holder of the running turn here. Use the same real
+// controller and hook paths as the sender and recipient tests above.
+async fn watching(claude: bool, wake: bool) -> (Held, u64) {
+    let (h, runtime) = working_with(claude).await;
+    h.room("worker").await;
+    sqlx::query("UPDATE session_participants SET capabilities = json_insert(capabilities, '$[#]', 'control_bot_hq') WHERE id = ?")
+        .bind(h.f.rows[0].id).execute(h.f.state.storage.pool()).await.unwrap();
+    driver_rpc(&h.f.state, json!({"action":"watch","request_id":"main","sessions":["worker"],"wake":wake})).await.unwrap();
+    (h, runtime)
+}
+
+async fn news(h: &Held, kind: &str, reference: Option<&str>) -> i64 {
+    let (bridge, storage) = (&h.f.state.bridge, &h.f.state.storage);
+    let id = storage.insert_control_event(&crate::storage::NewControlEvent {
+        session_id:"worker".into(), kind:kind.into(), ref_id:reference.map(str::to_string), ..Default::default()
+    }).await.unwrap();
+    let event = storage.control_event_by_id(id).await.unwrap().unwrap();
+    bridge.control_event_journal_for_tests().watches().on_event(bridge, storage, &event).await;
+    id
+}
+
+#[tokio::test]
+async fn watch_news_rides_once_without_spending_the_wake_or_the_cursor() {
+    for claude in [false,true] {
+        let (h, runtime) = watching(claude, true).await;
+        let (s, bridge) = (&h.f.state.storage, &h.f.state.bridge);
+        let participant = h.f.rows[0].id;
+        let watch = || s.control_watch(participant, "main");
+        let before = watch().await.unwrap().unwrap().cursor;
+        let one = news(&h, "halt_declared", None).await;
+        news(&h, "session_closed", None).await;
+        assert!(bridge.line_waiting("s1","hands"));
+        let call = if claude {HookCall::Claude("current")} else {HookCall::Codex("current")};
+        assert!(bridge.claim_lines("s1","hands",runtime + 1,9000,call).await.is_empty());
+        assert!(bridge.claim_lines("s1","hands",runtime,9000,HookCall::Codex("stale")).await.is_empty());
+        assert!(bridge.claim_lines("s1","hands",runtime,3,call).await.is_empty());
+        let claims = futures::future::join_all((0..11).map(|_| bridge.claim_lines("s1","hands",runtime,9000,call))).await;
+        let shown: Vec<_> = claims.iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(shown.len(), 1, "{claims:?}");
+        assert!(shown[0].starts_with("[bot-hq] While you work:") && shown[0].contains("1 halt") && shown[0].contains("worker") && shown[0].contains("inbox"), "{shown:?}");
+        let held = watch().await.unwrap().unwrap();
+        assert_eq!((held.pending_since, held.cursor, held.woke_for), (Some(one), before, None));
+        news(&h, "halt_declared", None).await;
+        assert!(bridge.claim_lines("s1","hands",runtime,9000,call).await.is_empty(), "one line a minute");
+        h.f.end().await;
+    }
+}
+
+#[tokio::test]
+async fn watch_news_respects_the_card_delay_and_skips_a_withdrawal() {
+    let (h,runtime) = watching(false,true).await;
+    let (s, bridge) = (&h.f.state.storage, &h.f.state.bridge);
+    for key in ["gone","wait"] {
+        s.insert_tray_entry("worker",key,"hands",crate::storage::QuestionKind::Choice,
+            &format!("{key} now?\n{}",crate::policy::secret_scan::CANARY_ASSIGNMENT),None,None,None).await.unwrap();
+        news(&h,"decision_pending",Some(key)).await;
+    }
+    let claim = || bridge.claim_lines("s1","hands",runtime,9000,HookCall::Codex("current"));
+    assert!(claim().await.is_empty());
+    sqlx::query("UPDATE session_tray SET asked_at = '2020-01-01T00:00:00.000Z', status = CASE choice_id WHEN 'gone' THEN 'withdrawn' ELSE status END")
+        .execute(s.pool()).await.unwrap();
+    let line = claim().await;
+    assert!(line.contains("1 card") && line.contains("wait now?") && !line.contains("gone"), "{line}");
+    assert!(!line.contains(crate::policy::secret_scan::CANARY_VALUE) && !line.contains('\n'));
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn watch_news_omits_passive_and_read_events_but_still_names_the_next_one() {
+    for read in ["passive","events","inbox","ack"] {
+        let (h,runtime) = watching(false,read != "passive").await;
+        let bridge = &h.f.state.bridge;
+        let one = news(&h, "halt_declared", None).await;
+        if read != "passive" {
+            let args = if read == "ack" { json!({"action":"ack","request_id":"main","up_to":one}) } else { json!({"action":read}) };
+            driver_rpc(&h.f.state, args).await.unwrap();
+        }
+        let claim = || bridge.claim_lines("s1","hands",runtime,9000,HookCall::Codex("current"));
+        assert!(claim().await.is_empty(), "{read}");
+        if read != "passive" {
+            news(&h, "session_closed", None).await;
+            let line = claim().await;
+            assert!(line.contains("worker") && !line.contains("halt"), "{read} {line}");
+        }
+        h.f.end().await;
+    }
+}
+
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn watch_news_rechecks_a_read_or_stop_before_the_hook_handoff() {
+    for how in ["inbox", "ack", "stage", "revoked", "paused", "other turn"] {
+        let (h, runtime) = watching(false,true).await;
+        news(&h, "halt_declared", None).await;
+        let core = h.f.state.clone();
+        h.f.state.bridge.at("news checked", move || {
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(async {
+                match how {
+                    "inbox" | "ack" => {
+                        let read = driver_rpc(&core, json!({"action":"inbox","ack":how=="ack"})).await.unwrap();
+                        assert_eq!(read["result"]["events"][0]["kind"], "halt_declared");
+                    }
+                    "stage" => core.stage_user_response("s1","first",vec![],None).await.unwrap(),
+                    "revoked" => {
+                        sqlx::query("UPDATE session_participants SET capabilities='[]' WHERE session_id='s1'")
+                            .execute(core.storage.pool()).await.unwrap();
+                    }
+                    "paused" => core.sessions.lock().await["s1"].activity.set_paused(true),
+                    _ => core.sessions.lock().await["s1"].activity.mark_busy_for_epoch("hands", 987),
+                }
+            }));
+        });
+        let line = h.f.state.bridge.claim_lines("s1","hands",runtime,9000,HookCall::Codex("current")).await;
+        assert!(line.is_empty(), "{how}: {line}");
+        h.f.end().await;
+    }
+}
+
+#[tokio::test]
+async fn watch_news_an_urgent_card_and_a_condition_share_the_line() {
+    let (h, runtime) = watching(false,true).await;
+    let (s, bridge) = (&h.f.state.storage, &h.f.state.bridge);
+    s.insert_tray_entry("worker","now","hands",crate::storage::QuestionKind::Approval,"Drop it?",None,None,None).await.unwrap();
+    sqlx::query("UPDATE session_tray SET urgent_reason = 'live' WHERE choice_id = 'now'").execute(s.pool()).await.unwrap();
+    news(&h,"decision_pending",Some("now")).await;
+    news(&h,"gate_urgent",Some("now")).await;
+    let ahead = |m| (chrono::Utc::now() + chrono::Duration::minutes(m)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    driver_rpc(&h.f.state, json!({"action":"watch","request_id":"time","condition":{"kind":"time","at":ahead(5)},"deadline":ahead(15)})).await.unwrap();
+    let w = s.control_watch(h.f.rows[0].id,"time").await.unwrap().unwrap();
+    let event = s.end_condition_watch(w.id, "met", &crate::storage::NewControlEvent {
+        session_id:crate::storage::condition_event_session("time"), kind:"condition_met".into(),
+        ref_id:Some(crate::storage::condition_event_ref(w.id,w.participant_id)),source_session:Some("s1".into()),
+        source_slug:Some("hands".into()), ..Default::default()
+    }).await.unwrap().unwrap();
+    bridge.control_event_journal_for_tests().watches().on_event(bridge,s,&event).await;
+    let line = bridge.claim_lines("s1","hands",runtime,9000,HookCall::Codex("current")).await;
+    assert!(line.contains("1 card") && line.contains("urgent") && line.contains("1 condition"), "{line}");
+    assert!(s.control_watch_by_id(w.id).await.unwrap().is_some());
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn watch_news_skips_an_urgent_event_after_the_inbox_showed_its_card() {
+    let (h, runtime) = watching(false, true).await;
+    let s = &h.f.state.storage;
+    s.insert_tray_entry("worker", "shown", "hands", crate::storage::QuestionKind::Approval, "Go?", None, None, None).await.unwrap();
+    sqlx::query("UPDATE session_tray SET urgent_reason = 'live' WHERE choice_id = 'shown'").execute(s.pool()).await.unwrap();
+    let page = driver_rpc(&h.f.state, json!({"action":"inbox"})).await.unwrap();
+    assert_eq!(page["result"]["cards"][0]["choice_id"], "shown");
+    // The open card was visible before the journal delivered either event.
+    news(&h, "gate_urgent", Some("shown")).await;
+    news(&h, "decision_pending", Some("shown")).await;
+    news(&h, "halt_declared", None).await;
+    let line = h.f.state.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current")).await;
+    assert!(line.contains("1 halt") && !line.contains("card") && !line.contains("Go?"), "{line}");
+    h.f.end().await;
+}
