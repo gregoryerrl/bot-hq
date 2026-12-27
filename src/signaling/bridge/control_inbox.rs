@@ -67,8 +67,8 @@ struct Taken {
 struct Scan {
     listed: Vec<Taken>,
     counts: BTreeMap<String, BTreeMap<String, i64>>,
-    /// The journal's own rows: `(count, first id, last id)` by kind.
-    markers: BTreeMap<String, (i64, i64, i64)>,
+    /// The journal's own rows by kind.
+    markers: crate::storage::JournalMarkers,
     /// Per watch, the first event it takes in a session not asked for.
     elsewhere: HashMap<usize, i64>,
     events_elsewhere: i64,
@@ -184,8 +184,7 @@ impl SignalingBridge {
             for event in page.into_iter().filter(|e| e.id <= frontier) {
                 let takes = |w: &ControlWatch| event.id > w.cursor && watch_matches(w, &event, &controllers);
                 if event.session_id == JOURNAL_SESSION {
-                    let marker = scan.markers.entry(event.kind).or_insert((0, event.id, event.id));
-                    *marker = (marker.0 + 1, marker.1, event.id);
+                    scan.markers.record(&event);
                     continue;
                 }
                 if !condition_row_visible(&event, actor) {
@@ -251,7 +250,7 @@ impl SignalingBridge {
                 "marks": marks(&watches, &scan, shown),
                 "truncated": truncated,
                 "more_after": (scan.reached < frontier).then_some(scan.reached),
-                "markers": scan.markers.iter().map(|(kind, (n, first, last))| (kind.clone(), json!({"count": n, "first_id": first, "last_id": last}))).collect::<Map<_, _>>(),
+                "markers": scan.markers,
                 "note": note(&watches),
             });
             // Budget the actual receipt before either a halt or a card
@@ -696,6 +695,8 @@ mod tests {
         assert_eq!(read["events"][2]["text"], "READY at last");
         assert_eq!(read["counts"], json!({"t": {"decision_pending": 1, "health": 1, "message": 3}}), "an answered card and a stall are numbers");
         assert_eq!(read["markers"]["journal_restart"]["count"], 1);
+        assert!(read["markers"]["journal_restart"]["first_at"].is_string());
+        assert!(read["markers"]["journal_restart"]["last_at"].is_string());
         assert_eq!(read["cards"], json!([]), "shown once");
         assert_eq!((&read["marks"], &read["truncated"], &read["more_after"]), (&json!({"all": last}), &json!(false), &Value::Null));
         // The read moved nothing.

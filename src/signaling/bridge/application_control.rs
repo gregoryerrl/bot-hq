@@ -972,13 +972,13 @@ impl SignalingBridge {
                 let mask = super::account_mask::AccountMask::read(storage).await?;
                 // A condition's end is its owner's alone (B3.1).
                 let cost = |e: &crate::storage::ControlEvent| condition_row_visible(e, actor).then(|| event_shown(e, &mask).1);
+                let mut markers = crate::storage::JournalMarkers::default();
                 let page = storage
-                    .control_events_page_for(since_id, sessions.as_deref(), kinds.as_deref(), limit.unwrap_or(50), EVENTS_ROOM_BYTES, &cost)
+                    .scan_control_events(since_id, sessions.as_deref(), kinds.as_deref(), limit.unwrap_or(50), (EVENTS_ROOM_BYTES - 512, &cost), Some(&mut markers))
                     .await?;
                 let events: Vec<Value> = page.events.iter().map(|e| event_shown(e, &mask).0).collect();
-                let markers: Vec<Value> = page.markers.iter().map(|e| event_shown(e, &mask).0).collect();
                 json!({"events": events, "scanned": page.scanned, "next_since_id": page.next_since_id, "more": page.more, "truncated": page.truncated, "markers": markers,
-                    "note": "A read: no cursor moved, nothing delivered. The page holds up to limit rows that pass the filters; next_since_id is the last journal id gone over to find them (at most 20000 in a call), so a page without a match still progresses, and more says that rows after it remain. truncated means rows between since_id and the oldest retained row were swept; markers lists the journal_restart / journal_gap rows among those gone over whatever the filters — events before a restart marker, or counted by a gap row, may be missing, and the pending decisions / standing halts re-listed after a restart repeat earlier rows: (kind, session_id, ref_id) identifies a decision or a halt."})
+                    "note": "A read: no cursor moved, nothing delivered. The page holds up to limit rows that pass the filters; next_since_id is the last journal id gone over to find them (at most 20000 in a call), so a page without a match still progresses, and more says that rows after it remain. truncated means rows between since_id and the oldest retained row were swept; markers summarizes scanned journal_restart / journal_gap rows unless shown whole (name the kind and include * if filtering sessions) — events before a restart marker, or counted by a gap row, may be missing, and the pending decisions / standing halts re-listed after a restart repeat earlier rows: (kind, session_id, ref_id) identifies a decision or a halt."})
             }
         };
         anyhow::ensure!(
@@ -1455,17 +1455,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn events_fold_markers_except_the_requested_kind() {
+        use crate::storage::{NewControlEvent, JOURNAL_SESSION};
+        let r = super::super::control_conditions::tests::rig().await;
+        let mut ids = Vec::new();
+        for kind in ["journal_gap", "journal_restart", "journal_gap", "message", "journal_restart"] {
+            let session = if kind == "message" { "t" } else { JOURNAL_SESSION };
+            ids.push(r.storage.insert_control_event(&NewControlEvent {
+                session_id: session.into(), kind: kind.into(), detail: Some("whole".into()), ..Default::default()
+            }).await.unwrap());
+        }
+        // The times belong to the endpoint ids even if the clock moved back.
+        for (i, at) in [(0, "2099-01-02T00:00:00Z"), (2, "2099-01-01T00:00:00Z")] {
+            sqlx::query("UPDATE control_events SET at = ? WHERE id = ?").bind(at).bind(ids[i]).execute(r.storage.pool()).await.unwrap();
+        }
+        let page = asked(&r, json!({"action":"events","limit":1})).await.unwrap();
+        assert_eq!(page["events"][0]["id"], ids[3]);
+        assert_eq!(page["next_since_id"], ids[3]);
+        assert_eq!(page["markers"]["journal_gap"], json!({"count":2, "first_id":ids[0], "last_id":ids[2],
+            "first_at":"2099-01-02T00:00:00Z", "last_at":"2099-01-01T00:00:00Z"}));
+        assert_eq!(page["markers"]["journal_restart"]["count"], 1);
+        let tail = asked(&r, json!({"action":"events","since_id":ids[3],"limit":1})).await.unwrap();
+        assert_eq!(tail["events"], json!([]));
+        assert_eq!(tail["markers"]["journal_restart"]["first_id"], ids[4]);
+        assert_eq!(tail["next_since_id"], ids[4]);
+        let first = asked(&r, json!({"action":"events","sessions":["t","*"],"kinds":["message","journal_restart"],"limit":1})).await.unwrap();
+        assert_eq!(first["events"][0]["id"], ids[1]);
+        assert_eq!(first["events"][0]["detail"], "whole");
+        assert_eq!(first["markers"]["journal_gap"]["count"], 1);
+        assert!(first["markers"].get("journal_restart").is_none());
+        let next = asked(&r, json!({"action":"events","kinds":["journal_restart"],"since_id":ids[1],"limit":1})).await.unwrap();
+        assert_eq!(next["events"][0]["id"], ids[4]);
+        assert_eq!(next["markers"]["journal_gap"]["first_id"], ids[2]);
+    }
+
     /// A page of long texts stays inside a reply, its markers with it; the row
     /// left out opens the next page, and one far too long is cut.
     #[tokio::test]
     async fn an_events_page_stays_inside_the_reply() {
         use crate::storage::{NewControlEvent, JOURNAL_SESSION};
         let r = super::super::control_conditions::tests::rig().await;
-        let row = |session: &str, detail: String| NewControlEvent { session_id: session.into(), kind: "message".into(), detail: Some(detail), ..Default::default() };
+        let row = |session: &str, detail: String| NewControlEvent { session_id: session.into(), kind: if session == JOURNAL_SESSION { "journal_gap" } else { "message" }.into(), detail: Some(detail), ..Default::default() };
         let mut ids = Vec::new();
         for n in 0..100 {
             let session = if n % 10 == 9 { JOURNAL_SESSION } else { "t" };
-            ids.push(r.storage.insert_control_event(&row(session, "\"é\u{1}\n ".repeat(140))).await.unwrap());
+            let id = r.storage.insert_control_event(&row(session, "\"é\u{1}\n ".repeat(140))).await.unwrap();
+            if session != JOURNAL_SESSION { ids.push(id); }
         }
         let long = r.storage.insert_control_event(&row("t", "\u{1}".repeat(60_000))).await.unwrap();
         ids.push(long);
@@ -1480,9 +1516,9 @@ mod tests {
                 assert_eq!((cut["detail"].as_str().unwrap().len(), &cut["detail_bytes"]), (200, &json!(60_000)));
             }
             walked.extend(shown.iter().map(|e| e["id"].as_i64().unwrap()));
-            markers += page["markers"].as_array().unwrap().len();
-            assert_eq!(page["next_since_id"], json!(walked.last().unwrap()));
-            at = walked[walked.len() - 1];
+            markers += page["markers"]["journal_gap"]["count"].as_i64().unwrap_or_default();
+            assert!(page["next_since_id"].as_i64().unwrap() > at);
+            at = page["next_since_id"].as_i64().unwrap();
             if page["more"] == json!(false) {
                 break;
             }

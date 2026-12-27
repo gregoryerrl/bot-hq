@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Journal pages summarize restarts and gaps.** Drivers see how many
+occurred and when the first and last occurred. To read the individual
+entries, request the kind in `events`.
+
 **Document searches show the newest matches first.** Both readers keep
 the lines on each page in document order. Each page fits in 8 KiB and
 gives the number of earlier matches and the range to read next.

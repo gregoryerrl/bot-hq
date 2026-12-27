@@ -99,8 +99,11 @@ impl SignalingBridge {
         .bind(frontier)
         .fetch_all(storage.pool())
         .await?;
-        let markers: Vec<(String, i64, i64, i64)> = sqlx::query_as(
-            "SELECT kind, COUNT(*), MIN(id), MAX(id) FROM control_events WHERE session_id = ? AND id > ? AND id <= ? GROUP BY kind ORDER BY kind",
+        let markers: Vec<(String, i64, i64, String, i64, String)> = sqlx::query_as(
+            "WITH spans AS (SELECT kind, COUNT(*) AS n, MIN(id) AS lo, MAX(id) AS hi \
+             FROM control_events WHERE session_id = ? AND id > ? AND id <= ? GROUP BY kind) \
+             SELECT spans.kind, n, lo, first.at, hi, last.at FROM spans \
+             JOIN control_events first ON first.id = lo JOIN control_events last ON last.id = hi",
         )
         .bind(crate::storage::JOURNAL_SESSION)
         .bind(mark)
@@ -112,7 +115,9 @@ impl SignalingBridge {
             "mark": {"since_id": mark, "at": mark_at, "source": source},
             "next_since_id": frontier,
             "truncated": oldest.is_some_and(|oldest| mark.saturating_add(1) < oldest),
-            "markers": markers.into_iter().map(|(kind, count, first, last)| (kind, json!({"count": count, "first_id": first, "last_id": last}))).collect::<Map<_, _>>(),
+            "markers": crate::storage::JournalMarkers(markers.into_iter().map(|(kind, count, first_id, first_at, last_id, last_at)| {
+                (kind, crate::storage::JournalSpan { count, first_id, first_at, last_id, last_at })
+            }).collect()),
             "events": counts.into_iter().map(|(kind, count)| (kind, json!(count))).collect::<Map<_, _>>(),
         });
         let halt = match native {
@@ -879,6 +884,8 @@ mod tests {
         let read = since(&r, "t", SinceFrom::Id(mark)).await;
         assert!(serde_json::to_vec(&read).unwrap().len() <= SINCE_MAX_BYTES);
         assert_eq!(read["markers"]["journal_gap"]["count"], json!(400));
+        assert!(read["markers"]["journal_gap"]["first_at"].is_string());
+        assert!(read["markers"]["journal_gap"]["last_at"].is_string());
         assert_eq!(read["markers"]["journal_restart"]["count"], json!(1));
         assert_eq!(read["cut"], json!(false));
     }

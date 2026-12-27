@@ -1692,9 +1692,12 @@ progresses, `more` says whether rows remain behind it, `truncated` says rows bet
 were swept (7 days / 50,000 rows), a halt's `detail` is its first 200 bytes
 (`detail_bytes` gives its length; the row keeps the whole redacted reason up to
 16 KiB, `halt_detail`, and Day and Records show the same 200:
-`ControlEvent::detail_shown`), `markers` lists the journal's own
-`journal_restart`/`journal_gap` rows among those gone over whatever the filters
-(a filtered page must not consume the only loss evidence), and it moves no
+`ControlEvent::detail_shown`). The journal's own `journal_restart` and
+`journal_gap` rows appear in `markers` by kind, with a count and the first
+and last ids and their times, as in `since` and `inbox`. They cover the rows
+scanned even on a filtered page and take no match slots. A marker requested
+by kind that passes the session filter (`*` for the journal) appears once
+as a regular event instead. The read moves no
 cursor and delivers nothing. A runtime a restart's stop ends is journaled as
 `health` `dead:restart`, not `dead` (the restart barrier parks the deals before
 the stop); a default watch wakes for either. Durability is the broadcast's — it fires after the

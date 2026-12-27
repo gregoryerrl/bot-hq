@@ -77,6 +77,32 @@ pub struct NewControlEvent {
     pub source_slug: Option<String>,
 }
 
+/// A page keeps both endpoint times by id, even across a clock correction.
+#[derive(Debug, Serialize)]
+pub struct JournalSpan {
+    pub count: i64,
+    pub first_id: i64,
+    pub first_at: String,
+    pub last_id: i64,
+    pub last_at: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(transparent)]
+pub struct JournalMarkers(pub std::collections::BTreeMap<String, JournalSpan>);
+
+impl JournalMarkers {
+    pub fn record(&mut self, row: &ControlEvent) {
+        self.0.entry(row.kind.clone()).and_modify(|span| {
+            span.count += 1;
+            span.last_id = row.id;
+            span.last_at.clone_from(&row.at);
+        }).or_insert_with(|| JournalSpan {
+            count: 1, first_id: row.id, first_at: row.at.clone(), last_id: row.id, last_at: row.at.clone(),
+        });
+    }
+}
+
 /// One forward page: the rows that passed the filters among the `scanned`
 /// rows gone over after `since_id`; `next_since_id` is the LAST ID GONE OVER
 /// (so a page without a match still progresses), or `since_id` when there was
@@ -287,6 +313,20 @@ impl Storage {
         room: usize,
         cost: EventCost<'_>,
     ) -> Result<ControlEventPage> {
+        self.scan_control_events(since_id, sessions, kinds, limit, (room, cost), None).await
+    }
+
+    /// With a summary, implicit markers take neither a match slot nor row
+    /// space. Explicit marker kinds use one normal slot and are shown once.
+    pub(crate) async fn scan_control_events(
+        &self,
+        since_id: i64,
+        sessions: Option<&[String]>,
+        kinds: Option<&[String]>,
+        limit: usize,
+        (room, cost): (usize, EventCost<'_>),
+        mut summary: Option<&mut JournalMarkers>,
+    ) -> Result<ControlEventPage> {
         const CHUNK: usize = 1_000;
         let limit = limit.clamp(1, CONTROL_EVENT_PAGE_MAX);
         let mut page = ControlEventPage { events: Vec::new(), scanned: 0, next_since_id: since_id, more: false, truncated: false, markers: Vec::new() };
@@ -307,8 +347,15 @@ impl Storage {
             .await?;
             let end = rows.len() < asked;
             for row in rows {
-                let marker = row.session_id == JOURNAL_SESSION;
+                let journal = row.session_id == JOURNAL_SESSION;
+                let marker = journal && summary.is_none();
                 let matched = sessions.is_none_or(|s| s.contains(&row.session_id)) && kinds.is_none_or(|k| k.contains(&row.kind));
+                if let Some(markers) = summary.as_deref_mut().filter(|_| journal && !(matched && kinds.is_some())) {
+                    markers.record(&row);
+                    page.scanned += 1;
+                    page.next_since_id = row.id;
+                    continue;
+                }
                 let shown = if marker || matched { cost(&row) } else { None };
                 if let Some(bytes) = shown {
                     let bytes = bytes.saturating_mul(usize::from(marker) + usize::from(matched));
