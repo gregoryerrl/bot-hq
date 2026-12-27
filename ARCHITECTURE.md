@@ -346,6 +346,16 @@ System-prompt layering at session spawn (`src/core/session.rs::read_system_promp
    rc3 D3; nothing editable comes after it)
 7. Resolved policy directive block (forbidden words list, push-gate
    mode, etc.)
+
+Layer 1 (step 3) keeps shared rules including approval boundaries, listed
+reads and handoffs. Layer 2 (step 6) adds operating instructions independently
+for library writers, question and approval senders, participants who may halt
+or close, gated command callers and reviewers who can file findings. It uses
+the same capability snapshot as the grant and refusal lines, including for
+custom roles. Without roster facts step 6 remains absent. Startup tests count
+UTF-8 bytes for shared plus selected rules before project substitution, separate
+from the existing grant, refusal and roster text.
+
 Every step is additive. There used to be a step that took something
 away — for native agents only, `strip_claude_code_tool_inventory` removed
 the CLI tool inventory from the role prompt and `NATIVE_TOOL_ADDENDUM`

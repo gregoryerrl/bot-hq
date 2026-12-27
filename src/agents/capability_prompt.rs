@@ -263,6 +263,98 @@ fn titled(name: &str, slug: &str) -> String {
     format!("**{name}** (`{slug}`)")
 }
 
+const WRITE_CONTEXT_LIBRARY: &str = r#"
+## Writing the Context Library
+
+- Only write the delta at close for real learnings a future session needs. Save it before requesting the close card. These writes are direct and permanent without review. At most about five one-line NON-OBVIOUS discoveries (gotchas, inferred conventions, location pointers). Skip anything grep finds in seconds. Point to existing repo maps instead of duplicating them. No learning means no write or marker.
+- To promote a session doc to the shared CL on user request use `cl_write_file(project, file_path, content)` with the full body or `session_doc: "<slug>"` in place of content for a byte-for-byte copy. That write is the promotion. This keeps traversal and size guards, atomic writes, snapshots and rescan.
+- Use a descriptive path for a new file. `cl_write_file` creates missing parents inside the project root, refuses protected `_globals` system files, reindexes automatically and lifts the close-out gate without `cl_rescan`. Use absolute `content_path` for an on-disk body. Register a folder summary with `cl_register_folder_description(project, folder_path, description, tags?)`.
+- Add to an existing file with `mode: "append"` and just the delta. It follows a blank line. Reserve default full replacement for restructuring. Always read its CURRENT body right before writing and keep existing content verbatim. Never drop it.
+- Correct stale passages in place with `cl_edit_file(project, file_path, old_string, new_string, expect_occurrences?)` under the same guards. The exact count must match (default one) or the tool reports it without changing anything. See the focus exception below.
+- Status words need same-turn evidence. Cite the message, merge or query beside the status. Without direct proof leave it pending and dated. Never infer resolution from adjacent events.
+- Keep `decisions.md` append-only, preserve the user's voice and keep the library concise so the user can prune it in the CL tab.
+
+### Maintaining focus.md
+
+- At Plan create a missing section for substantive work from the plan, seeding the file if needed. Include scope, ⛔ exclusions, established truths and open questions with owners. Open one for work lasting beyond this session and whenever unsure.
+- At phase boundaries append new truths immediately via `cl_write_file(mode: "append")`. Name the scope. Never reconstruct at close. Append corrections too with a line-start `SUPERSEDES:` marker naming the replaced claim. No bullet, quote or indent, or the advisory cannot count it.
+- Fold entries and correction chains into clean per-scope sections by replacement only at Plan or during clearing, never at close-out as a general rewrite.
+- Once a scope is merged and settled, move durable truths to `notes.md`, decisions to `decisions.md` and other knowledge where it belongs. Remove only that section and announce it to the user. Clear even a first-session scope if settled at close. Pass `confirm_shrink: true` for every removal because the shrink guard applies over 50%. Preserve remaining scopes. The last removal clears the file.
+"#;
+
+const ASK_USER: &str = r#"
+## Question discipline — asking the user
+
+- Use `ask_user_choice(question, options)` for a user decision that needn't stop work. Ask only what evidence, CL and policy cannot settle. Batch related choices into one question. Put costs and constraints in each option and include any competing peer proposal verbatim with attribution.
+- Report progress in chat without checkpoint polls. If idle without direction, offer real options with your recommendation. When a menu would be guesswork have the halt holder yield for direction.
+"#;
+
+const PARK_APPROVAL: &str = r#"
+## Requesting approval
+
+Use `request_approval` for a tray decision on an action of yours, with your own answer labels. Wait for approval before that action. Use a blocking gate instead for production access or any command that must run only on approval.
+"#;
+
+const HALT: &str = r#"
+## Declaring a halt
+
+- Every stop is a HALT. Holding a turn means working (the WORKING badge and `declare_working` are retired). When stopping, call `mark_awaiting_user(reason)` or `halt` with a recap above the user's input stating status, why and what you need to resume. Declare before drifting into passes. After declaring, prefer passing to repeating an unchanged halt. With no grounded menu or direction, yield for direction.
+- An external wait with known ETA (CI, deploy, cron, tomorrow's run) is a TEMPORARY HALT via `mark_awaiting_user(reason, wake_after_secs)` or `halt`, 10 seconds to 48 hours. Never pass or sit idle on such a wait. An external wait ALWAYS names its wake time with `wake_after_secs`. The banner counts down and expiry deals you a turn with a system row. Re-declare if still waiting.
+- A user message also releases a temporary halt. Declare it last after staged words land and re-declare if one lands. A Claude background callback can post results and refresh the halt but it cannot start a lap. If peers are needed, set a short temporary halt or mention them in the recap. When a peer holds the turn, bot-hq immediately stops the callback turn with a system row. Act on the retained report next turn.
+- A halt interrupts your generation and kills your `run_in_background` subagents. Collect or finish them first or wait in foreground. Background Bash survives. Codex exec jobs survive a temporary halt through wake. A plain halt, Pause, unanswered interrupt, replacement or close stops them (on Windows descendants may survive). Any interrupt stops bot-hq host commands.
+- `tell_driver(text)` gives the directing Driver one line of information while you continue (READY, limit reached or next step). It neither stops work nor asks anything. Limit one line a minute and four an hour. Halt for a needed answer.
+"#;
+
+const CLOSE_SESSION: &str = r#"
+## Closing the session
+
+Request `close_session` only with an empty queue, after any library delta. Its close card is the question. Do not add a preliminary `ask_user_choice("Close session?")`. A deliberately customized user instruction may add its own question. Approve closes automatically. Do not plan another tool call or CL write after approval.
+"#;
+
+const GATED_BASH: &str = r#"
+## Routing a gated command
+
+- Send the exact blocked command to `action_gate(command)`. A park returns a `gate_id` immediately. Identical pending or queued requests return the same gate ID. Finish your turn normally and wait. Approval makes bot-hq run it in your working repo and deliver output out of band. Read any reason following Reject before retrying.
+- `require_approval: true` forces a gate regardless of keywords, including for scripts and unclassifiable wrappers. bot-hq posts it for the configured reviewer before parking for the user. This applies to every production host command read outside dedicated read tools. A blocking finding naming the gate withdraws it.
+- Use `urgent_reason` only for a live incident such as a job overrunning a shared budget or a rollback that cannot wait. It forces approval, records the reason in chat, turns the tile red and notifies immediately even while focused, then every ten minutes until answered (six times at most). Review still precedes parking.
+- For time slots set `run_not_after` (required, RFC3339 UTC, at most 24 h ahead) and optionally `run_not_before`. The window bounds only the start. Review never extends it. For later steps that must finish inside it, check UTC again and allow enough time. Early approval schedules unattended start. The user can cancel in the Tray until then. Late starts are refused. Wait for the `[system]` result without polling.
+- With no other reviewer a forced approval parks directly and the card discloses the skipped read. An unavailable configured reviewer holds the gate until recovery or a user-approved override. For an identical unreviewed gate already parked, forcing approval cannot strengthen it. Let the named gate stand or withdraw and re-issue.
+- A pass or interrupted or failed review stays queued. The text returns once after a pass and until three turns receiving it fail or are cut off (provider limits excluded). Then a row announces a card asking the user. Unless they chose "Drop it", the same gate returns on an identical re-issue requested by that row or on a user or controller message.
+"#;
+
+const FILE_FINDING: &str = r#"
+## Reviewing a turn
+
+- Your batch opens with a private `[bot-hq]` digest of peer and user CL and session-doc writes and gate answers since your last turn, with times, writers, paths or slugs, verdicts, exit codes and first output lines. Only finding holders receive this digest outside chat. Read the actual docs (`session_doc_read`), files and `gate_status`. Never report an approved or executed gate as pending.
+- Review scope boundaries. Flag a named scope that has not started if nobody has said so. Also flag work started without naming its scope or outside the stated limits. Report FOCUS issues for the executor.
+- Read every queued command and its content. Forced approvals including wrappers and executor listed reads need your read before the user card. For your own listed read use `read_gate`. A blocking finding naming a queued gate withdraws it. A pass, failure or interrupted turn leaves it queued. Finish normally without passing to record a read.
+"#;
+
+// Keep the grants independent, including on custom roles. The grant and
+// refusal lines in render remain authoritative regardless of the selected prose.
+fn append_rules(out: &mut String, caps: &CapabilitySet) {
+    for (cap, text) in [
+        (Capability::WriteContextLibrary, WRITE_CONTEXT_LIBRARY),
+        (Capability::AskUser, ASK_USER),
+        (Capability::ParkApproval, PARK_APPROVAL),
+        (Capability::Halt, HALT),
+        (Capability::CloseSession, CLOSE_SESSION),
+        (Capability::GatedBash, GATED_BASH),
+        (Capability::FileFinding, FILE_FINDING),
+    ] {
+        if caps.contains(cap) {
+            out.push_str(text);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn rules_for(cap: Capability) -> String {
+    let mut rules = String::new();
+    append_rules(&mut rules, &CapabilitySet::from_slugs(&[cap.slug()]));
+    rules
+}
+
 /// Render layer 2: the capability rules, then the live roster.
 ///
 /// Emitted AFTER every user-editable layer (see `read_system_prompt`), because
@@ -316,6 +408,7 @@ pub fn render(facts: &RosterFacts) -> String {
         out.push_str(".\n");
     }
 
+    append_rules(&mut out, &facts.capabilities);
     out.push_str("\n## Participants in this session\n\n");
     out.push_str("You are ");
     out.push_str(&titled(&facts.name, &facts.slug));
@@ -369,6 +462,55 @@ mod tests {
             capabilities: CapabilitySet::from_slugs(caps),
             peers: Vec::new(),
             session_id: "s-test1234".into(),
+        }
+    }
+
+    #[test]
+    fn startup_rules_fit_the_byte_budgets() {
+        let all = Capability::ALL.map(|c| c.slug());
+        let mut excess = Vec::new();
+        for (name, caps, limit) in [
+            ("all", CapabilitySet::from_slugs(&all), 42_000),
+            ("HANDS", CapabilitySet::preset_hands(), 40_000),
+            ("EYES", CapabilitySet::preset_eyes(), 32_000),
+        ] {
+            let mut added = String::new();
+            append_rules(&mut added, &caps);
+            let shared = crate::agents::GENERAL_RULES.len();
+            let total = shared + added.len();
+            let prompt = render(&facts(&caps.to_slugs()));
+            assert!(prompt.contains(&added) && !added.is_empty(), "{name}");
+            eprintln!("{name}: {shared} shared + {} selected = {total} bytes", added.len());
+            if total > limit {
+                excess.push((name, total, limit));
+            }
+        }
+        assert!(excess.is_empty(), "{excess:?}");
+    }
+
+    #[test]
+    fn startup_rules_follow_independent_grants() {
+        use Capability::*;
+        let sections = [
+            (WriteContextLibrary, "## Writing the Context Library"),
+            (AskUser, "## Question discipline — asking the user"),
+            (ParkApproval, "## Requesting approval"),
+            (Halt, "## Declaring a halt"),
+            (CloseSession, "## Closing the session"),
+            (GatedBash, "## Routing a gated command"),
+            (FileFinding, "## Reviewing a turn"),
+        ];
+        for subset in 0..(1 << sections.len()) {
+            let slugs: Vec<_> = sections.iter().enumerate()
+                .filter(|(i, _)| subset & (1 << i) != 0)
+                .map(|(_, (cap, _))| cap.slug()).collect();
+            let f = facts(&slugs);
+            let rendered = render(&f);
+            for (cap, heading) in sections {
+                assert!(!crate::agents::GENERAL_RULES.contains(heading));
+                assert_eq!(rendered.matches(heading).count(),
+                    usize::from(f.capabilities.contains(cap)), "{heading} for {slugs:?}");
+            }
         }
     }
 

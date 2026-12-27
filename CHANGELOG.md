@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Shorter startup instructions.** Participants now receive the detailed
+steps for asking questions, requesting approval, halting, closing, writing the
+library, routing commands and reviewing work according to their permissions.
+Everyone still sees the shared safety rules. Permissions are unchanged.
+
 **Claude Code participants start with fewer tools.** Sessions omit twelve
 native tools that can schedule work, communicate outside the session record,
 save plugins or switch worktrees. Monitoring, task tracking and search stay

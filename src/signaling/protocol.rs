@@ -1427,7 +1427,8 @@ mod tests {
     fn a_run_window_bounds_only_the_start() {
         let gate = tool_descriptors().iter().find(|d| d.name == "action_gate").unwrap();
         let example = gate.input_schema["properties"]["run_not_after"]["description"].as_str().unwrap();
-        for text in [example, crate::agents::GENERAL_RULES] {
+        let rules = crate::agents::capability_prompt::rules_for(crate::agents::Capability::GatedBash);
+        for text in [example, rules.as_str()] {
             assert!(text.contains("The window bounds only the start."));
             assert!(text.contains("check UTC again"));
         }
