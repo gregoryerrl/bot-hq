@@ -27,6 +27,16 @@ use std::collections::{BTreeMap, HashMap};
 /// The most an `inbox` result takes, serialized.
 pub const INBOX_MAX_BYTES: usize = 4096;
 const WHOLE_BYTES: usize = 16 * 1024;
+
+/// Safe to return even if the address list remains unavailable.
+#[derive(Debug)]
+pub(super) struct UnreadInboxMask;
+
+impl std::fmt::Display for UnreadInboxMask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The account addresses needed to mask the inbox could not be read. Nothing was acknowledged")
+    }
+}
 /// The kinds shown as a number. Every other kind a watch takes is listed.
 pub(super) const COUNTED_KINDS: &[&str] = &["message", "activity", "doc_changed", "findings_changed", "phase_vote"];
 /// A card's command or question, and why it is urgent.
@@ -87,11 +97,12 @@ impl SignalingBridge {
         let frontier = storage.max_control_event_id().await?;
         let (result, watches) = self.inbox_page(storage, actor, sessions, frontier, SCAN_ROWS, whole, true).await?;
         let raw = Ok(json!({"audit_id":audit, "now":crate::storage::now_utc(), "actor":actor, "result":result}));
-        let after = super::account_mask::AccountMask::read(storage).await;
+        let after = super::account_mask::AccountMask::read(storage).await
+            .map_err(|_| anyhow::Error::msg(UnreadInboxMask))?;
         let reply = if whole {
-            super::account_mask::masked_pages(raw, before, after, "inbox")?
+            super::account_mask::masked_pages(raw, before, Ok(after), "inbox")?
         } else {
-            super::account_mask::masked(raw, after)?
+            super::account_mask::masked(raw, Ok(after))?
         };
         let limit = if whole { WHOLE_BYTES } else { INBOX_MAX_BYTES };
         anyhow::ensure!(serde_json::to_vec(&reply["result"])?.len() <= limit && serde_json::to_vec(&reply)?.len() <= 49_152,
@@ -285,7 +296,9 @@ impl SignalingBridge {
         &self, storage: &Storage, actor: &ControlActor, out: &mut Value,
         cards: Vec<(&SessionTrayEntry, Value)>,
     ) -> Result<()> {
-        let mask = super::account_mask::AccountMask::read(storage).await?;
+        let mask = super::account_mask::AccountMask::read(storage).await.map_err(|e| {
+            if out.get("acknowledged").is_some() { anyhow::Error::msg(UnreadInboxMask) } else { e }
+        })?;
         let mut required = std::collections::HashSet::new();
         for card in out["cards"].take().as_array().unwrap() {
             required.insert(card["choice_id"].as_str().unwrap().to_owned());

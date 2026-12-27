@@ -412,7 +412,7 @@ impl SignalingBridge {
         let result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof, &before)).await;
         // An acknowledging inbox masks and sizes the complete reply BEFORE
         // committing. Do not withhold it on a second, post-commit mask read.
-        if acknowledging && result.is_ok() {
+        if acknowledging && (result.is_ok() || result.as_ref().is_err_and(|e| e.is::<super::control_inbox::UnreadInboxMask>())) {
             return result;
         }
         // And again: a start in between may have read an address and named it.

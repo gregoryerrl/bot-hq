@@ -117,6 +117,23 @@ async fn inbox_ack_is_atomic_on_a_second_cursor_failure() {
 }
 
 #[tokio::test]
+async fn inbox_ack_reports_a_lost_mask_before_moving_the_cursor() {
+    let h = Held::new().await;
+    watch(&h, "read").await;
+    let before = cursor(&h, "read").await;
+    card(&h, "c", "ready?").await;
+    // Fail the address read after admission, and keep it unreadable while
+    // the facade returns the error. No real account data is involved.
+    sqlx::query("CREATE TRIGGER lose_mask AFTER INSERT ON application_control_audit WHEN NEW.operation = 'inbox' \
+        BEGIN INSERT OR REPLACE INTO app_settings (key,value) VALUES ('account_addresses','not JSON'); END")
+        .execute(h.f.state.storage.pool()).await.unwrap();
+    let error = h.rpc(json!({"action":"inbox","ack":true})).await.unwrap_err().to_string();
+    assert!(error.ends_with("Nothing was acknowledged") && !error.contains("went through"), "{error}");
+    assert_eq!(cursor(&h, "read").await, before);
+    h.f.end().await;
+}
+
+#[tokio::test]
 async fn inbox_ack_refuses_mask_expansion_before_the_first_cursor_moves() {
     let h = Held::new().await;
     watch(&h, "page").await;
