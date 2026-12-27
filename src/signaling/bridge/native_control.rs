@@ -284,11 +284,23 @@ const TARGET_SHAPES: &str = "`target` is {\"kind\": \"range\", \"base\", \"head\
 /// What a review's answer means.
 const REVIEW_MEANS: &str = "A review on call: a reviewer model read the pinned commits in a read-only copy and answered findings bot-hq checked (each names a file, a side and lines of that copy; anchored false: outside the change). state: queued, preparing, dispatching, running, stopping, then completed, invalid_output (raw kept), snapshot_altered (the reviewer's copy changed: never delivered), failed, timed_out, interrupted or cancelled. native_review_done is journaled at its end. A review carries no merge or publication authority.";
 
+/// The most of an open review's error that a read shows, as a reply is written.
+const OPEN_ERROR_BYTES: usize = 200;
+
 /// `answer` about a review with its `read`, and with the explanation once the
-/// review has ended: an open one's read is short (`Runner::review_read`).
-fn with_review(mut answer: Value, read: Value) -> Value {
+/// review has ended: an open one's read is short (`Runner::review_read`). Its
+/// caller polls, and a daemon's error can have 256 KiB: only the start is
+/// shown, with how long the whole is. The error is masked before it is cut: of
+/// an address across the cut a half would stay that no mask knows.
+fn with_review(mut answer: Value, mut read: Value, mask: &super::account_mask::AccountMask) -> Value {
     if read.get("ended_at").is_some() {
         answer["means"] = json!(REVIEW_MEANS);
+    } else if let Some(error) = read["error"].as_str() {
+        let error = mask.string(error).unwrap_or_else(|| error.to_string());
+        let start = crate::native::tools::fit(&error, OPEN_ERROR_BYTES);
+        if start.len() < error.len() {
+            read["error"] = json!(format!("{start}… [cut: {} bytes in all]", error.len()));
+        }
     }
     answer["read"] = read;
     answer
@@ -736,7 +748,7 @@ impl SignalingBridge {
                 nothing_left(&args, operation)?;
                 let ask = crate::native::runner::ReviewAsk { request_id, target, model_id, effort, prior_review_id, deadline_secs };
                 match owner.admit()?.review_start(&project, ask, wait, by).await? {
-                    Ok(read) => Ok(with_review(json!({"did": true, "project": project, "review": read["review"], "state": read["state"], "again": read["again"]}), read)),
+                    Ok(read) => Ok(with_review(json!({"did": true, "project": project, "review": read["review"], "state": read["state"], "again": read["again"]}), read, &super::account_mask::AccountMask::read(storage).await?)),
                     Err((code, text)) => Ok(json!({"did": false, "project": project, "code": code, "text": text})),
                 }
             }
@@ -749,7 +761,7 @@ impl SignalingBridge {
                 let page = crate::native::runner::ReviewPage { offset: at(whole(&mut args, "offset")?, "offset")?, raw_offset: at(whole(&mut args, "raw_offset")?, "raw_offset")? };
                 nothing_left(&args, operation)?;
                 let read = owner.admit()?.review_read(&project, review, page, wait).await?.with_context(|| format!("there is no review {review} of `{project}`"))?;
-                Ok(with_review(json!({"project": project, "review": review}), read))
+                Ok(with_review(json!({"project": project, "review": review}), read, &super::account_mask::AccountMask::read(storage).await?))
             }
             "review_deliver" => {
                 let review = needed(&mut args, "review")?;
@@ -1367,19 +1379,46 @@ mod chain {
         }
     }
 
-    /// An open review is answered in under 500 bytes, in the shape an ended
-    /// one has; that one brings the explanation.
-    #[test]
-    fn an_open_review_is_answered_short() {
-        let mut read = json!({"review": 123_456, "project": "a-project-with-a-name", "request_id": "r".repeat(120), "state": "dispatching",
-            "created_at": "2026-01-02T03:04:05.678Z", "deadline_at": "2026-01-02T03:14:05.678Z", "again": false});
+    /// An open review is answered in under 1,000 bytes with the longest values
+    /// it can have, in the shape an ended one has; that one brings the
+    /// explanation and its whole error.
+    #[tokio::test]
+    async fn an_open_review_is_answered_short() {
+        let mask = super::super::account_mask::AccountMask::read(&Storage::memory().await.unwrap()).await.unwrap();
+        let error = "\u{1}\"é".repeat(60_000);
+        let mut read = json!({"review": i64::MAX, "project": "p".repeat(100), "request_id": "r".repeat(120), "state": "dispatching", "because": "deadline_stop_unconfirmed",
+            "error": error, "created_at": "2026-01-02T03:04:05.678Z", "deadline_at": "2026-01-02T03:14:05.678Z", "again": false});
         let started = json!({"did": true, "project": read["project"], "review": read["review"], "state": read["state"], "again": false});
-        let answer = with_review(started.clone(), read.clone());
-        assert!(answer.to_string().len() < 500 && answer.get("means").is_none(), "{} bytes: {answer}", answer.to_string().len());
-        assert_eq!((&answer["did"], &answer["read"]), (&json!(true), &read));
+        let answer = with_review(started.clone(), read.clone(), &mask);
+        let bytes = answer.to_string().len();
+        assert!((800..1_000).contains(&bytes) && answer.get("means").is_none(), "{bytes} bytes: {answer}");
+        let shown = answer["read"]["error"].as_str().unwrap();
+        assert!(shown.starts_with("\u{1}\"é\u{1}") && shown.ends_with("… [cut: 240000 bytes in all]"), "{shown}");
+        read["error"] = json!("a command runs on");
+        let answer = with_review(started.clone(), read.clone(), &mask);
+        assert_eq!((&answer["did"], &answer["read"]), (&json!(true), &read), "a short error is whole");
+        read["error"] = json!(error);
         read["ended_at"] = json!("2026-01-02T03:09:05.678Z");
-        let answer = with_review(started, read.clone());
+        let answer = with_review(started, read.clone(), &mask);
         assert_eq!((&answer["read"], &answer["means"]), (&read, &json!(REVIEW_MEANS)));
+    }
+
+    /// An address that an open review's error names across the cut leaves no
+    /// half of itself, also in an error that is JSON.
+    #[tokio::test]
+    async fn an_open_reviews_error_is_masked_before_it_is_cut() {
+        let storage = Storage::memory().await.unwrap();
+        storage.note_account_address("me@example.com").await.unwrap();
+        let mask = super::super::account_mask::AccountMask::read(&storage).await.unwrap();
+        for before in 160..205 {
+            let plain = format!("{} me@example.com {}", "-".repeat(before), "-".repeat(300));
+            let written = json!({"m": format!("{}\nme@example.com {}", "-".repeat(before - 8), "-".repeat(300))}).to_string();
+            for error in [plain, written] {
+                let answer = with_review(json!({}), json!({"state": "stopping", "error": error}), &mask);
+                let shown = answer["read"]["error"].as_str().unwrap();
+                assert!(shown.contains("… [cut: ") && !shown.contains("me@") && !shown.contains("me…"), "{before}: {shown}");
+            }
+        }
     }
 
     fn refused(answer: Result<Value>) -> String {

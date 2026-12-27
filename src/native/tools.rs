@@ -344,7 +344,7 @@ fn json_bytes(text: &str) -> usize {
 
 /// The longest start of `text` that takes at most `most` bytes inside a JSON
 /// string.
-fn fit(text: &str, most: usize) -> &str {
+pub(crate) fn fit(text: &str, most: usize) -> &str {
     let mut used = 0;
     for (at, c) in text.char_indices() {
         used += json_len(c);

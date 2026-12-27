@@ -6106,8 +6106,9 @@ worker); no Claude reviewer and no desktop command.
   answer from `raw_offset` (16 KiB); `review_start`'s read is the first
   page. Until the review has ended, both answer only how it stands (`state`,
   `created_at`, `deadline_at`, and `because` and `error` when a stop could not
-  be confirmed), under 500 bytes: what was asked its caller knows, and the pins
-  and the rest come with the ended review. The project is checked before any wait.
+  be confirmed, the error masked and then cut to its first 200 bytes), under
+  1,000 bytes with the longest names: what was asked its caller knows, and the
+  pins and the rest come with the ended review. The project is checked before any wait.
 
 ### A classic session's controller in the planner (`app_control`, action `native`)
 
