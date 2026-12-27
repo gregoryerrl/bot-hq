@@ -435,7 +435,7 @@ function PlaceLine({ place }: { place: Station | Undriven }) {
 
 /** The preview is already in Chat. Pause and wake remain visible. */
 function ChatStatus({ station }: { station: Station }) {
-  const state = [station.state === "paused" && "Paused", station.haltWords].filter(Boolean).join(" · ");
+  const state = [station.state === "paused" && "Paused", station.restLine ?? station.haltWords].filter(Boolean).join(" · ");
   return state ? <small className="rl-chatstatus">{state}</small> : null;
 }
 

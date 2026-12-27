@@ -126,7 +126,7 @@ export type DocsCount = number | "reading" | "failed";
 export const docsCount = (count: number | undefined, failed: boolean): DocsCount =>
   failed ? "failed" : (count ?? "reading");
 
-/** What waits on the user, counted by what it takes: cards to answer, sessions
+/** What waits on the user, counted by what it takes: open cards, sessions
  *  whose halt alone is theirs, planner tasks that ask, documents for them. The
  *  Desk, Agents and a Driver's station all count and say it from here. */
 export interface Waiting {
@@ -154,13 +154,13 @@ export function waitingOf(
 export const waitingCount = (w: Waiting): number =>
   w.cards + w.halted + w.asking + (typeof w.docs === "number" ? w.docs : 0);
 
-/** `1 card to answer`: the one way the queue's number is said. */
-export const cardsWords = (n: number): string => `${n} card${n === 1 ? "" : "s"} to answer`;
+/** `1 open card`: the one way the queue's number is said. */
+export const cardsWords = (n: number): string => `${n} open card${n === 1 ? "" : "s"}`;
 
 /** `9 documents for you`: the one way the count of open FOR YOU documents is said. */
 export const docsWords = (n: number): string => `${n} document${n === 1 ? "" : "s"} for you`;
 
-/** `1 card to answer · 10 halted · 1 task asks · 9 documents for you`, or that
+/** `1 open card · 10 halted · 1 task asks · 9 documents for you`, or that
  *  nothing waits: said only when the documents are read too. `here`: of one
  *  place alone, which cannot say that nothing waits at all. */
 export function waitingWords(w: Waiting, here = false): string {

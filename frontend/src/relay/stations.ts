@@ -53,6 +53,8 @@ export interface Station {
   haltWords: string | null;
   /** A watch or timed halt can wake this Driver without a message. */
   resumesItself?: boolean;
+  /** Keep the time in view when Chat takes the preview’s place. */
+  restLine?: string;
   /** What stands under it. */
   items: WorkItem[];
   yours: StationYours;
@@ -65,6 +67,9 @@ export const wakesLater = (h: Pick<OpenSessionHalt, "wake_at">, now: number) =>
 
 /** When a watch of its own wakes a Driver at rest, in words. */
 export const wakesWords = (at: string, now: number): string => `wakes at ${formatShort(at, now)}`;
+
+const restLine = (halt: OpenSessionHalt, now: number, wakes?: string | null) =>
+  `At rest since ${formatShort(halt.declared_at, now)}${wakes ? `, ${wakesWords(wakes, now)}` : ""}`;
 
 /** What a station says: its open cards first, then a Pause, then its halt (as
  *  declared, with its wake time while it is ahead), then the Driver's own last
@@ -88,7 +93,7 @@ export function stationLine(
     : waking
       ? `H${wakingWords(halt.wake_at!, now, wakeWaits).slice(1)} — ${plainLine(halt.reason)}`
       : halt.at_rest
-        ? `At rest since ${formatShort(halt.declared_at, now)}${wakes ? `, ${wakesWords(wakes, now)}` : ""}${said ? ` — ${said}` : ""}`
+        ? `${restLine(halt, now, wakes)}${said ? ` — ${said}` : ""}`
         : `Halted — ${plainLine(halt.reason)}`;
   if (paused) return { state: "paused", line: line("Paused", halted) };
   if (halt) return { state: waking ? "waking" : halt.at_rest ? "resting" : "halted", line: line(halted) };
@@ -255,6 +260,7 @@ export function stations(input: {
           saidAt: said?.at ?? null,
           previewId: said?.id,
           halt,
+          restLine: halt?.at_rest && !wakesLater(halt, now) && !halt.driver?.held ? restLine(halt, now, wakes) : undefined,
           resumesItself: !paused(c.session_id) && !!(wakes || timed),
           haltWords: stands && wakes ? `${stands}, ${wakesWords(wakes, now)}` : stands,
           items,

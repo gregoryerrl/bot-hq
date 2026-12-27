@@ -163,6 +163,11 @@ describe("relay.css", () => {
     expect(all(".relay .rl-tiledoc b")).toMatch(/min-width: 0; overflow: hidden; text-overflow: ellipsis/);
   });
 
+  it("holds the age and only-you mark on one line and shortens only the session title", () => {
+    expect(all(".relay .rl-rcard .rl-cardmeta")).toMatch(/white-space: nowrap/);
+    expect(all(".relay .rl-cardmeta .rl-cardowner")).toMatch(/text-overflow: ellipsis/);
+  });
+
   it("gives the tuned station's pane the most of the radio's height, and a station that is not tuned in no line that is cut without need", () => {
     expect(Number(/max-height: (\d+)%/.exec(all(".relay .rl-standing"))?.[1])).toBeLessThanOrEqual(40);
     expect(all(".relay .rl-untuned")).toMatch(/height: 4[0-9]px/);

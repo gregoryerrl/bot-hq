@@ -57,11 +57,19 @@ export function CardRow({ card, of, age, expanded, staged, onClick }: {
       aria-expanded={expanded}
       onClick={once(onClick)}
     >
-      <small>
-        <CardWhat card={card} />
-        {of && ` · ${of}`}
-        {age && <> · <When at={card.asked_at} age /></>}
-      </small>
+      {age ? (
+        // The age changing must never move a card’s answers under the mouse.
+        <small className="rl-cardmeta">
+          <span><CardWhat card={card} /></span>
+          <When at={card.asked_at} age />
+          {of && <span className="rl-cardowner" title={of}>{of}</span>}
+        </small>
+      ) : (
+        <small>
+          <CardWhat card={card} />
+          {of && ` · ${of}`}
+        </small>
+      )}
       {staged && <StagedMark />}
       {/* Its card stands whole under an open row, and where a closed one leads. */}
       <strong className={expanded ? "rl-clamp2" : "rl-clamp4"}>{cardRow(card).line}</strong>

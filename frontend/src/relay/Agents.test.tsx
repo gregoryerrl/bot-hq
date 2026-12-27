@@ -210,7 +210,7 @@ describe("Agents", () => {
     const mine = within(await main().findByRole("region", { name: "Your move" }));
     expect(mine.getByText("1 question · halted")).toBeInTheDocument();
     // The Desk's and the Queue's words.
-    expect(await main().findByText("1 card to answer · 2 documents for you")).toBeInTheDocument();
+    expect(await main().findByText("1 open card · 2 documents for you")).toBeInTheDocument();
   });
 
   it("says on a session's row how many of its cards are the user's alone", async () => {

@@ -521,12 +521,14 @@ describe("the Driver radio", () => {
     expect(row).toHaveTextContent("only you");
     expect(row).toHaveTextContent("beta chore");
     expect(row.querySelector("time")).toHaveAttribute("dateTime", first.asked_at);
+    expect(row.querySelector(".rl-cardmeta")).toHaveTextContent(/only you.*ago.*beta chore/);
     const field = radio().getByLabelText("Your own answer");
     field.focus();
     fireEvent.change(field, { target: { value: "first only" } });
     pending = [{ ...first, choice_id: "different", prompt: "Try again?" }];
     act(() => fire("session:choice_resolved", { choice_id: first.choice_id }));
     expect(await radio().findByText(/Replaced by a newer card/)).toBeInTheDocument();
+    expect(radio().getByText(/Find in record/)).toHaveTextContent(/closed/i);
     expect(radio().getByRole("button", { expanded: false, name: /Try again/ })).not.toHaveFocus();
     expect(radio().queryByLabelText("Your own answer")).toBeNull();
     expect(calls("send_user_response")).toHaveLength(0);
@@ -852,6 +854,16 @@ describe("the Driver radio", () => {
       const original = radio().getByText(resting.reason).closest("details");
       expect(original).not.toHaveAttribute("open");
       expect(original).toHaveTextContent("Original record");
+    });
+
+    it("keeps the rest time and the wake when Chat shows the latest message", async () => {
+      messages = [msg(8, "driver", "text", "The tables are ready.")];
+      controllers = [{ session_id: "s-drv", slugs: ["driver"], last: messages }];
+      renderRelay();
+      await radio().findByText("The tables are ready.", { selector: ".rl-bubble p" });
+      const station = await radio().findByRole("region", { name: "Driver of alpha" });
+      await waitFor(() => expect(station).not.toHaveTextContent("The tables are ready."));
+      expect(station).toHaveTextContent(`At rest since ${formatShort(resting.declared_at)}, wakes at`);
     });
 
     it("says it in the one line of a station that is not tuned in, and in Agents", async () => {
@@ -1598,7 +1610,7 @@ describe("the Driver radio", () => {
     const row = await radio().findByRole("button", { name: /Push the branch\?/ });
     fireEvent.click(row, { detail: 1 });
     expect(stationsShown()).toBe(0);
-    expect(radio().getByText("alpha driver")).toBeInTheDocument();
+    expect(radio().getByText("alpha driver", { selector: ".rl-tunedtitle small" })).toBeInTheDocument();
     // Asked for, they come back and the card stays, with what is typed on it.
     fireEvent.change(radio().getByLabelText("Rejection reason"), { target: { value: "not yet" } });
     fireEvent.click(radio().getByRole("button", { name: /^Show the / }));
@@ -1866,7 +1878,7 @@ describe("the Driver radio", () => {
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
     const mine = within(radio().getByRole("region", { name: "Your move" }));
     expect(mine.getByRole("heading", { name: "Your move · 4" })).toBeInTheDocument();
-    expect(mine.getByText("2 cards to answer · 2 documents for you")).toBeInTheDocument();
+    expect(mine.getByText("2 open cards · 2 documents for you")).toBeInTheDocument();
     expect(mine.queryByRole("button", { name: /a-draft/ })).toBeNull();
     fireEvent.click(mine.getByRole("button", { name: /^2 documents for you\s*Listed in Docs; the newest is deploy-command\.$/ }));
     expect(radio().getByRole("tab", { name: "Docs 2" })).toHaveAttribute("aria-selected", "true");
@@ -2459,7 +2471,7 @@ describe("the Driver radio", () => {
     fireEvent.click(await radio().findByRole("tab", { name: "Docs" }, { timeout: 4000 }));
     expect(radio().getByRole("alert")).toHaveTextContent("Could not read the FOR YOU documents.");
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
-    const words = "2 cards to answer · the documents for you could not be read";
+    const words = "2 open cards · the documents for you could not be read";
     expect(radio().getByRole("alert")).toHaveTextContent(words);
     expect(radio().getAllByRole("button", { name: /^Yours / })[0]).toHaveAttribute("title", words);
   });

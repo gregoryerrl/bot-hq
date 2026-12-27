@@ -97,7 +97,7 @@ describe("the headline", () => {
     ];
     renderRelay();
     // The file's first drawing, slow on a busy machine: it has the test's time.
-    const headline = { name: "3 cards to answer · 1 halted" };
+    const headline = { name: "3 open cards · 1 halted" };
     expect(await screen.findByRole("heading", headline, { timeout: 4_000 })).toBeInTheDocument();
   });
 });
@@ -196,7 +196,7 @@ describe("the frame", () => {
   it("names whose card left, when the window had it", async () => {
     pending = [{ ...tray("s-one", "choice"), choice_id: "c-9" }];
     renderRelay();
-    await screen.findByRole("heading", { name: "1 card to answer" });
+    await screen.findByRole("heading", { name: "1 open card" });
     pending = [];
     await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
     act(() => handlers.get("session:choice_resolved")!({ choice_id: "c-9", picked: "" }));

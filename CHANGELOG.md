@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay counts open cards**, including those with a staged answer.
+The age and “only you” mark stay visible as a card’s title shortens.
+For a closed session, look for the card in Find in record. The tuned
+station keeps its rest time when Chat shows its last message.
+
 **Expand chat on the Desk** gives the tuned Driver’s conversation the
 centre of the window. Read a card or document alongside it, or follow
 another station. **Back to Desk** restores the grid, its filter and your

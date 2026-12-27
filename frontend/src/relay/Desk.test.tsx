@@ -238,9 +238,9 @@ describe("the Desk", () => {
 
   it("counts cards in the queue's own number and words, a Driver's included, and keeps the Driver off the Desk", async () => {
     renderDesk();
-    expect(await screen.findByRole("heading", { name: "2 cards to answer" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Queue · 2 cards to answer" })).toBeInTheDocument();
-    expect(screen.getByLabelText("2 cards to answer")).toHaveTextContent("2");
+    expect(await screen.findByRole("heading", { name: "2 open cards" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Queue · 2 open cards" })).toBeInTheDocument();
+    expect(screen.getByLabelText("2 open cards")).toHaveTextContent("2");
     expect(screen.queryByRole("article", { name: "alpha driver" })).toBeNull();
     // The sessions on the Desk and the Drivers beside them add up to every open one.
     expect(screen.getByText("2 sessions + 1 Driver · 1 task started or held")).toBeInTheDocument();
@@ -304,7 +304,7 @@ describe("the Desk", () => {
     halts = [{ ...halt("s-drv", "system"), at_rest: true }];
     cards = [tray("s-drv", "choice")];
     renderDesk();
-    expect(await screen.findByRole("heading", { name: "1 card to answer" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "1 open card" })).toBeInTheDocument();
   });
 
   it("counts the same halt as the user's when no Driver directs the session, though its project has one", async () => {
@@ -319,12 +319,12 @@ describe("the Desk", () => {
 
   it("puts a session back on the Desk when its controller leaves the roster", async () => {
     renderDesk();
-    await screen.findByRole("heading", { name: "2 cards to answer" });
+    await screen.findByRole("heading", { name: "2 open cards" });
     await waitFor(() => expect(handlers.has("session:participant_changed")).toBe(true));
     controllers = [];
     act(() => fire("session:participant_changed", { session_id: "s-drv", agent: "driver" }));
     expect(await screen.findByRole("article", { name: "alpha driver" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "2 cards to answer" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "2 open cards" })).toBeInTheDocument();
   });
 
   it("finds what has a document for the user under their move, where the headline counts it", async () => {
@@ -356,7 +356,7 @@ describe("the Desk", () => {
     cards = [tray("s-1", "approval"), tray("s-2", "choice")];
     docs = [{ id: 8, session_id: "s-drv", title: "t", slug: "a-draft", updated_at: "2026-12-21T12:00:00Z", done: false, first_line: "run this" }];
     renderDesk();
-    await screen.findByRole("heading", { name: /^2 cards to answer/ });
+    await screen.findByRole("heading", { name: /^2 open cards/ });
     fireEvent.click(screen.getByRole("button", { name: "Your move" }));
     const asked = await screen.findByRole("list", { name: "Asked by your Drivers" });
     const tile = screen.getByRole("article");
@@ -369,7 +369,7 @@ describe("the Desk", () => {
   it("names Driver requests under All and Your move, where the headline counts them", async () => {
     cards = [tray("s-drv", "choice")];
     renderDesk();
-    await screen.findByRole("heading", { name: "1 card to answer" });
+    await screen.findByRole("heading", { name: "1 open card" });
     const all = within(screen.getByRole("list", { name: "Asked by your Drivers" }));
     expect(all.getByRole("link", { name: /^alpha driver · Question/ })).toHaveAttribute("href", "/relay?open=c-s-drv");
     fireEvent.click(screen.getByRole("button", { name: "alpha" }));
@@ -400,7 +400,7 @@ describe("the Desk", () => {
     const marked = { user_only_reason: "it spends money" };
     cards = [{ ...tray("s-1", "approval"), ...marked }, { ...tray("s-drv", "choice"), ...marked }];
     renderDesk();
-    await screen.findByRole("heading", { name: "2 cards to answer" });
+    await screen.findByRole("heading", { name: "2 open cards" });
     const tile = () => screen.getByRole("article", { name: "fix the parser #7" });
     expect(within(tile()).getByTitle("approval waiting: p")).toHaveTextContent("only you · p");
     fireEvent.click(screen.getByRole("button", { name: "Your move" }));
@@ -409,19 +409,19 @@ describe("the Desk", () => {
     // A tile tells its first card; a marked one behind it is named too.
     cards = [tray("s-1", "approval"), { ...tray("s-1", "choice"), choice_id: "c-2", ...marked }];
     renderDesk();
-    await screen.findByRole("heading", { name: "2 cards to answer" });
+    await screen.findByRole("heading", { name: "2 open cards" });
     expect(within(tile()).getByText("p")).toHaveTextContent(/^p$/);
     expect(within(tile()).getByText("Another of its cards:")).toHaveTextContent("Another of its cards: only you");
     cleanup();
     cards = [tray("s-1", "approval"), tray("s-drv", "choice")];
     renderDesk();
-    await screen.findByRole("heading", { name: "2 cards to answer" });
+    await screen.findByRole("heading", { name: "2 open cards" });
     expect(screen.queryByText("only you")).toBeNull();
   });
 
   it("filters by the user's move, opens a member hosted inside Relay, and leads to the item's card", async () => {
     const router = renderDesk();
-    await screen.findByRole("heading", { name: "2 cards to answer" });
+    await screen.findByRole("heading", { name: "2 open cards" });
     fireEvent.click(screen.getByRole("button", { name: "Your move" }));
     expect(screen.getAllByRole("article")).toHaveLength(1);
     // In place: the card opens in the radio, at the station it stands under.
@@ -465,7 +465,7 @@ describe("the Desk", () => {
 
   it("re-reads the sessions' latest lines as messages arrive", async () => {
     renderDesk();
-    await screen.findByRole("heading", { name: "2 cards to answer" });
+    await screen.findByRole("heading", { name: "2 open cards" });
     expect(screen.getByTitle(/^#7 tests — working on it \(opened /)).toBeInTheDocument();
     await waitFor(() => expect(handlers.has("agent:messages:batch")).toBe(true));
     lastLine = "suite is green";

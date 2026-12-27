@@ -500,7 +500,7 @@ export const CardAfter = forwardRef<HTMLDivElement, {
     <strong>{outcome === "sent" ? "Sent." : outcome ? "Discarded." : departure ?? "This card is not open any more."}</strong>
     <span>
       {outcome === undefined
-        ? departure ? "See the Queue’s Answered tab for the record." : "The Queue’s Answered tab may have the record."
+        ? "See Answered in the Queue for open sessions. For closed sessions, use Find in record."
         : `${outcome === "sent" ? "" : "Nothing was sent to the agent. "}Nothing else acts until you pick the next card.`}
     </span>
     {waiting > 0 && <span>{waiting === 1 ? "1 card waits" : `${waiting} cards wait`} in the list of open cards.</span>}
