@@ -22,13 +22,18 @@ impl DriverLog {
         Ok(Self { audit, why: mask.string(&why).unwrap_or(why), mask, attempted: false.into(), repeated: false.into() })
     }
 
+    // Keep the full timestamp on the document and shorten only the visible line.
+    fn line_time(at: &str) -> Result<String> {
+        Ok(chrono::DateTime::parse_from_rfc3339(at)?.format("%b %-d, %H:%M UTC").to_string())
+    }
+
     pub async fn append_on(
         &self, conn: &mut sqlx::SqliteConnection, actor: &ControlActor, session: &str, action: &str,
         answer: Option<(&SessionTrayEntry, &str)>,
     ) -> Result<()> {
         let at = crate::storage::now_utc();
         let field = |value: &str, max| self.field(value, max);
-        let mut line = format!("- {at} · {} · {action}", field(session, usize::MAX));
+        let mut line = format!("- {} · {} · {action}", Self::line_time(&at)?, field(session, usize::MAX));
         if let Some((row, picked)) = answer {
             line.push_str(&format!(" · {} · {} · {}", field(&row.choice_id, usize::MAX),
                 field(&row.prompt, 160), field(picked, usize::MAX)));
@@ -117,7 +122,7 @@ impl DriverLog {
             let after = super::account_mask::AccountMask::read(storage).await?;
             let masked = |v: &str| after.string(v).unwrap_or_else(|| v.to_owned());
             let at = crate::storage::now_utc();
-            let mut line = format!("- {at} · {} · {operation} · {outcome}", self.field(&masked(target), 160));
+            let mut line = format!("- {} · {} · {operation} · {outcome}", Self::line_time(&at)?, self.field(&masked(target), 160));
             if !text.is_empty() {
                 line.push_str(&format!(" · {}", self.field(&masked(text), 160)));
             }

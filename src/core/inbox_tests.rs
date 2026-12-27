@@ -209,6 +209,13 @@ async fn inbox_ack_fits_the_receipt_before_expanding_a_card() {
     h.f.end().await;
 }
 
+fn assert_driver_log_time(doc: &crate::storage::SessionDocument) {
+    let at = chrono::DateTime::parse_from_rfc3339(&doc.updated_at).unwrap();
+    let prefix = format!("- {} · ", at.format("%b %-d, %H:%M UTC"));
+    let line = doc.body.lines().last().unwrap();
+    assert!(line.starts_with(&prefix), "{line}");
+}
+
 #[tokio::test]
 async fn inbox_answer_why_is_logged_once_but_not_delivered_as_the_answer() {
     let h = Held::new().await;
@@ -229,6 +236,7 @@ async fn inbox_answer_why_is_logged_once_but_not_delivered_as_the_answer() {
     assert_eq!(actor["audit_id"], answered["audit_id"]);
     let log = s.session_document_by_slug("driver","driver-log").await.unwrap().unwrap();
     assert!(log.body.starts_with("prior lines\n"));
+    assert_driver_log_time(&log);
     let line = log.body.lines().last().unwrap();
     for words in ["s1","abc","Choose","Yes","decided here",&answered["audit_id"].to_string()] {
         assert!(line.contains(words), "{line}");
@@ -367,7 +375,9 @@ async fn driver_log_send_records_attempts_without_changing_delivery_or_retry() {
     let first = h.rpc(send("once","private reason me@example.com")).await.unwrap();
     let second = h.rpc(send("once","reply lost")).await.unwrap();
     assert_eq!(first["result"]["message_id"], second["result"]["message_id"]);
-    let body = log().await.unwrap().unwrap().body;
+    let saved = log().await.unwrap().unwrap();
+    assert_driver_log_time(&saved);
+    let body = saved.body;
     assert_eq!(body.lines().count(), 2);
     assert!(body.contains("review \\[this\\]") && body.contains("private reason") && !body.contains("me@example.com"), "{body}");
     assert!(body.lines().last().unwrap().contains("repeat") && body.contains("reply lost"), "{body}");

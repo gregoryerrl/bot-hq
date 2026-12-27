@@ -1547,7 +1547,9 @@ off the list and its session keeps it.
 Only the winning answer writes it. The actor record holds the masked reason
 and audit id. The same transaction appends one line to the caller's
 `driver-log` with the time, target, card, first words of the question,
-answer, reason and audit id. Ordinary document appends also extend the
+answer, reason and audit id. New log lines show UTC to the minute, for
+example `Dec 27, 15:09 UTC`. Document timestamps retain milliseconds and
+previous lines stay unchanged. Ordinary document appends also extend the
 stored body in SQLite, so concurrent appends keep both contributions.
 The writer's seen version advances only from a prefix it knew or a new
 document. A failed log append rolls the answer back. The
