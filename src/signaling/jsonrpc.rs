@@ -1869,7 +1869,12 @@ async fn call_tool(
                 if !edits {
                     let (id, marked) =
                         bridge.retire_user_action(&caller.session_id, &caller.agent, &slug).await.map_err(refused)?;
-                    let note = if marked { RETIRED_NOTE } else { "it was not on the user's list; nothing changed" };
+                    let note = if marked {
+                        RETIRED_NOTE.to_string()
+                    } else {
+                        done_note(bridge, &caller.session_id, &slug).await
+                            .unwrap_or_else(|| "it was not on the user's list; nothing changed".to_string())
+                    };
                     return Ok(ToolCallResult::text(json!({"id": id, "slug": slug, "note": note}).to_string()));
                 }
                 bridge.ensure_may_retire(&caller.session_id, &caller.agent, &slug).await.map_err(refused)?;
@@ -7102,18 +7107,44 @@ mod tests {
         assert!(err.message.contains("the one kind is 'user_action'"), "{}", err.message);
     }
 
-    #[tokio::test]
-    async fn a_settled_documents_writer_is_told_until_it_is_marked_again() {
+    async fn settled_draft() -> (Arc<SignalingBridge>, crate::storage::Storage, i64, i64) {
         let (bridge, s) = two_role_session().await;
-        let change = |name: &'static str, args: serde_json::Value| tool(&bridge, caller(), name, args);
         let ask = json!({"slug":"draft","body":"run this","kind":"user_action"});
-        change("session_doc_write", ask.clone()).await.unwrap();
+        tool(&bridge, caller(), "session_doc_write", ask).await.unwrap();
         let d = s.session_document_by_slug("s1", "draft").await.unwrap().unwrap();
         let actor = crate::storage::ControlActor { session_id:"source".into(), participant_id:1, slug:"lead".into() };
         let audit = s.start_control_audit(&actor, Some("s1"), "settle_document").await.unwrap();
         let mut tx = s.pool().begin().await.unwrap();
         crate::storage::Storage::settle_document_on(&mut tx, "s1", "draft", Some(d.id), &d.updated_at, "sent yesterday", audit).await.unwrap();
         tx.commit().await.unwrap();
+        (bridge, s, d.id, audit)
+    }
+
+    #[tokio::test]
+    async fn writer_retirement_preserves_the_users_return() {
+        let (bridge, s, id, audit) = settled_draft().await;
+        let mut events = bridge.subscribe();
+        for (name, args, body) in [
+            ("session_doc_edit", json!({"slug":"draft","kind":"none"}), "run this"),
+            ("session_doc_write", json!({"slug":"draft","kind":"none","body":"next"}), "next"),
+            ("session_doc_edit", json!({"slug":"draft","kind":"none","old_string":"next","new_string":"last"}), "last"),
+        ] {
+            let reply = tool(&bridge, caller(), name, args).await.unwrap();
+            assert!(reply.contains("lead of source") && reply.contains("sent yesterday") && reply.contains("user_action"), "{reply}");
+            assert_eq!(s.session_document_by_slug("s1", "draft").await.unwrap().unwrap().body, body);
+            assert_eq!(s.settled_documents().await.unwrap()[0].audit_id, audit);
+            while let Ok(event) = events.try_recv() {
+                assert!(!matches!(event, SignalingEvent::UserActionChanged { .. }), "no second list change");
+            }
+        }
+        bridge.put_document_back(id, audit).await.unwrap();
+        assert_eq!(s.user_action_body(id).await.unwrap().unwrap().1, "last");
+    }
+
+    #[tokio::test]
+    async fn a_settled_documents_writer_is_told_until_it_is_marked_again() {
+        let (bridge, s, id, audit) = settled_draft().await;
+        let change = |name: &'static str, args: serde_json::Value| tool(&bridge, caller(), name, args);
         for (name, args) in [
             ("session_doc_edit", json!({"slug":"draft","old_string":"run this","new_string":"run that"})),
             ("session_doc_write", json!({"slug":"draft","mode":"append","body":"and this"})),
@@ -7123,10 +7154,10 @@ mod tests {
             assert!(reply.contains("lead of source") && reply.contains("sent yesterday") && reply.contains("user_action"), "{reply}");
             assert!(s.user_action_slugs().await.unwrap().is_empty());
         }
-        let reply = change("session_doc_write", ask).await.unwrap();
+        let reply = change("session_doc_write", json!({"slug":"draft","body":"run this","kind":"user_action"})).await.unwrap();
         assert!(!reply.contains("sent yesterday"));
         assert!(s.settled_documents().await.unwrap().is_empty());
-        assert!(bridge.put_document_back(d.id, audit).await.is_err());
+        assert!(bridge.put_document_back(id, audit).await.is_err());
         assert_eq!(s.user_action_slugs().await.unwrap(), [("draft".to_string(), false)]);
     }
 

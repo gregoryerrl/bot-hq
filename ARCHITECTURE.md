@@ -1419,7 +1419,9 @@ authority and the document against the time returned by `action_items` or
 the reason (one line, at most 300 characters), attributed chat notice and
 audit together. No turn is requested. The document keeps its text, writer
 and time. An ordinary edit or write tells the writer who took it off and
-why. Asking again with `kind: "user_action"` puts it back.
+why. A writer's `kind: "none"` leaves the settlement and the user's
+seven days to put it back intact. Asking again with `kind: "user_action"`
+puts it back.
 
 `action_items` omits settlements and gives their seven-day `settled_count`.
 Their receipt lives in the audit independently of journal retention.

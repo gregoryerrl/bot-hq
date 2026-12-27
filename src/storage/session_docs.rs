@@ -210,24 +210,30 @@ impl Storage {
     /// made the mark another's.
     pub async fn retire_session_document_mark(&self, session_id: &str, slug: &str, writer: &str, user: &str) -> Result<MarkRetired> {
         let mut tx = self.fenced_writer().await?;
-        let row: Option<(i64, Option<String>)> = sqlx::query_as("SELECT id, kind FROM session_documents WHERE session_id = ? AND slug = ?")
+        let id: Option<i64> = sqlx::query_scalar("SELECT id FROM session_documents WHERE session_id = ? AND slug = ?")
             .bind(session_id)
             .bind(slug)
             .fetch_optional(&mut *tx)
             .await?;
-        let Some((id, kind)) = row else { return Ok(MarkRetired::NoDocument) };
+        let Some(id) = id else { return Ok(MarkRetired::NoDocument) };
         if let Some(last) = Self::participant_writer_on(&mut tx, session_id, slug, user).await?.filter(|last| last != writer) {
             return Ok(MarkRetired::Refused { last });
         }
-        if kind.is_some() {
-            sqlx::query("UPDATE session_documents SET kind = NULL, dismissed_at = NULL WHERE id = ?")
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .with_context(|| format!("taking the mark off session doc {session_id}/{slug}"))?;
-        }
+        let marked = Self::clear_user_action_on(&mut tx, id).await?;
         tx.commit().await?;
-        Ok(MarkRetired::Done { id, marked: kind.is_some() })
+        Ok(MarkRetired::Done { id, marked })
+    }
+
+    /// A writer can retire an open or Done item. A settlement is already
+    /// off the list and must keep the user's seven days to put it back.
+    async fn clear_user_action_on(conn: &mut sqlx::SqliteConnection, id: i64) -> Result<bool> {
+        Ok(sqlx::query("UPDATE session_documents SET kind = NULL, dismissed_at = NULL WHERE id = ? AND kind = ?")
+            .bind(id)
+            .bind(DOC_KIND_USER_ACTION)
+            .execute(conn)
+            .await
+            .with_context(|| format!("taking the mark off session document {id}"))?
+            .rows_affected() > 0)
     }
 
     /// A write of `writer`'s that takes the FOR YOU mark off as well: who wrote
@@ -247,13 +253,7 @@ impl Storage {
             return Ok(MarkRetired::Refused { last });
         }
         let id = Self::upsert_document_on(&mut tx, session_id, slug, body, phase, Some(writer)).await?;
-        let marked = sqlx::query("UPDATE session_documents SET kind = NULL, dismissed_at = NULL WHERE id = ? AND kind IS NOT NULL")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .with_context(|| format!("taking the mark off session doc {session_id}/{slug}"))?
-            .rows_affected()
-            > 0;
+        let marked = Self::clear_user_action_on(&mut tx, id).await?;
         tx.commit().await?;
         self.sync_handoff_file(session_id, slug).await;
         Ok(MarkRetired::Done { id, marked })
