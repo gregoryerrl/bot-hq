@@ -2729,6 +2729,7 @@ mod tests {
             json!({"action":"note","choice_id":"choice","pick":"Approve","text":"the smaller change"}),
             json!({"action":"sessions","before_id":"target","include_closed":true}),
             json!({"action":"action_items","before_id":40}),
+            json!({"action":"settle_document","session_id":"target","slug":"draft","updated_at":"2026-12-06T01:30:00.000Z","why":"already posted"}),
             json!({"action":"session","session_id":"target"}),
             json!({"action":"session","session_id":"target","brief":true}),
             json!({"action":"halt","session_id":"target","halt_id":"halt","offset_bytes":5000}),
