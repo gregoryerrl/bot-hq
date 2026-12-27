@@ -1598,11 +1598,15 @@ describe("the Driver radio", () => {
     await waitFor(() => expect(calls("send_user_response").map(([, a]) => a)).toEqual([{ sessionId: "s-b", text: "", picks: [{ choice_id: "c-s-b", picked: "Yes" }] }]));
     fireEvent.click(radio().getByRole("button", { name: "Show the 2 stations" }));
     expect(radio().getByRole("region", { name: "No Driver" })).toBeInTheDocument();
-    // A Driver instructs it: the entry goes, and the radio has a Driver tuned.
+    // A Driver instructs it. The entry goes and the radio waits for a selection.
     drivers = [{ session_id: "s-b", driver: "s-drv" }];
     act(() => fire("agent:messages:batch", [msg(1, "driver", "text", "x")]));
     await waitFor(() => expect(radio().queryByRole("region", { name: "No Driver" })).toBeNull(), { timeout: 4000 });
-    expect(within(radio().getByRole("region", { name: "Driver of alpha" })).getByRole("button", { pressed: true })).toBeInTheDocument();
+    expect(radio().getByRole("alert")).toHaveTextContent("No Driver");
+    expect(radio().queryByRole("tab")).toBeNull();
+    const alpha = within(radio().getByRole("region", { name: "Driver of alpha" }));
+    fireEvent.click(alpha.getByRole("button", { pressed: false }));
+    expect(alpha.getByRole("button", { pressed: true })).toBeInTheDocument();
   });
 
   it("keeps Docs reachable with only a settlement and leaves Yours at zero", async () => {
@@ -2243,6 +2247,29 @@ describe("the Driver radio", () => {
     const words = "2 cards to answer · the documents for you could not be read";
     expect(radio().getByRole("alert")).toHaveTextContent(words);
     expect(radio().getAllByRole("button", { name: /^Yours / })[0]).toHaveAttribute("title", words);
+  });
+
+  it.each([true, false])("never substitutes another station when the tuned Driver disappears (manual %s)", async (manual) => {
+    const beta = { session_id: "s-b", slugs: ["driver"], last: [] };
+    controllers.push(beta);
+    renderRelay();
+    await radio().findByLabelText("Message this Driver");
+    if (manual) fireEvent.click(radio().getByRole("button", { name: /^beta/ }));
+    const old = manual ? "beta" : "alpha";
+    fireEvent.change(radio().getByLabelText("Message this Driver"), { target: { value: "keep it here" } });
+    const both = controllers;
+    controllers = manual ? controllers.slice(0, 1) : [beta];
+    act(() => fire("session:participant_changed", { session_id: manual ? "s-b" : "s-drv", agent: "driver" }));
+    await waitFor(() => expect(radio().queryByRole("region", { name: "Driver of " + old })).toBeNull());
+    expect(radio().queryByLabelText("Message this Driver")).toBeNull();
+    expect(radio().getByRole("alert")).toHaveTextContent(old);
+    controllers = both;
+    act(() => fire("session:participant_changed", { session_id: manual ? "s-b" : "s-drv", agent: "driver" }));
+    await radio().findByRole("region", { name: "Driver of " + old });
+    expect(radio().queryByLabelText("Message this Driver")).toBeNull();
+    fireEvent.click(radio().getByRole("button", { name: manual ? /^alpha/ : /^beta/ }));
+    expect(radio().getByLabelText("Message this Driver")).toHaveValue("");
+    expect(calls("broadcast_message")).toHaveLength(0);
   });
 
   it("drops a station when its session leaves the Drivers, without a reload", async () => {

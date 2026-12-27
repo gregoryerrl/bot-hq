@@ -15,8 +15,9 @@ station draft. When a card is settled, its draft goes too.
 
 **Relay keeps the radio tuned while you browse.** Opening a project,
 task or session keeps your station, pane, open card and choice to show
-the stations. A link to a particular station, card or document still
-takes you there.
+the stations. If that station disappears, Relay names it and leaves the
+message box closed until you pick a station. A link to a particular
+station, card or document still takes you there.
 
 **A shorter wake notice.** Drivers see the first 200 characters of the
 halt being released and can read the full reason with `halt`.

@@ -40,13 +40,14 @@ type Pane = "chat" | "standing" | "cards" | "docs" | "log" | "watches" | "contro
 export const useRadio = create<{
   tuned: string | null;
   pane: Pane;
-  requested: string | null;
+  title: string | null;
+  lost: boolean;
   cardId: string | null;
   spread: boolean;
   // A link awaits the read identifying its station. Consume it in the same
   // update that tunes the station, so it cannot tune twice.
   wanted: string | number | null;
-}>(() => ({ tuned: null, pane: "chat", requested: null, cardId: null, spread: false, wanted: null }));
+}>(() => ({ tuned: null, pane: "chat", title: null, lost: false, cardId: null, spread: false, wanted: null }));
 
 const showStations = () => useRadio.setState({ spread: true });
 
@@ -81,7 +82,7 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
   const desk = useDesk();
   const critical = useCritical(desk);
   const { state, stood, list, rest, docs, working, now } = useStations(desk);
-  const { tuned, pane, requested, cardId, spread, wanted } = useRadio();
+  const { tuned, pane, title, lost, cardId, spread, wanted } = useRadio();
   // The document a tile's link asked for, open in the Docs pane.
   // `nth`: the same link opens it again after the user closed it.
   const [link, setLink] = useState<{ doc: number; nth: number } | null>(null);
@@ -90,11 +91,24 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
   const picked = useRef<string | null>(null);
 
   const places: (Station | Undriven)[] = rest ? [...list, rest] : list;
-  const place = places.find((p) => p.sessionId === tuned) ?? (requested ? undefined : places[0]);
+  // Pin even the initial selection. If its Driver leaves, no other station
+  // inherits the message box, even if the list changes order during a read.
+  const selected = tuned === null ? places[0] : places.find((p) => p.sessionId === tuned);
+  const place = lost ? undefined : selected;
+  const at = place?.sessionId;
+  const name = at === NO_DRIVER ? "No Driver" : place?.title;
+  useLayoutEffect(() => {
+    if (at && name !== undefined && (at !== tuned || name !== title)) {
+      useRadio.setState({ tuned: at, title: name });
+    } else if (!at && title !== null && !lost && state.state === "ready") {
+      // Even a reopened session must be picked again.
+      useRadio.setState({ lost: true });
+    }
+  }, [at, name, tuned, title, lost, state.state]);
   const project = place?.project ?? null;
   useEffect(() => onTuned?.(project), [onTuned, project]);
   const tune = (id: string, to: Pane, card: string | null = null, doc: number | null = null) => {
-    useRadio.setState({ tuned: id, pane: to, requested: null, cardId: card, spread: false, wanted: null });
+    useRadio.setState({ tuned: id, pane: to, title: null, lost: false, cardId: card, spread: false, wanted: null });
     setGone(null);
     setLink((was) => (doc === null ? null : { doc, nth: (was?.nth ?? 0) + 1 }));
   };
@@ -109,7 +123,6 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
   // when they change places: they stand by project and title, a session can be
   // renamed, and another one above it can be taller.
   const standing = useRef<HTMLDivElement>(null);
-  const at = place?.sessionId;
   const order = places.map((p) => p.sessionId).join(" ");
   // Where the panes begin: whatever comes, goes, wraps or is renamed above them
   // moves it, and an answer or a Pause can come under a mouse that stands still.
@@ -175,7 +188,7 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
     if (!id) return;
     const to = params.get("pane") as Pane | null;
     useRadio.setState({
-      requested: id, tuned: id, pane: to && PANES.includes(to) ? to : "chat", cardId: null, spread: false, wanted: null,
+      title: null, lost: false, tuned: id, pane: to && PANES.includes(to) ? to : "chat", cardId: null, spread: false, wanted: null,
     });
     setLink(null);
   }, [location.key, location.search]);
@@ -285,9 +298,10 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
             : "The document asked for does not stand here any more; Day lists every one, the done ones too."}
         </p>
       )}
-      {!place && requested && state.state === "ready" && (
+      {!place && tuned && state.state === "ready" && (
         <p className="rl-alert" role="alert">
-          The Driver session asked for ({requested}) is not open: its panes are not shown. Pick a station above.
+          {title ? `The station “${title}” left the radio.` : `The Driver session asked for (${tuned}) is not open.`}{" "}
+          Pick a station above.
         </p>
       )}
       {place && (
