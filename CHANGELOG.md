@@ -17,7 +17,8 @@ centre of the window. Read a card or document alongside it, or follow
 another station. With Chat expanded, open a worker’s session to reply
 to it. **Back to Desk** restores the grid, its filter and your
 place. Relay remembers the layout for this run. Other pages and small
-windows keep the regular radio.
+windows keep the regular radio. If a narrow window leaves only a card
+or document in the radio, widening it restores your place in Chat.
 
 **Session tiles label the opening time.** In both interfaces, “Opened”
 makes clear that the age is measured from session creation. Relay names

@@ -22,7 +22,7 @@ import { MOVE_LABEL, newestHaltFirst, refLabel, rowWords, sessionNumbers, type M
 import { Icon, Sprite } from "./Pixels";
 import { once } from "./once";
 import { CardAfter, QueueCard, useCardDeparture } from "./QueueCard";
-import { RadioChat } from "./RadioChat";
+import { RadioChat, type ChatPosition } from "./RadioChat";
 import { RadioControl, RadioLog, UndrivenControl } from "./RadioControl";
 import { RadioWatches } from "./RadioWatches";
 import { RELAY_BASE } from "./shellSetting";
@@ -534,6 +534,7 @@ function Tuned({
   const mine = docsOf(place, docs.items ?? []);
   const settled = docsOf(place, useSettlements());
   const [takenLayout, setTakenLayout] = useState("");
+  const position = useRef<ChatPosition>({ most: false, anchor: null });
   const allowed = station || UNDRIVEN_PANES.includes(asked);
   const pane = !allowed || (wide && asked === "chat") ? "standing" : asked;
   const tabs: [Pane, string][] = [
@@ -601,7 +602,7 @@ function Tuned({
       {station && (wide || pane === "chat") && (
         <div className={wide ? "rl-conversation rl-expanded" : "rl-conversation"} id={wide ? "rl-expanded-chat" : undefined}>
           {wide}
-          <RadioChat station={station} onPreview={onPreview} expanded={!!wide} />
+          <RadioChat station={station} onPreview={onPreview} expanded={!!wide} position={position} />
         </div>
       )}
       {station && pane === "log" && <RadioLog station={station} />}

@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { Fragment, useCallback, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useLayoutEffect, useRef, useState, type MutableRefObject } from "react";
 import { Link } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { useResized } from "../hooks/useResized";
@@ -15,6 +15,13 @@ import { chatRows, saysSomething, withHalt, withReleased, type Station } from ".
 import { haltsSeen } from "./useStations";
 import { readState, useBatchRefresh } from "./useRelayData";
 import { When } from "./When";
+
+/** Kept by the tuned station while its evidence occupies the narrow pane.
+ * A null anchor follows the newest message. Keep no DOM or message text. */
+export interface ChatPosition {
+  most: boolean;
+  anchor: { id: string; fraction: number } | null;
+}
 
 /** How much of a Driver's record the chat reads: the newest user words and the
  *  newest lines of the Driver itself, however many tool rows stand between. */
@@ -33,7 +40,8 @@ const AT_END_PX = 80;
  * What sending does to a Driver that is halted, paused or at rest is said
  * beside the field, before the click.
  */
-export function RadioChat({ station, onPreview, expanded }: {
+export function RadioChat({ station, onPreview, expanded, position }: {
+  position: MutableRefObject<ChatPosition>;
   station: Station;
   onPreview: (id: string | null) => void;
   expanded: boolean;
@@ -44,7 +52,7 @@ export function RadioChat({ station, onPreview, expanded }: {
   const { names } = useParticipantLabels(sessionId);
   const client = useQueryClient();
   // The earlier lines too, once the user asked for them.
-  const [most, setMost] = useState(false);
+  const [most, setMost] = useState(position.current.most);
   const wordsLimit = most ? CHAT_MOST : CHAT_WORDS;
   const words = useTauriQuery<UserWordsView[]>("get_session_user_words", { sessionId, limit: wordsLimit });
   const lines = useTauriQuery<DriverLinesView>("get_driver_lines", { sessionId, limit: most ? CHAT_MOST : CHAT_LINES });
@@ -84,10 +92,11 @@ export function RadioChat({ station, onPreview, expanded }: {
   // again. What takes of the pane's height (the box under it as it grows, a
   // station above it) re-places it too.
   const pane = useRef<HTMLDivElement>(null);
-  const atEnd = useRef(true);
+  const atEnd = useRef(position.current.anchor === null);
   // The same, drawn: a way back to the newest line while it is out of view.
-  const [away, setAway] = useState(false);
+  const [away, setAway] = useState(!atEnd.current);
   const follows = (yes: boolean) => {
+    if (yes) position.current.anchor = null;
     atEnd.current = yes;
     setAway(!yes);
   };
@@ -100,7 +109,6 @@ export function RadioChat({ station, onPreview, expanded }: {
   useResized(pane, follow);
   // Keep a reader on the same part of the same message when its lines
   // reflow. A reader following the end stays at the end instead.
-  const anchor = useRef<{ row: HTMLElement; fraction: number } | null>(null);
   const remember = () => {
     const el = pane.current;
     if (!el || atEnd.current) return;
@@ -108,17 +116,19 @@ export function RadioChat({ station, onPreview, expanded }: {
     const row = [...el.querySelectorAll<HTMLElement>(".rl-msg")].find((r) => r.getBoundingClientRect().bottom > top);
     if (!row) return;
     const box = row.getBoundingClientRect();
-    if (box.height) anchor.current = { row, fraction: (top - box.top) / box.height };
+    if (box.height && row.dataset.chatRow) position.current.anchor = { id: row.dataset.chatRow, fraction: (top - box.top) / box.height };
   };
   useLayoutEffect(() => {
     const el = pane.current;
-    const saved = anchor.current;
+    const saved = position.current.anchor;
     if (atEnd.current) follow();
-    else if (el && saved && el.contains(saved.row)) {
-      const box = saved.row.getBoundingClientRect();
+    else if (el && saved && chat) {
+      const row = [...el.querySelectorAll<HTMLElement>(".rl-msg")].find((r) => r.dataset.chatRow === saved.id);
+      if (!row) return;
+      const box = row.getBoundingClientRect();
       el.scrollTop += box.top - el.getBoundingClientRect().top + box.height * saved.fraction;
     }
-  }, [expanded]);
+  }, [expanded, !!chat, position]);
   const onScroll = () => {
     const el = pane.current;
     if (el) follows(el.scrollHeight - el.scrollTop - el.clientHeight < AT_END_PX);
@@ -150,6 +160,7 @@ export function RadioChat({ station, onPreview, expanded }: {
     kept.current = row ? { row, top: row.getBoundingClientRect().top } : null;
     follows(false);
     setAsking(null);
+    position.current.most = true;
     setMost(true);
   };
   useLayoutEffect(() => {
@@ -194,7 +205,7 @@ export function RadioChat({ station, onPreview, expanded }: {
         {rows.map((r) => (
           <Fragment key={r.id}>
             {r === chat?.gap && earlier("The Driver's lines before this")}
-            <div className={cn("rl-msg", r.slug === null ? "rl-mine" : "rl-theirs")}>
+            <div data-chat-row={r.id} className={cn("rl-msg", r.slug === null ? "rl-mine" : "rl-theirs")}>
               <small>
                 <b>{r.slug === null ? "You" : r.halt ? by(r.slug) : authorLabel(r.slug, names)}</b>
                 {r.halt && ` ${r === standing ? station.haltWords : "halted"}`} · <When at={r.at} age />

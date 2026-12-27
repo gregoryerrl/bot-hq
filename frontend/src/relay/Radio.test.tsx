@@ -497,6 +497,35 @@ describe("the Driver radio", () => {
       expect(pane.scrollTop).toBe(800);
     });
 
+    it.each(["Cards", "Docs"])("restores a scrolled chat after narrow fallback beside %s", async (tab) => {
+      messages = [msg(8, "driver", "text", "A long reading.")];
+      forYou = [forYouDoc(7, "s-drv", "read-first")];
+      const router = renderRelay();
+      await expand();
+      await act(() => router.navigate(tab === "Cards" ? "/relay?open=c-s-1" : "/relay?doc=7"));
+      const evidence = tab === "Cards" ? await radio().findByLabelText("Rejection reason") : await radio().findByText("the whole of read-first");
+      const pane = () => radio().getByLabelText("Chat with this Driver");
+      const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        const top = this.matches(".rl-msg") ? -pane().scrollTop : 0;
+        return { top, height: 2400, bottom: top + 2400 } as DOMRect;
+      });
+      try {
+        Object.defineProperties(pane(), { clientHeight: { value: 200 }, scrollHeight: { value: 2400 } });
+        pane().scrollTop = 800;
+        fireEvent.scroll(pane());
+        resize(1040);
+        expect(evidence).toBeInTheDocument();
+        expect(screen.queryByLabelText("Message this Driver")).toBeNull();
+        resize(1400);
+        expect(evidence).toBeInTheDocument();
+        expect(document.querySelectorAll(".rl-outbox")).toHaveLength(1);
+        await waitFor(() => expect(pane().scrollTop).toBe(800));
+        expect(calls("broadcast_message")).toHaveLength(0);
+      } finally {
+        box.mockRestore();
+      }
+    });
+
     it("remains escapable if a link asks for a missing station", async () => {
       const router = renderRelay();
       await expand();
