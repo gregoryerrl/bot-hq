@@ -21,6 +21,9 @@ use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+#[path = "focus_map.rs"]
+mod focus_map;
+
 #[path = "live_participant.rs"]
 mod live_participant;
 pub(crate) use live_participant::{LiveContext, CandidateDraft, LiveCandidate, refresh_runtime_roster};
@@ -3230,14 +3233,9 @@ pub(crate) fn focus_reorganize_advice() -> &'static str {
     "schedule a replace-mode reorganize (fold the supersession chains back into clean truths, \
      `confirm_shrink: true`) at the next Plan boundary or the clearing ritual, never at close-out"
 }
-/// Pathological-size guard: bodies beyond head+tail render head + marker +
-/// tail. Head keeps the contract and scope sections (they live at the top);
-/// the LARGER tail keeps the newest truths — append-as-you-learn puts the
-/// most recent entries (including `SUPERSEDES:` corrections) at the end, so a
-/// head-only cut would preferentially keep superseded claims and drop their
-/// corrections.
-const FOCUS_HEAD_BYTES: usize = 32 * 1024;
-const FOCUS_TAIL_BYTES: usize = 64 * 1024;
+
+/// Keep the original full-file threshold independent of the excerpt budgets.
+const FOCUS_INLINE_BYTES: usize = 96 * 1024;
 
 /// Render the "Project focus" prompt section from `<project_root>/focus.md`.
 /// Absent, empty, or unreadable all render the creation trigger — an
@@ -3272,19 +3270,16 @@ fn render_focus_section(project_root: &Path) -> String {
         String::new()
     };
 
-    let rendered = if body.len() > FOCUS_HEAD_BYTES + FOCUS_TAIL_BYTES {
-        let head_end = floor_char_boundary(&body, FOCUS_HEAD_BYTES);
-        let tail_start = floor_char_boundary(&body, body.len() - FOCUS_TAIL_BYTES);
-        format!(
-            "{}\n\n[… TRUNCATED — middle omitted ({} KB); Read `{}` whole …]\n\n{}",
-            &body[..head_end],
-            (tail_start - head_end) / 1024,
-            path.display(),
-            &body[tail_start..],
-        )
-    } else {
-        body
-    };
+    if body.len() > FOCUS_INLINE_BYTES {
+        return format!(
+            "## Project focus — the open work scopes (focus.md)\n{advisory}\n\
+             `{}` is too long to read whole, so find your scope in the map and read its lines \
+             or ask `cl_retrieve(project, query, paths: [\"focus.md\"])`.\n\
+             Line numbers are from spawn. Please look for the heading again if the lines have moved. \
+             A later line starting with `SUPERSEDES:` wins over the claim it names.\n\n{}\n",
+            path.display(), focus_map::excerpts(&body),
+        );
+    }
 
     format!(
         "## Project focus — the open work scopes (focus.md)\n\n\
@@ -3293,7 +3288,7 @@ fn render_focus_section(project_root: &Path) -> String {
          file at each phase boundary and after any user re-steer. Read it whole before acting \
          on any scope; maintain it per \"Project focus (focus.md)\" in the General rules.\n\
          {advisory}\n\
-         {rendered}\n",
+         {body}\n",
         path = path.display(),
     )
 }
@@ -8145,6 +8140,99 @@ mod tests {
 
     // ---- Project focus (focus.md) — prompt section 2c ---------------------
 
+    // A synthetic focus file. Each byte boundary falls inside a four-byte
+    // character. Only the complete lines to either side belong in the prompt.
+    fn long_focus() -> (String, String, String) {
+        let head = format!("BEGIN\n{}\n", "é".repeat(4092));
+        assert_eq!(head.len(), 8191);
+        let mut body = format!("{head}🦀 first partial\n");
+        for n in 1..=57 {
+            body.push_str(&format!("## Scope {n:02}\r\n"));
+            if n == 7 {
+                body.push_str("   ````rust\n## fake\n```\n### fake\n````\n~~~\n## fake\n~~~\n");
+                for i in 1..=191 {
+                    body.push_str(&format!("### Update {i:03} {}\n{}\n", "界".repeat(44), "é".repeat(1100)));
+                }
+            } else if n == 9 {
+                body.push_str("### Small child\n");
+            } else {
+                body.push_str(&format!("{}\n", "é".repeat(1100)));
+            }
+        }
+        body = body.replace("Scope 12", &"界".repeat(2000));
+        body.push_str("SUPERSEDES: older claim\nlast partial 🦀\n");
+        let tail = format!("{}\nEND", "é".repeat(24573));
+        assert_eq!(tail.len(), 48 * 1024 - 2);
+        body.push_str(&tail);
+        (body, head, tail)
+    }
+
+    fn focus_prompt(body: &str) -> String {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("focus.md"), body).unwrap();
+        render_focus_section(tmp.path())
+    }
+
+    #[test]
+    fn focus_at_96_kb_still_inlines_every_byte() {
+        let body = "é".repeat(48 * 1024);
+        let out = focus_prompt(&body);
+        assert!(out.contains("Read it whole before acting"));
+        assert!(out.ends_with(&format!("\n{body}\n")));
+        assert!(!out.contains("TRUNCATED"));
+        let over = focus_prompt(&format!("{body}x"));
+        assert!(over.contains("Focus map"));
+        assert!(over.len() < 2048, "no whole lines fit at either end");
+    }
+
+    #[test]
+    fn focus_map_keeps_line_aligned_ends_and_gives_live_read_instructions() {
+        let (body, head, tail) = long_focus();
+        let out = focus_prompt(&body);
+        let (intro, rest) = out.split_once(&head).unwrap();
+        assert!(intro.contains(&format!("⚠ focus.md is {} KB with 1 line-start", body.len() / 1024)));
+        assert!(!intro.contains("Read it whole"));
+        assert!(intro.find("⚠").unwrap() < intro.find("cl_retrieve").unwrap());
+        assert!(intro.contains("SUPERSEDES:") && intro.contains("look for the heading again if the lines have moved"));
+        assert!(!out.contains("partial"));
+        let map = rest.strip_suffix(&format!("{tail}\n")).unwrap().trim();
+        assert!(map.contains("Focus map"));
+        assert!(map.len() <= 12 * 1024);
+        assert!(out.len() <= 70 * 1024);
+        eprintln!("focus bytes: file {}, intro {}, beginning {}, map {}, end {}, prompt {}",
+            body.len(), intro.len(), head.len(), map.len(), tail.len(), out.len());
+    }
+
+    #[test]
+    fn focus_map_lists_scopes_and_newest_children_with_real_line_numbers() {
+        let (body, _, _) = long_focus();
+        let out = focus_prompt(&body);
+        let headings: Vec<_> = out.lines().filter(|s| s.starts_with("L") && s.contains(" · ## ")).collect();
+        assert_eq!(headings.len(), 57);
+        assert!(!out.contains("fake") && !out.contains("Small child"));
+        let line = |name: &str| body.lines().position(|s| s.starts_with(name)).unwrap() + 1;
+        let section = &body[body.find("## Scope 07").unwrap()..body.find("## Scope 08").unwrap()];
+        assert!(section.len() > 400 * 1024);
+        assert_eq!(*headings[6], format!("L{} · {} KB · ## Scope 07", line("## Scope 07"), section.len().div_ceil(1024)));
+        assert_eq!(headings[11].split_once("## ").unwrap().1, format!("{}…", "界".repeat(119)));
+        let children: Vec<_> = out.lines().filter(|s| s.starts_with('L') && s.contains(" · ### ")).collect();
+        assert!(!children.is_empty() && children.len() < 191);
+        for (i, row) in children.iter().enumerate() {
+            let title = format!("### Update {:03}", 191 - i);
+            assert!(row.starts_with(&format!("L{} · {title}", line(&title))));
+        }
+        assert!(out.contains(&format!("{} headings omitted", 191 - children.len())));
+        eprintln!("focus headings: {} scopes, {} children, {} omitted", headings.len(), children.len(), 191 - children.len());
+    }
+
+    #[test]
+    fn focus_map_bounds_long_scope_names_before_dropping_scopes() {
+        let out = focus_prompt(&format!("{}{}", "z\n".repeat(50000), format!("## {}\n", "🦀".repeat(120)).repeat(57)));
+        let map = out.split_once("Focus map").unwrap().1.split_once("End of focus map").unwrap().0;
+        assert_eq!(map.lines().filter(|row| row.contains(" · ## ")).count(), 57);
+        assert!(map.len() < 12 * 1024);
+    }
+
     /// The scope reference reaches every roster shape IDENTICALLY, through the
     /// real compose join. Scope-watch is a review dimension, so the reviewer
     /// needs the same bytes the executor gets — a later capability gate on
@@ -8288,7 +8376,7 @@ mod tests {
         let mut body = String::from("HEAD_SENTINEL\n");
         body.push_str(&"a".repeat(39 * 1024));
         body.push_str("MID_SENTINEL");
-        while body.len() <= FOCUS_HEAD_BYTES + FOCUS_TAIL_BYTES {
+        while body.len() <= FOCUS_INLINE_BYTES {
             body.push_str(&"b".repeat(8 * 1024));
         }
         body.push_str("\nTAIL_SENTINEL");

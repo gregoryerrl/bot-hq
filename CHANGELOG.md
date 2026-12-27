@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Long focus files now have a map.** When a project’s `focus.md` exceeds
+96 KiB, agents see the opening, a list of scopes with line numbers and
+sizes, and the latest entries. They can find work in the middle without
+loading the entire file. Smaller files still appear in full.
+
 **A late pick stays visible to Drivers** (#309). If you answer a question
 after it was replaced or withdrawn, the Driver can see what you picked
 and when. The replacement points back to that answer. Your words still
