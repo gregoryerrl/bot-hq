@@ -13,7 +13,7 @@ fn machine_brief_by_default() -> bool { true }
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum AppControlRequest {
     Help { topic: Option<String> },
-    Admin { request: super::application_admin::AdminRequest },
+    Admin { why: Option<String>, request: super::application_admin::AdminRequest },
     ChangeParticipant { why: Option<String>, session_id: String, request_id: String, revision: i64, request: crate::storage::ParticipantChangeRequest },
     CancelParticipantChange { session_id: String, request_id: String },
     Create {
@@ -199,6 +199,11 @@ impl AppControlRequest {
                 anyhow::ensure!(o.why.is_none() || !o.dry_run, "why is for a restart, not a dry run");
                 (&o.why, "host", o.branch.as_str())
             }
+            Self::Admin { why, request } => {
+                anyhow::ensure!(why.is_none() || request.identity().2, "why is for an admin change");
+                // The audit identifies the resource. Never excerpt configuration values.
+                (why, "configuration", "")
+            }
             Self::Native { why, request } => {
                 anyhow::ensure!(why.is_none() || super::native_control::changes(request), "why is for a native change");
                 let text = match request["operation"].as_str() {
@@ -216,7 +221,7 @@ impl AppControlRequest {
     fn identity(&self) -> (&'static str, Option<&str>) {
         match self {
             Self::Help { .. } => ("help", None),
-            Self::Admin { request } => { let (op, target, _) = request.identity(); (op, target) },
+            Self::Admin { request, .. } => { let (op, target, _) = request.identity(); (op, target) },
             Self::ChangeParticipant { session_id, .. } => ("change_participant", Some(session_id)),
             Self::CancelParticipantChange { session_id, .. } => ("cancel_participant_change", Some(session_id)),
             Self::Create { session_id, .. } => ("create", Some(session_id)),
@@ -525,7 +530,7 @@ impl SignalingBridge {
             AppControlRequest::Restart(o) if !o.dry_run => Some(self.control_message_ticket(actor.clone(), proof, source_session.to_owned()).await?),
             AppControlRequest::RestartCancel {..} => Some(self.control_message_ticket(actor.clone(), proof, source_session.to_owned()).await?),
             AppControlRequest::ChangeParticipant { session_id, .. } | AppControlRequest::CancelParticipantChange { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
-            AppControlRequest::Admin { request } if request.identity().2 => Some(self.control_message_ticket(actor.clone(), proof, request.identity().1.unwrap_or(source_session).to_string()).await?),
+            AppControlRequest::Admin { request, .. } if request.identity().2 => Some(self.control_message_ticket(actor.clone(), proof, request.identity().1.unwrap_or(source_session).to_string()).await?),
             AppControlRequest::Pause { session_id, .. } | AppControlRequest::Close { session_id, .. } | AppControlRequest::Reopen { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
             AppControlRequest::Create { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
             AppControlRequest::SettleDocument { session_id, .. } |
@@ -615,7 +620,7 @@ impl SignalingBridge {
             AppControlRequest::Restart(o) => self.control_restart(&storage,&actor,o,claim.as_ref(),audit).await,
             AppControlRequest::RestartCancel {restart_id} => self.restart_cancel(&storage,&restart_id,claim.as_ref().unwrap(),audit).await,
             op @ (AppControlRequest::ChangeParticipant { .. } | AppControlRequest::CancelParticipantChange { .. }) => self.control_participants(op, claim.as_ref().unwrap()).await,
-            AppControlRequest::Admin { request } => self.control_admin(&storage, request, claim.as_ref(), audit).await,
+            AppControlRequest::Admin { request, .. } => self.control_admin(&storage, request, claim.as_ref(), audit).await,
             op @ (AppControlRequest::Pause { .. } | AppControlRequest::Close { .. } | AppControlRequest::Reopen { .. }) => self.control_lifecycle(&storage, op, claim.as_ref().unwrap(), audit).await,
             AppControlRequest::Create { session_id, title, repo_path, project, participants, use_worktree, .. } => {
                 let created = self.control_create(crate::tauri_cmd::sessions::SessionCreateInput {

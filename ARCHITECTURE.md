@@ -1558,9 +1558,11 @@ answer. A rejection that tells the asker why still uses `Reject — <reason>`.
 The window's `SessionTrayView.answer_why` gives the reason on answered cards.
 
 The same optional top-level `why` on send, note, create, start, resume,
-pause, hold, close, reopen, change_participant, a real restart or a native
-change records the outcome after the act. The line belongs to the caller,
-including on a replay. Request identity and delivery exclude the reason.
+pause, hold, close, reopen, change_participant, a real restart, an admin
+change or a native change records the outcome after the act. The line belongs to the caller,
+including on a replay. Admin reads reject `why`. For changes the log names
+the operation and session or configuration scope, without a request excerpt.
+Request identity and delivery exclude the reason.
 A refusal before an attempt writes no line. The separate, bounded write
 appends the line and adds `driver_reason` and `driver_outcome` to the audit
 detail. A failed or unconfirmed write reports a warning without rolling

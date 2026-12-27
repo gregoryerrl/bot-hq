@@ -31,7 +31,7 @@ close {session_id, archive?, delete_ignored_files?, why?} — close, report work
 reopen {session_id, why?} — reopen and report startup. The halt stands. +reopen
 change_participant {session_id, revision, request_id, request, why?} — queue roster or effort change. Check session for completion. +change_participant
 cancel_participant_change {session_id, request_id} — cancel a queued change, get cancellation status.
-admin {request} — read or change models, roles, settings, policy or Tool Gate. +admin
+admin {request, why?} — models, roles, settings, policy or Tool Gate. +admin
 events {since_id?, sessions?, kinds?, limit?} — page journal forward. Continue with next_since_id. +events +event_kinds
 watch {request_id, sessions?, kinds?, wake?} — subscribe, get cursor and pending state. Defaults include cards, halts, urgent gates, lines for you, closed sessions, dead runtimes and ten minutes without visible work. A condition uses condition, deadline and optional every_secs instead of filters. +watch +conditions
 watches — list your subscriptions, cursors and pending events.
@@ -103,8 +103,8 @@ pub(super) fn help(topic: Option<&str>) -> anyhow::Result<Value> {
             "restart" => "Use request_id for retries of the same installation request. max_wait_secs bounds the wait for quiet, 60–7200 seconds.",
             _ => "",
         };
-        if matches!(topic, "send" | "note" | "create" | "start" | "resume" | "pause" | "hold" | "close" | "reopen" | "change_participant" | "restart" | "native") {
-            text.push_str("\nOptional top-level why (one line, 1–600 characters) adds the attempted act and outcome to your driver-log. Never delivered. Omit on dry runs and native reads. A log_warning does not change the outcome.");
+        if matches!(topic, "send" | "note" | "create" | "start" | "resume" | "pause" | "hold" | "close" | "reopen" | "change_participant" | "restart" | "native" | "admin") {
+            text.push_str("\nOptional top-level why (one line, 1–600 characters) adds the attempted act and outcome to your driver-log. Never delivered. Omit on dry runs and native or admin reads. A log_warning does not change the outcome.");
         }
         if !extra.is_empty() {
             text.push_str("\n\n");

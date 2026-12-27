@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Drivers can explain configuration changes.** `app_control admin` accepts an optional `why` for changes. The Driver’s log records the operation, outcome and reason without copying configuration values.
+
 **Driver log times are easier to scan.** New entries use a short UTC date and time such as `Dec 27, 15:09 UTC`. Earlier lines stay as written.
 
 **FOR YOU is limited to custom documents.** Marking a phase document now fails before it changes the text, even if the writer omits the phase.

@@ -987,6 +987,37 @@ async fn driver_admin_cli_settings_changes_require_explicit_credential_intent() 
 }
 
 #[tokio::test]
+async fn driver_admin_logs_only_changes_with_a_reason_and_no_payload() {
+    use serde_json::json;
+    let f = driver_fixture(false).await;
+    let db = &f.state.storage;
+    let log = || db.session_document_by_slug("s1", "driver-log");
+    let set = |why: &str| json!({"action":"admin", "why":why,
+        "request":{"operation":"set_setting", "key":"promptcodes", "value":r#"["private payload"]"#}});
+    let read = json!({"action":"admin","why":"reading","request":{"operation":"setting","key":"promptcodes"}});
+    assert!(driver_rpc(&f.state, read).await.unwrap_err().to_string().contains("why is for an admin change"));
+    let before = db.get_setting("promptcodes").await.unwrap();
+    assert!(driver_rpc(&f.state, set("two\nlines")).await.is_err());
+    assert_eq!(db.get_setting("promptcodes").await.unwrap(), before);
+    assert!(log().await.unwrap().is_none());
+
+    let ok = driver_rpc(&f.state, set("make room")).await.unwrap();
+    assert_eq!(ok["result"]["saved"], true);
+    let entry = log().await.unwrap().unwrap().body;
+    assert!(entry.contains("set_setting · ok · make room") && !entry.contains("private payload"), "{entry}");
+    let detail: String = sqlx::query_scalar("SELECT detail FROM application_control_audit WHERE id = ?")
+        .bind(ok["audit_id"].as_i64().unwrap()).fetch_one(db.pool()).await.unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(detail["driver_reason"], "make room");
+    assert_eq!(detail["key"], "promptcodes");
+    sqlx::query("CREATE TRIGGER stop_setting BEFORE INSERT ON app_settings WHEN NEW.key='promptcodes' BEGIN SELECT RAISE(ABORT,'refused'); END")
+        .execute(db.pool()).await.unwrap();
+    assert!(driver_rpc(&f.state, set("another try")).await.is_err());
+    assert!(log().await.unwrap().unwrap().body.contains("set_setting · failed · another try"));
+    f.end().await;
+}
+
+#[tokio::test]
 async fn driver_admin_rejects_internal_settings_and_records_the_changed_object() {
     let f = driver_fixture(false).await;
     for key in ["telemetry_enabled","telemetry_endpoint","telemetry_install_id","role_preset_offer","policy_preset_offer","tool_gate_preset_offer"] {

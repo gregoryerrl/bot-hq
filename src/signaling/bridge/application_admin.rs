@@ -181,14 +181,19 @@ impl SignalingBridge {
                         model.auth_token = old.auth_token.clone();
                     }
                 }
+                claim.attempting();
                 Storage::upsert_model_on(&mut tx, &model).await?;
                 (json!({"id":model.id,"saved":true}), json!({"resource":"model","id":model.id,"provided_fields":fields}))
             }
             SetModelFavorite { id, favorite } => {
+                claim.attempting();
                 anyhow::ensure!(Storage::set_model_favorite_on(&mut tx, &id, favorite).await?, "model does not exist");
                 (json!({"id":id,"favorite":favorite}), json!({"resource":"model","id":id,"provided_fields":["favorite"]}))
             }
-            DeleteModel { id } => (json!({"deleted":Storage::delete_model_on(&mut tx, &id).await? > 0}), json!({"resource":"model","id":id})),
+            DeleteModel { id } => {
+                claim.attempting();
+                (json!({"deleted":Storage::delete_model_on(&mut tx, &id).await? > 0}), json!({"resource":"model","id":id}))
+            }
             SaveRole { id, draft: patch, expected_sha256 } => {
                 let baseline = match id {
                     Some(id) => {
@@ -207,6 +212,7 @@ impl SignalingBridge {
                 };
                 let draft: RoleDraftInput = serde_json::from_value(overlay_present(baseline, patch)?)?;
                 validated_draft(&draft)?;
+                claim.attempting();
                 let role = match id {
                     Some(id) => Storage::update_role_on(&mut tx, id, &draft.into()).await?,
                     None => Storage::create_role_on(&mut tx, &draft.into()).await?,
@@ -214,6 +220,7 @@ impl SignalingBridge {
                 (json!({"id":role.id,"slug":role.slug,"saved":true}), json!({"resource":"role","id":role.id,"slug":role.slug,"capabilities":serde_json::from_str::<Value>(&role.capabilities)?}))
             }
             ArchiveRole { id, archived } => {
+                claim.attempting();
                 Storage::set_role_archived_on(&mut tx, id, archived).await?;
                 let role = Storage::role_by_id_on(&mut tx, id).await?.context("role disappeared")?;
                 (json!({"id":id,"archived":archived}), json!({"resource":"role","id":id,"slug":role.slug,"archived":archived}))
@@ -231,6 +238,7 @@ impl SignalingBridge {
                 // the rollback path that does not depend on Relay rendering.
                 else if key == "ui_shell" { anyhow::ensure!(matches!(value.as_str(), "classic" | "relay"), "ui_shell must be classic or relay"); }
                 else { anyhow::ensure!(matches!(value.as_str(), "0" | "1"), "this boolean setting must be 0 or 1"); }
+                claim.attempting();
                 Storage::set_setting_on(&mut tx, &key, &value).await?;
                 (json!({"key":key,"saved":true}), json!({"resource":"setting","key":key}))
             }
@@ -245,10 +253,12 @@ impl SignalingBridge {
                 match &scope {
                     ConfigScope::Session { session_id } => {
                         let tool_gate = policy::session_policy::read_session_policy(dd, session_id)?.map(|s|s.tool_gate).unwrap_or_else(|| policy::tool_gate::load(dd));
+                        claim.attempting();
                         policy::session_policy::write_session_policy(dd, session_id, &SessionPolicy { policy, tool_gate })?;
                     }
                     _ => {
                         let path = path.as_ref().unwrap();
+                        claim.attempting();
                         policy::write_policy_file(path, &policy)?;
                         policy::audit::record_policy_write(dd, path)?;
                     }
@@ -261,9 +271,13 @@ impl SignalingBridge {
                 let object = json!({"resource":"tool_gate","scope":scope,"keyword_count":keywords.len()});
                 claim.check(self)?;
                 match scope {
-                    ConfigScope::Global => policy::tool_gate::save(dd, &keywords)?,
+                    ConfigScope::Global => {
+                        claim.attempting();
+                        policy::tool_gate::save(dd, &keywords)?;
+                    }
                     ConfigScope::Session { session_id } => {
                         let policy = policy::session_policy::read_session_policy(dd, &session_id)?.map(|s|s.policy).unwrap_or_else(||inherited.unwrap());
+                        claim.attempting();
                         policy::session_policy::write_session_policy(dd, &session_id, &SessionPolicy { policy, tool_gate:keywords })?;
                     }
                     ConfigScope::Project { .. } => anyhow::bail!("Tool Gate has global and session scopes, not a project scope"),
@@ -271,6 +285,7 @@ impl SignalingBridge {
                 file_write = true; (json!({"saved":true}), object)
             }
             SetSessionRelay { session_id, accepts } => {
+                claim.attempting();
                 let changed = sqlx::query("UPDATE sessions SET accepts_relay = ? WHERE id = ?")
                     .bind(accepts as i64).bind(&session_id).execute(&mut *tx).await?.rows_affected() > 0;
                 anyhow::ensure!(changed, "session does not exist");
