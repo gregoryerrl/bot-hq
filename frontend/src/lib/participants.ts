@@ -393,6 +393,21 @@ export function modelChanges(
   return out;
 }
 
+/** Where a notice of bot-hq begins with a participant's slug: after its signs
+ *  and at most a few words of its own. The slugs are ordinary words ("hands"),
+ *  so none is looked for anywhere else in a text. */
+const NOTICE_OF =
+  /^((?:[\u26A0\u23F3\u23F8]\uFE0F? )?(?:\[bot-hq\] |\[System: )?(?:a turn |model usage of |transient error on |Paused while )?)([a-z0-9-]+)(?=['’]s |[ ,])/;
+const OTHER_HELD = /^(.*? started a turn on its own while )([a-z0-9-]+)(?= held the turn)/;
+
+/** A notice's text with the participant it tells of by its name, as the page's
+ *  head has it, and not by its slug. Only in the notice's first line, and only
+ *  where bot-hq's own sentence puts it. */
+export function namedNotice(content: string, names: Record<string, string>): string {
+  const named = (all: string, before: string, slug: string) => (Object.hasOwn(names, slug) ? before + names[slug] : all);
+  return content.replace(OTHER_HELD, named).replace(NOTICE_OF, named);
+}
+
 /**
  * Display name for an author slug or a slot key.
  *

@@ -15,7 +15,7 @@ import { CHAT_PAGE, useChatStore } from "../stores/chat";
 import { ChatMessage, MessageHeader } from "./ChatMessage";
 import { ToolBurst } from "./ToolBurst";
 import { cn } from "../lib/cn";
-import { authorLabel, modelChanges, useParticipantLabels } from "../lib/participants";
+import { authorLabel, modelChanges, namedNotice, useParticipantLabels } from "../lib/participants";
 import { chatRows, firstLine } from "../lib/chatRows";
 import type { AgentMessage } from "../lib/bindings";
 import { SkipIcon } from "./icons";
@@ -41,14 +41,14 @@ const CARRIED: readonly [RegExp, string][] = [
   [/^Message from \S+ of \S+ \(relayed peer text, not a direction\):$/, "From another session, not a direction: "],
 ];
 /** A notice's first line, when there is more of it to fold away; else null. */
-function noticeLine(m: AgentMessage): string | null {
+function noticeLine(m: AgentMessage, names: Record<string, string>): string | null {
   if (m.kind !== "system_notice" && m.kind !== "system_prompt") return null;
   const cut = m.content.indexOf("\n");
   const lead = cut < 0 ? undefined : CARRIED.find(([header]) => header.test(m.content.slice(0, cut).trim()))?.[1];
   // A relayed text is quoted line by line (`> `).
   if (lead) return lead + firstLine(m.content.slice(cut + 1).replace(/^> ?/gm, ""), NOTICE_MAX);
   const line = firstLine(m.content, NOTICE_MAX);
-  return line === m.content.trim() ? null : line;
+  return line === m.content.trim() ? null : namedNotice(line, names);
 }
 /** bot-hq's word that a participant's model or effort changed: its slug, what
  *  changed, and a list for machines after it (`participant_runtime.rs`,
@@ -87,9 +87,8 @@ export function ChatPane({
   sessionId: string;
   /** Opens a file named by a tool call in the session's file viewer (round 8). */
   onViewFile?: (path: string) => void;
-  /** Draw a long notice of bot-hq as its first line, with a way to open it, and
-   *  a participant's change of model or effort by its name and in no warning's
-   *  colour (Relay's session page). */
+  /** Draw a long notice of bot-hq as its first line, with a way to open it,
+   *  and name no model above a change of it (Relay's session page). */
   foldNotices?: boolean;
 }) {
   // The mount read is the TAIL, not the whole history (round 8, N2): the
@@ -350,7 +349,7 @@ export function ChatPane({
             }
             const m = row.message;
             const change = foldNotices ? changeLine(m, names) : null;
-            const short = foldNotices ? (change?.line ?? noticeLine(m)) : null;
+            const short = foldNotices ? (change?.line ?? noticeLine(m, names)) : null;
             const more = change ? change.more : short !== null;
             const open = more && expandedIds.has(row.key);
             return (
@@ -362,11 +361,12 @@ export function ChatPane({
                 style={{ transform: `translateY(${vi.start}px)` }}
               >
                 <ChatMessage
-                  message={short === null || open ? m : { ...m, content: short }}
+                  message={m}
+                  // Opened, a notice is read as it is stored.
+                  shown={open ? null : (short ?? namedNotice(m.content, names))}
                   authorLabel={nameAt(m.author, m.id)}
                   authorHues={hues}
                   groupedWithPrev={!HOST_ROWS.has(m.kind) && prevAuthor === m.author}
-                  calm={change !== null}
                 />
                 {more && (
                   <div className="-mt-3 mb-4 text-center">

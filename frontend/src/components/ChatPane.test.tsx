@@ -165,7 +165,30 @@ describe("ChatPane", () => {
     expect(screen.queryByText(/the end/)).toBeNull();
   });
 
-  it("draws a participant's change of model calm, named and folded, only where notices are folded", async () => {
+  it.each([true, false])("keeps a notice that warns yellow, folded or whole, and calls its participant by name (folded: %s)", async (foldNotices) => {
+    const long = `⚠ hands's context was compacted\n\nhands works from a summary. ${"More of it. ".repeat(30)}`;
+    const relayed = "Delegated message from driver of s-drv:\n\nhands's work is done\nhands now rests";
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === "get_session_messages") return Promise.resolve([msg(1, long, "system_notice", "user"), msg(2, relayed, "system_notice", "user")]);
+      return defaultInvoke(cmd);
+    });
+    renderPane({ foldNotices });
+    const row = await screen.findByText(/HANDS's context was compacted/);
+    expect(row).toHaveClass("text-warning");
+    // A Driver's message is no warning, and its words are its own.
+    const message = screen.getByText(foldNotices ? "From a Driver: hands's work is done" : /hands now rests/);
+    expect(message).not.toHaveClass("text-warning");
+    if (!foldNotices) {
+      expect(row).toHaveTextContent(/HANDS's context was compacted hands works from a summary\./);
+      return;
+    }
+    // Opened, both are read as they are stored.
+    for (const button of screen.getAllByRole("button", { name: "show the whole notice" })) fireEvent.click(button);
+    expect(await screen.findByText(/hands's context was compacted/)).toHaveClass("text-warning");
+    expect(screen.getByText(/Delegated message from driver of s-drv:/)).toHaveTextContent("hands's work is done hands now rests");
+  });
+
+  it("draws a participant's change of model calm and named, and folded only where notices are", async () => {
     const change =
       'eyes now uses Model 6.2 (codex). Capabilities: ["read_channel","run_bash"]. This starts a fresh runtime with bounded session excerpts; saved history remains available.';
     const effort = "hands now uses high effort in the same conversation.";
@@ -174,9 +197,10 @@ describe("ChatPane", () => {
         return Promise.resolve([msg(1, change, "system_notice", "user"), msg(2, effort, "system_notice", "user"), msg(3, "⚠ a limit", "system_notice", "user")]);
       return defaultInvoke(cmd);
     });
-    // The classic interface: whole, by its slug, and in the notice's yellow.
+    // The classic interface: whole, by its name too, and as calm.
     const { unmount } = renderPane();
-    for (const text of [change, effort]) expect(await screen.findByText(text)).toHaveClass("text-warning");
+    for (const text of [change.replace("eyes", "EYES"), effort.replace("hands", "HANDS")])
+      expect(await screen.findByText(text)).not.toHaveClass("text-warning");
     expect(screen.queryByRole("button", { name: /notice/ })).toBeNull();
     unmount();
 

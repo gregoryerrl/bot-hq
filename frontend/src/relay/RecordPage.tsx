@@ -6,7 +6,7 @@ import { ToolBurst } from "../components/ToolBurst";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { RecordLines, RecordSpot, SessionInfo, SessionTrayView } from "../lib/bindings";
 import { chatRows, type ChatRowWithBursts } from "../lib/chatRows";
-import { authorLabel, useParticipantLabels } from "../lib/participants";
+import { authorLabel, namedNotice, useParticipantLabels } from "../lib/participants";
 import { parseUtcMs } from "../lib/time";
 import { BackLink } from "./BackLink";
 import "./find.css";
@@ -176,6 +176,7 @@ function Lines({ sessionId, spot, first }: { sessionId: string; spot: RecordSpot
               <ChatMessage
                 message={row.message}
                 groupedWithPrev={grouped}
+                shown={namedNotice(row.message.content, names)}
                 authorLabel={authorLabel(row.message.author, names)}
                 authorHues={hues}
               />

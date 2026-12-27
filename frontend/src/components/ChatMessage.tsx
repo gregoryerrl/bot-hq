@@ -11,6 +11,10 @@ import { WarnIcon } from "./icons";
  *  selector), which the row's icon replaces. */
 const LEADING_WARNING = /^\s*\u26A0\uFE0F?\s*/;
 
+/** The signs a notice that warns begins with: a warning, an alarm, a stop.
+ *  Yellow is for these; every other notice is calm (the twelfth look's X5). */
+const WARNS = /^\s*(?:\u26A0|\u{1F6A8}|\u26D4)/u;
+
 interface ChatMessageProps {
   message: AgentMessage;
   /** Hide the author header (consecutive messages from the same author). */
@@ -20,8 +24,9 @@ interface ChatMessageProps {
   authorLabel?: string;
   /** Roster slot -> hue (rc3 D20). */
   authorHues?: Record<string, string>;
-  /** A notice that warns of nothing: no icon and no warning colour. */
-  calm?: boolean;
+  /** What to draw of a notice in place of its whole text. Whether it warns is
+   *  read from the text itself. */
+  shown?: string | null;
 }
 
 /**
@@ -69,7 +74,7 @@ export const ChatMessage = memo(function ChatMessage({
   groupedWithPrev,
   authorLabel,
   authorHues,
-  calm,
+  shown,
 }: ChatMessageProps) {
   if (message.kind === "phase_change") {
     return (
@@ -87,15 +92,16 @@ export const ChatMessage = memo(function ChatMessage({
     // read, not skimmed, and mono italic is the hardest face here to read.
     // bot-hq writes many notices with their own leading "⚠ "; the icon is
     // the mark, so the glyph is dropped rather than shown twice.
+    const warns = WARNS.test(message.content);
     return (
       <div
         className={cn(
           "mx-auto my-4 max-w-[90%] break-words text-center font-code-sm text-code-sm",
-          calm ? "text-muted" : "text-warning",
+          warns ? "text-warning" : "text-muted",
         )}
       >
-        {!calm && <WarnIcon className="mr-1 inline-block size-3 align-middle" />}
-        {message.content.replace(LEADING_WARNING, "")}
+        {warns && <WarnIcon className="mr-1 inline-block size-3 align-middle" />}
+        {(shown ?? message.content).replace(LEADING_WARNING, "")}
       </div>
     );
   }

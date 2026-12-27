@@ -6,6 +6,8 @@ import {
   rosterAdvisory,
   participantLabelIndex,
   participantLabel,
+  participantNameIndex,
+  namedNotice,
   participantHueIndex,
   participantRuntime,
   participantSlugIndex,
@@ -228,6 +230,36 @@ describe("authorLabel", () => {
     // …and a real roster row under such a slug still wins.
     const odd = participantLabelIndex([p({ slug: "toString" })]);
     expect(authorLabel("toString", odd)).toBe("HANDS · Claude Opus 5");
+  });
+});
+
+describe("namedNotice", () => {
+  const names = participantNameIndex([p(), p({ id: 2, slug: "eyes", role_display_name: "EYES", label: "operator" })]);
+
+  it.each([
+    ["⚠ hands's context is at 91 %", "⚠ HANDS's context is at 91 %"],
+    ["⚠ [bot-hq] eyes hit a provider limit", "⚠ [bot-hq] operator hit a provider limit"],
+    ["⚠ transient error on hands's turn (x) — retrying", "⚠ transient error on HANDS's turn (x) — retrying"],
+    ["⏳ hands has been on one turn for 40 min", "⏳ HANDS has been on one turn for 40 min"],
+    ["⏸ Paused while hands held the turn (4s in)", "⏸ Paused while HANDS held the turn (4s in)"],
+    [
+      "[System: eyes started a turn on its own while hands held the turn — it was stopped]",
+      "[System: operator started a turn on its own while HANDS held the turn — it was stopped]",
+    ],
+    ["[System: a turn hands started on its own ended]", "[System: a turn HANDS started on its own ended]"],
+    ["hands was removed from the active session.", "HANDS was removed from the active session."],
+  ])("names the participant where bot-hq's sentence puts it: %j", (content, shown) => {
+    expect(namedNotice(content, names)).toBe(shown);
+  });
+
+  it.each([
+    "Delegated message from driver of s-drv:\n\nhands's work\nhands held the turn",
+    "Direct command result for hands: echo eyes's",
+    "[System: driver's temporary halt expired]",
+    "[System: toString's turn ended]",
+    "The gate in your hands is open",
+  ])("leaves every other word as it is: %j", (content) => {
+    expect(namedNotice(content, names)).toBe(content);
   });
 });
 
