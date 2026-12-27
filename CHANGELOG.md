@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A delivered message stays protected if its confirmation fails.**
+Both interfaces retry the delivery check twice, then wait for the next
+resync. The composer blocks a second send while the check is unresolved.
+A later edit or a message taken back stays yours.
+
 **Documents are easier to scan on Day and at a station.** Each row
 shows the name and time, a one-line preview and the source session.
 Open the row to read it. **Taken off** now sits above the list and names

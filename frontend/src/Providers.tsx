@@ -47,7 +47,6 @@ export function Providers({ children }: { children: ReactNode }) {
   return (
     <QueryClientProvider client={queryClient}>
       <GlobalEventSync />
-      <StageDeliverySync />
       {children}
     </QueryClientProvider>
   );
@@ -55,8 +54,17 @@ export function Providers({ children }: { children: ReactNode }) {
 
 /** One listener for both shells, including sessions whose page is closed.
  * Decide from the backend after earlier slot changes, never a cached id. */
-export function StageDeliverySync() {
+export function StageDeliverySync({ onResync }: { onResync?: () => void } = {}) {
   const client = useQueryClient();
+  // Keep each delivery's original guards, even across a longer outage.
+  const checks = useRef(new Set<{ run: () => void; release: () => void; waiting: boolean }>());
+  useEffect(() => {
+    const active = checks.current;
+    return () => {
+      for (const check of active) check.release();
+      active.clear();
+    };
+  }, []);
   const refresh = (sessionId: string, delivered?: readonly string[]) => {
     const draft = () => localStorage.getItem(draftKeyFor(sessionId));
     const files = () => localStorage.getItem(draftFilesKeyFor(sessionId));
@@ -69,9 +77,35 @@ export function StageDeliverySync() {
     const empty = known === null;
     // Answers alone took no words along: a draft beside them was not sent.
     const answersOnly = !!known && !known.text.trim();
-    const finishCheck = useTrayStaging.getState().beginCheck(sessionId);
-    void inTurn(sessionId, async () => {
-      const slot = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
+    const active = checks.current;
+    const check = {
+      release: useTrayStaging.getState().beginCheck(sessionId),
+      waiting: false,
+      run: () => {
+        check.waiting = false;
+        void inTurn(sessionId, reconcile).finally(() => {
+          if (!check.waiting && active.delete(check)) check.release();
+        });
+      },
+    };
+    const reconcile = async () => {
+      let slot: StagedResponseView | null;
+      for (let attempt = 1; ; attempt++) {
+        if (!active.has(check)) return;
+        try {
+          slot = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
+          break;
+        } catch {
+          // A bare refetch could publish an empty slot while leaving the
+          // delivered words editable. Retry this whole check, in order.
+          if (attempt === 3) {
+            check.waiting = true;
+            return;
+          }
+          await new Promise((done) => setTimeout(done, 100 * attempt));
+        }
+      }
+      if (!active.has(check)) return;
       await client.cancelQueries({ queryKey: key });
       client.setQueryData(key, slot);
       if (!delivered) return;
@@ -89,12 +123,16 @@ export function StageDeliverySync() {
       // An answered card is settled even when the draft belongs to a later press.
       useTrayStaging.getState().clear(sessionId, { choiceIds: delivered, clearBox });
       void client.invalidateQueries({ queryKey: ["list_session_tray", { sessionId }] });
-    }).catch(() => {
-      // A failed delivery read authorizes no cleanup. Refresh visible slots
-      // so a previously cached staged count is not shown as confirmed.
-      return client.invalidateQueries({ queryKey: key });
-    }).finally(finishCheck);
+    };
+    active.add(check);
+    check.run();
   };
+  useTauriEvent("session:resync", () => {
+    for (const check of checks.current) {
+      if (check.waiting) check.run();
+    }
+    onResync?.();
+  }, [onResync]);
   useTauriEvent<{ session_id: string; choice_ids: string[] }>("session:stage_delivered", (p) => refresh(p.session_id, p.choice_ids ?? []), [client]);
   useTauriEvent<{ session_id: string }>("session:stage_merged", (p) => refresh(p.session_id), [client]);
   return null;
@@ -396,9 +434,16 @@ function GlobalEventSync() {
     // The lost broadcast may have replaced a runtime. There is no live-meter
     // readback endpoint: forget uncertain readings until the new pump reports.
     useContextStore.setState({ bySession: {} });
-    invalidate(RESYNC_KEYS);
+    invalidate(RESYNC_KEYS.filter((key) => key !== "get_staged_response"));
+    void queryClient.invalidateQueries({
+      queryKey: ["get_staged_response"],
+      predicate: (q) => {
+        const id = (q.queryKey[1] as { sessionId?: string } | undefined)?.sessionId;
+        return !id || !useTrayStaging.getState().checking.has(id);
+      },
+    });
     void pruneCardDrafts();
-  }, [invalidate]);
+  }, [invalidate, queryClient]);
   const onConfiguration = useCallback(() => {
     invalidate(CONFIGURATION_KEYS);
   }, [invalidate]);
@@ -423,7 +468,6 @@ function GlobalEventSync() {
   useTauriEvent("session:participant_changed", onParticipantChanged, [onParticipantChanged]);
   useTauriEvent("session:attention", onAttention, [onAttention]);
   useTauriEvent("session:activity", onActivity, [onActivity]);
-  useTauriEvent("session:resync", onResync, [onResync]);
   useTauriEvent("plugin:state-changed", onPlugin, [onPlugin]);
   useTauriEvent("plugin:uninstalled", onPlugin, [onPlugin]);
   useTauriEvent("plugin:crashed", onPlugin, [onPlugin]);
@@ -453,5 +497,5 @@ function GlobalEventSync() {
       });
   }, [setActivity, setHealth, setAttention]);
 
-  return null;
+  return <StageDeliverySync onResync={onResync} />;
 }

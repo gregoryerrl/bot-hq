@@ -400,7 +400,10 @@ export function ChatInput({
   // The press has handed off this value. Keep it intact through the reply
   // and refetch, even if the turn ends and Stage becomes Send meanwhile.
   // The same while its staged words are on their way into another box.
-  const moving = useTrayStaging((s) => !!sessionId && sessionId in s.moving);
+  // While a delivery is being reconciled a refetch may already show an
+  // empty slot. Its old text must not be submitted again.
+  const checking = useTrayStaging((s) => !!sessionId && s.checking.has(sessionId));
+  const moving = useTrayStaging((s) => !!sessionId && sessionId in s.moving) || checking;
   const boxReadOnly = staging || staged || moving;
   // A staged delivery consumed the message: clear the draft. Ref-guarded so
   // the mount value never wipes a draft.
@@ -464,7 +467,7 @@ export function ChatInput({
   };
 
   const handleUnstage = async () => {
-    if (!onUnstage) return;
+    if (!onUnstage || checking) return;
     setError(null);
     try {
       await onUnstage();
@@ -1005,6 +1008,7 @@ export function ChatInput({
               <Button
                 type="button"
                 variant="secondary"
+                disabled={checking}
                 onClick={handleUnstage}
                 className="min-w-[5.5rem]"
                 title="Staged — delivers at the next turn break, with your staged answers. Click to edit."

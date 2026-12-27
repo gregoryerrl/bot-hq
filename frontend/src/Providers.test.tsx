@@ -193,6 +193,57 @@ describe("Providers — the slot-shaped runtime wire", () => {
     expect(useContextStore.getState().bySession.s1?.hands).toBeUndefined();
   });
 
+  it("reconciles a delivered message after a failed read instead of leaving it editable", async () => {
+    const sessionId = "retry";
+    const key = "bothq:draft:" + sessionId;
+    let reads = 0;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd !== "get_staged_response") return [];
+      if (++reads === 1) return { id: "A", text: "delivered", picks: [] };
+      if (reads === 2) throw new Error("offline");
+      return null;
+    });
+    function Box() {
+      const { inputProps } = useSessionComposer(sessionId, []);
+      return <ChatInput {...inputProps} activity="idle" />;
+    }
+    const page = render(<Providers><Box /></Providers>);
+    await waitFor(() => expect(page.getByRole("textbox")).toHaveValue("delivered"));
+    localStorage.setItem(key, "delivered");
+    act(() => emit("session:stage_delivered", { session_id: sessionId, choice_ids: [] }));
+    await waitFor(() => expect(reads).toBe(3));
+    await waitFor(() => expect(page.getByRole("textbox")).toHaveValue(""));
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(mockInvoke).not.toHaveBeenCalledWith("broadcast_message", expect.anything());
+  });
+
+  it.each([true, false])("retries on resync with the original delivery guards (edited %s)", async (edited) => {
+    const { useTrayStaging } = await import("./stores/trayStaging");
+    const sessionId = "resync";
+    const key = "bothq:draft:" + sessionId;
+    let reads = 0;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd !== "get_staged_response") return [];
+      if (++reads <= 3) throw new Error("offline");
+      return null;
+    });
+    renderProviders();
+    localStorage.setItem(key, "first");
+    useTrayStaging.getState().stage(sessionId, "answered", "first");
+    emit("session:stage_delivered", { session_id: sessionId, choice_ids: ["answered"] });
+    await inTurn(sessionId, async () => {});
+    expect(reads).toBe(3);
+    expect(localStorage.getItem(key)).toBe("first");
+    expect(useTrayStaging.getState().checking.has(sessionId)).toBe(true);
+    if (edited) localStorage.setItem(key, "second");
+    emit("session:resync", {});
+    await waitFor(() => expect(useTrayStaging.getState().checking.has(sessionId)).toBe(false));
+    expect(reads).toBe(4);
+    expect(localStorage.getItem(key)).toBe(edited ? "second" : null);
+    expect(useTrayStaging.getState().staged[sessionId]).toBeUndefined();
+    localStorage.removeItem(key);
+  });
+
   it.each(["newer", "failed", "taken back", "already editing"])("decides once after the pending change (%s)", async (caseName) => {
     const { useTrayStaging } = await import("./stores/trayStaging");
     let client!: import("@tanstack/react-query").QueryClient;
@@ -228,7 +279,7 @@ describe("Providers — the slot-shaped runtime wire", () => {
     release();
     await change;
     await inTurn("s2", async () => {});
-    expect(reads).toBe(1);
+    expect(reads).toBe(caseName === "failed" ? 3 : 1);
     if (caseName === "newer") expect(client.getQueryData(key)).toEqual(newer);
     expect(localStorage.getItem("bothq:draft:s2")).toBe(caseName === "taken back" ? "now mine" : newer.text);
     expect(localStorage.getItem("bothq:draft:s2:files")).toBe("attached");
