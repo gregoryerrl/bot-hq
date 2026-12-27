@@ -192,6 +192,13 @@ provider, base URL and token (its `context_window` is copied into the spawn
 config but read by nothing — see the two-unread-columns note below; the live
 context meter divides by the window claude-code reports per turn).
 
+**Skill list.** Classic Claude participants start with
+`SLASH_COMMAND_TOOL_CHAR_BUDGET=8000` on both permission paths. An inherited
+value (even empty) or an explicit value in the launch settings takes precedence.
+Role environment overrides are applied last. This limits how much space skill
+descriptions take at startup. Skill selection, synchronization and planner
+tasks are unchanged.
+
 `BOT_HQ_SESSION_ID` is also injected so git-hook subprocesses can read
 session-scoped state.
 

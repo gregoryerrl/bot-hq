@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Claude Code starts with shorter skill descriptions.** In sessions, the
+skill list gets an 8,000-character budget by default. You can still call
+every skill. An explicit budget takes precedence. Planner tasks are unchanged.
+
 **Staged stays available after a turn ends.** In a paused or idle
 session, use Staged to take a message back and edit it. After a fast
 delivery, Enter, Send and Stage wait for confirmation or your first edit.

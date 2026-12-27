@@ -2651,6 +2651,15 @@ fn apply_sandbox(settings: &mut serde_json::Map<String, serde_json::Value>, cfg:
 }
 
 fn build_command(cfg: &SpawnConfig) -> Command {
+    build_command_with_skill_budget(cfg, std::env::var_os(SKILL_BUDGET_ENV))
+}
+
+const SKILL_BUDGET_ENV: &str = "SLASH_COMMAND_TOOL_CHAR_BUDGET";
+
+fn build_command_with_skill_budget(
+    cfg: &SpawnConfig,
+    inherited: Option<std::ffi::OsString>,
+) -> Command {
     let bin = cfg.claude_bin.as_deref().unwrap_or("claude");
     let mut cmd = crate::process::tokio_command(bin);
     // Scrub FIRST, before any env of ours: under an AppImage launch a child
@@ -2691,6 +2700,15 @@ fn build_command(cfg: &SpawnConfig) -> Command {
     // way the UI can say what a participant was actually spawned with, since
     // re-resolving at read time answers "what it would be spawned with now".
     let agent_override = cfg.overrides.clone();
+
+    // Keep skill descriptions small even on large windows. Check the merged
+    // settings in each posture and leave the role's env overrides last.
+    let pass_settings = |cmd: &mut Command, settings: Value| {
+        if inherited.is_none() && settings["env"].get(SKILL_BUDGET_ENV).is_none() {
+            cmd.env(SKILL_BUDGET_ENV, "8000");
+        }
+        cmd.args(["--settings", &settings.to_string()]);
+    };
 
     if let Some(mcp) = &cfg.mcp_config_path {
         cmd.args(["--mcp-config", &mcp.display().to_string()])
@@ -2841,9 +2859,7 @@ fn build_command(cfg: &SpawnConfig) -> Command {
         apply_boundary(&mut settings, cfg, std::env::current_exe().ok().as_deref());
         apply_sandbox(&mut settings, cfg);
         keep_hooks_on(&mut settings);
-        if !settings.is_empty() {
-            cmd.args(["--settings", &serde_json::Value::Object(settings).to_string()]);
-        }
+        pass_settings(&mut cmd, Value::Object(settings));
     } else {
         cmd.arg("--dangerously-skip-permissions");
         cmd.args(["--disallowedTools", &crate::policy::read_only_rules::NATIVE_DELEGATION_TOOL_NAMES.join(" ")]);
@@ -2910,7 +2926,7 @@ fn build_command(cfg: &SpawnConfig) -> Command {
                     apply_sandbox(map, cfg);
                     keep_hooks_on(map);
                 }
-                cmd.args(["--settings", &settings.to_string()]);
+                pass_settings(&mut cmd, settings);
             }
             Err(e) => {
                 warn!(
@@ -2926,7 +2942,7 @@ fn build_command(cfg: &SpawnConfig) -> Command {
                 let mut settings = serde_json::Map::new();
                 apply_boundary(&mut settings, cfg, None);
                 apply_sandbox(&mut settings, cfg);
-                cmd.args(["--settings", &serde_json::Value::Object(settings).to_string()]);
+                pass_settings(&mut cmd, Value::Object(settings));
             }
         }
     }
@@ -3606,6 +3622,26 @@ mod tests {
                 "{}: {env:?}",
                 c.agent_name
             );
+        }
+    }
+
+    #[test]
+    fn skill_budget_defaults_only_when_unset_on_both_postures() {
+        const NAME: &str = "SLASH_COMMAND_TOOL_CHAR_BUDGET";
+        for mut c in [cfg(), eyes_cfg()] {
+            let budget = |c: &SpawnConfig, inherited| {
+                let cmd = build_command_with_skill_budget(c, inherited);
+                cmd.as_std().get_envs().find(|(k, _)| *k == NAME)
+                    .map(|(_, v)| v.unwrap().to_owned())
+            };
+            assert_eq!(budget(&c, None), Some("8000".into()));
+            for value in ["", "12345"] {
+                assert_eq!(budget(&c, Some(value.into())), None);
+                c.config.cli_settings = Some(serde_json::json!({"env": {(NAME): value}}).to_string());
+                assert_eq!(budget(&c, None), None);
+                assert_eq!(settings_arg_of(&c).unwrap()["env"][NAME], value);
+                c.config.cli_settings = None;
+            }
         }
     }
 
