@@ -235,7 +235,15 @@ class the CLI itself names (`agents::api_error`: Claude Code's `error` field,
 Codex's `codexErrorInfo`), never from wording, at the first failed turn, with
 one row, one `provider_limit` event ("refused: …") and a halt without a time
 (`halt_refused`); any clean turn on the account that started after it clears
-it, whatever the model (`clear_account_marks_before`). `init`'s `apiKeySource` is read on every spawn: a
+it, whatever the model (`clear_account_marks_before`). Whoever picks such an
+account is told, and nothing is refused: `machine_state` has `refused {at,
+line}` for it in both forms (`at` is its last refused turn), a controller's
+`create`, `start`, `change_participant` and native `task_start` answer with
+one `warning` (`bridge::refused_accounts`), and the row at a participant's
+start names the folder. A refusal of another organisation is left out only
+when the folder was seen signed in elsewhere after it
+(`Storage::account_refusal`); no process is started to find out. `init`'s
+`apiKeySource` is read on every spawn: a
 subscription participant reporting anything but `none` (the measured
 subscription value; `/login managed key` is the Console key) gets one notice,
 and a dir whose `authMethod` is not `claude.ai` is treated as a Console login

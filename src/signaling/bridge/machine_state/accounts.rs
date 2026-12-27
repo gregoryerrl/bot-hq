@@ -137,6 +137,35 @@ mod tests {
         }
     }
 
+    /// The refusal of the whole account stands beside the limits, is none of
+    /// them, and is there for a Codex home as for a Claude folder.
+    #[tokio::test]
+    async fn machine_state_says_which_account_the_provider_refuses() {
+        let db = Storage::memory().await.unwrap();
+        sqlx::query("DELETE FROM models").execute(db.pool()).await.unwrap();
+        for (id, runtime) in [("claude", "claude_code"), ("codex", "codex"), ("fine", "claude_code")] {
+            sqlx::query("INSERT INTO models(id,display_name,model_name,runtime,claude_config_dir) VALUES(?1,?1,'model',?2,'/fixture/' || ?1)")
+                .bind(id).bind(runtime).execute(db.pool()).await.unwrap();
+            if id != "fine" {
+                db.set_account_mark(&format!("/fixture/{id}"), "private-org", "", None, None, "Your plan has ended").await.unwrap();
+            }
+        }
+        db.set_account_mark("/fixture/fine", "private-org", "model", None, None, "a limit").await.unwrap();
+        let read = project(&db, slots(&db).await, &Records::new(), &BTreeMap::new()).await;
+        let row = |folder: &str| read.value["items"].as_array().unwrap().iter().find(|r| r["folder"] == folder).unwrap().clone();
+        for folder in ["/fixture/claude", "/fixture/codex"] {
+            assert_eq!(row(folder)["refused"]["line"], "Your plan has ended");
+            assert!(row(folder)["refused"]["at"].is_string());
+        }
+        assert_eq!(row("/fixture/claude")["limit_marks"]["value"]["items"], json!([]));
+        assert_eq!(row("/fixture/fine").get("refused"), None);
+        assert_eq!(row("/fixture/fine")["limit_marks"]["value"]["items"][0]["model"], "model");
+        assert!(!read.value.to_string().contains("private"));
+        // A sign-in that has ended is no other account's.
+        let slot = Slot::new("claude_code", Some("/fixture/claude"));
+        assert!(refusal(&db, &slot, Some(&Login::unavailable("not_reported")), 80).await.is_some());
+    }
+
     #[tokio::test]
     async fn machine_state_projects_only_unexpired_or_indefinite_marks_and_flags_bad_resets() {
         let db = Storage::memory().await.unwrap();
@@ -292,15 +321,18 @@ pub(super) async fn project(
             "codex" => row["meter"] = json!(meter(records, slot)),
             _ => row["probe"] = json!(Sample::missing("provider.account", now, "unsupported")),
         }
+        if let Some(refused) = refusal(db, slot, logins.get(slot), 256).await {
+            row["refused"] = refused;
+        }
         page.push(row, 16, 10000);
     }
     Sample::at("classic.account_folders", checked, json!(page))
 }
 
 /// Each account in one line for the brief read: its sign-in (Claude Code's;
-/// a Codex home's is not read), the limits marked on it and the meters its
-/// participants' streams reported. An account with a meter and no saved row
-/// is listed too.
+/// a Codex home's is not read), the provider's refusal of it, the limits
+/// marked on it and the meters its participants' streams reported. An account
+/// with a meter and no saved row is listed too.
 pub(super) async fn lines(db: &Storage, slots: &[SlotRow], logins: &BTreeMap<Slot, Login>, meters: Vec<crate::core::provider_limits::HeldMeter>) -> Vec<Value> {
     use crate::core::provider_limits::{instant, ProviderAccount};
     let now = Utc::now();
@@ -322,6 +354,9 @@ pub(super) async fn lines(db: &Storage, slots: &[SlotRow], logins: &BTreeMap<Slo
                 Some(on) => json!(on),
                 None => json!(format!("unknown: {}", login.sample.reason.unwrap_or("not_reported"))),
             };
+        }
+        if let Some(refused) = refusal(db, slot, logins.get(slot), 80).await {
+            line["refused"] = refused;
         }
         let marks = marks(db, slot, logins.get(slot)).await;
         match marks.value["items"].as_array() {
@@ -374,6 +409,20 @@ fn meter(records: &Records, slot: &Slot) -> Sample {
     }
 }
 
+/// The provider's refusal of the whole account, by its last refused turn, with
+/// at most `most` bytes of its line. A sign-in that has ended hides none.
+async fn refusal(db: &Storage, slot: &Slot, login: Option<&Login>, most: usize) -> Option<Value> {
+    let dir = slot.selection.as_deref().unwrap_or("");
+    match db.account_refusal(dir, login.and_then(Login::signed_in_as)).await {
+        Ok(mark) => mark.map(|m| json!({"at": brief::when(&m.marked_at), "line": safe(&m.limited_text, most)})),
+        Err(e) => {
+            tracing::warn!(?e, "a machine read does not say whether the provider refuses an account");
+            Some(json!("unreadable"))
+        }
+    }
+}
+
+/// The limits marked in the folder, a model each.
 async fn marks(db: &Storage, slot: &Slot, login: Option<&Login>) -> Sample {
     let now = Utc::now();
     let source = "classic.account_marks";
@@ -381,7 +430,7 @@ async fn marks(db: &Storage, slot: &Slot, login: Option<&Login>) -> Sample {
     use futures::TryStreamExt;
     type Mark = (String, String, String, Option<String>);
     let mut rows = sqlx::query_as::<_, Mark>(
-        "SELECT model_name,org_id,marked_at,limited_until FROM account_marks WHERE config_dir=? ORDER BY marked_at DESC")
+        "SELECT model_name,org_id,marked_at,limited_until FROM account_marks WHERE config_dir=? AND model_name<>'' ORDER BY marked_at DESC")
         .bind(selector).fetch(db.pool());
     let mut page = Page::new(0);
     let mut partial = false;

@@ -90,6 +90,7 @@ pub(crate) mod hook_answers;
 pub(crate) use prompt_gate::PAUSED_ACTION_REFUSAL;
 pub(crate) mod prod_read_configure;
 mod readback;
+mod refused_accounts;
 mod review_reads;
 pub use review_reads::TurnEnd;
 mod session_docs;

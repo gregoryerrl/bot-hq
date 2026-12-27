@@ -1301,8 +1301,9 @@ async fn post_cli_line(storage: &Storage, cfg: &PumpConfig, text: &str) {
 /// read by the next spawn onto that pair and the Models list, never a
 /// refusal.
 async fn mark_account_limited(storage: &Storage, cfg: &PumpConfig, line: &str) {
-    let Some(dir) = cfg.account_dir.as_deref() else {
-        debug!(agent = %cfg.slug, "no account recorded for this spawn; not marking");
+    // A mark with no model is a refusal of the whole account.
+    let Some(dir) = cfg.account_dir.as_deref().filter(|_| !cfg.model_name.is_empty()) else {
+        debug!(agent = %cfg.slug, "no account or model recorded for this spawn; not marking");
         return;
     };
     let org = cfg.account_org.as_deref().unwrap_or("");
@@ -1334,6 +1335,13 @@ async fn mark_account_refused(storage: &Storage, cfg: &PumpConfig, line: &str) {
     if let Err(e) = storage.set_account_mark(dir, org, "", None, None, line).await {
         warn!(agent = %cfg.slug, ?e, "marking the account refused failed");
     }
+}
+
+/// Whether the provider's refusal of the participant's account stands.
+async fn account_refused(storage: &Storage, cfg: &PumpConfig) -> bool {
+    let Some(dir) = cfg.account_dir.as_deref().filter(|_| cfg.bills_subscription) else { return false };
+    let signed_in = cfg.account_org.as_deref().map(|org| (org, chrono::Utc::now()));
+    storage.account_refusal(dir, signed_in).await.is_ok_and(|mark| mark.is_some())
 }
 
 /// Whose move a refusal is, for the channel, the halt and the event. bot-hq
@@ -2893,7 +2901,10 @@ pub async fn pump_agent(
                     // and the clear is the one sign left that it is over. A
                     // younger one belongs to a pump that says it itself.
                     let before_us = cleared_mark.is_some_and(|marked| marked < pump_started);
-                    if std::mem::take(&mut limit_told) || before_us {
+                    // Not while the account is refused again since: it is said
+                    // after a later turn, by the pump that told of that one.
+                    if (limit_told || before_us) && !account_refused(&storage, &cfg).await {
+                        limit_told = false;
                         if let Some(bridge) = &cfg.bridge {
                             bridge.notify_provider_limit(&cfg.session_id, &cfg.slug, &cfg.provider_account(), "works again".into());
                         }
@@ -8539,6 +8550,21 @@ mod tests {
         task.await.unwrap();
     }
 
+    /// A mark with no model is a refusal: a limit of a participant whose model
+    /// is not known marks nothing.
+    #[tokio::test]
+    async fn a_limit_with_no_model_is_not_marked_as_a_refusal() {
+        let (storage, _state) = setup().await;
+        let (mut cfg, _ring_rx) = cfg_with_ring("hands");
+        on_account(&mut cfg);
+        cfg.model_name = String::new();
+        mark_account_limited(&storage, &cfg, "You've hit your weekly limit").await;
+        assert_eq!(storage.list_account_marks().await.unwrap(), vec![]);
+        cfg.model_name = FABLE.into();
+        mark_account_limited(&storage, &cfg, "You've hit your weekly limit").await;
+        assert_eq!(storage.list_account_marks().await.unwrap().len(), 1);
+    }
+
     /// The wire: the Notice arm reads the CLI's own list, so the line
     /// s-8762e38a died on marks the account and model at the first sighting,
     /// with no reset — it used to fall through to "back-to-back errored turns".
@@ -8833,6 +8859,46 @@ mod tests {
             let over = cleared.then(|| format!("hands · {account}: works again"));
             assert_eq!(limits_told(&mut told), Vec::from_iter(over), "{runtime:?} {org} newer={newer}");
         }
+    }
+
+    /// A participant that was refused answers cleanly while another one is
+    /// refused on the account: nobody is told that it works until it does.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_clean_turn_is_no_all_clear_while_a_newer_refusal_stands() {
+        let (storage, state) = setup().await;
+        let id = seed_marked_participant(&storage).await;
+        let (mut cfg, _ring_rx) = cfg_with_ring("hands");
+        cfg.participant_id = Some(id);
+        on_account(&mut cfg);
+        let cell = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        cfg.turn_epoch = Some(Arc::clone(&cell));
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        cfg.bridge = Some(Arc::clone(&bridge));
+        let mut told = bridge.subscribe();
+        let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+        ev_tx.send(AgentEvent::api_error(ApiErrorClass::Refused, None, REFUSED.into())).await.unwrap();
+        ev_tx.send(turn_complete(true)).await.unwrap();
+        handled(&ev_tx).await;
+        assert_eq!(limits_told(&mut told).len(), 1);
+        for (turn, refused_again, says) in [(2, true, 0), (3, false, 1), (4, false, 0)] {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            cell.store(turn, std::sync::atomic::Ordering::Release);
+            ev_tx.send(AgentEvent::Text("back".into())).await.unwrap();
+            handled(&ev_tx).await;
+            if refused_again {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                storage.set_account_mark("", "org-1", "", None, None, REFUSED).await.unwrap();
+            }
+            ev_tx.send(turn_complete(false)).await.unwrap();
+            handled(&ev_tx).await;
+            let told = limits_told(&mut told);
+            assert_eq!(told.len(), says, "turn {turn}: {told:?}");
+            assert!(told.iter().all(|line| line.ends_with(": works again")), "{told:?}");
+        }
+        drop(ev_tx);
+        task.await.unwrap();
     }
 
     /// What a pump told controllers of its provider's limit.

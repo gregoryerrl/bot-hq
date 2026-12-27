@@ -1,5 +1,6 @@
 //! The delegated application-control facade. Caller scope is authenticated;
 //! target scope is explicit. Human-word records are never fabricated here.
+use super::refused_accounts::Picked;
 use super::*;
 use crate::storage::{ControlActor, HistoryRequest};
 use anyhow::Context;
@@ -613,17 +614,22 @@ impl SignalingBridge {
             AppControlRequest::Admin { request } => self.control_admin(&storage, request, claim.as_ref(), audit).await,
             op @ (AppControlRequest::Pause { .. } | AppControlRequest::Close { .. } | AppControlRequest::Reopen { .. }) => self.control_lifecycle(&storage, op, claim.as_ref().unwrap(), audit).await,
             AppControlRequest::Create { session_id, title, repo_path, project, participants, use_worktree, .. } => {
-                self.control_create(crate::tauri_cmd::sessions::SessionCreateInput {
-                    id: session_id, title, repo_path, project, multi_participant: None,
+                let created = self.control_create(crate::tauri_cmd::sessions::SessionCreateInput {
+                    id: session_id.clone(), title, repo_path, project, multi_participant: None,
                     slot0_model_id: None, slot1_model_id: None,
                     options: crate::tauri_cmd::sessions::SessionCreateOptions {
                         participants: Some(participants), use_worktree, ..Default::default()
                     },
-                }, claim.as_ref().unwrap()).await
+                }, claim.as_ref().unwrap()).await;
+                match created {
+                    Ok(answer) => Ok(self.with_refusal_warning(&storage, Picked::Session(&session_id), answer).await),
+                    Err(e) => Err(e),
+                }
             }
-            AppControlRequest::Start { session_id, .. } => {
-                self.control_start(&session_id, claim.as_ref().unwrap()).await
-            }
+            AppControlRequest::Start { session_id, .. } => match self.control_start(&session_id, claim.as_ref().unwrap()).await {
+                Ok(answer) => Ok(self.with_refusal_warning(&storage, Picked::Session(&session_id), answer).await),
+                Err(e) => Err(e),
+            },
             AppControlRequest::Resume { session_id, .. } => {
                 let core = self.app_state.get().and_then(Weak::upgrade);
                 match core {
@@ -736,8 +742,12 @@ impl SignalingBridge {
         let core = self.app_state.get().and_then(Weak::upgrade).context("application control is not connected to the runtime")?;
         match request {
             AppControlRequest::ChangeParticipant { session_id, request_id, revision, request, .. } => {
-                let row = core.change_participant_controlled(&session_id, &request_id, revision, request, claim.clone()).await?;
-                serde_json::to_value(crate::tauri_cmd::participant_changes::ParticipantChangeView::try_from(row)?).map_err(Into::into)
+                let row = core.change_participant_controlled(&session_id, &request_id, revision, request.clone(), claim.clone()).await?;
+                let answer = serde_json::to_value(crate::tauri_cmd::participant_changes::ParticipantChangeView::try_from(row)?)?;
+                match Picked::by_change(&request) {
+                    Some(picked) => Ok(self.with_refusal_warning(&core.storage, picked, answer).await),
+                    None => Ok(answer),
+                }
             }
             AppControlRequest::CancelParticipantChange { session_id, request_id } => Ok(json!({"cancelled":core.cancel_participant_change_controlled(&session_id, &request_id, claim).await?})),
             _ => anyhow::bail!("not a participant operation"),

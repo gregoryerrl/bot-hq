@@ -20,6 +20,7 @@
 //! eyes" withheld, credentials taken out, a receipt from a read before a
 //! revision. One set of tools is kept for each controller participant and
 //! project, so that a receipt lives from the read to the write.
+use super::refused_accounts::Picked;
 use super::*;
 use crate::native::area::NativeHandle;
 use crate::native::asked::StillMay;
@@ -615,6 +616,7 @@ impl SignalingBridge {
             detail.insert("task".into(), json!(task));
         }
         let tools = self.native_tools(actor, &project, owner).await?;
+        let row = args.get("model_id").and_then(Value::as_str).map(str::to_owned);
         let answer = tools.call(operation, &Value::Object(args)).await;
         // The tools answer a refusal in words. One that came of the controller's own standing is
         // no answer of theirs: it is this call's failure, and is audited as one.
@@ -622,7 +624,16 @@ impl SignalingBridge {
             may().await?;
         }
         let said = serde_json::from_str::<Value>(&answer.text).unwrap_or(Value::String(answer.text));
-        Ok(json!({"project": project, "did": answer.success, "answer": said}))
+        let starts = operation == "task_start" && (answer.success || said["state"] == "waiting");
+        let answer = json!({"project": project, "did": answer.success, "answer": said});
+        let storage = self.storage.lock().await.clone();
+        match storage.filter(|_| starts) {
+            Some(storage) => {
+                let picked = row.as_deref().map_or(Picked::Default, Picked::Row);
+                Ok(self.with_refusal_warning(&storage, picked, answer).await)
+            }
+            None => Ok(answer),
+        }
     }
 
     /// The task is the project's: asked before anything is done to a task.
@@ -1576,8 +1587,13 @@ mod chain {
         let refused = w.ask(json!({"operation": "task_start", "project": "pilot", "task": task, "model_id": "worker", "effort": "max"})).await.unwrap();
         assert_eq!(refused["answer"]["code"], "effort_not_offered", "{refused}");
         assert_eq!(daemons.daemon.calls_of("thread/start"), 0);
+        assert_eq!(refused.get("warning"), None);
+        w.storage.set_account_mark(home.to_str().unwrap(), "", "", None, None, "Signed out").await.unwrap();
+        let refused = w.ask(json!({"operation": "task_start", "project": "pilot", "task": task, "model_id": "worker", "effort": "max"})).await.unwrap();
+        assert_eq!(refused.get("warning"), None, "nothing was started: {refused}");
         let started = w.ask(json!({"operation": "task_start", "project": "pilot", "task": task, "model_id": "worker", "effort": "ultra"})).await.unwrap();
         assert_eq!((started["did"].clone(), started["answer"]["code"].clone()), (json!(true), json!("started")), "{started}");
+        assert!(started["warning"].as_str().is_some_and(|line| line.contains("\"Signed out\"")), "started, and told that the provider refuses it: {started}");
         let calls = daemons.daemon.with(|s| s.calls.clone());
         assert_eq!(calls.iter().filter(|(m, _)| m == "turn/start").count(), 1);
         assert!(calls.iter().any(|(m, p)| m == "turn/start" && p["effort"] == "ultra"));

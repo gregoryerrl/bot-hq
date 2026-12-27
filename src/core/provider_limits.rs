@@ -88,6 +88,13 @@ pub fn instant(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// What is said of an account the provider refused, to whoever is about to use
+/// it. `mark` is an account's own, with no model.
+pub fn refused_account(account: &ProviderAccount, mark: &crate::storage::AccountMark) -> String {
+    let at = mark.marked_at.parse().map_or_else(|_| mark.marked_at.clone(), instant);
+    format!("the provider refused {account} at {at}, and no turn has worked there since: \"{}\"", mark.limited_text.trim())
+}
+
 /// One window of an account, as its provider reports it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeterReading {

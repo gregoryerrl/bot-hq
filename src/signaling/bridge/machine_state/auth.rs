@@ -29,6 +29,11 @@ impl Login {
             logged_in: None,
         }
     }
+    /// The organisation signed in there and when that was read, also of an
+    /// older reading. None while nobody is signed in: that is no other account.
+    pub fn signed_in_as(&self) -> Option<(&str, Time)> {
+        Some((self.org.as_deref()?, self.sample.observed_at?))
+    }
     pub fn matches(&self, mark_org: &str) -> Option<bool> {
         if self.sample.status == "stale" {
             return None;
@@ -83,6 +88,21 @@ impl Default for AuthCache {
     }
 }
 impl AuthCache {
+    /// What the last read of a folder's sign-in said ([`Login::signed_in_as`]).
+    /// It reads nothing itself.
+    pub(in crate::signaling::bridge) fn last_seen(&self, selector: Option<&str>) -> Option<(String, Time)> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = entries.get(&selector.map(str::to_owned))?;
+        let value = entry.value.lock().unwrap_or_else(|e| e.into_inner());
+        let (org, at) = value.as_ref()?.1.signed_in_as()?;
+        Some((org.to_owned(), at))
+    }
+    #[cfg(test)]
+    pub(in crate::signaling::bridge) fn seen_for_tests(&self, selector: Option<&str>, org: &str) {
+        let login = parse(json!({"loggedIn": true, "orgId": org}).to_string().as_bytes()).unwrap();
+        let entry = Entry { value: Mutex::new(Some((Instant::now() + Duration::from_secs(60), login))), ..Entry::default() };
+        self.entries.lock().unwrap().insert(selector.map(str::to_owned), Arc::new(entry));
+    }
     pub(super) async fn get(
         &self,
         slot: &super::accounts::Slot,

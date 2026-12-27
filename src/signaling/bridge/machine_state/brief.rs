@@ -123,6 +123,7 @@ mod tests {
         sqlx::query("INSERT INTO models(id,display_name,model_name,claude_config_dir) VALUES('m','M','model-a',?)").bind(dir).execute(r.storage.pool()).await.unwrap();
         r.storage.set_account_mark(dir, "private-org", "model-a", Some("private@example.com"), Some("2200-01-01T00:00:00Z"), "private text").await.unwrap();
         r.storage.set_account_mark(dir, "private-org", "model-b", None, Some("2000-01-01T00:00:00Z"), "over").await.unwrap();
+        r.storage.set_account_mark(dir, "private-org", "", None, None, &format!("Your plan has ended {}", "x".repeat(100))).await.unwrap();
         let account = ProviderAccount::new(crate::agents::runtime::Runtime::ClaudeCode, dir);
         let elsewhere = ProviderAccount { provider: "codex", label: "/fixture/other".into() };
         let reading = |used_percent: f64, reset: &str| MeterReading { window: "five_hour".into(), used_percent, resets_at: Some(reset.parse().unwrap()) };
@@ -137,6 +138,9 @@ mod tests {
         let own = accounts.iter().find(|a| a["account"] == account.to_string()).unwrap();
         assert_eq!(own["signed_in"], json!("unknown: missing"));
         assert_eq!(own["limits"], json!([{"model": "model-a", "until": "2200-01-01T00:00:00Z"}]));
+        let line = own["refused"]["line"].as_str().unwrap();
+        assert!(line.starts_with("Your plan has ended xxx") && line.len() == 80, "{line}");
+        assert!(own["refused"]["at"].as_str().is_some_and(|at| at.len() == 20), "{own}");
         assert_eq!((own["meters"][0]["window"].as_str(), own["meters"][0]["used_percent"].as_f64()), (Some("five_hour"), Some(41.0)));
         assert_eq!(own["meters"][0]["resets_at"], "2200-01-01T00:00:00Z");
         assert!(own["meters"][0]["at"].is_string() && own["meters"][0].get("over").is_none());

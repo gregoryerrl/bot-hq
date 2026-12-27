@@ -59,6 +59,35 @@ impl Storage {
         Ok(row)
     }
 
+    /// The provider's refusal of the account in `config_dir`, the newest that
+    /// still concerns it. A refusal of another organisation does not, once the
+    /// folder was seen signed in elsewhere after it: as `signed_in` says (an
+    /// organisation and when it was read), or as a participant recorded it in a
+    /// session made since. With nothing newer known, the refusal stands.
+    pub async fn account_refusal(
+        &self,
+        config_dir: &str,
+        signed_in: Option<(&str, chrono::DateTime<chrono::Utc>)>,
+    ) -> Result<Option<AccountMark>> {
+        sqlx::query_as::<_, AccountMark>(
+            "SELECT config_dir, org_id, model_name, email, limited_until, limited_text, marked_at \
+             FROM account_marks a WHERE config_dir = ?1 AND model_name = '' AND (org_id = '' OR org_id = coalesce(( \
+                SELECT org FROM ( \
+                    SELECT ?2 AS org, ?3 AS at \
+                    UNION ALL \
+                    SELECT p.account_org_at_spawn, s.created_at FROM session_participants p \
+                    JOIN sessions s ON s.id = p.session_id WHERE p.account_dir_at_spawn = ?1) \
+                WHERE nullif(org, '') IS NOT NULL AND at >= a.marked_at ORDER BY at DESC LIMIT 1), org_id)) \
+             ORDER BY marked_at DESC LIMIT 1",
+        )
+        .bind(config_dir)
+        .bind(signed_in.map(|(org, _)| org))
+        .bind(signed_in.map(|(_, at)| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)))
+        .fetch_optional(&self.pool)
+        .await
+        .context("reading whether the provider refuses an account")
+    }
+
     /// Mark the account + model limited now. A later limit on the same pair
     /// replaces the earlier mark — the newest reset is the one that counts.
     pub async fn set_account_mark(
@@ -178,6 +207,57 @@ mod tests {
         assert!(s.clear_account_mark("", "org-1", fable).await.unwrap());
         assert!(!s.clear_account_mark("", "org-1", fable).await.unwrap());
         assert_eq!(s.get_account_mark("", "org-1", fable).await.unwrap(), None);
+    }
+
+    /// A refusal stands until the folder is known to hold another sign-in, and
+    /// what was known before the refusal says nothing of it.
+    #[tokio::test]
+    async fn a_refusal_stands_until_the_folder_is_seen_signed_in_elsewhere_since() {
+        let s = Storage::memory().await.unwrap();
+        let spawned = |id: &'static str, dir: &'static str, org: &'static str, at: &'static str| {
+            let s = s.clone();
+            async move {
+                s.create_session(id, "t", None).await.unwrap();
+                s.ensure_session_roster(id, 1).await.unwrap();
+                let p = &s.participants_for_session(id).await.unwrap()[0];
+                s.set_account_at_spawn(p.id, dir, None, Some(org)).await.unwrap();
+                sqlx::query("UPDATE sessions SET created_at = ? WHERE id = ?").bind(at).bind(id).execute(s.pool()).await.unwrap();
+            }
+        };
+        let read = |signed_in: Option<(&'static str, &'static str)>| {
+            let s = s.clone();
+            async move {
+                let mark = s.account_refusal("/a", signed_in.map(|(org, at)| (org, at.parse().unwrap()))).await.unwrap();
+                mark.map(|m| m.limited_text)
+            }
+        };
+        let at = |org: &'static str, at: &'static str| {
+            let s = s.clone();
+            async move {
+                sqlx::query("UPDATE account_marks SET marked_at = ? WHERE org_id = ? AND model_name = ''").bind(at).bind(org).execute(s.pool()).await.unwrap();
+            }
+        };
+        s.set_account_mark("/a", "org-1", "opus", None, None, "a limit").await.unwrap();
+        s.set_account_mark("/b", "org-1", "", None, None, "another folder").await.unwrap();
+        assert_eq!(read(None).await, None);
+        s.set_account_mark("/a", "org-1", "", None, None, "refused").await.unwrap();
+        at("org-1", "2026-12-25T14:24:00.000Z").await;
+        let stands = Some("refused".to_string());
+        assert_eq!(read(None).await, stands, "nothing is known of the folder");
+        assert_eq!(read(Some(("org-1", "2026-12-26T00:00:00Z"))).await, stands);
+        assert_eq!(read(Some(("", "2026-12-26T00:00:00Z"))).await, stands, "read, and no organisation named");
+        assert_eq!(read(Some(("org-2", "2026-12-25T14:00:00Z"))).await, stands, "read before the refusal");
+        assert_eq!(read(Some(("org-2", "2026-12-26T00:00:00Z"))).await, None);
+        spawned("old", "/a", "org-2", "2026-12-25T10:00:00.000Z").await;
+        spawned("elsewhere", "/b", "org-2", "2026-12-25T18:00:00.000Z").await;
+        assert_eq!(read(None).await, stands);
+        spawned("new", "/a", "org-2", "2026-12-25T20:00:00.000Z").await;
+        assert_eq!(read(None).await, None, "a session made since runs on another sign-in there");
+        assert_eq!(read(Some(("org-1", "2026-12-26T00:00:00Z"))).await, stands, "and the first one is back");
+        // A refusal that names no organisation is of whoever is signed in.
+        s.set_account_mark("/a", "", "", None, None, "of an unknown one").await.unwrap();
+        at("", "2026-12-25T15:00:00.000Z").await;
+        assert_eq!(read(None).await.as_deref(), Some("of an unknown one"));
     }
 
     /// A clean turn takes its own model's mark and the account's refusal, of

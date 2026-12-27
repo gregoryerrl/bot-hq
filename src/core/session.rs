@@ -2196,9 +2196,19 @@ pub(crate) async fn account_limited_notice(
     if !account.subscription {
         return None;
     }
+    // An account the provider refuses, whatever the model: by its folder.
+    let signed_in = account.org.as_deref().map(|org| (org, chrono::Utc::now()));
+    if let Some(mark) = storage.account_refusal(&account.dir, signed_in).await.ok()? {
+        use crate::core::provider_limits::{refused_account, ProviderAccount};
+        let refused = refused_account(&ProviderAccount::new(account.runtime, &account.dir), &mark);
+        return Some(format!(
+            "⚠ [bot-hq] {} starts on an account that may not answer: {refused}. bot-hq tries it; a turn that is refused stops {}.",
+            p.slug, p.slug
+        ));
+    }
     // The organisation answering NOW, else the one recorded; the mark is
     // per model, so an exhausted Fable says nothing to an Opus spawn.
-    let org = account.org.clone().or_else(|| p.account_org_at_spawn.clone()).unwrap_or_default();
+    let org =account.org.clone().or_else(|| p.account_org_at_spawn.clone()).unwrap_or_default();
     let mark = storage.get_account_mark(&account.dir, &org, model_name).await.ok()??;
     let now = chrono::Utc::now();
     let until = mark
@@ -6320,6 +6330,16 @@ mod tests {
         let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
         s.set_account_mark("", "org-1", fable, None, Some(&past), "old").await.unwrap();
         assert_eq!(account_limited_notice(&s, &p, &acct, fable).await, None);
+        // An account the provider refuses, on any model: its folder is named,
+        // never its address.
+        s.set_account_mark("", "org-1", "", None, None, "Your plan has ended").await.unwrap();
+        let notice = account_limited_notice(&s, &p, &acct, "claude-opus-5-5").await.expect("refused");
+        assert!(notice.contains("the provider refused claude ~/.claude at ") && notice.contains("\"Your plan has ended\""), "{notice}");
+        assert!(!notice.contains('@'), "{notice}");
+        assert_eq!(account_limited_notice(&s, &p, &other, fable).await, None, "another sign-in in that folder");
+        assert_eq!(account_limited_notice(&s, &p, &gateway, fable).await, None);
+        let unread = ParticipantAccount { org: None, ..acct.clone() };
+        assert!(account_limited_notice(&s, &p, &unread, fable).await.is_some(), "unknown is not another");
     }
 
     /// P4: the "two accounts" notice counts subscription-billed participants

@@ -1401,6 +1401,55 @@ async fn driver_create_uses_dialog_picks_and_native_start_without_human_authorsh
     f.end().await;
 }
 
+/// A controller that makes, starts or changes a session onto an account the
+/// provider refuses gets what it asked for, and is told.
+#[tokio::test]
+async fn driver_is_told_that_the_provider_refuses_the_account_it_picked() {
+    let mut f = driver_fixture(false).await;
+    f.state.set_session_starter(Arc::new(|_| Box::pin(async { anyhow::bail!("fixture has no native runtime") })));
+    sqlx::query("UPDATE models SET claude_config_dir = '/srv/refused' WHERE id = 'new'").execute(f.state.storage.pool()).await.unwrap();
+    f.state.storage.set_account_mark("/srv/refused", "", "", None, None, "Your plan has ended").await.unwrap();
+    let told = |answer: &serde_json::Value| answer["result"]["warning"].as_str().is_some_and(|line| line.contains("claude /srv/refused") && line.contains("Your plan has ended"));
+    for (id, model, refused) in [("on-refused", "new", true), ("on-another", "old", false)] {
+        let args = serde_json::json!({"action":"create","session_id":id,"title":"Work","participants":[{"roleId":f.rows[0].role_id,"modelId":model}]});
+        let answer = driver_rpc(&f.state, args).await.unwrap();
+        assert_eq!((answer["result"]["status"].as_str(), told(&answer)), (Some("created"), refused), "{answer}");
+        assert_eq!(answer["result"].get("warning").is_some(), refused);
+    }
+    // The change waits for the running turn, and is taken back before it.
+    f.state.storage.post_to_channel("s1", "user", None, "text", "Existing task", None).await.unwrap();
+    f.ring.send(SequencerCommand::UserMessage { mentions: vec![], restarts_rotation: true, answers_for: vec![] }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), f.seats[0].input.recv()).await.unwrap().unwrap();
+    let revision = f.state.storage.roster_revision("s1").await.unwrap();
+    let args = serde_json::json!({"action":"change_participant","session_id":"s1","request_id":"onto-refused","revision":revision,
+        "request":{"kind":"switch_model","participant_id":f.rows[1].id,"model_id":"new"}});
+    let answer = driver_rpc(&f.state, args).await.unwrap();
+    assert_eq!((answer["result"]["status"].as_str(), told(&answer)), (Some("pending"), true), "{answer}");
+    driver_rpc(&f.state, serde_json::json!({"action":"cancel_participant_change","session_id":"s1","request_id":"onto-refused"})).await.unwrap();
+    assert_eq!(f.done("onto-refused").await.status, "cancelled");
+    // A start says it too, for as long as the refusal stands.
+    let bridge = f.state.bridge.clone();
+    let (tx, mut inputs) = mpsc::unbounded_channel();
+    f.state.set_session_starter(Arc::new(move |id| {
+        let (bridge, tx) = (bridge.clone(), tx.clone());
+        Box::pin(async move {
+            let (handle, input) = crate::core::session::stub_session_for_tests(&id, &bridge).await;
+            bridge.register_session_activity(id, Arc::downgrade(&handle.activity)).await;
+            tx.send(input).unwrap();
+            Ok(handle)
+        })
+    }));
+    let start = serde_json::json!({"action":"start","session_id":"on-refused"});
+    let answer = driver_rpc(&f.state, start.clone()).await.unwrap();
+    assert_eq!((answer["result"]["status"].as_str(), told(&answer)), (Some("started"), true), "{answer}");
+    let _input = inputs.recv().await.unwrap();
+    sqlx::query("DELETE FROM account_marks").execute(f.state.storage.pool()).await.unwrap();
+    assert_eq!(driver_rpc(&f.state, start).await.unwrap()["result"].get("warning"), None);
+    let mut target = f.state.sessions.lock().await.remove("on-refused").unwrap();
+    f.state.quiesce_session_handle(&mut target).await.unwrap();
+    f.end().await;
+}
+
 #[tokio::test]
 async fn driver_create_reports_start_failure_and_rejects_invalid_picks_before_insert() {
     let f = driver_fixture(false).await;

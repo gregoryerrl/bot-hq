@@ -369,8 +369,9 @@ reads app, volume and OS state (`app_line` includes `restart_wants_bytes` in the
 `src/signaling/bridge/machine_state/classic.rs` reads session metadata,
 activity (a dormant stored Pause reads paused, `pause_record::add_stored_pause`), card kinds and the human ledger.
 `src/signaling/bridge/machine_state/accounts.rs` groups account folders and
-joins records and marks. `src/signaling/bridge/machine_state/auth.rs` shares
-bounded sign-in probes and retains their observation times.
+joins records, marks and the provider's refusal of one.
+`src/signaling/bridge/machine_state/auth.rs` shares bounded sign-in probes and
+retains their observation times (`last_seen` reads them without a probe).
 `src/signaling/bridge/machine_state/brief.rs` is the 4 KB short form
 (`{brief: true}`): it joins the one-line projections of the files above and
 cuts what does not fit.
@@ -573,6 +574,7 @@ applied migration again, add a forward no-op). One timestamp helper
 | `src/signaling/bridge/control_since.rs` | Stage B item 3 (B3.3): `app_control since` — one read of what changed in a session or `native:<project>` since a mark (since_id, since_at, the caller's watch cursor, or the last 100 rows), every journal part bounded by one frontier, findings counted by event id range and timestamp in `since_session`, cut oldest first to 4096 bytes (`fit`); native tasks via `native_control.rs` `native_task_for_since` | S |
 | `src/signaling/bridge/control_halt.rs` | `app_control halt` (one halt's words, whole, in pages: the slot's while it stands, the journal's after), `session {brief: true}` (`session_brief`), and what the journal keeps of a reason (`halt_detail`, 16 KiB) | S |
 | `src/signaling/bridge/account_mask.rs` | `AccountMask`: every address bot-hq knows of (`Storage::recorded_account_emails`), masked in `app_control` replies and wake rows; one cut by the text's own start or end too; `without_addresses`, for a text before it is cut into pages | S |
+| `src/signaling/bridge/refused_accounts.rs` | The one `warning` beside a controller's `create`, `start`, `change_participant` or native `task_start` on an account the provider refuses: advice after the deed, no probe | S |
 | `src/signaling/bridge/say.rs` | `say`: a participant's own row in its session's chat in the middle of its turn; the count is `ActivityTracker`'s, the judgement `sequencer::turn_ending`'s | S |
 | `src/signaling/bridge/tell_driver.rs` | `tell_driver`: one journal line (`for_driver`) from a participant to the Driver that last instructed its session, with its allowance in `Storage::insert_line_for_driver`; stops and answers nothing | S |
 | `src/signaling/bridge/control_inbox.rs` | `app_control inbox` — one read per wake: what the caller's watches hold unacknowledged (listed oldest first, `COUNTED_KINDS` as numbers), the other open cards of the sessions they cover, and `marks` per watch that stop before the first event left out; one pass and one frontier for all watches, 4096 bytes; text cleaned, then cut (`clean_line`) | S |
