@@ -14,17 +14,36 @@ export function normalizeConfigDir(dir: string | null | undefined): string {
   return (dir ?? "").trim().replace(/[\\/]+$/, "");
 }
 
-/** A subscription-billed row: no gateway token, no gateway URL — the account
- *  it bills is the Claude config dir (blank = the default `~/.claude`). */
-export function billsASubscription(m: Pick<ModelView, "auth_token" | "base_url">): boolean {
-  return !(m.auth_token && m.auth_token.length > 0) && !(m.base_url && m.base_url.length > 0);
+/** What says whom a row bills. */
+type Billing = Pick<ModelView, "auth_token" | "base_url"> & Partial<Pick<ModelView, "cli_settings">>;
+
+/** The gateway address a row's own CLI settings name, if any. */
+function addressInSettings(raw: string | null | undefined): string {
+  if (!raw) return "";
+  try {
+    const url: unknown = JSON.parse(raw)?.env?.ANTHROPIC_BASE_URL;
+    return typeof url === "string" ? url.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+/** A subscription-billed row: no gateway token, no gateway URL (its own or in
+ *  its CLI settings) — the account it bills is the Claude config dir (blank =
+ *  the default `~/.claude`). As the backend's `bills_a_subscription`. */
+export function billsASubscription(m: Billing): boolean {
+  return (
+    !(m.auth_token && m.auth_token.length > 0) &&
+    !(m.base_url && m.base_url.length > 0) &&
+    addressInSettings(m.cli_settings) === ""
+  );
 }
 
 /** How the dialog and the list name the account a row bills: blank dir =
  *  `default`; else the dir's last path segment (`.claude-acct-2`); a gateway
  *  row (its own token or base URL) bills its provider, not a Claude account. */
 export function accountLabelOf(
-  m: Pick<ModelView, "claude_config_dir" | "auth_token" | "base_url" | "provider">,
+  m: Billing & Pick<ModelView, "claude_config_dir" | "provider">,
 ): string {
   if (!billsASubscription(m)) return m.provider;
   const dir = normalizeConfigDir(m.claude_config_dir);
@@ -33,16 +52,23 @@ export function accountLabelOf(
   return parts[parts.length - 1] || dir;
 }
 
+/** A mark with no model: the provider refuses the whole account. */
+export function isRefusal(mark: Pick<AccountMark, "model_name">): boolean {
+  return mark.model_name === "";
+}
+
 /** The marks on the account AND model a row bills (claude.ai limits are per
- *  model: an exhausted Fable says nothing about the same account's Opus). A
+ *  model: an exhausted Fable says nothing about the same account's Opus), and
+ *  first the provider's refusal of the account, which is every model's. A
  *  gateway row is never marked. */
 export function marksFor(
-  m: Pick<ModelView, "claude_config_dir" | "auth_token" | "base_url" | "model_name">,
+  m: Billing & Pick<ModelView, "claude_config_dir" | "model_name">,
   marks: readonly AccountMark[],
 ): AccountMark[] {
   if (!billsASubscription(m)) return [];
   const key = normalizeConfigDir(m.claude_config_dir);
-  return marks.filter((mark) => mark.config_dir === key && mark.model_name === m.model_name);
+  const own = marks.filter((mark) => mark.config_dir === key);
+  return [...own.filter(isRefusal), ...own.filter((mark) => !isRefusal(mark) && mark.model_name === m.model_name)];
 }
 
 /** Is the mark's reset still ahead (or unknown)? A passed reset is not a
@@ -79,7 +105,9 @@ export function formatLimitMark(
   mark: AccountMark,
   now = Date.now(),
 ): { headline: string; detail: string } {
-  const headline = mark.limited_until
+  const headline = isRefusal(mark)
+    ? `refused by the provider, last ${formatWhen(mark.marked_at, now)}`
+    : mark.limited_until
     ? `limited until about ${formatWhen(mark.limited_until, now)}`
     : `limited since ${formatWhen(mark.marked_at, now)} (no reset time given)`;
   const who = mark.email ? `${mark.email}: ` : "";

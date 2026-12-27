@@ -49,6 +49,10 @@ describe("accounts", () => {
     expect(accountLabelOf({ ...OPUS, claude_config_dir: "C:\\Users\\me\\acct2" })).toBe("acct2");
     expect(accountLabelOf({ ...OPUS, auth_token: "t", provider: "OpenRouter" })).toBe("OpenRouter");
     expect(billsASubscription({ ...OPUS, base_url: "https://x" })).toBe(false);
+    expect(billsASubscription({ ...OPUS, cli_settings: '{"env":{"ANTHROPIC_BASE_URL":"https://x"}}' })).toBe(false);
+    for (const cli_settings of ['{"env":{"ANTHROPIC_BASE_URL":" "}}', '{"env":null}', "null", "not json", "", null]) {
+      expect(billsASubscription({ ...OPUS, cli_settings })).toBe(true);
+    }
   });
 
   it("matches marks by dir AND model, never for a gateway row", () => {
@@ -57,6 +61,20 @@ describe("accounts", () => {
     expect(marksFor({ ...OPUS, claude_config_dir: "/x" }, [m])).toEqual([]);
     expect(marksFor({ ...OPUS, model_name: "claude-fable-5-1" }, [m])).toEqual([]);
     expect(marksFor({ ...OPUS, auth_token: "t" }, [m])).toEqual([]);
+  });
+
+  it("shows a refusal of the account on every row of it, before a limit", () => {
+    const limit = mark();
+    const refusal = mark({ model_name: "", limited_until: null, email: null, limited_text: "Your plan has ended" });
+    expect(marksFor(OPUS, [limit, refusal])).toEqual([refusal, limit]);
+    expect(marksFor({ ...OPUS, model_name: "claude-fable-5-1" }, [limit, refusal])).toEqual([refusal]);
+    expect(marksFor({ ...OPUS, model_name: "" }, [refusal])).toEqual([refusal]);
+    expect(marksFor({ ...OPUS, claude_config_dir: "/x" }, [refusal])).toEqual([]);
+    expect(marksFor({ ...OPUS, auth_token: "t" }, [refusal])).toEqual([]);
+    const said = formatLimitMark(refusal);
+    expect(said.headline).toMatch(/^refused by the provider, last /);
+    expect(said.headline).not.toContain("limit");
+    expect(said.detail).toBe('"Your plan has ended"');
   });
 
   it("a mark is live until its reset passes; one with no reset stays live", () => {

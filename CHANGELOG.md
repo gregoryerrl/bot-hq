@@ -52,7 +52,8 @@ Driver's event name the account by its folder, quote the provider and say
 whose move it is. The whole account stays marked until a clean turn on it.
 bot-hq now reads the CLI's own word for the error, not only its wording.
 A Driver that puts a session, a participant or a task on such an account is
-told so with the answer, and its machine read shows the refusal.
+told so with the answer, and its machine read shows the refusal. The Models
+list and the New Session dialog show it on every row of the account.
 
 **A Driver can record why it answered a card.** The optional reason stays
 with the answer and goes into the Driver's log in the same call. The asking
