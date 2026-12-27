@@ -591,7 +591,7 @@ fn gate_refusal(name: &str, caller: &CallerIdentity) -> String {
 fn refusal_notice(who: &str, tool: &str, cap_slug: &str, unreadable: Option<&str>) -> String {
     match unreadable {
         Some(reason) => format!(
-            "[System: {who} called `{tool}`, which needs the `{cap_slug}` capability, and its \
+            "⚠ [System: {who} called `{tool}`, which needs the `{cap_slug}` capability, and its \
              capability set could not be read — {reason}. The call was refused; every gated \
              tool stays refused until that is fixed.]"
         ),

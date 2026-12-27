@@ -8814,7 +8814,7 @@ mod tests {
             assert_eq!(status_of(&storage, &gate).await, "queued");
             assert!(summons_in(&drain(&mut ring)).is_empty(), "not shown again");
             let stopped = format!(
-                "Gate {gate} stays queued and is not shown again by itself: {why}. hands: to have it shown again, \
+                "⚠ Gate {gate} stays queued and is not shown again by itself: {why}. hands: to have it shown again, \
                  issue the identical command again; to drop it, withdraw_question(\"{gate}\")."
             );
             let said = |rows: Vec<crate::storage::Message>| rows.iter().filter(|m| m.content == stopped).count();
@@ -9449,7 +9449,7 @@ mod tests {
         }
         sqlx::query(
             "CREATE TRIGGER a_message_at_the_first_stop AFTER INSERT ON messages \
-             WHEN NEW.content LIKE 'Gate % stays queued and is not shown again by itself%' \
+             WHEN NEW.content LIKE '⚠ Gate % stays queued and is not shown again by itself%' \
                  AND NOT EXISTS (SELECT 1 FROM delegated_messages) \
              BEGIN \
                  INSERT INTO messages (session_id, origin, kind, content, author, created_at) \
@@ -9472,7 +9472,7 @@ mod tests {
         }
         assert_eq!(bridge.unread_gates("s1").len(), 2, "both were given up");
         let message = storage.newest_message_from_outside("s1").await.unwrap().expect("the message of the first stop");
-        let stops: Vec<i64> = sqlx::query_scalar("SELECT id FROM messages WHERE content LIKE 'Gate % stays queued and is not shown again by itself%' ORDER BY id")
+        let stops: Vec<i64> = sqlx::query_scalar("SELECT id FROM messages WHERE content LIKE '⚠ Gate % stays queued and is not shown again by itself%' ORDER BY id")
             .fetch_all(storage.pool())
             .await
             .unwrap();

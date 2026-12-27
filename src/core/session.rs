@@ -1413,9 +1413,10 @@ async fn recover_participant_change_before_spawn(
 ) -> Result<()> {
     match storage.recover_interrupted_participant_change(session).await {
         Ok(Some(change)) => {
+            let reason = change.error.as_deref().unwrap_or("An interrupted agent change was recovered before startup.");
             crate::core::post_system_notice(storage, Some(bridge), session,
                 crate::storage::MessageKind::SystemNotice,
-                change.error.as_deref().unwrap_or("An interrupted agent change was recovered before startup."),
+                format!("⚠ {reason}"),
                 None).await;
             Ok(())
         }
@@ -2204,7 +2205,7 @@ pub(crate) async fn account_limited_notice(
         None => "no reset time was given".to_string(),
     };
     Some(format!(
-        "ℹ [bot-hq] {} starts on {who} with {model_name}, which reported \"{}\" at {} — {when}. It may not answer until then.",
+        "⚠ [bot-hq] {} starts on {who} with {model_name}, which reported \"{}\" at {} — {when}. It may not answer until then.",
         p.slug,
         mark.limited_text.trim(),
         mark.marked_at
@@ -2237,7 +2238,7 @@ pub(crate) fn account_straddle_notice(accounts: &[(String, ParticipantAccount)])
         .collect::<Vec<_>>()
         .join(", ");
     Some(format!(
-        "ℹ [bot-hq] This session's participants bill different Claude accounts: {who}."
+        "⚠ [bot-hq] This session's participants bill different Claude accounts: {who}."
     ))
 }
 
@@ -3572,7 +3573,7 @@ async fn boot_then_start(
             Ok(None) => break,
             Err(_) => {
                 let notice = format!(
-                    "[System: BOOT — starting after {}s with {ready} of {want} participants \
+                    "⚠ [System: BOOT — starting after {}s with {ready} of {want} participants \
                      oriented. The rest join the rotation as they finish.]",
                     timeout.as_secs()
                 );
@@ -6285,7 +6286,7 @@ mod tests {
             .await
             .unwrap();
         let notice = account_limited_notice(&s, &p, &acct, fable).await.expect("marked");
-        assert!(notice.contains("hands starts on one@example.com with claude-fable-5-1"), "{notice}");
+        assert!(notice.starts_with("⚠ [bot-hq] hands starts on one@example.com with claude-fable-5-1"), "{notice}");
         assert!(notice.contains("hit your session limit"), "{notice}");
         assert!(notice.contains("limited until about"), "{notice}");
         assert!(!notice.to_lowercase().contains("other account") && !notice.contains("switch"), "{notice}");
@@ -6345,6 +6346,7 @@ mod tests {
             ("eyes".into(), sub("", Some("a@example.com"))),
         ])
         .expect("two dirs");
+        assert!(notice.starts_with("⚠ [bot-hq] This session's participants bill"), "{notice}");
         assert!(notice.contains("hands on b@example.com (/tmp/b)"), "{notice}");
         assert!(notice.contains("eyes on a@example.com (~/.claude)"), "{notice}");
     }
@@ -7507,8 +7509,8 @@ mod tests {
         let rows = s.channel_after("s1", 0, 100).await.unwrap().rows;
         let row = rows.iter().find(|r| r.content.contains("BOOT — starting after")).unwrap();
         let wire = crate::storage::PersistedMessage::from_row(row).wire();
-        assert!(wire.contains("] [System: BOOT — starting after"));
-        assert!(!wire.contains("> [System:"));
+        assert!(wire.contains("] ⚠ [System: BOOT — starting after"));
+        assert!(!wire.contains("> ⚠ [System:"));
 
         // **The hung participant must be RELEASED, or the window is unusable.**
         //

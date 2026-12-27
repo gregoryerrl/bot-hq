@@ -240,7 +240,7 @@ impl SignalingBridge {
                             let notice = crate::core::post_system_notice(
                                 &db, Some(self), &job.claim.actor.session_id,
                                 crate::storage::MessageKind::SystemNotice,
-                                format!("Restart {} lost its supervisor. Session input is held while the app verifies its installed executable and installation lock. See restart_status.", job.record.id),
+                                format!("⚠ Restart {} lost its supervisor. Session input is held while the app verifies its installed executable and installation lock. See restart_status.", job.record.id),
                                 None,
                             );
                             let _ = tokio::time::timeout(Duration::from_secs(1), notice).await;

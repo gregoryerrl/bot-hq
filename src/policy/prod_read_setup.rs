@@ -137,7 +137,7 @@ impl NotReady {
         let fill = "still holds placeholders for";
         match (project, self.source) {
             (Some(project), Source::Project) => format!(
-                "`prod_read` is not ready for project {project}: {} {fill} {}. The user — the person \
+                "⚠ `prod_read` is not ready for project {project}: {} {fill} {}. The user — the person \
                  at this Mac — fills them (a hand edit reaches sessions started after it), or an agent \
                  proposes the values with `prod_read_configure` (one approval card, which also moves this \
                  session to the new block).",
@@ -145,7 +145,7 @@ impl NotReady {
                 self.field_list()
             ),
             (Some(project), Source::General) => format!(
-                "`prod_read` is not ready for project {project}: it inherits the general policy's block, and \
+                "⚠ `prod_read` is not ready for project {project}: it inherits the general policy's block, and \
                  {} {fill} {}. The user — the person at this Mac — fills them there (a hand edit reaches \
                  sessions started after it), or an agent proposes a whole block for this project with \
                  `prod_read_configure` (one approval card, which also moves this session to the new block).",
@@ -153,7 +153,7 @@ impl NotReady {
                 self.field_list()
             ),
             _ => format!(
-                "`prod_read` is not ready for this session{}: {} {fill} {}. The user — the person at this \
+                "⚠ `prod_read` is not ready for this session{}: {} {fill} {}. The user — the person at this \
                  Mac — fills them (a hand edit reaches sessions started after it).",
                 if project.is_none() { ", which has no project" } else { "" },
                 self.location(),
@@ -394,9 +394,9 @@ mod tests {
         assert_eq!(nr.fields, ["database", "user", "env_file"]);
         let notice = nr.spawn_notice(Some("demo"));
         let projectless = nr.spawn_notice(None);
-        assert!(projectless.starts_with("`prod_read` is not ready for this session, which has no project: `"), "{projectless}");
+        assert!(projectless.starts_with("⚠ `prod_read` is not ready for this session, which has no project: `"), "{projectless}");
         assert!(!projectless.contains("prod_read_configure") && !projectless.contains("(none)"), "{projectless}");
-        assert!(notice.starts_with("`prod_read` is not ready for project demo: `"), "{notice}");
+        assert!(notice.starts_with("⚠ `prod_read` is not ready for project demo: `"), "{notice}");
         assert!(notice.contains("policy.yaml` (lines 5–12) still holds placeholders for database, user, env_file."), "{notice}");
         assert!(notice.contains("the person at this Mac") && notice.contains("`prod_read_configure` (one approval card, which also moves this session to the new block)") && notice.contains("a hand edit reaches sessions started after it"));
 

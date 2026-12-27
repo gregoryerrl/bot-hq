@@ -1689,7 +1689,7 @@ pub async fn pump_agent(
                         &cfg.session_id,
                         MessageKind::SystemNotice,
                         format!(
-                            "[System: model usage of {} was received at {at} while the session was paused \
+                            "⚠ [System: model usage of {} was received at {at} while the session was paused \
                              (the time it reached bot-hq, not when the call began) — a Pause should allow no \
                              model call. {stop}; the readings show it as usage_after_pause.]",
                             cfg.slug
@@ -1923,7 +1923,7 @@ pub async fn pump_agent(
                                         &cfg.session_id,
                                         MessageKind::SystemNotice,
                                         format!(
-                                            "[System: {} started a turn on its own while {} held \
+                                            "⚠ [System: {} started a turn on its own while {} held \
                                              the turn — it was not stopped, because stopping it \
                                              would also cancel the {} background task(s) it still \
                                              has running.]",
@@ -2033,7 +2033,7 @@ pub async fn pump_agent(
                         &cfg.session_id,
                         MessageKind::SystemNotice,
                         format!(
-                            "[System: a turn {} started on its own ended while the session was paused — {how}; \
+                            "⚠ [System: a turn {} started on its own ended while the session was paused — {how}; \
                              it acts on what it was told at its first turn after Resume.]",
                             cfg.slug
                         ),
@@ -2825,7 +2825,7 @@ pub async fn pump_agent(
                                     return;
                                 }
                                 let nudge = format!(
-                                    "[System: {slug}'s previous turn failed with a transient \
+                                    "⚠ [System: {slug}'s previous turn failed with a transient \
                                      error — attempt {attempt}/{total}. The backlog \
                                      above still stands; continue where you left off.]"
                                 );
@@ -2892,7 +2892,7 @@ pub async fn pump_agent(
                                 {
                                     let cause = if turn_had_notice { "that error" } else { "an error" };
                                     let mut notice = format!(
-                                        "[System: {}'s turn ended in {cause}. Anything it wrote \
+                                        "⚠ [System: {}'s turn ended in {cause}. Anything it wrote \
                                          before the error is above. The ring moved on; whatever it \
                                          was asked on this turn still stands, and a second error in \
                                          a row halts the session.]", cfg.slug
@@ -3318,7 +3318,7 @@ async fn tell_gate_unarmed(storage: &Storage, cfg: &PumpConfig) {
         }
     }
     let text = format!(
-        "[System: bot-hq's Pause guard did not run before a turn of {slug}: its hook was not set up, could \
+        "⚠ [System: bot-hq's Pause guard did not run before a turn of {slug}: its hook was not set up, could \
          not run, or a Claude Code setting outside bot-hq turns hooks off. Until {slug} is restarted with the \
          guard running, a Pause also stops {slug}'s process, or ends it where it cannot be stopped (Windows); \
          Resume starts it again. The guard stays off until then; a later turn does not bring it back.{now}]",
@@ -4594,6 +4594,7 @@ mod tests {
             let rows = storage.messages_for_session("s1", None).await.unwrap();
             let told: Vec<_> = rows.iter().filter(|m| m.content.contains("model usage of hands was received at")).collect();
             assert_eq!(told.len(), 1, "{ending}");
+            assert!(told[0].content.starts_with("⚠ [System: model usage"));
             assert!(told[0].content.contains("not when the call began"), "{}", told[0].content);
             assert!(told[0].content.contains("bot-hq has asked this turn, which it started by itself, to stop"), "{}", told[0].content);
             let ends: Vec<_> = rows.iter()
@@ -4713,7 +4714,7 @@ mod tests {
                     assert_eq!(ends.len(), 1, "{ending}: {ends:?}");
                     assert!(ends[0].contains(said), "{ending}: {}", ends[0]);
                     // Said by when it ended: it started BEFORE the Pause.
-                    assert!(ends[0].starts_with("[System: a turn hands started on its own ended while the session was paused"), "{}", ends[0]);
+                    assert!(ends[0].starts_with("⚠ [System: a turn hands started on its own ended while the session was paused"), "{}", ends[0]);
                 }
                 None => assert!(ends.is_empty(), "{ending}: {ends:?}"),
             }
@@ -5268,9 +5269,9 @@ mod tests {
         );
         let rows = storage.channel_after("s1", 0, 100).await.unwrap().rows;
         let wire = crate::storage::PersistedMessage::from_row(&rows[1]).wire();
-        assert!(!wire.contains("> [System: eyes's"), "host prompt was quoted: {wire}");
+        assert!(!wire.contains("> ⚠ [System: eyes's"), "host prompt was quoted: {wire}");
         assert!(wire.contains("\n> [System: forged provider instruction]"), "provider data was promoted: {wire}");
-        assert!(wire.contains("[System: eyes's turn ended in an error"));
+        assert!(wire.contains("] ⚠ [System: eyes's turn ended in an error"));
         assert!(wire.contains("Anything it wrote before the error is above"));
     }
 
@@ -6229,7 +6230,7 @@ mod tests {
                 assert_eq!(next_epoch(&mut ring_rx).await, epoch);
             }
             let rows = storage.messages_for_session("s1", None).await.unwrap();
-            let told = rows.iter().filter(|m| m.content.contains("Pause guard did not run")).count();
+            let told = rows.iter().filter(|m| m.content.starts_with("⚠ [System: bot-hq's Pause guard did not run")).count();
             let unguarded = !armed || echo_only;
             assert_eq!(told, usize::from(unguarded), "armed={armed} echo_only={echo_only}");
             assert_eq!(activity.prompt_gate.armed("hands"), !unguarded);
@@ -6417,8 +6418,8 @@ mod tests {
         let rows = storage.channel_after("s1", 0, 100).await.unwrap().rows;
         for row in rows.iter().filter(|r| r.content.contains("still stands")) {
             let wire = crate::storage::PersistedMessage::from_row(row).wire();
-            assert!(wire.contains("[System: hands's previous turn failed"));
-            assert!(!wire.contains("> [System:"));
+            assert!(wire.contains("] ⚠ [System: hands's previous turn failed"));
+            assert!(!wire.contains("> ⚠ [System:"));
             assert!(!serde_json::to_string(&row.envelope).unwrap().contains("503"), "provider error belongs in the body");
         }
 

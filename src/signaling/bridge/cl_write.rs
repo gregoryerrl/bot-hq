@@ -833,7 +833,7 @@ impl SignalingBridge {
                             Some(&bridge),
                             &session_id,
                             crate::storage::MessageKind::SystemNotice,
-                            body,
+                            format!("⚠ {body}"),
                             None,
                         )
                         .await;

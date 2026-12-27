@@ -18,7 +18,7 @@ use anyhow::Context as _;
 
 use super::action_gate::{revises_queued_gate, vetoes_queued_gate};
 use super::SignalingBridge;
-use crate::storage::row_begins::SHOWN_AGAIN;
+use crate::storage::row_begins::{GATE_CHANGED, SHOWN_AGAIN};
 use crate::storage::{ExactText, MessageKind, Participant, SessionTrayEntry, Storage};
 
 /// How many turns of one participant are kept.
@@ -455,7 +455,7 @@ impl SignalingBridge {
                 let why = unread_because(&reviewer.slug, passes);
                 let again = asked_again_by(&row.kind);
                 let said = format!(
-                    "Gate {gate} stays queued and is not shown again by itself: {why}. {}: to have it shown \
+                    "{GATE_CHANGED} {gate} stays queued and is not shown again by itself: {why}. {}: to have it shown \
                      again, {again}; to drop it, withdraw_question(\"{gate}\").",
                     row.agent
                 );

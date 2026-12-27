@@ -75,7 +75,7 @@ pub(crate) enum RecordOutcome {
 pub(crate) const PAUSE_CARRIED_NOTICE: &str = "What the session held in memory during the Pause \u{2014} a completion it was holding, a halt, a delegated message not yet stored \u{2014} did not survive; the stored rows, tray items and documents did.";
 
 /// What a session was told when its Pause could not be stored.
-pub(crate) const PAUSE_NOT_STORED_NOTICE: &str = "[System: This Pause is kept in memory only: bot-hq could \
+pub(crate) const PAUSE_NOT_STORED_NOTICE: &str = "⚠ [System: This Pause is kept in memory only: bot-hq could \
      not store it, so it will not survive a relaunch of the app (an install, a quit or a crash would start \
      the session again). It holds as usual until Resume.]";
 

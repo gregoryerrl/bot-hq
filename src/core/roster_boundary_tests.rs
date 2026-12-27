@@ -486,11 +486,9 @@ mod roster_boundary {
         drop(acquired(reserve(&bridge)).await);
         tokio::time::timeout(DEADLINE, async {
             loop {
-                if notices(&storage)
-                    .await
-                    .iter()
-                    .any(|n| n.contains("change-1 lost its worker"))
-                {
+                if let Some((_, reason, _)) = storage.session_halt("s1").await.unwrap() {
+                    assert!(reason.starts_with("Participant change change-1 lost its worker"), "{reason}");
+                    assert!(notices(&storage).await.contains(&format!("⚠ {reason}")));
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

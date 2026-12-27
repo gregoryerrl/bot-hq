@@ -31,6 +31,10 @@ pub(super) fn is_line_separator(c: char) -> bool {
 /// with. The writers take their beginnings from here, so the warning at a
 /// shown text ([`lines_like_messages`]) knows every one of them.
 pub mod row_begins {
+    // Bracket-led notices share a writer prefix. The bracket check below
+    // recognizes them separately so that a Markdown link stays a link.
+    pub const SYSTEM_WARNING: &str = "⚠ [System:";
+
     macro_rules! beginnings {
         ($($name:ident = $text:literal;)*) => {
             $(pub const $name: &str = $text;)*
@@ -547,6 +551,7 @@ mod tests {
             "⚠ Revised body of gate 1a2b3c4d NOT re-posted for review",
             "⚠ Queued outward publish 1a2b3c4d released to the user UNREVIEWED",
             "Decision 1a2b3c4d answered by the user: Approve",
+            "⚠ Gate 1a2b3c4d stays queued and is not shown again by itself",
             "Gate 1a2b3c4d stays queued and is not shown again by itself",
             "Gate 1a2b3c4d-0000-4000-8000-000000000000 approved: `ls`",
             " \u{200b}Reviewer: after a space that shows nothing",

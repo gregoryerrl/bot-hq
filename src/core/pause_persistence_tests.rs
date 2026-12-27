@@ -78,7 +78,7 @@ async fn a_pause_that_cannot_be_stored_holds_and_says_so() {
     assert!(activity.is_paused());
     assert_eq!(f.state.storage.pause_of("s1").await.unwrap(), None);
     assert!(!told_stored(&mut events), "no row, no stored event");
-    assert!(channel_says(&f, "kept in memory only").await);
+    assert!(channel_says(&f, "⚠ [System: This Pause is kept in memory only").await);
     activity.set_paused(false);
     f.end().await;
 }

@@ -1696,7 +1696,7 @@ impl AppState {
                 stopped.iter().filter(|(_, how)| *how == want).map(|(slug, _)| slug.as_str()).collect()
             };
             let mut text = format!(
-                "[System: Paused. bot-hq's Pause guard is not running for {}, so ",
+                "⚠ [System: Paused. bot-hq's Pause guard is not running for {}, so ",
                 stopped.iter().map(|(slug, _)| slug.as_str()).collect::<Vec<_>>().join(", ")
             );
             let mut parts = Vec::new();
@@ -1732,7 +1732,7 @@ impl AppState {
                 session_id,
                 MessageKind::SystemNotice,
                 format!(
-                    "[System: Paused, but bot-hq could not confirm within {} s that the runtime of {} it ended has exited.]",
+                    "⚠ [System: Paused, but bot-hq could not confirm within {} s that the runtime of {} it ended has exited.]",
                     PAUSE_EXIT_CONFIRMATION.as_secs(),
                     unconfirmed.join(", ")
                 ),
@@ -2048,7 +2048,7 @@ impl AppState {
                 Some(self.bridge.as_ref()),
                 id,
                 crate::storage::MessageKind::SystemNotice,
-                "[System: close-out learnings — skipped: the writer hit a provider \
+                "⚠ [System: close-out learnings — skipped: the writer hit a provider \
                  limit or repeated errors and could not be asked. Anything this \
                  session learned was not recorded.]",
                 None,
@@ -3330,7 +3330,7 @@ impl AppState {
                         session_id,
                         MessageKind::SystemNotice,
                         format!(
-                            "[System: your staged message could not be delivered \
+                            "⚠ [System: your staged message could not be delivered \
                              ({attempts} tries; last error: {e}). It is still staged — \
                              unstage and send it again to retry.]"
                         ),
@@ -3908,7 +3908,7 @@ impl AppState {
             session_id,
             MessageKind::SystemNotice,
             format!(
-                "[System: {agent_slug} started a turn on its own while {holder} held the turn \
+                "⚠ [System: {agent_slug} started a turn on its own while {holder} held the turn \
                  — it was stopped, and picks this up at its next turn.]"
             ),
             None,
@@ -3988,7 +3988,7 @@ impl AppState {
                 session_id,
                 MessageKind::SystemNotice,
                 format!(
-                    "[System: a turn {agent_slug} started on its own ran on while the session was paused and did \
+                    "⚠ [System: a turn {agent_slug} started on its own ran on while the session was paused and did \
                      not stop when asked — its runtime was ended. Resume starts it again.]"
                 ),
                 None,
@@ -4216,7 +4216,7 @@ mod tests {
         assert_eq!(ticks(), at, "the unguarded runtime runs nothing while paused");
         let rows = storage.messages_for_session(&sid, None).await.unwrap();
         assert!(
-            rows.iter().any(|m| m.content.contains("Pause guard is not running for hands") && m.content.contains("ms after the Pause")),
+            rows.iter().any(|m| m.content.starts_with("⚠ [System: Paused. bot-hq's Pause guard is not running for hands") && m.content.contains("ms after the Pause")),
             "{:?}",
             rows.iter().map(|m| &m.content).collect::<Vec<_>>()
         );

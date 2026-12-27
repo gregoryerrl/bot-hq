@@ -433,7 +433,7 @@ impl AppState {
                     .bind(&error).bind(&row.id).execute(self.storage.pool()).await?;
                 crate::core::post_system_notice(&self.storage, Some(self.bridge.as_ref()), &row.session_id,
                     crate::storage::MessageKind::SystemNotice,
-                    format!("Participant change {} was cancelled before applying: {error}", row.id), None).await;
+                    format!("⚠ Participant change {} was cancelled before applying: {error}", row.id), None).await;
                 boundary.release().await.map_err(anyhow::Error::msg)?;
                 return Err(anyhow::anyhow!(error));
             }
@@ -571,7 +571,7 @@ impl AppState {
                 // Drop the owner without release: no partial runtime may run.
                 return recovery;
             }
-            self.change_notice(&row.session_id, "The agent change failed. Its previous configuration and runtime are restored; the saved change records the failure.").await;
+            self.change_notice(&row.session_id, "⚠ The agent change failed. Its previous configuration and runtime are restored; the saved change records the failure.").await;
             boundary.release().await.map_err(anyhow::Error::msg)?;
             return Err(error);
         }
@@ -782,7 +782,7 @@ impl AppState {
         .await;
     }
     pub(super) async fn change_recap(&self, session: &str, text: &str) {
-        self.change_notice(session, text).await;
+        self.change_notice(session, &format!("⚠ {text}")).await;
         self.bridge
             .declare_host_halt(session, text.to_string())
             .await;

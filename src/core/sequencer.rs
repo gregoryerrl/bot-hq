@@ -3204,7 +3204,7 @@ async fn poll_roster_boundary(deps: &SequencerDeps, state: &mut RingState) {
                 boundary.operation);
             state.boundary.as_mut().unwrap().abandoned = true;
             let _ = crate::core::post_system_notice(&deps.storage, deps.bridge.as_deref(),
-                &deps.session_id, MessageKind::SystemNotice, &reason, None).await;
+                &deps.session_id, MessageKind::SystemNotice, format!("⚠ {reason}"), None).await;
             if let Some(bridge) = &deps.bridge {
                 bridge.declare_host_halt(&deps.session_id, reason).await;
             }
@@ -3829,7 +3829,7 @@ async fn continue_after_gate(
             warn!(session = %deps.session_id, %error, "could not read work after gate resolution");
             let _ = crate::core::post_system_notice(&deps.storage, deps.bridge.as_deref(),
                 &deps.session_id, crate::storage::MessageKind::SystemNotice,
-                "The approval resolved, but pending work could not be read. Send a message to retry.", None).await;
+                "⚠ The approval resolved, but pending work could not be read. Send a message to retry.", None).await;
             return;
         }
     };

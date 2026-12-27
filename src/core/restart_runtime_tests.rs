@@ -1059,7 +1059,7 @@ async fn changing_the_next_slot_does_not_reset_a_failing_sends_retry_limit() {
         s.bridge.finish_staged_delivery("s1", finished).await;
     }
     let messages = s.storage.messages_for_session("s1", None).await.unwrap();
-    assert_eq!(messages.iter().filter(|m| m.content.contains("your staged message could not be delivered")).count(), 1);
+    assert_eq!(messages.iter().filter(|m| m.content.starts_with("⚠ [System: your staged message could not be delivered")).count(), 1);
     assert_eq!(s.staged_response("s1").await.unwrap().text, "first\n\nnext");
     f.end().await;
 }

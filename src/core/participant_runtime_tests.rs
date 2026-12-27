@@ -1134,7 +1134,7 @@ async fn driver_roster_changes_keep_provenance_and_recheck_the_reserved_boundary
             assert!(result.error.unwrap().contains("revoked"));
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    let found: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = 's1' AND content LIKE 'Participant change delegated-remove was cancelled before applying:%revoked%')").fetch_one(f.state.storage.pool()).await.unwrap();
+                    let found: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = 's1' AND content LIKE '⚠ Participant change delegated-remove was cancelled before applying:%revoked%')").fetch_one(f.state.storage.pool()).await.unwrap();
                     if found { break; } tokio::task::yield_now().await;
                 }
             }).await.unwrap();
@@ -1672,7 +1672,10 @@ async fn unconfirmed_effort_stops_the_runtime_and_clears_the_confirmation_badge(
     let after = f.state.storage.participant_by_id(f.rows[0].id).await.unwrap().unwrap();
     assert!(!after.spawn_knobs_recorded);
     assert_ne!(after.effort.as_deref(), Some("low"));
-    assert!(f.state.storage.session_halt("s1").await.unwrap().is_some());
+    let (_, reason, _) = f.state.storage.session_halt("s1").await.unwrap().unwrap();
+    assert!(reason.starts_with("Effort could not be confirmed or restored."), "{reason}");
+    let rows = f.state.storage.messages_for_session("s1", None).await.unwrap();
+    assert!(rows.iter().any(|row| row.content == format!("⚠ {reason}")));
     assert!(spawned.try_recv().is_err());
     tokio::time::timeout(Duration::from_secs(2), async { while !*f.seats[0].stopped.borrow() { tokio::task::yield_now().await; } }).await.unwrap();
     f.end().await;
@@ -2727,6 +2730,6 @@ async fn an_unfinished_prod_read_block_is_said_once_and_reaches_the_next_turn() 
     let mut f = f;
     f.ring.send(SequencerCommand::Summon { participant_id: f.rows[0].id }).await.unwrap();
     let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv()).await.unwrap().unwrap();
-    assert!(turn.message.content.contains("`prod_read` is not ready for project demo"), "{}", turn.message.content);
+    assert!(turn.message.content.contains("⚠ `prod_read` is not ready for project demo"), "{}", turn.message.content);
     f.end().await;
 }

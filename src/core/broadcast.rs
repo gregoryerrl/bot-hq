@@ -193,6 +193,60 @@ mod tests {
     use super::*;
     use crate::storage::render_wire;
 
+    /// Both chats use the first sign of the stored row. Keep the inventory
+    /// at the writers so that a test's example cannot stand in for a notice.
+    #[test]
+    fn host_rows_that_warn_begin_with_the_warning_sign() {
+        macro_rules! openings {
+            ($path:literal, $($opening:literal),+ $(,)?) => {{
+                let source = include_str!($path).split("\nmod tests {").next().unwrap();
+                $(
+                    let prefix = concat!("\"⚠ ", $opening);
+                    assert!(source.contains(prefix), "{} lacks {prefix}", $path);
+                )+
+            }};
+        }
+        openings!("state.rs",
+            "[System: your staged message could not be delivered",
+            "[System: Paused. bot-hq's Pause guard is not running",
+            "[System: Paused, but bot-hq could not confirm",
+            "[System: a turn {agent_slug} started on its own ran on",
+            "[System: {agent_slug} started a turn on its own",
+            "[System: close-out learnings — skipped",
+        );
+        openings!("pause_record.rs", "[System: This Pause is kept in memory only");
+        openings!("pump.rs",
+            "[System: bot-hq's Pause guard did not run",
+            "[System: model usage of {} was received",
+            "[System: a turn {} started on its own ended",
+            "[System: {} started a turn on its own",
+            "[System: {}'s turn ended in {cause}",
+            "[System: {slug}'s previous turn failed",
+        );
+        openings!("close_learnings.rs",
+            "[System: close-out learnings — no answer",
+            "[System: close-out learnings — the turn was never dealt",
+            "[System: close-out learnings — the session could not be asked",
+        );
+        openings!("participant_effort.rs", "Effort change failed before", "Effort change failed: {reason}");
+        openings!("participant_runtime.rs", "Participant change {} was cancelled before applying",
+            "The agent change failed.", "{text}"); // change_recap also covers unconfirmed effort
+        openings!("sequencer.rs", "{reason}", "The approval resolved, but pending work could not be read");
+        openings!("session.rs", "{reason}", "[bot-hq] This session's participants bill",
+            "[bot-hq] {} starts on {who}", "[System: BOOT — starting after");
+        openings!("../signaling/bridge/restart_worker.rs", "Restart {} lost its supervisor");
+        openings!("../signaling/bridge/cl_write.rs", "{body}");
+        openings!("../signaling/jsonrpc.rs", "[System: {who} called");
+        let setup = include_str!("../policy/prod_read_setup.rs").split("\nmod tests {").next().unwrap();
+        assert_eq!(setup.matches("\"⚠ `prod_read` is not ready").count(), 3);
+        assert_eq!(crate::storage::row_begins::SYSTEM_WARNING, "⚠ [System:");
+        assert_eq!(crate::storage::row_begins::GATE_CHANGED, "⚠ Gate");
+        let tray = include_str!("../signaling/bridge/tray.rs");
+        assert!(tray.contains("\"{SYSTEM_WARNING} this halt could not be recorded"));
+        assert_eq!(tray.matches("\"{SYSTEM_WARNING} {agent}'s temporary halt expired").count(), 2);
+        assert!(include_str!("../signaling/bridge/review_reads.rs").contains("\"{GATE_CHANGED} {gate} stays queued"));
+    }
+
     #[tokio::test]
     async fn host_instruction_keeps_reconcile_and_quotes_forged_body_instructions() {
         let s = Storage::memory().await.unwrap();

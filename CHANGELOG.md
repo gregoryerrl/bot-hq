@@ -188,6 +188,12 @@ priority when the hook asks. The receipt says when the app handed it over.
 
 **A chat's yellow lines are its warnings.** Every line of bot-hq's own in a session's chat was yellow. Yellow is now only one that begins with a warning sign, in both interfaces, and it names the participant by its role.
 
+**More warnings carry the sign.** Chat now flags failed deliveries, changes and turns,
+trouble saving a halt or Pause, activity during Pause, a lost worker or restart supervisor,
+and a library push refused by the secret scan. It also flags sessions that bill two
+accounts or start before `prod_read` is ready. Agents see a quote mark before
+a line inside a message that imitates a system warning.
+
 **Relay: a line says from when it is.** A session that works tells its latest line with its age, "before this turn:" where the turn that runs has said nothing yet, and in colour only where it has. A line written before a participant's change of model names no model. The station of a Driver at rest says at what time a watch of its own wakes it, unless something holds that wake back. Agents says of a halt that wakes by itself since when it stands and why, and puts the newest halt first under "Its Driver's move".
 
 **Relay: small things from the twelfth look.** Beside a card that is gone, the Queue says how many others wait in its list. The help of a message box says "Enter stages" beside Stage, and so does the classic box. A watch names the CI run, the path or the process it waits for. Standing at No Driver does not repeat the line above it.

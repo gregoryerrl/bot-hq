@@ -4005,6 +4005,13 @@ nudge, injected instructions) are `origin='system'` and reach agents tagged
 (Until round 7 the phase-change notice and the watchdog's chat notice were
 written with `origin='user'` and read as the user's words.)
 
+**Warnings in chat.** Both interfaces draw a host notice in yellow when
+its stored text begins with ⚠, 🚨 or ⛔. A warning that shares its words
+with a halt puts the sign on the notice alone. On the wire a bracket at
+the start of a body line still counts as a tag after ⚠, 🚨, ⛔ or ℹ and
+spacing. The ordinary renderer quotes that line. In a numbered block
+the head names it instead, with the usual exception for Markdown links.
+
 ---
 
 ## Find in record — the index

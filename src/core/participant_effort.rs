@@ -86,7 +86,7 @@ impl AppState {
                 .get(&row.session_id)
                 .is_some_and(|h| context.matches(h));
             if same_parent {
-                self.change_notice(&row.session_id, "Effort change failed before sending: the target runtime is no longer available.").await;
+                self.change_notice(&row.session_id, "⚠ Effort change failed before sending: the target runtime is no longer available.").await;
                 boundary.release().await.map_err(anyhow::Error::msg)?;
             } else {
                 boundary.shutdown().await;
@@ -192,7 +192,7 @@ impl AppState {
                 if quarantine {
                     self.change_recap(&row.session_id, "Effort could not be confirmed or restored. The affected runtime was stopped; restart its agents to resume the saved conversation safely.").await;
                 } else {
-                    self.change_notice(&row.session_id, &format!("Effort change failed: {reason}. The previous runtime remains in place.")).await;
+                    self.change_notice(&row.session_id, &format!("⚠ Effort change failed: {reason}. The previous runtime remains in place.")).await;
                 }
             } else {
                 boundary.shutdown().await;

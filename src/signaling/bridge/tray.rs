@@ -11,7 +11,7 @@
 use super::util::{gate_verdict, outcome_from_picked, parse_tray_ts, user_words_of_answer};
 use super::*;
 use crate::storage::row_begins::{
-    GATE_CANCELLED, GATE_NOT_RUN, GATE_SCHEDULED, GATE_STOPPED, PUBLISH_NOT_RUN, SCHEDULED_RESULT,
+    GATE_CANCELLED, GATE_NOT_RUN, GATE_SCHEDULED, GATE_STOPPED, PUBLISH_NOT_RUN, SCHEDULED_RESULT, SYSTEM_WARNING,
 };
 use crate::storage::MessageKind;
 use uuid::Uuid;
@@ -3204,9 +3204,9 @@ impl SignalingBridge {
                     Some(self),
                     session_id.as_str(),
                     crate::storage::MessageKind::SystemNotice,
-                    "[System: this halt could not be recorded — the session has \
+                    format!("{SYSTEM_WARNING} this halt could not be recorded — the session has \
                      stopped and the banner is live, but it will not survive a \
-                     restart. Re-declare it if the app is relaunched.]",
+                     restart. Re-declare it if the app is relaunched.]"),
                     None,
                 )
                 .await;
@@ -3673,7 +3673,7 @@ impl SignalingBridge {
                         session_id,
                         crate::storage::MessageKind::SystemNotice,
                         format!(
-                            "[System: {agent}'s temporary halt expired, but an approval gate has been \
+                            "{SYSTEM_WARNING} {agent}'s temporary halt expired, but an approval gate has been \
                              pending for five minutes — the wake was skipped; the halt stands until \
                              the gate is answered.]"
                         ),
@@ -3723,7 +3723,7 @@ impl SignalingBridge {
                             session_id,
                             crate::storage::MessageKind::SystemNotice,
                             format!(
-                                "[System: {agent}'s temporary halt expired, but an approval gate has been \
+                                "{SYSTEM_WARNING} {agent}'s temporary halt expired, but an approval gate has been \
                                  pending for five minutes — the wake was skipped; the halt stands until \
                                  the gate is answered.]"
                             ),

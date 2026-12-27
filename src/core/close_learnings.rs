@@ -294,17 +294,17 @@ pub fn outcome_notice(outcome: &Outcome) -> String {
                 .to_string()
         }
         Outcome::TimedOut => format!(
-            "[System: close-out learnings — no answer within {}s. The close proceeded; \
+            "⚠ [System: close-out learnings — no answer within {}s. The close proceeded; \
              whether anything was written is unknown.]",
             CLOSE_EPILOGUE_TIMEOUT.as_secs()
         ),
         Outcome::NeverStarted => format!(
-            "[System: close-out learnings — the turn was never dealt within {}s (the ring \
+            "⚠ [System: close-out learnings — the turn was never dealt within {}s (the ring \
              did not run it). Nothing was written and the close proceeded.]",
             CLOSE_EPILOGUE_ARM_TIMEOUT.as_secs()
         ),
         Outcome::Failed(e) => format!(
-            "[System: close-out learnings — the session could not be asked ({e}). Nothing \
+            "⚠ [System: close-out learnings — the session could not be asked ({e}). Nothing \
              was written and the close proceeded.]"
         ),
     }
