@@ -250,7 +250,7 @@ export function QueueCard({
       <div className="rl-qhd">
         <span className={cn("rl-kindb", `rl-kind-${kind}`)}>{KIND_LABEL[kind]}</span>
         <span className="rl-qwho">
-          {who} · {sessionTitle}
+          {who}{linkSession && ` · ${sessionTitle}`}
         </span>
         <When at={card.asked_at} age className="rl-age" />
       </div>

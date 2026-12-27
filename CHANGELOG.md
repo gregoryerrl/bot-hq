@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**More room for answers in Relay.** A session title takes at most two lines. Hover to read it in full. Cards on the session’s page keep the author and omit the repeated title.
+
 **A session keeps the name of the model it started with.** If a saved model changes during startup, a later provider refusal still names the row that supplied the configuration.
 
 **Drivers can explain configuration changes.** `app_control admin` accepts an optional `why` for changes. The Driver’s log records the operation, outcome and reason without copying configuration values.

@@ -144,6 +144,11 @@ describe("relay.css", () => {
     expect(all(".relay .rl-tmeta .rl-proj span")).toMatch(/min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap/);
   });
 
+  it("limits a long session title to two lines", () => {
+    expect(all(".relay .rl-sesstitle h2")).toMatch(/-webkit-line-clamp: 2/);
+    expect(all(".relay .rl-sesstitle h2")).toMatch(/overflow: hidden/);
+  });
+
   it("lets a session page's chat give way before an open card scrolls, and scrolls for no margin", () => {
     // The chat shrinks first, to its least height; only then does what waits.
     expect(all(".relay .rl-sesslog")).toMatch(/flex: 1 1000 120px; min-height: /);

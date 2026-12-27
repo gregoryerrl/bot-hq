@@ -136,7 +136,7 @@ function renderPage(path = "/relay/sessions/s-1") {
 describe("Relay's session page", () => {
   it("draws the session's title, project, phase and roster, and links the classic page", async () => {
     renderPage();
-    expect(await screen.findByRole("heading", { name: "fix the parser #7" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "fix the parser #7" })).toHaveAttribute("title", "fix the parser #7");
     expect(await screen.findByText("alpha")).toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Session phase" })).toHaveValue("apply"));
     const roster = await screen.findByRole("list", { name: "Who is in this session" });
@@ -269,6 +269,8 @@ describe("Relay's session page", () => {
     renderPage();
     const cards = await screen.findByLabelText("Open cards");
     expect(within(cards).getByText("Which slice next?")).toBeInTheDocument();
+    expect(await within(cards).findByText("HANDS · Model A")).toBeInTheDocument();
+    expect(within(cards).queryByText(/fix the parser/)).toBeNull();
     // No line under it that only counts it.
     expect(screen.queryByText(/questions? in the tray/i)).toBeNull();
     // On its own page a card does not link back to the page.

@@ -311,7 +311,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
         <div className="rl-sesstitle">
           <BackLink />
           {renaming === null ? (
-            <h2>{title}</h2>
+            <h2 title={title}>{title}</h2>
           ) : (
             <input
               className="rl-rename"

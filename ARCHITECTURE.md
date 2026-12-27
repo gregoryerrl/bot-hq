@@ -1170,7 +1170,9 @@ three new commands in `src/tauri_cmd/day.rs` wrap the storage reads
 `control_watches_for` read of each controller participant of the session, as
 `app_control watches` returns it, an ended condition with the time and the detail
 of the journal row that ended it; read on open and on resync, no watch event)
-and a session page (`/relay/sessions/<id>`: Relay's header — the phase select
+and a session page (`/relay/sessions/<id>`: the title spans up to two lines
+with the full text on hover. Cards here show the author without repeating
+the session title. Relay's header includes the phase select
 (`advance_session_phase`), rename (`rename_session`), each participant's health
 dot and context meter, the findings banner, the classic meeting and
 session-settings dialogs — over the classic chat, scheduled runs, composer,
