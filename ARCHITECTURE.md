@@ -2656,7 +2656,17 @@ so it does not warn) but parses into nothing and is not enforced.
   read (lazily, once) from git's stdin lines, HEAD only as the fallback
   (round 10; before that it named the checked-out branch, which is not
   always what is being pushed) — and blocks on the user's pick: approve →
-  exit 0, reject → exit 1. An Approve after the hook has gone runs the push
+  exit 0, reject → exit 1. Both hook routes include a local preview for up to
+  eight ref updates. The hook reads Git's object IDs, limits each output to
+  256 KiB and the combined read to two seconds, and disables lazy fetching.
+  The preview counts unique commits across the proposed tips, excluding
+  previous remote tips and, for new branches, the remote-tracking refs.
+  It counts paths in existing tip diffs and paths touched in new history once.
+  Subjects are masked before shortening, numbered and kept on one line each.
+  It removes login details, query and fragment from the destination address.
+  A missing preview changes no approval decision. The Bash gate for another
+  repository has no pre-push input, so it keeps its own question.
+  An Approve after the hook has gone runs the push
   again, pinned by sha, only when the push was the whole command line
   (feedback #166; `push_is_whole_line`: a leading `cd <folder> &&` and a
   trailing `2>&1` are allowed, and only the options of `RERUN_OPTIONS` as they

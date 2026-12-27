@@ -731,7 +731,10 @@ fn strict_pre_push(
          process stops before the answer, the card is withdrawn and nothing is pushed)",
         branch.as_deref().map(|b| format!(" to `{b}`")).unwrap_or_default()
     );
-    match hook_strict::block_on(hook_strict::push_decision(data_dir, cx, fields, wait)) {
+    match hook_strict::block_on(async {
+        fields.insert("preview".into(), super::push_preview::preview(Path::new("."), remote, updates).await);
+        hook_strict::push_decision(data_dir, cx, fields, wait).await
+    }) {
         Ok(answer) if answer.approved => 0,
         Ok(answer) => {
             let rejection = PushRejection { decision: answer.decision, decided_by: answer.decided_by };
@@ -1962,8 +1965,9 @@ async fn decide_push(
     updates: &[PushUpdate],
     rerun_in: Option<&str>,
 ) -> PushDecision {
-    let body = pre_push_request_body(session_id, agent, branch, remote, updates, None, rerun_in);
-    post_pre_push(data_dir, body, std::time::Duration::from_secs(1800)).await
+    let mut body = pre_push_request_body(session_id, agent, branch, remote, updates, None, rerun_in);
+    body["preview"] = super::push_preview::preview(Path::new("."), remote, updates).await;
+    post_pre_push(data_dir, body.to_string(), std::time::Duration::from_secs(1800)).await
 }
 
 /// A re-run's hook presents its nonce (round 12): same route, same answer
@@ -1977,7 +1981,7 @@ async fn redeem_push_nonce(
     updates: &[PushUpdate],
 ) -> PushDecision {
     let body = pre_push_request_body(session_id, agent, None, None, updates, Some(nonce), None);
-    post_pre_push(data_dir, body, std::time::Duration::from_secs(30)).await
+    post_pre_push(data_dir, body.to_string(), std::time::Duration::from_secs(30)).await
 }
 
 /// The JSON the hook POSTs to `/hooks/pre-push`: the session + agent + prompt
@@ -1994,7 +1998,7 @@ fn pre_push_request_body(
     updates: &[PushUpdate],
     nonce: Option<&str>,
     rerun_in: Option<&str>,
-) -> String {
+) -> serde_json::Value {
     serde_json::json!({
         "whole_line": rerun_in.is_some(),
         "folder": rerun_in,
@@ -2005,7 +2009,6 @@ fn pre_push_request_body(
         "updates": updates,
         "nonce": nonce,
     })
-    .to_string()
 }
 
 /// POST `body` to the running app's `/hooks/pre-push` route and map the reply
@@ -5232,8 +5235,7 @@ mod tests {
             remote_ref: "refs/heads/x".into(),
             remote_oid: "0000000000000000000000000000000000000000".into(),
         };
-        let body = pre_push_request_body("s1", "hands", Some("x"), Some("origin"), std::slice::from_ref(&u), None, None);
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let v = pre_push_request_body("s1", "hands", Some("x"), Some("origin"), std::slice::from_ref(&u), None, None);
         assert_eq!(v["session_id"], "s1");
         assert_eq!(v["agent"], "hands");
         assert_eq!(v["branch"], "x");
@@ -5246,12 +5248,10 @@ mod tests {
         // The round trip the app makes: the same struct parses back.
         let back: Vec<PushUpdate> = serde_json::from_value(v["updates"].clone()).unwrap();
         assert_eq!(back, vec![u.clone()]);
-        let body = pre_push_request_body("s1", "hands", None, None, std::slice::from_ref(&u), Some("n0nce"), None);
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let v = pre_push_request_body("s1", "hands", None, None, std::slice::from_ref(&u), Some("n0nce"), None);
         assert_eq!(v["nonce"], "n0nce");
         assert!(v["remote"].is_null() && v["branch"].is_null());
-        let body = pre_push_request_body("s1", "hands", None, Some("origin"), &[u], None, Some("/srv/my app"));
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let v = pre_push_request_body("s1", "hands", None, Some("origin"), &[u], None, Some("/srv/my app"));
         assert_eq!((&v["whole_line"], &v["folder"]), (&true.into(), &"/srv/my app".into()));
     }
 

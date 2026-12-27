@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Push cards show what would go out.** The Git hook adds the remote and its address without login details, a commit count, up to five recent subjects and a changed-file count. It flags non-fast-forward updates and names deletions. If local Git cannot supply a preview, the approval still works.
+
 **Drivers can wake sooner for a card.** If a question is still open after five seconds, its own timer checks whether the Driver can wake. Cards, urgent gates, halts, lines for the Driver, closures, native turn and review endings and conditions can bypass the usual minute between wakes. The gap stays for controller sessions and after ten wakes on the same watch in ten minutes.
 
 **Session headers show when a session isn’t running.** In Relay and classic, a grey dot and “not running” appear beside each enabled participant when the runtime list confirms the session is absent. The header updates when the session starts. Until the first live update, Relay uses the runtime snapshot to show a busy or paused session.

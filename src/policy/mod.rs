@@ -30,6 +30,7 @@ pub(crate) mod command_run;
 pub mod data_reads;
 pub mod gh_commands;
 pub mod push_check;
+pub(crate) mod push_preview;
 pub mod hook_phases;
 pub mod hook_strict;
 pub mod hook_trust;

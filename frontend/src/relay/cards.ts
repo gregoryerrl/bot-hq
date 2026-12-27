@@ -83,7 +83,8 @@ export const rejectPick = (reason: string) => (reason.trim() ? `Reject — ${rea
  * restated here so the classic component stays unchanged.
  */
 export function gateQuestion(c: Pick<Card, "prompt" | "command_text">): string {
-  if (!c.command_text) return c.prompt;
+  // A push may carry a late rerun, but its question contains the full preview.
+  if (!c.command_text || c.prompt.startsWith("Allow `git push`")) return c.prompt;
   const question = c.prompt.split("\n", 1)[0]?.trim() || "Run gated command in this session's repo?";
   const fenced = `\`${c.command_text}\``;
   const at = c.prompt.indexOf(fenced);

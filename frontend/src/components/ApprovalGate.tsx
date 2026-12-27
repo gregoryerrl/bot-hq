@@ -478,7 +478,8 @@ function GateDetailsDialog({
  * ("Allow `git push` to `staging` …"), so that one is printed as written.
  */
 function gatePrompt(row: TrayRow): string {
-  if (!row.command_text) return row.prompt;
+  // A push may carry a late rerun, but its question contains the full preview.
+  if (!row.command_text || row.prompt.startsWith("Allow `git push`")) return row.prompt;
   const question =
     row.prompt.split("\n", 1)[0]?.trim() || "Run gated command in this session's repo?";
   const fenced = `\`${row.command_text}\``;

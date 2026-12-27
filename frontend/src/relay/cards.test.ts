@@ -67,6 +67,11 @@ describe("a gate's words", () => {
     expect(rejectPick(" wrong branch ")).toBe("Reject — wrong branch");
   });
 
+  it("keeps a push preview beside the pinned rerun command", () => {
+    const prompt = "Allow `git push` to `work` in this session's repo?\n2 commits · 3 files\n1. abc12345 Changes";
+    expect(gateQuestion(gate({ prompt, command_text: "git push origin abc12345:refs/heads/work" }))).toBe(prompt);
+  });
+
   it("keeps the question and drops the fenced command it shows apart", () => {
     const c = gate({ prompt: "Run this?\n`git push origin x`\nit publishes", command_text: "git push origin x" });
     expect(gateQuestion(c)).toBe("Run this?\nit publishes");

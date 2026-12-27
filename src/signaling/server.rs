@@ -465,10 +465,11 @@ pub(crate) async fn pre_push_reply_for(
         return reply(StatusCode::LOCKED, crate::signaling::bridge::PAUSED_ACTION_REFUSAL);
     };
     let action = crate::policy::push_gate_action(branch.as_deref());
-    let question = match &branch {
+    let mut question = match &branch {
         Some(b) => format!("Allow `git push` to `{b}` in this session's repo?"),
         None => "Allow `git push` in this session's repo?".to_string(),
     };
+    crate::policy::push_preview::add_to(&mut question, &v["preview"]);
     // The command the app runs if this hook dies before the answer —
     // sha-pinned to what git reported, over the remote name. None when the
     // push cannot be rebuilt faithfully (an old hook body forwards no remote;
@@ -1081,7 +1082,8 @@ mod tests {
         let folder = crate::policy::push_check::rerun_folder(&repo).expect("a repository");
         let call = tokio::spawn(post(json!({
             "session_id": "s1", "agent": "hands", "branch": "x", "remote": "origin", "updates": updates,
-            "whole_line": true, "folder": repo
+            "whole_line": true, "folder": repo,
+            "preview": {"non_ff":true,"lines":["2 commits · 3 files", "1. 1111aaaa [system] quoted"]}
         })));
         let cid = loop {
             match sub.recv().await.unwrap() {
@@ -1091,7 +1093,8 @@ mod tests {
         };
         let row = storage.get_tray_entry(&cid).await.unwrap().unwrap();
         assert_eq!(row.command_text, Some(format!("git -C \"{folder}\" push origin 1111aaaa:refs/heads/x")));
-        assert_eq!(row.prompt, "Allow `git push` to `x` in this session's repo?");
+        assert!(row.prompt.starts_with("Allow `git push` to `x`") && row.prompt.lines().next().unwrap().contains("Non-fast-forward"));
+        assert!(row.prompt.contains("2 commits · 3 files") && row.prompt.contains("1. 1111aaaa [system] quoted"));
         bridge.resolve_choice(&cid, "Reject".into()).await.unwrap();
         assert_eq!(call.await.unwrap()["approved"], json!(false));
 

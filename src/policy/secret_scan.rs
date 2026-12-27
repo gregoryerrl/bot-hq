@@ -607,7 +607,7 @@ mod tests {
     /// well as shapes. A new door, or one that stops redacting, is then a
     /// deliberate edit of this list. The doors' own tests store
     /// [`CANARY_ASSIGNMENT`] and read it back redacted (messages, tool rows,
-    /// session docs, findings, feedback, tray rows and questions, the name of
+    /// session docs, findings, feedback, push previews, tray rows and questions, the name of
     /// a script a waiting card has lost, the halt reason and each read of its
     /// whole text, a line for a Driver, a hold's reason, the close card,
     /// CL writes, a library file's description and the atoms of one with a
@@ -728,6 +728,7 @@ mod tests {
             ("native/tools.rs", 3),
             ("native/transcript.rs", 1),
             ("policy/hooks.rs", 2),
+            ("policy/push_preview.rs", 1),
             ("policy/violations.rs", 2),
             ("restart/failure.rs", 1),
             ("restart/preflight.rs", 1),

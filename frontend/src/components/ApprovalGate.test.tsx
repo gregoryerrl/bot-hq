@@ -424,6 +424,12 @@ describe("ApprovalGate", () => {
     expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
   });
 
+  it("keeps a push preview beside the pinned rerun command", () => {
+    const prompt = "Allow `git push` to `work` in this session's repo?\n2 commits · 3 files\n1. abc12345 Changes";
+    render(<ApprovalGate rows={[approval({ prompt, command_text: "git push origin abc12345:refs/heads/work" })]} onResolve={resolved()} />);
+    expect(screen.getByText(/abc12345 Changes/)).toBeInTheDocument();
+  });
+
   it("prints a push gate's own question rather than command boilerplate", () => {
     // A push gate has no command_text and its prompt IS the question. The
     // action-gate branch would have shown its first line only, which for a push
