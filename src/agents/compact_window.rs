@@ -64,13 +64,18 @@ impl AutoCompactWindow {
 
 /// The model's window to reckon with until the CLI reports one, which it does
 /// at a turn's end: the first turn after a start or a resume is long enough to
-/// fill a context. `None` when nothing says it, and for Codex.
+/// fill a context. `None` when nothing says it, and for Codex. Of an older
+/// Claude id nothing does: the CLI ignores the row's number for it.
 pub fn window_until_reported(config: &AgentConfig) -> Option<u64> {
     if config.runtime() != Runtime::ClaudeCode {
         return None;
     }
-    if native_1m(config, &settings_of(config)) {
+    let settings = settings_of(config);
+    if native_1m(config, &settings) {
         return Some(NATIVE_WINDOW);
+    }
+    if !by_gateway(config, &settings) && canonical(&config.model_name).starts_with("claude-") {
+        return None;
     }
     config.context_window.and_then(|w| u64::try_from(w).ok()).filter(|w| *w > 0)
 }
@@ -92,9 +97,13 @@ fn settings_of(config: &AgentConfig) -> Value {
 /// `context_window`: the CLI keeps its catalog's window for a Claude id,
 /// whatever the row says.
 fn native_1m(config: &AgentConfig, settings: &Value) -> bool {
+    !by_gateway(config, settings) && compacts_near_400k(&config.model_name)
+}
+
+/// Whether the row's requests go to an address of its own.
+fn by_gateway(config: &AgentConfig, settings: &Value) -> bool {
     let own = |url: Option<&str>| url.is_some_and(|u| !u.trim().is_empty());
-    let gateway = own(config.base_url.as_deref()) || own(settings["env"]["ANTHROPIC_BASE_URL"].as_str());
-    !gateway && compacts_near_400k(&config.model_name)
+    own(config.base_url.as_deref()) || own(settings["env"]["ANTHROPIC_BASE_URL"].as_str())
 }
 
 /// The window a row's CLI settings name for `model`, in the CLI's own order:
@@ -256,6 +265,14 @@ mod tests {
         let mut gateway = row("claude-opus-5-6", Some(200_000), None);
         gateway.base_url = Some("https://gateway.example".into());
         assert_eq!(window_until_reported(&gateway), Some(200_000));
+        // An older Claude id: the row's number is inert there too, and nothing
+        // else says it. Behind a gateway it still counts.
+        for model in ["claude-opus-4-6", "claude-sonnet-4-6[1m]", "claude-haiku-4-5-20251001", "claude-3-5-sonnet"] {
+            assert_eq!(window_until_reported(&row(model, LARGE, None)), None, "{model}");
+            let mut gateway = row(model, LARGE, None);
+            gateway.base_url = Some("https://gateway.example".into());
+            assert_eq!(window_until_reported(&gateway), Some(1_000_000), "{model}");
+        }
         assert_eq!(window_until_reported(&row("vendor/model", Some(131_072), None)), Some(131_072));
         assert_eq!(window_until_reported(&row("vendor/model", None, None)), None);
         assert_eq!(window_until_reported(&row("vendor/model", Some(0), None)), None);

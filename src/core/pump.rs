@@ -1807,13 +1807,14 @@ pub async fn pump_agent(
             );
             tracing::info!(agent = %cfg.slug, ?trigger, ?pre_tokens, ?post_tokens, "context compacted");
             // The CLI's point is its own to move, and it did once without a
-            // word here (see `COMPACT_RESERVE_TOKENS`).
+            // word here (see `COMPACT_RESERVE_TOKENS`). With nothing known of
+            // the model's window, the one it was told to compact in stands.
             if let (false, crate::agents::runtime::Runtime::ClaudeCode, Some("auto"), Some(compacted_at), Some(window)) = (
                 drift_logged,
                 cfg.runtime,
                 trigger.as_deref(),
                 pre_tokens,
-                last_window.or(cfg.window_until_reported),
+                last_window.or(cfg.window_until_reported).or(cfg.auto_compact_window),
             ) {
                 let reckoned = compaction_point_in(window, cfg.auto_compact_window);
                 if compaction_drifted(reckoned, compacted_at) {
@@ -6015,6 +6016,26 @@ mod tests {
         drop(ev_tx);
         task.await.unwrap();
         assert!(!log.text().contains("away from the point"), "{}", log.text());
+    }
+
+    /// Of an older Claude model nothing says the window before a turn's end.
+    /// The one its row names to compact in is then what the line reckons with.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_first_turns_compaction_with_no_window_known_is_measured_against_the_rows_own() {
+        for (at, told) in [(467_000u64, false), (167_000, true)] {
+            let (storage, state) = setup().await;
+            let (mut cfg, _ring_rx) = cfg_with_ring("hands");
+            cfg.auto_compact_window = Some(500_000);
+            cfg.window_until_reported = None;
+            let (log, _guard) = crate::meeting::diag::tests::capture();
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
+            let compacted = AgentEvent::Compacted { trigger: Some("auto".into()), pre_tokens: Some(at), post_tokens: None };
+            ev_tx.send(compacted).await.unwrap();
+            drop(ev_tx);
+            task.await.unwrap();
+            assert_eq!(log.text().contains("away from the point"), told, "{at}: {}", log.text());
+        }
     }
 
     /// A compaction far from the point reckoned with is one line in the app
