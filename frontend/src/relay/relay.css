@@ -43,6 +43,8 @@
   --mono: "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --r: 9px;
   --top: 66px;
+  --radio-width: clamp(365px, 28vw, 460px);
+  --ticker-height: 34px;
 }
 
 /* ---- frame ---- */
@@ -58,7 +60,8 @@
 }
 .relay .rl-main {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(365px, 28vw, 460px);
+  position: relative;
+  grid-template-columns: minmax(0, 1fr) var(--radio-width);
   min-height: 0;
 }
 .relay .rl-center,
@@ -552,6 +555,25 @@
 .relay .rl-rscroll .rl-empty { padding: 16px 19px; }
 .relay .rl-rscroll .rl-alert { padding: 12px 19px; }
 .relay .rl-rscroll > .rl-soft { margin: 14px 19px; }
+/* The same chat subtree moves into the space over the inert Desk. Keeping
+   its node in place preserves the field, its selection and its pending send. */
+.relay .rl-center > .rl-scroll[aria-hidden="true"] { visibility: hidden; }
+.relay .rl-conversation { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
+.relay .rl-expanded { position: absolute; inset: 0 var(--radio-width) var(--ticker-height) 0; background: var(--bg); }
+.relay .rl-expanded .rl-airchat { padding-inline: max(22px, calc((100% - 640px) / 2)); font-size: 16px; overflow-anchor: none; }
+.relay .rl-expanded .rl-md .text-body-md { font-size: 16px; line-height: 1.55; }
+.relay .rl-expanded > .rl-outbox { width: min(100%, 674px); align-self: center; font-size: 16px; }
+.relay .rl-chathead { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 14px 24px; border-bottom: 1px solid var(--line); }
+.relay .rl-chathead > div { min-width: 0; }
+.relay .rl-chathead h2 { max-height: 3em; overflow-y: auto; overflow-x: hidden; font-weight: 700; font-size: 18px; color: var(--ink); overflow-wrap: anywhere; }
+.relay .rl-chathead small { color: var(--mute); overflow-wrap: anywhere; }
+.relay .rl-chathead button { flex: none; }
+.relay .rl-radiohead:not(.rl-quiet) { display: flex; flex-wrap: wrap; align-items: center; }
+.relay .rl-radiohead:not(.rl-quiet) .rl-critical { width: 100%; }
+.relay .rl-radiohead .rl-expand { margin: 0 6px; padding: 4px 8px; font-size: 12px; }
+.relay .rl-radiohead:has(.rl-expand) .rl-radiotitle { margin-inline: 12px 0; font-size: 15px; gap: 4px; }
+.relay .rl-radiohead:has(.rl-expand) .rl-crithead:disabled { padding: 0 10px 0 0; }
+.relay .rl-radiohead:has(.rl-expand) .rl-crithead:disabled b { font-size: 11px; }
 .relay .rl-airchat { padding: 4px 18px 8px; }
 /* Under the lines, not over them: it covers none, and takes its height from
    the pane only while the user reads further up. */
@@ -678,7 +700,7 @@
   align-items: center;
   gap: 10px;
   padding: 0 20px;
-  height: 34px;
+  height: var(--ticker-height);
   font-size: 12px;
   color: var(--mute);
   overflow: hidden;

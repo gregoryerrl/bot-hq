@@ -386,6 +386,124 @@ const radio = () => within(screen.getByRole("complementary", { name: "Project Dr
 const calls = (command: string) => mockInvoke.mock.calls.filter(([c]) => c === command);
 
 describe("the Driver radio", () => {
+  describe("expanded Desk chat", () => {
+    const resize = (width: number) => {
+      vi.stubGlobal("innerWidth", width);
+      act(() => window.dispatchEvent(new Event("resize")));
+    };
+    beforeEach(() => resize(1280));
+    afterEach(() => vi.unstubAllGlobals());
+    const expand = async () => fireEvent.click(await screen.findByRole("button", { name: "Expand chat" }));
+    const back = () => screen.getByRole("button", { name: "Back to Desk" });
+    const field = () => screen.getByLabelText("Message this Driver");
+
+    it("keeps one chat, one draft and the Desk position through layout changes and navigation", async () => {
+      const router = renderRelay();
+      await radio().findByLabelText("Message this Driver");
+      const desk = document.querySelector<HTMLElement>(".rl-center > .rl-scroll")!;
+      fireEvent.click(within(desk).getByRole("button", { name: "Your move" }));
+      desk.scrollTop = 128;
+      const original = field();
+      fireEvent.change(original, { target: { value: "only here" } });
+      original.focus();
+      await expand();
+      expect(back()).toBeInTheDocument();
+      expect(field()).toBe(original);
+      expect(field()).toHaveFocus();
+      expect(screen.getAllByLabelText("Chat with this Driver")).toHaveLength(1);
+      expect(radio().getByRole("tab", { name: "Standing", selected: true })).toBeInTheDocument();
+      expect(desk).toHaveAttribute("aria-hidden", "true");
+      resize(1000);
+      expect(screen.queryByRole("button", { name: "Back to Desk" })).toBeNull();
+      expect(field()).toBe(original);
+      expect(field()).toHaveValue("only here");
+      resize(1400);
+      expect(back()).toBeInTheDocument();
+      await act(() => router.navigate("/relay/queue"));
+      expect(screen.queryByRole("button", { name: "Back to Desk" })).toBeNull();
+      expect(field()).toHaveValue("only here");
+      await act(() => router.navigate("/relay"));
+      fireEvent.click(back());
+      expect(desk).not.toHaveAttribute("aria-hidden");
+      expect(desk.scrollTop).toBe(128);
+      expect(within(desk).getByRole("button", { name: "Your move", pressed: true })).toBeInTheDocument();
+      expect(calls("broadcast_message")).toHaveLength(0);
+    });
+
+    it("keeps card and document destinations, follows the station and cannot send to a missing Driver", async () => {
+      controllers.push({ session_id: "s-b", slugs: ["driver"], last: [] });
+      forYou = [forYouDoc(7, "s-b", "read-first")];
+      const router = renderRelay("/relay?open=c-s-1");
+      const reason = await radio().findByLabelText("Rejection reason");
+      fireEvent.change(reason, { target: { value: "check first" } });
+      await expand();
+      expect(radio().getByLabelText("Rejection reason")).toBe(reason);
+      expect(field()).toHaveAttribute("placeholder", "Message alpha's Driver…");
+      fireEvent.change(field(), { target: { value: "for alpha" } });
+      await act(() => router.navigate("/relay?doc=7"));
+      await radio().findByText("the whole of read-first");
+      expect(field()).toHaveAttribute("placeholder", "Message beta's Driver…");
+      expect(field()).toHaveValue("");
+      fireEvent.change(field(), { target: { value: "for beta" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send to Driver" }));
+      await waitFor(() => expect(calls("broadcast_message").map(([, a]) => a)).toEqual([{ sessionId: "s-b", text: "for beta" }]));
+      fireEvent.click(radio().getByRole("button", { name: /^alpha/, pressed: false }));
+      expect(field()).toHaveValue("for alpha");
+      controllers = controllers.slice(1);
+      act(() => fire("session:participant_changed", { session_id: "s-drv", agent: "driver" }));
+      await waitFor(() => expect(screen.queryByLabelText("Message this Driver")).toBeNull());
+      expect(calls("broadcast_message")).toHaveLength(1);
+      expect(calls("resolve_choice")).toHaveLength(0);
+    });
+
+    it("keeps the same part of a message when the lines reflow", async () => {
+      messages = [msg(8, "driver", "text", "A long reading.")];
+      renderRelay();
+      await radio().findByText("A long reading.");
+      const pane = radio().getByLabelText("Chat with this Driver");
+      const row = pane.querySelector<HTMLElement>(".rl-msg")!;
+      Object.defineProperties(pane, { clientHeight: { value: 200 }, scrollHeight: { value: 2400 } });
+      vi.spyOn(row, "getBoundingClientRect").mockImplementation(() => {
+        const height = row.closest(".rl-expanded") ? 1200 : 2400;
+        return { top: -pane.scrollTop, bottom: height - pane.scrollTop, height } as DOMRect;
+      });
+      pane.scrollTop = 800;
+      fireEvent.scroll(pane);
+      await expand();
+      expect(pane.scrollTop).toBe(400);
+      fireEvent.click(back());
+      expect(pane.scrollTop).toBe(800);
+    });
+
+    it("remains escapable if a link asks for a missing station", async () => {
+      const router = renderRelay();
+      await expand();
+      await act(() => router.navigate("/relay?radio=missing"));
+      expect(await radio().findByRole("alert")).toHaveTextContent("missing");
+      expect(screen.queryByLabelText("Message this Driver")).toBeNull();
+      fireEvent.click(back());
+      expect(screen.getByRole("button", { name: "Your move" })).toBeInTheDocument();
+    });
+
+    it("does not repeat a pending send on expand or collapse", async () => {
+      renderRelay();
+      const original = await radio().findByLabelText("Message this Driver");
+      let finish = () => {};
+      const sent = new Promise<void>((resolve) => (finish = resolve));
+      const invokeBefore = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation((cmd, args) => cmd === "broadcast_message" ? sent : invokeBefore(cmd, args));
+      fireEvent.change(original, { target: { value: "send once" } });
+      fireEvent.submit(original.closest("form")!);
+      await expand();
+      fireEvent.submit(field().closest("form")!);
+      fireEvent.click(back());
+      fireEvent.submit(field().closest("form")!);
+      expect(calls("broadcast_message")).toHaveLength(1);
+      await act(async () => finish());
+      await waitFor(() => expect(field()).toHaveValue(""));
+    });
+  });
+
   it("opens one card at another station in a click, and never substitutes its replacement", async () => {
     controllers.push({ session_id: "s-b", slugs: ["driver"], last: [] });
     const first = { ...tray("s-b", "choice", "Proceed?"), user_only_reason: "Choose here" };

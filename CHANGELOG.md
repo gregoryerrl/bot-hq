@@ -7,6 +7,12 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Expand chat on the Desk** gives the tuned Driver’s conversation the
+centre of the window. Read a card or document alongside it, or follow
+another station. **Back to Desk** restores the grid, its filter and your
+place. Relay remembers the layout for this run. Other pages and small
+windows keep the regular radio.
+
 **Session tiles label the opening time.** In both interfaces, “Opened”
 makes clear that the age is measured from session creation. Relay names
 reviewers by their label or role where known and otherwise keeps the

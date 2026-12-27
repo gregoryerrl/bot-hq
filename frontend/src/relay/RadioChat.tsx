@@ -33,7 +33,11 @@ const AT_END_PX = 80;
  * What sending does to a Driver that is halted, paused or at rest is said
  * beside the field, before the click.
  */
-export function RadioChat({ station, onPreview }: { station: Station; onPreview: (id: string | null) => void }) {
+export function RadioChat({ station, onPreview, expanded }: {
+  station: Station;
+  onPreview: (id: string | null) => void;
+  expanded: boolean;
+}) {
   const sessionId = station.sessionId;
   // Its two reads hold no word of a change of model, so no line can be said to
   // come from the one that runs now.
@@ -94,9 +98,31 @@ export function RadioChat({ station, onPreview }: { station: Station; onPreview:
   };
   useLayoutEffect(follow, [newest]);
   useResized(pane, follow);
+  // Keep a reader on the same part of the same message when its lines
+  // reflow. A reader following the end stays at the end instead.
+  const anchor = useRef<{ row: HTMLElement; fraction: number } | null>(null);
+  const remember = () => {
+    const el = pane.current;
+    if (!el || atEnd.current) return;
+    const top = el.getBoundingClientRect().top;
+    const row = [...el.querySelectorAll<HTMLElement>(".rl-msg")].find((r) => r.getBoundingClientRect().bottom > top);
+    if (!row) return;
+    const box = row.getBoundingClientRect();
+    if (box.height) anchor.current = { row, fraction: (top - box.top) / box.height };
+  };
+  useLayoutEffect(() => {
+    const el = pane.current;
+    const saved = anchor.current;
+    if (atEnd.current) follow();
+    else if (el && saved && el.contains(saved.row)) {
+      const box = saved.row.getBoundingClientRect();
+      el.scrollTop += box.top - el.getBoundingClientRect().top + box.height * saved.fraction;
+    }
+  }, [expanded]);
   const onScroll = () => {
     const el = pane.current;
     if (el) follows(el.scrollHeight - el.scrollTop - el.clientHeight < AT_END_PX);
+    remember();
   };
   const toLatest = () => {
     follows(true);

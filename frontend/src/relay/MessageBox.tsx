@@ -4,6 +4,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, t
 import { stationDraft, useRelayDraft } from "../stores/relayDrafts";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
+import { useResized } from "../hooks/useResized";
 import { usePromptcodes } from "../hooks/usePromptcodes";
 import type { StagedResponseView } from "../lib/bindings";
 import { expandComposerTokens } from "../lib/tokenExpand";
@@ -106,12 +107,18 @@ export function MessageBox({
   const helpId = useId();
   // The field grows with its text, upwards, up to a height it then scrolls in.
   const field = useRef<HTMLTextAreaElement>(null);
-  useLayoutEffect(() => {
+  const width = useRef(0);
+  const fit = () => {
     const el = field.current;
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight + 2, FIELD_MAX_PX)}px`;
-  }, [text]);
+    width.current = el.clientWidth;
+  };
+  useLayoutEffect(fit, [text]);
+  useResized(field, () => {
+    if (width.current !== field.current?.clientWidth) fit();
+  });
   const { helping, onFocus, onBlur } = useHelpWhileFocused();
 
   const act = async (what: string, run: () => Promise<void>) => {

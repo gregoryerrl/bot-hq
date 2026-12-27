@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Navigate, Outlet, useLocation, useNavigate, useRoutes, type RouteObject } from "react-router-dom";
 import { Dashboard } from "../app/Dashboard";
 import { HostedInRelay } from "../hooks/useHostedInRelay";
@@ -12,7 +12,8 @@ import { keyAction, step } from "./keys";
 import { Queue } from "./Queue";
 import { Agents } from "./Agents";
 import { Day } from "./Day";
-import { Radio } from "./Radio";
+import { Radio, useRadio } from "./Radio";
+import { NO_DRIVER } from "./stations";
 import { Records } from "./Records";
 import { SessionPage } from "./SessionPage";
 import { RelayTask } from "./RelayTask";
@@ -21,6 +22,14 @@ import "./relay.css";
 import { HOSTED_BASE, RELAY_BASE, relaySessionPath } from "./shellSetting";
 import { Ticker, useTickerFeed } from "./Ticker";
 import { TopBar } from "./TopBar";
+
+function watchWindow(change: () => void) {
+  window.addEventListener("resize", change);
+  return () => window.removeEventListener("resize", change);
+}
+
+// Room for the reading column, its margins and the full station controls.
+const fitsChat = () => window.innerWidth >= 1100 && window.innerHeight >= 600;
 
 const SETTINGS_PATH = `${RELAY_BASE}/settings`;
 
@@ -71,12 +80,31 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   const hosted = pathname.startsWith(HOSTED_BASE);
   useTickerFeed();
 
-  // Every page is drawn in the one scroller, so a new page starts at its top
-  // instead of where the last one was left.
+  const canExpand = useSyncExternalStore(watchWindow, fitsChat) && pathname === RELAY_BASE;
+  const expanded = useRadio((s) => s.expanded && !s.lost && !!s.tuned && s.tuned !== NO_DRIVER) && canExpand;
+  const deskTop = useRef(0);
   const scroller = useRef<HTMLDivElement>(null);
+  const expand = (value: boolean) => {
+    if (value) deskTop.current = scroller.current?.scrollTop ?? 0;
+    const { pane, cardId } = useRadio.getState();
+    // A card or document already being read stays beside the conversation.
+    const keep = pane === "docs" || (pane === "cards" && cardId !== null);
+    useRadio.setState({ expanded: value, pane: value && !keep ? "chat" : pane });
+  };
+
+  // Other pages start at the top. A Desk behind an expanded conversation
+  // stays mounted, out of both keyboard navigation and the accessibility tree.
   useLayoutEffect(() => {
-    if (scroller.current) scroller.current.scrollTop = 0;
+    if (scroller.current) scroller.current.scrollTop = pathname === RELAY_BASE && expanded ? deskTop.current : 0;
   }, [pathname]);
+  const wasExpanded = useRef(false);
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    el.inert = expanded;
+    if (wasExpanded.current && !expanded && pathname === RELAY_BASE) el.scrollTop = deskTop.current;
+    wasExpanded.current = expanded;
+  }, [expanded, pathname]);
 
   // The page a session or a task was opened from: its way back. Set while
   // drawing, so the page that opens reads it at once.
@@ -116,7 +144,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
         openFind(e);
       } else if (action === "help") setHelp((h) => !h);
       else {
-        const items = [...document.querySelectorAll<HTMLElement>(".relay [data-rl-item]")];
+        const items = [...document.querySelectorAll<HTMLElement>(".relay [data-rl-item]")].filter((el) => !el.closest('[aria-hidden="true"]'));
         const now = document.activeElement;
         const current = now instanceof HTMLElement && items.includes(now) ? now : null;
         step(items, current, action === "next" ? 1 : -1)?.focus();
@@ -147,14 +175,21 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
         settingsPath={settingsPath}
         settingsOpen={pathname === SETTINGS_PATH} />
       <div className="rl-main">
-        <main className="rl-center">
-          <div className="rl-scroll" ref={scroller}>
+        <main className="rl-center" aria-owns={expanded ? "rl-expanded-chat" : undefined}>
+          <div
+            className="rl-scroll"
+            ref={scroller}
+            aria-hidden={expanded || undefined}
+            onScroll={(event) => {
+              if (pathname === RELAY_BASE && !expanded) deskTop.current = event.currentTarget.scrollTop;
+            }}
+          >
             <OriginContext.Provider value={origin.current}>{page}</OriginContext.Provider>
           </div>
           <Ticker />
         </main>
         <aside className="rl-radio" aria-label="Project Drivers">
-          <Radio onTuned={onTuned} />
+          <Radio onTuned={onTuned} expanded={expanded} onExpand={canExpand ? expand : undefined} />
         </aside>
       </div>
       {creating && (

@@ -45,10 +45,11 @@ export const useRadio = create<{
   lost: boolean;
   cardId: string | null;
   spread: boolean;
+  expanded: boolean;
   // A link awaits the read identifying its station. Consume it in the same
   // update that tunes the station, so it cannot tune twice.
   wanted: string | number | null;
-}>(() => ({ tuned: null, pane: "chat", title: null, lost: false, cardId: null, spread: false, wanted: null }));
+}>(() => ({ expanded: false, tuned: null, pane: "chat", title: null, lost: false, cardId: null, spread: false, wanted: null }));
 
 const showStations = () => useRadio.setState({ spread: true });
 
@@ -79,7 +80,11 @@ const stationName = (s: Station) => (s.project === null ? s.title : projectName(
  * line — so the user sees why a Driver is silent without opening it.
  * `onTuned` is told the tuned station's project.
  */
-export function Radio({ onTuned }: { onTuned?: (project: string | null) => void }) {
+export function Radio({ onTuned, expanded, onExpand }: {
+  onTuned?: (project: string | null) => void;
+  expanded: boolean;
+  onExpand?: (expanded: boolean) => void;
+}) {
   const desk = useDesk();
   const critical = useCritical(desk);
   const quiet = !critical.pending && !critical.rows.length && !critical.unread.length;
@@ -108,6 +113,7 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
       useRadio.setState({ lost: true });
     }
   }, [at, name, tuned, title, lost, state.state]);
+  const station = list.find((s) => s === place) ?? null;
   const project = place?.project ?? null;
   useEffect(() => onTuned?.(project), [onTuned, project]);
   const tune = (id: string, to: Pane, card: string | null = null, doc: number | null = null) => {
@@ -213,6 +219,20 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
     setLink(null);
   }, [location.key, location.search]);
 
+  const toggle = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!returnFocus.current) return;
+    returnFocus.current = false;
+    focusOf(toggle.current, { preventScroll: true });
+  }, [expanded]);
+  const changeLayout = () => {
+    returnFocus.current = document.activeElement === toggle.current;
+    onExpand?.(!expanded);
+  };
+  const back = expanded && (
+    <button type="button" ref={toggle} className="rl-soft" onClick={once(changeLayout)}>Back to Desk</button>
+  );
   const go = (step: CriticalStep) => {
     if (step.kind === "driver") return tune(step.id, "chat");
     picked.current = step.id;
@@ -222,6 +242,9 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
     <>
       <div className={cn("rl-radiohead", quiet && "rl-quiet")}>
         <h2 className="rl-radiotitle"><Icon name="signal" /> Driver radio</h2>
+        {!expanded && onExpand && place && place.sessionId !== NO_DRIVER && (
+          <button ref={toggle} className="rl-soft rl-expand" type="button" onClick={once(changeLayout)}>Expand chat</button>
+        )}
         <CriticalStrip critical={critical} onGo={go} />
       </div>
       <div className="rl-standing" aria-label="Standing lines" ref={standing}>
@@ -265,7 +288,7 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
                 />
                 {s === place ? (
                   <>
-                    {previewInChat === s.sessionId && pane === "chat" ? (
+                    {previewInChat === s.sessionId && (expanded || pane === "chat") ? (
                       <ChatStatus station={s} />
                     ) : <PlaceLine place={s} />}
                     {/* What the two rings mean, in words. */}
@@ -325,11 +348,19 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
           Pick a station above.
         </p>
       )}
+      {expanded && !place && (
+        <div className="rl-conversation rl-expanded" id="rl-expanded-chat">
+          <header className="rl-chathead">
+            <h2>{state.state === "loading" ? "Reading stations…" : "Pick a Driver station"}</h2>
+            {back}
+          </header>
+        </div>
+      )}
       {place && (
         <Tuned
           key={place.sessionId}
           place={place}
-          station={list.find((s) => s === place) ?? null}
+          station={station}
           pane={pane}
           onPane={(p) => tune(place.sessionId, p)}
           // Picked at another station that is gone since: not this one's.
@@ -342,8 +373,17 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
               tune(place.sessionId, "cards", id);
             },
             picked,
-            above: `${above}`,
+            above: `${above} ${expanded}`,
           }}
+          wide={expanded && station ? (
+            <header className="rl-chathead">
+              <div>
+                <h2>{place.title}</h2>
+                <small>{station.project ?? "No project"} · {stands(station) ?? <LastSaid at={station.saidAt} />}</small>
+              </div>
+              {back}
+            </header>
+          ) : null}
           onPreview={setPreviewInChat}
           panes={setPanes}
           docs={docs}
@@ -460,6 +500,7 @@ function Tuned({
   place,
   station,
   pane: asked,
+  wide,
   onPreview,
   onPane,
   card,
@@ -474,6 +515,7 @@ function Tuned({
   /** The same as a Driver's; `null` for what stands under none. */
   station: Station | null;
   pane: Pane;
+  wide: ReactNode;
   onPane: (p: Pane) => void;
   onPreview: (id: string | null) => void;
   card: OpenCard;
@@ -492,7 +534,8 @@ function Tuned({
   const mine = docsOf(place, docs.items ?? []);
   const settled = docsOf(place, useSettlements());
   const [takenLayout, setTakenLayout] = useState("");
-  const pane = station || UNDRIVEN_PANES.includes(asked) ? asked : "standing";
+  const allowed = station || UNDRIVEN_PANES.includes(asked);
+  const pane = !allowed || (wide && asked === "chat") ? "standing" : asked;
   const tabs: [Pane, string][] = [
     ["chat", "Chat"],
     ["standing", "Standing"],
@@ -505,7 +548,7 @@ function Tuned({
   // Without a document the pane is drawn only while the user is in it, or to
   // say that they could not be read.
   const drawn = (p: Pane) =>
-    (station || UNDRIVEN_PANES.includes(p)) &&
+    !(wide && p === "chat") && (station || UNDRIVEN_PANES.includes(p)) &&
     (p !== "docs" || mine.length > 0 || settled.length > 0 || pane === "docs" || (docs.failed && !docs.items));
   return (
     <div className="rl-tuned">
@@ -538,7 +581,10 @@ function Tuned({
             onCard={card.onOpen}
             docs={docs}
             onDocs={() => onPane("docs")}
-            onChat={() => onPane("chat")}
+            onChat={() => {
+              if (wide) document.querySelector<HTMLTextAreaElement>("#rl-expanded-chat textarea")?.focus();
+              else onPane("chat");
+            }}
             record={station && <DriverRecord station={station} now={now} />}
           />
         </div>
@@ -551,7 +597,12 @@ function Tuned({
           <StationDocs key={link?.nth} docs={mine} read={docs} opened={link?.doc ?? null} above={card.above + takenLayout} />
         </div>
       )}
-      {station && pane === "chat" && <RadioChat station={station} onPreview={onPreview} />}
+      {station && (wide || pane === "chat") && (
+        <div className={wide ? "rl-conversation rl-expanded" : "rl-conversation"} id={wide ? "rl-expanded-chat" : undefined}>
+          {wide}
+          <RadioChat station={station} onPreview={onPreview} expanded={!!wide} />
+        </div>
+      )}
       {station && pane === "log" && <RadioLog station={station} />}
       {station && pane === "watches" && <RadioWatches station={station} />}
       {pane === "control" && (station ? (
