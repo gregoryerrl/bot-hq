@@ -385,12 +385,16 @@ impl SignalingBridge {
             AppControlRequest::Events { .. } => Some("page of events"),
             _ => None,
         };
+        let review = matches!(&request, AppControlRequest::Native { request } if super::native_control::answers_a_review(request));
         // Boxed: a request's futures stay out of this frame.
         let result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof)).await;
         // And again: a start in between may have read an address and named it.
         let after = super::account_mask::AccountMask::read(&storage).await;
         if let Some(of) = paged {
             return super::account_mask::masked_pages(result, &before, after, of);
+        }
+        if review {
+            return super::account_mask::masked_review(result, &before, after);
         }
         super::account_mask::masked(result, after)
     }

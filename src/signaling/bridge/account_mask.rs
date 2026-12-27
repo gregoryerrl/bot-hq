@@ -156,6 +156,29 @@ pub(super) fn masked_pages(mut result: Result<Value>, before: &AccountMask, afte
     Ok(reply)
 }
 
+/// [`masked`] for a review's answer. An open one's error is a start cut from
+/// the text masked whole (`native_control::with_review`): read by its letters
+/// it would lose an escape, so it is left as it is. With another list of
+/// addresses by now that start may hold half of a new one, and is not shown.
+/// The call itself is not refused: it may have started the review.
+pub(super) fn masked_review(mut result: Result<Value>, before: &AccountMask, after: Result<AccountMask>) -> Result<Value> {
+    const HELD: &str = "[not shown: an account's address was recorded meanwhile. Read the review again]";
+    let mut error = None;
+    if let (Ok(reply), Ok(after)) = (&mut result, &after) {
+        error = open_error(reply).map(Value::take).map(|error| if after == before { error } else { HELD.into() });
+    }
+    let mut reply = masked(result, after)?;
+    if let (Some(place), Some(error)) = (open_error(&mut reply), error) {
+        *place = error;
+    }
+    Ok(reply)
+}
+
+/// The error of the review a reply reads, while that review is open.
+fn open_error(reply: &mut Value) -> Option<&mut Value> {
+    reply.pointer_mut("/result/read").filter(|read| read.get("ended_at").is_none())?.get_mut("error")
+}
+
 /// A reply's pages: a card's body or a document's, that of each record of a
 /// history, the lines a search of a document found, and the text of an event.
 fn bodies(reply: &mut Value) -> Vec<&mut Value> {

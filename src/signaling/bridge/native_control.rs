@@ -291,19 +291,24 @@ const OPEN_ERROR_BYTES: usize = 200;
 /// review has ended: an open one's read is short (`Runner::review_read`). Its
 /// caller polls, and a daemon's error can have 256 KiB: only the start is
 /// shown, with how long the whole is. The error is masked before it is cut: of
-/// an address across the cut a half would stay that no mask knows.
+/// an address across the cut a half would stay that no mask knows. It is not
+/// masked again (`account_mask::masked_review`).
 fn with_review(mut answer: Value, mut read: Value, mask: &super::account_mask::AccountMask) -> Value {
     if read.get("ended_at").is_some() {
         answer["means"] = json!(REVIEW_MEANS);
     } else if let Some(error) = read["error"].as_str() {
         let error = mask.string(error).unwrap_or_else(|| error.to_string());
         let start = crate::native::tools::fit(&error, OPEN_ERROR_BYTES);
-        if start.len() < error.len() {
-            read["error"] = json!(format!("{start}… [cut: {} bytes in all]", error.len()));
-        }
+        let cut = (start.len() < error.len()).then(|| format!("{start}… [cut: {} bytes in all]", error.len()));
+        read["error"] = json!(cut.unwrap_or(error));
     }
     answer["read"] = read;
     answer
+}
+
+/// Whether `request` answers with a review as [`with_review`] shows it.
+pub(super) fn answers_a_review(request: &Value) -> bool {
+    matches!(request["operation"].as_str(), Some("review_start" | "review_read"))
 }
 
 /// How long a call waits for a review to end: 0 (the default) to 110 000 ms.
@@ -1419,6 +1424,57 @@ mod chain {
                 assert!(shown.contains("… [cut: ") && !shown.contains("me@") && !shown.contains("me…"), "{before}: {shown}");
             }
         }
+    }
+
+    /// The same through the whole call. The cut error is not masked again, so
+    /// an escape in it stays; and an address that is first recorded while the
+    /// call waits leaves no half of itself, in the answer of a start too,
+    /// which stands and starts nothing twice.
+    #[tokio::test]
+    async fn an_open_reviews_error_keeps_out_an_address_recorded_meanwhile() {
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let w = world_of(None, Some(daemons.clone() as Arc<dyn crate::native::codex::workers::Daemons>)).await;
+        w.bridge.bind_native(&w.owner);
+        let home = w.dir.path().join("worker");
+        fs::create_dir(&home).unwrap();
+        sqlx::query("INSERT INTO models (id, display_name, model_name, claude_config_dir, runtime) VALUES ('worker', 'worker', 'gpt-6.2-sol', ?, 'codex')")
+            .bind(home.to_str()).execute(w.storage.pool()).await.unwrap();
+        let start = |wait: u64| json!({"operation": "review_start", "project": "pilot", "request_id": "q1", "model_id": "worker", "wait_ms": wait,
+            "target": {"kind": "file", "path": "README.md"}});
+        let started = w.ask(start(0)).await.unwrap();
+        assert_eq!((&started["did"], &started["again"]), (&json!(true), &json!(false)), "{started}");
+        let review = started["review"].as_i64().unwrap();
+        let planner = w.planner().await;
+        let fails_with = |error: String| sqlx::query("UPDATE reviews SET error = ? WHERE id = ?").bind(error).bind(review).execute(&planner);
+        let read = |wait: u64| json!({"operation": "review_read", "project": "pilot", "review": review, "wait_ms": wait});
+
+        // Written, the break is `\n`, and its `n` before `me@…` reads as the recorded address.
+        w.storage.note_account_address("nme@example.com").await.unwrap();
+        fails_with(json!({"m": format!("a\nme@example.com {}", "-".repeat(300))}).to_string()).await.unwrap();
+        for asked in [read(0), start(0)] {
+            let shown = w.ask(asked).await.unwrap()["read"]["error"].as_str().unwrap().to_string();
+            assert!(shown.starts_with(r#"{"m":"a\nme@example.com -"#), "{shown}");
+        }
+
+        for (n, asked) in [read(1_500), start(1_500)].into_iter().enumerate() {
+            let address = format!("late{n}@example.com");
+            fails_with(format!("{} {address} {}", "-".repeat(190), "-".repeat(300))).await.unwrap();
+            let before: i64 = sqlx::query_scalar("SELECT MAX(id) FROM application_control_audit").fetch_one(w.storage.pool()).await.unwrap();
+            let waiting = w.asking(asked);
+            let newest = || sqlx::query_scalar::<_, i64>("SELECT MAX(id) FROM application_control_audit").fetch_one(w.storage.pool());
+            while newest().await.unwrap() == before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            w.storage.note_account_address(&address).await.unwrap();
+            let answer = waiting.await.unwrap().unwrap();
+            assert_eq!(answer["review"], review, "{answer}");
+            assert!(!answer.to_string().contains("late"), "{answer}");
+            assert!(answer["read"]["error"].as_str().unwrap().starts_with("[not shown:"), "{answer}");
+            let again = w.ask(read(0)).await.unwrap();
+            assert!(again["read"]["error"].as_str().unwrap().contains("- [address]… [cut: "), "{again}");
+        }
+        let reviews: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reviews").fetch_one(&planner).await.unwrap();
+        assert_eq!((reviews, daemons.daemon.calls_of("turn/start")), (1, 1));
     }
 
     fn refused(answer: Result<Value>) -> String {
