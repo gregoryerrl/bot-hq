@@ -479,6 +479,29 @@ describe("useSessionComposer", () => {
         expect(localStorage.getItem(draft)).toBe("edited");
       });
 
+      it.each(["change", "undo"])("applies an answer %s after the take-back refresh fails", async (action) => {
+        slot = { text: "later", picks: [pick("c-1", "No")] };
+        tray("c-1");
+        const at = open();
+        await at.staged();
+        const answer = mockInvoke.getMockImplementation()!;
+        mockInvoke.mockImplementation(async (cmd, args) => {
+          if (cmd === "get_staged_response") throw new Error("offline");
+          return answer(cmd, args);
+        });
+        at.edit();
+        await waitFor(() => expect(localStorage.getItem(draft)).toBe("later"));
+        await settled();
+        mockInvoke.mockImplementation(answer);
+        act(() => {
+          if (action === "undo") useTrayStaging.getState().unstage("s-one", "c-1");
+          else useTrayStaging.getState().stage("s-one", "c-1", "Yes");
+        });
+        await settled();
+        expect(slot).toEqual(action === "undo" ? null : { text: "", picks: [pick("c-1")] });
+        expect(at.shows("page")).toEqual(["later", false]);
+      });
+
       it("keeps the returned draft through a failed refresh and later answer delivery", async () => {
         slot = { text: "later", picks: [pick("c-1")] };
         const at = open();

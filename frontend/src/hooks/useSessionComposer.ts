@@ -295,12 +295,12 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
               // Keep their original picks and timestamps there, including
               // answers that only the user could give.
               await invoke("stage_user_response", { sessionId, text: "", picks: stagedResp.picks, read });
-              // Retire the old message before a delivery or failed refresh
-              // can mistake the draft for delivered words. Only the backend
-              // knows the new slot id. Read it again in finally.
+              // Delivery must see no message, but a pick change still needs
+              // a slot to edit even if the refresh fails. The pick effect
+              // reads the actual slot and its new id before writing.
               const key = ["get_staged_response", { sessionId }];
               await queryClient.cancelQueries({ queryKey: key });
-              queryClient.setQueryData(key, null);
+              queryClient.setQueryData(key, { ...stagedResp, text: "" });
               useTrayStaging.getState().tookBack(sessionId);
               setEditingBeside(sessionId);
               return;
