@@ -372,7 +372,7 @@ pub async fn spawn_existing_session(
     storage: Storage,
     bridge: Arc<SignalingBridge>,
     signaling_addr: SocketAddr,
-    start_paused: bool,
+    start_paused: Option<String>,
 ) -> Result<SessionHandle> {
     let session = storage
         .get_session(session_id)
@@ -482,7 +482,7 @@ async fn spawn_session_handle(
     storage: Storage,
     bridge: Arc<SignalingBridge>,
     signaling_addr: SocketAddr,
-    start_paused: bool,
+    start_paused: Option<String>,
 ) -> Result<SessionHandle> {
     recover_participant_change_before_spawn(&storage, &bridge, &session.id).await?;
     let (project, _provenance) = resolve_session_project(

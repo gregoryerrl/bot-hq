@@ -790,7 +790,7 @@ impl AppState {
     /// Idempotent — safe to call repeatedly.
     /// Logs and returns Err if spawn fails, but does NOT poison the AppState.
     pub async fn ensure_session_started(&self, session_id: &str) -> Result<()> {
-        self.ensure_session_started_inner(session_id, None, false, false, None).await.map(drop)
+        self.ensure_session_started_inner(session_id, None, false, None, None).await.map(drop)
     }
 
     /// [`Self::ensure_session_started`] for a start the HOST decided on
@@ -799,10 +799,10 @@ impl AppState {
     /// what made the start owed — and may have changed while it queued (an
     /// unwatch, a revoked grant) — is read again before anything spawns.
     pub(crate) async fn ensure_session_started_rechecked(&self, session_id: &str, recheck: &(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)) -> Result<()> {
-        self.ensure_session_started_inner(session_id, None, false, false, Some(recheck)).await.map(drop)
+        self.ensure_session_started_inner(session_id, None, false, None, Some(recheck)).await.map(drop)
     }
 
-    async fn spawn_existing_for_start(&self, session_id: &str, start_paused: bool) -> Result<SessionHandle> {
+    async fn spawn_existing_for_start(&self, session_id: &str, start_paused: Option<String>) -> Result<SessionHandle> {
         #[cfg(test)]
         {
             let starter = self.session_starter.lock().unwrap().clone();
@@ -831,7 +831,7 @@ impl AppState {
 
     /// The receipt, when this call started the runtime.
     pub(crate) async fn ensure_session_started_controlled(&self, session_id: &str, claim: &crate::signaling::ControlClaim) -> Result<Option<crate::signaling::StartedRuntime>> {
-        self.ensure_session_started_inner(session_id, Some(claim), false, false, None).await
+        self.ensure_session_started_inner(session_id, Some(claim), false, None, None).await
     }
 
     /// Whether the session runs: a runtime is in the map and has not died.
@@ -842,8 +842,9 @@ impl AppState {
     /// `start_paused`: the new runtime comes up with its Pause latched (the
     /// tracker and the ring, before either can act), for a release that
     /// starts the session it is about to release (#199) — the release lowers
-    /// it. A stale handle that was paused passes its Pause on the same way.
-    async fn ensure_session_started_inner(&self, session_id: &str, claim: Option<&crate::signaling::ControlClaim>, allow_paused_restart: bool, start_paused: bool, recheck: Option<&(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)>) -> Result<Option<crate::signaling::StartedRuntime>> {
+    /// it. It is the time that Pause was taken. A stale handle that was paused
+    /// passes its Pause on the same way, when the release names no time.
+    async fn ensure_session_started_inner(&self, session_id: &str, claim: Option<&crate::signaling::ControlClaim>, allow_paused_restart: bool, start_paused: Option<String>, recheck: Option<&(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)>) -> Result<Option<crate::signaling::StartedRuntime>> {
         let _admission = self.bridge.restart_barrier.admit()?;
         if let Some(claim) = claim { self.bridge.authorize_control_effect(claim).await?; }
         // Fast path: already running AND healthy. A handle whose supervisor has
@@ -892,6 +893,7 @@ impl AppState {
         }
         let mut retired_handle = None;
         let mut start_paused = start_paused;
+        let mut replaced = None;
         {
             let mut sessions = self.sessions.lock().await;
             // Read under the SAME lock `teardown_session` inserts under: a
@@ -913,10 +915,15 @@ impl AppState {
                 // A start on someone's behalf — a controller's, or one the host decided
                 // for a condition's ending — never clears a Pause either.
                 anyhow::ensure!((claim.is_none() && recheck.is_none()) || allow_paused_restart || !handle.activity.is_paused(), "paused runtime needs an explicit resume; start will not clear Pause");
+                // Read under the lock a Pause is taken under: the runtime this
+                // call takes out is the one its claim saw, or nothing goes.
+                let ended = crate::signaling::RuntimeSeen::of(&handle.activity);
+                if let Some(claim) = claim { claim.may_replace(&ended)?; }
+                replaced = Some(ended);
                 // Evict the stale (crashed) handle before re-spawning. Killing
                 // already-dead agents is a no-op.
                 if let Some(stale) = sessions.remove(session_id) {
-                    start_paused |= stale.activity.is_paused();
+                    start_paused = start_paused.or_else(|| stale.activity.paused_since());
                     if let Some(run) = &stale.change_run { run.cancel(); }
                     self.stop_roster_for_restart(&stale, TurnCut::StaleRuntime);
                     retired_handle = Some(stale);
@@ -970,7 +977,7 @@ impl AppState {
             }
             // The receipt is taken here, at the insert: only a start that put
             // its own runtime in the map hands one back (#234).
-            started = crate::signaling::StartedRuntime::of(&handle.activity);
+            started = crate::signaling::StartedRuntime::of(&handle.activity, replaced);
             sessions.insert(session_id.to_string(), handle);
         }
         // The path a RELAUNCH takes: this is where a session that was mid-stage
@@ -2612,26 +2619,26 @@ impl AppState {
         // without lowering the latch puts the row back.
         let mut release = self.pause_records.begin_release(&self.storage, session_id).await?;
         let result = self.broadcast_as_released(session_id, text, send, authored, controlled, &mut release).await;
-        let given_up = !release.lowered() && release.deleted_a_row();
+        let given_up = release.deleted_row().filter(|_| !release.lowered()).map(|pause| pause.paused_at.clone());
         if release.finish().await {
             self.say_pause_not_stored(session_id).await;
         }
         // A release given up after a respawn left a running session with no
         // latch while its Pause is stored again: latch it (#199).
-        if given_up {
-            self.relatch_stored_pause(session_id).await;
+        if let Some(since) = given_up {
+            self.relatch_stored_pause(session_id, since).await;
         }
         result
     }
 
-    /// Latch a live session whose Pause is stored but whose tracker does not
-    /// hold it, and tell the ring.
-    async fn relatch_stored_pause(&self, session_id: &str) {
+    /// Latch a live session whose Pause, taken at `since`, is stored but whose
+    /// tracker does not hold it, and tell the ring.
+    async fn relatch_stored_pause(&self, session_id: &str, since: String) {
         let latched = {
             let sessions = self.sessions.lock().await;
             match sessions.get(session_id) {
                 Some(handle) if !handle.activity.is_paused() => {
-                    handle.activity.latch_pause();
+                    handle.activity.latch_pause_at(Some(since));
                     true
                 }
                 _ => false,
@@ -2741,12 +2748,12 @@ impl AppState {
         // check exists to prevent (round 10 recorded the trade-off; the cost is
         // that other AppState callers wait a few DB round-trips per user send).
         let mut attempts = 0u32;
-        // The receipt of the last start THIS call made (a Pause carried
-        // across a relaunch leaves no runtime): a controller's claim was then
-        // taken with no target tracker, and is checked against the runtime
-        // that start inserted, at its Pause then (#234) — never against one
-        // another caller started or a newer Pause.
-        let mut started = None;
+        // A controller's claim, bound to the runtime the last start THIS call
+        // made put in the map, at its Pause then (#234): a Pause carried across
+        // a relaunch leaves no runtime, and one whose runtimes ended leaves the
+        // one the claim saw (#308). Never bound to a runtime another caller
+        // started or to a newer Pause, and a further attempt goes on from it.
+        let mut bound: Option<crate::signaling::ControlClaim> = None;
         let sessions = loop {
             let sessions = self.sessions.lock().await;
             let present_and_stale = match sessions.get(session_id) {
@@ -2778,7 +2785,11 @@ impl AppState {
                     );
                     // Started paused when this release lifts a stored Pause:
                     // nothing deals before the latch is lowered below.
-                    started = self.ensure_session_started_inner(session_id, claim, true, release.deleted_a_row(), None).await?;
+                    let since = release.deleted_row().map(|pause| pause.paused_at.clone());
+                    let started = self.ensure_session_started_inner(session_id, bound.as_ref().or(claim), true, since, None).await?;
+                    if let (Some(claim), Some(started)) = (claim, &started) {
+                        bound = Some(bound.as_ref().unwrap_or(claim).with_started_target(started)?);
+                    }
                     if let Some(checked) = checked.filter(|_| started.is_some()) {
                         checked.did(|did| did.started = true);
                     }
@@ -2795,11 +2806,11 @@ impl AppState {
         let handle = sessions
             .get(session_id)
             .ok_or_else(|| anyhow::anyhow!("no live session {session_id}"))?;
-        match (claim, &started) {
-            // #234: the runtime this call started is the claim's target.
-            (Some(claim), Some(started)) => claim.with_started_target(started)?.check(&self.bridge)?,
-            (Some(claim), None) => claim.check(&self.bridge)?,
-            (None, _) => {}
+        match (&bound, claim) {
+            // The start took seconds: the caller's grant is read again too.
+            (Some(bound), _) => self.bridge.authorize_control_effect(bound).await?,
+            (None, Some(claim)) => claim.check(&self.bridge)?,
+            (None, None) => {}
         }
         // Before anything is lowered or posted: another halt than the one its
         // caller read refuses the resume. That one is cleared below, once the
@@ -5361,7 +5372,7 @@ mod tests {
                     let (handle, input) = crate::core::session::stub_session_for_tests(&sid, &bridge).await;
                     inputs.lock().unwrap().push(input);
                     let storage = bridge.storage_handle().await.unwrap();
-                    crate::core::pause_record::seed_stored_pause(&storage, &sid, &handle.activity, false).await;
+                    crate::core::pause_record::seed_stored_pause(&storage, &sid, &handle.activity, None).await;
                     Ok(handle)
                 })
             }
@@ -5387,14 +5398,14 @@ mod tests {
         assert!(held.to_string().contains("paused (stored)"), "{held}");
         // A release's start, with the row still there (one given up put it
         // back): it comes up, and paused.
-        let started = state.ensure_session_started_inner("s1", None, true, false, None).await.unwrap();
+        let started = state.ensure_session_started_inner("s1", None, true, None, None).await.unwrap();
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         let activity = Arc::clone(&state.sessions.lock().await["s1"].activity);
         assert!(activity.is_paused(), "seeded from the stored Pause");
         // Its receipt names the runtime it inserted (#234); a second start
         // finds that runtime running and hands back none.
         assert!(Arc::ptr_eq(started.expect("a receipt").tracker(), &activity));
-        assert!(state.ensure_session_started_inner("s1", None, true, false, None).await.unwrap().is_none());
+        assert!(state.ensure_session_started_inner("s1", None, true, None, None).await.unwrap().is_none());
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         activity.set_paused(false);
         inputs.lock().unwrap().clear();
@@ -5951,7 +5962,7 @@ mod tests {
 
         // ensure_session_started: read inside the re-check, under the sessions
         // lock taken beneath the spawn gate.
-        assert!(body_of("ensure_session_started").contains("self.ensure_session_started_inner(session_id, None, false, false, None)"), "the human entry must use the shared guarded body");
+        assert!(body_of("ensure_session_started").contains("self.ensure_session_started_inner(session_id, None, false, None, None)"), "the human entry must use the shared guarded body");
         let es = body_of("ensure_session_started_inner");
         let gate = es
             .find("self.spawn_gate.lock().await")

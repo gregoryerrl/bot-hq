@@ -4,6 +4,8 @@ use super::*;
 use crate::storage::ControlActor;
 use anyhow::Context;
 
+const TARGET_CHANGED: &str = "target session was paused, cancelled or restarted; read its state before retrying";
+
 #[derive(Clone)]
 pub(crate) struct ControlClaim {
     pub actor: ControlActor,
@@ -15,28 +17,46 @@ pub(crate) struct ControlClaim {
     source: Arc<ActivityTracker>,
     source_pause: u64,
     target_session: String,
-    target: Option<(Arc<ActivityTracker>, u64)>,
+    target: Option<RuntimeSeen>,
     expected_choice_sha: Option<String>,
     allow_target_paused: bool,
 }
 
-/// The receipt of a start that spawned a runtime and put it in the map
-/// (#234): the tracker inserted and its Pause generation at the insert. Only
-/// the insert makes one, so a start that found a runtime already running
-/// (another caller's) hands back none.
-pub(crate) struct StartedRuntime {
+/// A runtime at one of its Pauses: another tracker, or the same one paused
+/// since, is another.
+#[derive(Clone)]
+pub(crate) struct RuntimeSeen {
     tracker: Arc<ActivityTracker>,
     pause_generation: u64,
 }
 
-impl StartedRuntime {
+impl RuntimeSeen {
     pub(crate) fn of(tracker: &Arc<ActivityTracker>) -> Self {
         Self { tracker: Arc::clone(tracker), pause_generation: tracker.pause_generation() }
     }
 
+    fn is(&self, now: &Self) -> bool {
+        Arc::ptr_eq(&self.tracker, &now.tracker) && self.pause_generation == now.pause_generation
+    }
+}
+
+/// The receipt of a start that spawned a runtime and put it in the map
+/// (#234): what was inserted, as it was then, and the ended runtime this
+/// start took out for it (#308). Only the insert makes one, so a start that
+/// found a runtime already running (another caller's) hands back none.
+pub(crate) struct StartedRuntime {
+    inserted: RuntimeSeen,
+    replaced: Option<RuntimeSeen>,
+}
+
+impl StartedRuntime {
+    pub(crate) fn of(tracker: &Arc<ActivityTracker>, replaced: Option<RuntimeSeen>) -> Self {
+        Self { inserted: RuntimeSeen::of(tracker), replaced }
+    }
+
     #[cfg(test)]
     pub(crate) fn tracker(&self) -> &Arc<ActivityTracker> {
-        &self.tracker
+        &self.inserted.tracker
     }
 }
 
@@ -65,19 +85,27 @@ impl ControlClaim {
     }
 
     /// The claim, bound to the runtime a start under it put in the map
-    /// (#234): a controller's release of a session with no runtime starts
-    /// it, and the claim then acts on THAT tracker at the Pause generation
-    /// it had when it was inserted — so a later replacement or a newer Pause
-    /// still fails [`check`](Self::check). Refused for a claim taken while
-    /// the target ran.
+    /// (#234): a controller's release of a session with no runtime, or with
+    /// one that ended, starts it, and the claim then acts on THAT tracker at
+    /// the Pause generation it had when it was inserted — so a later
+    /// replacement or a newer Pause still fails [`check`](Self::check). A
+    /// claim taken while a runtime was registered follows only the start that
+    /// took out that very runtime, at the Pause the claim saw (#308).
     pub(crate) fn with_started_target(&self, started: &StartedRuntime) -> Result<ControlClaim> {
-        anyhow::ensure!(
-            self.target.is_none(),
-            "target session was paused, cancelled or restarted; read its state before retrying"
-        );
+        if let Some(seen) = &self.target {
+            anyhow::ensure!(started.replaced.as_ref().is_some_and(|replaced| seen.is(replaced)), TARGET_CHANGED);
+        }
         let mut claim = self.clone();
-        claim.target = Some((Arc::clone(&started.tracker), started.pause_generation));
+        claim.target = Some(started.inserted.clone());
         Ok(claim)
+    }
+
+    /// Before a start under this claim takes out the ended runtime `ended`,
+    /// under the lock its Pause changes under: it is still the one the claim
+    /// saw, with no newer Pause.
+    pub(crate) fn may_replace(&self, ended: &RuntimeSeen) -> Result<()> {
+        anyhow::ensure!(self.target.as_ref().is_none_or(|seen| seen.is(ended)), TARGET_CHANGED);
+        Ok(())
     }
 
     pub(crate) fn check(&self, bridge: &SignalingBridge) -> Result<()> {
@@ -101,14 +129,11 @@ impl ControlClaim {
         );
         let target = trackers.get(&self.target_session).and_then(Weak::upgrade);
         match (&self.target, target) {
-            (Some((old, generation)), Some(now))
-                if Arc::ptr_eq(old, &now)
-                    && now.pause_generation() == *generation
+            (Some(seen), Some(now))
+                if seen.is(&RuntimeSeen::of(&now))
                     && (self.allow_target_paused || !now.holds_wakes()) => {}
             (None, None) => {}
-            _ => anyhow::bail!(
-                "target session was paused, cancelled or restarted; read its state before retrying"
-            ),
+            _ => anyhow::bail!(TARGET_CHANGED),
         }
         Ok(())
     }
@@ -227,10 +252,7 @@ impl SignalingBridge {
         let target = trackers
             .get(&target_session)
             .and_then(Weak::upgrade)
-            .map(|a| {
-                let epoch = a.pause_generation();
-                (a, epoch)
-            });
+            .map(|a| RuntimeSeen::of(&a));
         let claim = ControlClaim {
             actor,
             grant,

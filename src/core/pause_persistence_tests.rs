@@ -569,6 +569,195 @@ async fn a_controllers_resume_refuses_a_runtime_replaced_or_paused_after_its_sta
     }
 }
 
+const TAKEN: &str = "2026-12-20T04:32:52.000Z";
+
+/// A session `target` that its controller paused at [`TAKEN`] while it ran.
+/// Each start gives it a stub runtime and a ring of its own.
+struct EndedUnderPause {
+    f: Fixture,
+    inputs: Inputs,
+    /// The starts whose ring was told of a release, by number.
+    released: Arc<std::sync::Mutex<Vec<usize>>>,
+    old: Arc<crate::core::ActivityTracker>,
+}
+
+impl EndedUnderPause {
+    async fn new() -> Self {
+        let f = driver_fixture(true).await;
+        let s = &f.state.storage;
+        s.create_session("target", "target", None).await.unwrap();
+        s.ensure_session_roster("target", 1).await.unwrap();
+        let inputs: Inputs = Default::default();
+        let released: Arc<std::sync::Mutex<Vec<usize>>> = Default::default();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        f.state.set_session_starter(Arc::new({
+            let (bridge, inputs, released) = (f.state.bridge.clone(), inputs.clone(), released.clone());
+            move |id| {
+                let (bridge, inputs, released, starts) = (bridge.clone(), inputs.clone(), released.clone(), starts.clone());
+                Box::pin(async move {
+                    let start = starts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (handle, input) = crate::core::session::stub_session_for_tests(&id, &bridge).await;
+                    inputs.lock().unwrap().push(input);
+                    let (ring, mut told) = mpsc::channel(64);
+                    // Dropping a command answers it, a stop of the ring too.
+                    tokio::spawn(async move {
+                        while let Some(command) = told.recv().await {
+                            if matches!(command, SequencerCommand::UserMessage { .. }) {
+                                released.lock().unwrap().push(start);
+                            }
+                        }
+                    });
+                    bridge.register_session_activity(id.clone(), Arc::downgrade(&handle.activity)).await;
+                    bridge.register_session_sequencer(id, ring).await;
+                    Ok(handle)
+                })
+            }
+        }));
+        f.state.ensure_session_started("target").await.unwrap();
+        let old = f.state.sessions.lock().await["target"].activity.clone();
+        old.latch_pause_at(Some(TAKEN.into()));
+        s.record_pause("target", &crate::storage::PausedBy::Controller { session: "s1".into(), slug: "hands".into() }, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+        sqlx::query("UPDATE session_pauses SET paused_at = ? WHERE session_id = 'target'").bind(TAKEN).execute(s.pool()).await.unwrap();
+        f.state.pause_records.note_stored("target");
+        Self { f, inputs, released, old }
+    }
+
+    /// Every runtime of `target` ends by itself, the Pause still latched.
+    fn runtimes_end(&self) {
+        self.inputs.lock().unwrap().clear();
+    }
+
+    async fn now(&self) -> Arc<crate::core::ActivityTracker> {
+        self.f.state.sessions.lock().await["target"].activity.clone()
+    }
+
+    async fn stored_at(&self) -> Option<String> {
+        self.f.state.storage.pause_of("target").await.unwrap().map(|pause| pause.paused_at)
+    }
+
+    async fn resume(&self) -> anyhow::Result<serde_json::Value> {
+        driver_rpc(&self.f.state, serde_json::json!({"action": "resume", "session_id": "target"})).await
+    }
+
+    async fn end(self) {
+        self.runtimes_end();
+        self.f.end().await;
+    }
+}
+
+/// #308: the runtimes of a session its controller paused ended meanwhile. One
+/// `resume`, or one `send` to deliver now, starts it and releases the Pause;
+/// before, the call took its own start for somebody else's and refused.
+#[tokio::test]
+async fn one_call_releases_a_pause_whose_runtimes_ended() {
+    for send in [false, true] {
+        let t = EndedUnderPause::new().await;
+        t.runtimes_end();
+        if send {
+            let sent = serde_json::json!({"action": "send", "session_id": "target", "request_id": "r1", "text": "Go on.", "deliver": "now"});
+            let did = driver_rpc(&t.f.state, sent).await.unwrap()["result"].clone();
+            assert_eq!((&did["started"], &did["resumed"], &did["released"]["pause"]["since"]), (&true.into(), &true.into(), &TAKEN.into()), "{did}");
+        } else {
+            t.resume().await.expect("one call");
+        }
+        assert!(!Arc::ptr_eq(&t.now().await, &t.old) && !t.now().await.is_paused(), "send {send}: a new runtime, released");
+        assert_eq!(t.stored_at().await, None);
+        let told = async { while t.released.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(5)).await } };
+        tokio::time::timeout(Duration::from_secs(5), told).await.expect("the release reached the ring");
+        assert_eq!(*t.released.lock().unwrap(), [2], "send {send}: only the ring it started");
+        t.end().await;
+    }
+}
+
+/// #308: the runtime that a release started ends too before the release is
+/// through. Its next start is this call's own as well.
+#[tokio::test]
+async fn a_release_goes_on_from_the_runtime_it_started_itself() {
+    let t = EndedUnderPause::new().await;
+    t.runtimes_end();
+    let (inputs, ended) = (t.inputs.clone(), Arc::new(AtomicU64::new(0)));
+    let count = ended.clone();
+    t.f.state.set_release_start_probe(Arc::new(move |_| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            inputs.lock().unwrap().clear();
+        }
+        Box::pin(async {})
+    }));
+    t.resume().await.expect("one call");
+    assert_eq!(ended.load(Ordering::SeqCst), 2, "two starts");
+    assert!(!t.now().await.is_paused());
+    assert_eq!(t.stored_at().await, None);
+    t.end().await;
+}
+
+/// #308: what the call did not start itself, or may not do any more, is
+/// refused as before. The Pause is put back with the time it was taken, in the
+/// row and on the runtime that came up meanwhile.
+#[tokio::test]
+async fn a_release_that_is_given_up_leaves_the_pause_as_it_was() {
+    for case in ["a newer Pause", "a replacement", "the grant is gone"] {
+        let t = EndedUnderPause::new().await;
+        t.runtimes_end();
+        let (state, inputs) = (Arc::downgrade(&t.f.state), t.inputs.clone());
+        t.f.state.set_release_start_probe(Arc::new(move |started| {
+            let (state, inputs) = (state.clone(), inputs.clone());
+            Box::pin(async move {
+                let state = state.upgrade().unwrap();
+                match case {
+                    "a newer Pause" => {
+                        started.latch_pause_at(Some(TAKEN.into()));
+                    }
+                    "a replacement" => {
+                        let (other, input) = crate::core::session::stub_session_for_tests("target", &state.bridge).await;
+                        inputs.lock().unwrap().push(input);
+                        state.bridge.register_session_activity("target".into(), Arc::downgrade(&other.activity)).await;
+                        state.sessions.lock().await.insert("target".into(), other);
+                    }
+                    _ => {
+                        sqlx::query("UPDATE session_participants SET capabilities = '[]' WHERE session_id = 's1' AND slug = 'hands'")
+                            .execute(state.storage.pool())
+                            .await
+                            .unwrap();
+                    }
+                }
+            })
+        }));
+        let refused = t.resume().await.expect_err(case).to_string();
+        assert_eq!(refused.contains("paused, cancelled or restarted"), case != "the grant is gone", "{case}: {refused}");
+        assert_eq!(t.stored_at().await.as_deref(), Some(TAKEN), "{case}");
+        let now = t.now().await;
+        assert!(now.is_paused() && !Arc::ptr_eq(&now, &t.old), "{case}");
+        assert_eq!(now.pause_reading()["paused_at"], TAKEN, "{case}");
+        assert!(t.released.lock().unwrap().is_empty(), "{case}: the ring was told nothing");
+        t.end().await;
+    }
+}
+
+/// #308: a claim takes out the ended runtime it saw, at the Pause it saw, and
+/// follows the start that did. With a newer Pause there nothing is evicted.
+#[tokio::test]
+async fn a_claim_replaces_only_the_runtime_it_saw() {
+    use crate::signaling::{RuntimeSeen, StartedRuntime};
+    let t = EndedUnderPause::new().await;
+    t.runtimes_end();
+    let bridge = &t.f.state.bridge;
+    let actor = t.f.state.storage.controller_actor("s1", "hands").await.unwrap();
+    let proof = bridge.mcp_token_proof("s1", "hands", Some("token-hands"));
+    let claim = bridge.control_message_ticket(actor, proof.as_ref(), "target".into()).await.unwrap();
+    let (new, _input) = crate::core::session::stub_session_for_tests("target", bridge).await;
+    let seen = RuntimeSeen::of(&t.old);
+    let follows = |replaced: Option<RuntimeSeen>| claim.with_started_target(&StartedRuntime::of(&new.activity, replaced)).is_ok();
+    assert!(claim.may_replace(&seen).is_ok() && follows(Some(seen.clone())));
+    assert!(!follows(None), "a start that took out nothing");
+    for other in [RuntimeSeen::of(&new.activity), { t.old.latch_pause(); RuntimeSeen::of(&t.old) }] {
+        assert!(claim.may_replace(&other).is_err() && !follows(Some(other)));
+    }
+    let refused = t.f.state.ensure_session_started_controlled("target", &claim).await.err().unwrap().to_string();
+    assert!(refused.contains("paused, cancelled or restarted"), "{refused}");
+    assert!(Arc::ptr_eq(&t.now().await, &t.old), "the ended runtime is still there");
+    t.end().await;
+}
+
 /// #234: a spawn seeded from a stored Pause keeps the time the Pause was
 /// taken; the readers show that time, not the relaunch's.
 #[tokio::test]
@@ -587,14 +776,15 @@ async fn a_spawn_seeded_from_a_stored_pause_keeps_its_time() {
         vec![f.rows[0].slug.clone()],
     );
     tokio::time::sleep(Duration::from_millis(5)).await;
-    for start_paused in [false, true] {
-        assert!(crate::core::pause_record::seed_stored_pause(s, "s1", &activity, start_paused).await);
-        assert_eq!(activity.pause_reading()["paused_at"], "2026-12-20T04:32:52.000Z", "start_paused {start_paused}");
+    let earlier = || Some("2026-12-19T00:00:00.000Z".to_string());
+    for start_paused in [None, earlier()] {
+        assert!(crate::core::pause_record::seed_stored_pause(s, "s1", &activity, start_paused.clone()).await);
+        assert_eq!(activity.pause_reading()["paused_at"], "2026-12-20T04:32:52.000Z", "start_paused {start_paused:?}");
     }
-    // No row: a start_paused spawn latches at its own time.
+    // No row, because the release that starts it deleted it: the time it names.
     s.clear_pause("s1").await.unwrap();
-    assert!(crate::core::pause_record::seed_stored_pause(s, "s1", &activity, true).await);
-    assert_ne!(activity.pause_reading()["paused_at"], "2026-12-20T04:32:52.000Z");
+    assert!(crate::core::pause_record::seed_stored_pause(s, "s1", &activity, earlier()).await);
+    assert_eq!(activity.pause_reading()["paused_at"], "2026-12-19T00:00:00.000Z");
     activity.set_paused(false);
     f.end().await;
 }

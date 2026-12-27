@@ -1466,8 +1466,13 @@ Retry tombstones survive message retention and refuse to recreate deleted conten
 implicitly. `start` uses the native spawn/install path and rechecks authority after
 its startup/lifecycle locks; it never opens a closed session. `resume` is an
 explicit, system-attributed non-preempting release; start alone does not clear
-Pause. A stale runtime replaced during resume requires a fresh state read/retry,
-so an old ticket never silently authorizes a new incarnation. Recipient guidance
+Pause. A resume whose session ended under its Pause replaces the ended runtime
+itself: it takes out only the runtime its ticket saw, at the Pause it saw
+(`may_replace`, under the sessions lock), the ticket then follows the receipt of
+that start and of no other, the grant is read again after the start, and the new
+runtime comes up paused with the time of the Pause. A newer Pause or a runtime
+that somebody else started still needs a fresh state read and another call, so
+an old ticket never silently authorizes a new incarnation. Recipient guidance
 accepts authenticated delegated task directions without calling them human words.
 `send {…, deliver: "now"}` is the send, start and resume a controller makes by
 hand, in one call (`bridge/control_deliver.rs`). The message is checked and

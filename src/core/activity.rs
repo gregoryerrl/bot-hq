@@ -736,6 +736,12 @@ impl ActivityTracker {
         })
     }
 
+    /// When the standing Pause was taken; `None` unpaused.
+    pub(crate) fn paused_since(&self) -> Option<String> {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.is_paused().then(|| g.paused_at.clone().unwrap_or_else(crate::storage::now_utc))
+    }
+
     pub(crate) fn pause_generation(&self) -> u64 {
         self.pause_generation.load(Ordering::Acquire)
     }

@@ -183,18 +183,21 @@ impl Drop for PauseRelease {
 
 /// At a session's spawn, before its tracker is registered or its ring
 /// exists: latch the tracker when a Pause is stored (#199), or when the
-/// caller starts it paused (`start_paused`: a release that already deleted
-/// the row starts the session, and the latch holds until that release
-/// lowers it). A row that cannot be read latches it too — a release starts
+/// caller starts it paused (`start_paused`, the time that Pause was taken: a
+/// release that already deleted the row starts the session, and the latch
+/// holds until that release lowers it). A row that cannot be read latches it too — a release starts
 /// the session, a doubt never does. Returns whether it latched.
-pub(crate) async fn seed_stored_pause(storage: &Storage, session_id: &str, activity: &ActivityTracker, start_paused: bool) -> bool {
+pub(crate) async fn seed_stored_pause(storage: &Storage, session_id: &str, activity: &ActivityTracker, start_paused: Option<String>) -> bool {
     // The row is read even when the caller already knows the session starts
-    // paused: its time is the Pause's own (#234).
+    // paused: its time is the newest Pause's own (#234).
     let (stored, at) = match storage.pause_of(session_id).await {
-        Ok(row) => (start_paused || row.is_some(), row.map(|r| r.paused_at)),
+        Ok(row) => {
+            let at = row.map(|r| r.paused_at).or(start_paused);
+            (at.is_some(), at)
+        }
         Err(e) => {
             tracing::warn!(session_id, error = %e, "the stored Pause could not be read at a spawn; the session comes up paused");
-            (true, None)
+            (true, start_paused)
         }
     };
     if stored {

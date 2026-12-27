@@ -26,7 +26,7 @@ mod bridge;
 /// Only our server gets this limit; command execution remains independently
 /// bounded to 600 seconds, leaving room for cancellation and the reply.
 pub(crate) const MCP_TOOL_TIMEOUT_SECS: u64 = 660;
-pub(crate) use bridge::control_claim::{ControlClaim, StartedRuntime};
+pub(crate) use bridge::control_claim::{ControlClaim, RuntimeSeen, StartedRuntime};
 pub use bridge::control_hold::{HaltDriver, HoldRequest};
 pub use bridge::control_watches::Stuck;
 pub(crate) use bridge::control_hold::{HoldSet, STAGED_IS_DUE};
