@@ -76,6 +76,7 @@ let controllers: unknown[];
 let drivers: unknown[];
 let halts: unknown[];
 let runtime: unknown[];
+let runtimeFails = false;
 let words: unknown[];
 /** The Driver's own lines, as the backend picks them, and whether older ones were left out. */
 let messages: unknown[];
@@ -164,6 +165,7 @@ beforeEach(() => {
   drivers = [];
   halts = [];
   runtime = [];
+  runtimeFails = false;
   words = [];
   messages = [];
   older = false;
@@ -230,6 +232,7 @@ beforeEach(() => {
       case "list_session_halts":
         return halts;
       case "get_session_runtime":
+        if (runtimeFails) throw { kind: "DbError", message: "unreadable" };
         return runtime;
       case "get_session_pause":
         return {
@@ -621,7 +624,11 @@ describe("the Driver radio", () => {
       ];
     });
 
-    it("says when, of the earliest that can", async () => {
+    it.each([
+      ["running", null],
+      ["not running, which the watch starts", []],
+    ])("says when, of the earliest that can: %s", async (_, none) => {
+      runtime = none ?? runtime;
       renderRelay();
       const at = formatShort(JSON.parse(String((watches[1] as { condition: string }).condition)).at, Date.now());
       await waitFor(async () => expect(await line()).toHaveTextContent(`, wakes at ${at} — watching the queue`));
@@ -629,7 +636,7 @@ describe("the Driver radio", () => {
 
     it.each([
       ["paused", () => void (runtime = [{ ...(runtime[0] as object), activity: "paused", pause_detail: "at_rest" }])],
-      ["not running", () => void (runtime = [])],
+      ["its runtime not read", () => void (runtimeFails = true)],
       ["held by its own Driver", () => void (halts = [{ ...resting, driver: { held: true, session_id: "s-b", slug: "driver", cannot_be_woken: null } }])],
       [
         "behind an open approval card",

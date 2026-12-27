@@ -74,16 +74,18 @@ export function useStations(desk: Desk) {
   // can say that it waits while its turn still runs.
   const working = (id: string) => isLocked(activity[id], busyFlags[id]);
   // A watch wakes a Driver at rest alone where nothing holds the wake back: a
-  // Pause, no runtime, a Driver's hold or an open approval card.
-  const runtime = useRuntimes().data;
+  // Pause, a Driver's hold or an open approval card. One that does not run is
+  // started for it (`control_conditions.rs`).
+  const runtime = useRuntimes();
   const wakeable = desk.halts.filter((h) => {
-    const run = runtime?.find((r) => r.session_id === h.session_id);
+    const run = runtime.data?.find((r) => r.session_id === h.session_id);
     return (
       h.at_rest &&
       !h.wake_at &&
       !h.driver?.held &&
-      !!run &&
-      run.activity !== "paused" &&
+      // It lists the stored Pauses too: unread, one could stand.
+      runtime.isSuccess &&
+      run?.activity !== "paused" &&
       activity[h.session_id] !== "paused" &&
       !working(h.session_id) &&
       !desk.needs[h.session_id]?.approvals &&
