@@ -752,6 +752,11 @@ async fn a_claim_replaces_only_the_runtime_it_saw() {
     for other in [RuntimeSeen::of(&new.activity), { t.old.latch_pause(); RuntimeSeen::of(&t.old) }] {
         assert!(claim.may_replace(&other).is_err() && !follows(Some(other)));
     }
+    // A claim that saw no runtime takes out none that came and ended since.
+    let actor = t.f.state.storage.controller_actor("s1", "hands").await.unwrap();
+    let nothing_seen = bridge.control_message_ticket(actor, proof.as_ref(), "elsewhere".into()).await.unwrap();
+    let start = |replaced| nothing_seen.with_started_target(&StartedRuntime::of(&new.activity, replaced)).is_ok();
+    assert!(start(None) && !start(Some(seen.clone())) && nothing_seen.may_replace(&seen).is_err());
     let refused = t.f.state.ensure_session_started_controlled("target", &claim).await.err().unwrap().to_string();
     assert!(refused.contains("paused, cancelled or restarted"), "{refused}");
     assert!(Arc::ptr_eq(&t.now().await, &t.old), "the ended runtime is still there");

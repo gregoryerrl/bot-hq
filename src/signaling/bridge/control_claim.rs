@@ -90,11 +90,15 @@ impl ControlClaim {
     /// the Pause generation it had when it was inserted — so a later
     /// replacement or a newer Pause still fails [`check`](Self::check). A
     /// claim taken while a runtime was registered follows only the start that
-    /// took out that very runtime, at the Pause the claim saw (#308).
+    /// took out that very runtime, at the Pause the claim saw (#308), and one
+    /// that saw none only a start that took out none.
     pub(crate) fn with_started_target(&self, started: &StartedRuntime) -> Result<ControlClaim> {
-        if let Some(seen) = &self.target {
-            anyhow::ensure!(started.replaced.as_ref().is_some_and(|replaced| seen.is(replaced)), TARGET_CHANGED);
-        }
+        let as_seen = match (&self.target, &started.replaced) {
+            (Some(seen), Some(replaced)) => seen.is(replaced),
+            (None, None) => true,
+            _ => false,
+        };
+        anyhow::ensure!(as_seen, TARGET_CHANGED);
         let mut claim = self.clone();
         claim.target = Some(started.inserted.clone());
         Ok(claim)
@@ -102,9 +106,9 @@ impl ControlClaim {
 
     /// Before a start under this claim takes out the ended runtime `ended`,
     /// under the lock its Pause changes under: it is still the one the claim
-    /// saw, with no newer Pause.
+    /// saw, with no newer Pause. A claim that saw none takes out none.
     pub(crate) fn may_replace(&self, ended: &RuntimeSeen) -> Result<()> {
-        anyhow::ensure!(self.target.as_ref().is_none_or(|seen| seen.is(ended)), TARGET_CHANGED);
+        anyhow::ensure!(self.target.as_ref().is_some_and(|seen| seen.is(ended)), TARGET_CHANGED);
         Ok(())
     }
 
