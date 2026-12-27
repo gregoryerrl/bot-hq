@@ -31,9 +31,18 @@ impl SignalingBridge {
                 unwakeable.push(json!({"session": label(&session), "agent": safe(&slug, 40), "why": why}));
             }
         }
+        // When and where, never the words. A row that can't be read is no
+        // reason to give no answer.
+        let last_user = match storage.last_user_words().await {
+            Ok(last) => json!(last.map(|(session, at)| json!({"session": label(&session), "at": when(&at)}))),
+            Err(e) => {
+                tracing::warn!(?e, "a brief machine read does not say when the user last wrote");
+                json!("unreadable")
+            }
+        };
         let mut reply = json!({
             "version": 1, "brief": true, "at": crate::core::provider_limits::instant(Utc::now()),
-            "app": host::app_line(self), "cannot_be_woken": unwakeable, "accounts": accounts, "sessions": sessions, "native": native,
+            "app": host::app_line(self), "last_user": last_user, "cannot_be_woken": unwakeable, "accounts": accounts, "sessions": sessions, "native": native,
         });
         if not_listed > 0 {
             reply["cut"] = json!({"sessions": not_listed});
@@ -48,7 +57,7 @@ impl SignalingBridge {
 /// Cut until the reply fits, the least wanted first: the halt words of
 /// sessions with no runtime, those sessions, the other halt words, the other
 /// sessions, the native projects, the accounts, the controllers. `cut` counts
-/// what is not shown.
+/// what is not shown. When the user last wrote is never cut.
 fn fit(reply: &mut Value) {
     while reply.to_string().len() > BRIEF_MAX_BYTES {
         let Some(what) = cut_one(reply) else { return };
@@ -142,6 +151,24 @@ mod tests {
         assert!(state.get("cut").is_none());
     }
 
+    /// When the user last wrote and in which session, never what; nobody yet,
+    /// and a row that can't be read, are said and stop nothing.
+    #[tokio::test]
+    async fn the_brief_read_says_when_and_where_the_user_last_wrote() {
+        let r = rig().await;
+        let read = || async { r.bridge.machine_state_brief(&r.storage, "c").await.unwrap() };
+        assert_eq!(read().await.get("last_user"), Some(&Value::Null));
+        for (session, id, at) in [("t", 1, "2026-01-02T03:04:05.678Z"), ("c", 2, "2026-01-02T01:00:00.000Z")] {
+            r.storage.record_user_words(session, id, "the words themselves").await.unwrap();
+            sqlx::query("UPDATE session_user_words SET created_at = ? WHERE session_id = ?").bind(at).bind(session).execute(r.storage.pool()).await.unwrap();
+        }
+        let state = read().await;
+        assert_eq!(state["last_user"], json!({"session": "t", "at": "2026-01-02T03:04:05Z"}));
+        assert!(!state.to_string().contains("themselves"), "{state}");
+        sqlx::query("DROP TABLE session_user_words").execute(r.storage.pool()).await.unwrap();
+        assert_eq!(read().await["last_user"], "unreadable");
+    }
+
     /// A machine with more than fits stays inside the bound, says how much is
     /// not shown, and gives up the dormant sessions before a live one.
     #[tokio::test]
@@ -152,8 +179,10 @@ mod tests {
             r.storage.create_session(&id, "t", None).await.unwrap();
             r.storage.declare_session_halt(&id, "hands", &"\"\\é".repeat(60)).await.unwrap();
         }
+        r.storage.record_user_words("t", 1, "words").await.unwrap();
         let state = r.bridge.machine_state_brief(&r.storage, "c").await.unwrap();
         assert!(state.to_string().len() <= BRIEF_MAX_BYTES);
+        assert_eq!(state["last_user"]["session"], "t", "never cut: {state}");
         let sessions = state["sessions"].as_array().unwrap();
         assert_eq!(sessions[0]["id"], "c");
         assert!(sessions.len() > 5, "{state}");

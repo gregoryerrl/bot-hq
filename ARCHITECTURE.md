@@ -1342,7 +1342,10 @@ wake passes (`session_admission`), so the two cannot disagree. A condition watch
 whose one ending was delivered has no wake left and does not count
 (`has_a_wake_left`). A controller with
 no runtime is not named while a waking condition watch of its will start it
-(`conditions_start_it`). What does not fit is cut, sessions with no runtime first, and counted in `cut`.
+(`conditions_start_it`). `last_user` says when (to the second) and in which
+session the user last wrote, never the words (`null`: nobody yet; `"unreadable"`: the row could
+not be read). What does not fit is cut, sessions with no runtime first, and
+counted in `cut`; `last_user` never is.
 
 A controller can request `{"action":"machine_state"}` without arguments. The
 audited reply gives the running PID, launch time and build, database versions,
