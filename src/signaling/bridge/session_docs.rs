@@ -101,16 +101,37 @@ pub(crate) fn doc_part(slug: &str, body: &str, part: DocPart<'_>, room: DocRoom)
         return doc_excerpt_within(body, part.grep, part.lines, room);
     };
     let Some((heading, from, to)) = doc_section(body, needle) else {
-        let known: Vec<String> = doc_headings(body).into_iter().take(40).map(|h| h.text).collect();
-        anyhow::bail!(
-            "no heading in `{slug}` contains {needle:?}. Its headings: {}",
-            if known.is_empty() { "(none)".to_string() } else { known.join(" | ") }
-        );
+        anyhow::bail!("no heading in `{slug}` contains {needle:?}. Its headings: {}", heading_list(body));
     };
     let room = DocRoom { bytes: room.bytes.saturating_sub(if room.encoded { room.text(&heading.text) } else { 0 }), ..room };
     let mut excerpt = doc_excerpt_within(body, part.grep, Some(&format!("{from}-{to}")), room)?;
     excerpt["heading"] = serde_json::json!(heading.text);
     Ok(excerpt)
+}
+
+/// The headings that a refused `heading` is answered with: each to this size,
+/// the list to that one.
+const LISTED_HEADING_BYTES: usize = 120;
+const HEADING_LIST_BYTES: usize = 2_000;
+
+fn heading_list(body: &str) -> String {
+    let headings = doc_headings(body);
+    let mut list = String::new();
+    let mut left_out = headings.len();
+    for heading in &headings {
+        let text = super::control_halt::cut_to(&heading.text, LISTED_HEADING_BYTES);
+        let between = if list.is_empty() { "" } else { " | " };
+        if list.len() + between.len() + text.len() > HEADING_LIST_BYTES {
+            break;
+        }
+        list = list + between + &text;
+        left_out -= 1;
+    }
+    match (list.is_empty(), left_out) {
+        (true, _) => "(none)".to_string(),
+        (_, 0) => list,
+        (_, n) => format!("{list} | … and {n} more"),
+    }
 }
 
 /// A matching line up to this size is shown whole by `grep`.
@@ -2034,6 +2055,24 @@ mod tests {
         let both = part(&body, DocPart { heading: Some("long"), lines: Some("1"), grep: None }).unwrap_err().to_string();
         assert!(both.contains("not both"), "{both}");
         assert!(part(&body, DocPart { heading: Some("nope"), ..Default::default() }).unwrap_err().to_string().contains("Its headings: Top | Long"));
+    }
+
+    /// A document of long headings refuses an unknown one in a bounded answer
+    /// that counts what it leaves out; a short list stands whole.
+    #[test]
+    fn a_refused_heading_names_the_others_within_bounds() {
+        let refused = |body: &str| doc_part("log", body, DocPart { heading: Some("nope"), ..Default::default() }, DocRoom::CONTROLLER).unwrap_err().to_string();
+        let long: Vec<String> = (0..60).map(|n| format!("{n:02} {}", "é".repeat(120))).collect();
+        let said = refused(&long.iter().map(|text| format!("## {text}\n")).collect::<String>());
+        let list = said.split_once("Its headings: ").unwrap().1;
+        let shown: Vec<&str> = list.split(" | ").collect();
+        assert!(list.len() <= HEADING_LIST_BYTES + 30, "{}", list.len());
+        assert_eq!(shown.last().unwrap(), &format!("… and {} more", 60 - (shown.len() - 1)));
+        for (n, text) in shown[..shown.len() - 1].iter().enumerate() {
+            assert!(text.len() <= LISTED_HEADING_BYTES && text.starts_with(&format!("{n:02} é")) && text.ends_with('…'), "{text}");
+        }
+        assert!(refused("# One\n## Two").ends_with("Its headings: One | Two"));
+        assert!(refused("prose").ends_with("Its headings: (none)"));
     }
 
     #[test]
