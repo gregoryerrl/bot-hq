@@ -1571,9 +1571,8 @@ impl AgentHandle {
     /// [`ParticipantInput::deliver`] compares a receipt against. It is a
     /// parameter rather than something read off the channels because the
     /// channels carry no identity — the caller is the last place that knows.
-    /// Its production caller since 2026-10-21 is the Codex connector
-    /// (`agents::codex::spawn::spawn_codex_agent`): exactly the alternative
-    /// implementation this constructor was kept for.
+    /// The Codex connector uses `from_channels` to receive the stop cause.
+    /// This constructor keeps the original untyped signal for other callers.
     pub fn from_parts(
         name: String,
         session_id: impl Into<Arc<str>>,
@@ -1751,12 +1750,14 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
     #[cfg(unix)]
     let participant = child_pid.map(super::descendant_stop::Participant::register);
     tokio::spawn(async move {
+        #[cfg(unix)]
+        let mut detached = None;
         let (result, message) = tokio::select! {
             _cause = kill_rx => {
                 info!(agent = %agent_name, "kill signalled");
                 #[cfg(unix)]
                 if let (Ok(StopCause::Permanent), Some(owner)) = (_cause, participant.as_ref()) {
-                    owner.stop_children().await;
+                    detached = Some(owner.before_group().await);
                 }
                 // Reap the whole process group, not just the leader: tool
                 // children the agent spawned via Bash share its PGID and would
@@ -1790,6 +1791,8 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
         // The stdout and stdin tasks can outlive child.wait(). Invalidate
         // their idle evidence before the supervisor can install a retry.
         turns.lock().unwrap_or_else(|p| p.into_inner()).retire();
+        #[cfg(unix)]
+        if let Some(list) = detached { list.after_group().await; }
         let _ = stopped_tx.send(Some(result));
         let _ = event_tx_for_lifecycle.send(AgentEvent::Exited(message)).await;
     });
@@ -3820,8 +3823,17 @@ mod tests {
     fn background_group_fixture() {
         use std::os::unix::process::CommandExt;
         if std::env::var_os("BHQ_GROUP_FIXTURE").is_none() { return; }
+        let command = if std::env::var_os("BHQ_CHECK_ORDER").is_some() {
+            // Save the original parent before a possible reparent to init.
+            r#"owner=$PPID
+               trap 'if kill -0 "$owner" 2>/dev/null; then echo live; else echo gone; fi > order; exit 0' TERM
+               echo $$ > leaf
+               n=0; while [ "$n" -lt 300 ]; do sleep 0.05; n=$((n+1)); done"#
+        } else {
+            "trap '' TERM; echo $$ > leaf; exec /bin/sleep 30"
+        };
         let mut child = crate::process::command("/bin/sh")
-            .args(["-c", "trap '' TERM; echo $$ > leaf; exec /bin/sleep 30"])
+            .args(["-c", command])
             .process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .spawn().unwrap();
         child.wait().unwrap();
@@ -3846,6 +3858,8 @@ mod tests {
             let mut cmd = crate::process::tokio_command(std::env::current_exe().unwrap());
             cmd.args(["--exact", "agents::spawn::tests::background_group_fixture"])
                 .current_dir(dir.path()).env("BHQ_GROUP_FIXTURE", "1");
+            let check_order = matches!(stop, "close" | "replacement");
+            if check_order { cmd.env("BHQ_CHECK_ORDER", "1"); }
             let mut config = cfg();
             config.session_id = stop.to_string();
             let mut handle = spawn_with_command(config, cmd).await.unwrap();
@@ -3880,6 +3894,9 @@ mod tests {
             }
             let survives = alive();
             if survives != (stop == "pause escalation") { missed.push(stop); }
+            if check_order && std::fs::read_to_string(dir.path().join("order")).as_deref().ok() != Some("gone\n") {
+                missed.push("owner still alive at TERM or no TERM");
+            }
             if survives {
                 // SAFETY: our fixture's own child, checked again by birth.
                 unsafe { libc::kill(pid as i32, libc::SIGKILL); }

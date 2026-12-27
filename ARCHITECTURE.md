@@ -679,14 +679,22 @@ a participant begins and no model call is made, whatever started the turn.
   orderly restart path below handles them separately.
 
 **Permanent participant stops on Unix (#312).** On close or replacement,
-the connector checks the descendants of its own unreaped child. For a
-supervised application restart the incumbent checks all registered
+the connector allows two seconds to list the descendants of its own
+unreaped child. An incomplete listing on Codex also takes the existing
+`kill_process_tree` path while that child still owns its tree. Both
+connectors kill the participant group and wait for the leader to exit
+before sending SIGTERM to surviving descendants from the inventory.
+
+For a supervised application restart the incumbent checks all registered
 participant roots together before the existing group reaper runs. It
 compares each root's PID and start with the identity taken at spawn,
 checks parent links and rechecks each descendant's PID and birth before
 each signal. One 250 ms grace follows SIGTERM, then SIGKILL for processes
-still present. A failed or timed-out inventory (200 ms) sends no additional
-signals. The panic reaper, Pause, interrupt and halt behavior is unchanged.
+still present. A failed or timed-out restart inventory (200 ms) sends no additional
+signals. Identity checks run on blocking workers that cannot signal. The
+stop task checks the deadline again before each signal and budgets 850 ms
+for the entire roster including the grace and survivor checks. The panic
+reaper, Pause, interrupt and halt behavior is unchanged.
 Windows keeps its existing cleanup.
 
 The restart record can carry a `background-survivor` milestone per

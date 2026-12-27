@@ -468,12 +468,16 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
             }
             _ = driver.run(incoming, event_tx, input_rx, control_rx) => None,
         };
+        #[cfg(unix)]
+        let mut detached = None;
         // The group AND the tree: a command Codex started in its own process
         // group is not in the group, but it is under the server's pid.
         if let Some(pid) = child_pid {
             #[cfg(unix)]
             if let (Some(StopCause::Permanent), Some(owner)) = (_cause, participant.as_ref()) {
-                owner.stop_children().await;
+                let list = owner.before_group().await;
+                fallback_on_incomplete(pid, &list);
+                detached = Some(list);
             } else {
                 crate::process::kill_process_tree(pid);
             }
@@ -488,6 +492,8 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
         }
         #[cfg(unix)]
         drop(participant);
+        #[cfg(unix)]
+        if let Some(list) = detached { list.after_group().await; }
         lifecycle_effort.disconnected().await;
         let _ = stopped_tx.send(Some(result));
         let _ = event_tx_for_lifecycle.send(AgentEvent::Exited("codex app-server ended".into())).await;
@@ -498,6 +504,13 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
     handle.effort_control = effort_control;
     handle.hook_runtime = hook_runtime;
     Ok(handle)
+}
+
+#[cfg(unix)]
+fn fallback_on_incomplete(pid: u32, report: &crate::agents::descendant_stop::Report) {
+    // Keep the original Codex tree reaper for an incomplete single stop.
+    // It needs the unreaped server, before its children are reparented.
+    if report.incomplete() { crate::process::kill_process_tree(pid); }
 }
 
 fn kill_group(pid: Option<u32>) {
@@ -2404,6 +2417,20 @@ mod tests {
         let pid = shell.id();
         let own = wait_for_descendants(pid, 1);
         (ServerGuard(shell), pid, own)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_permanent_listing_falls_back_to_the_codex_tree() {
+        let (_server, pid, _) = command_server();
+        let report = crate::agents::descendant_stop::for_one(async { None }).await;
+        fallback_on_incomplete(pid, &report);
+        // Keep the leader unreaped until the guard drops.
+        for _ in 0..50 {
+            if crate::process::is_gone(pid) { return; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("a failed listing skipped the Codex fallback");
     }
 
     /// The stand-in server's tree dies with the test, pass or fail — a
