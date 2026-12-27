@@ -484,7 +484,8 @@ impl AppState {
                     self.bridge.register_mcp_token(&row.session_id, draft.slug(), draft.token());
                     candidate_token = Some((draft.slug().to_string(), draft.token().to_string()));
                 }
-                let fresh = draft.spawn(context, &self.bridge, services).await?;
+                let mut fresh = draft.spawn(context, &self.bridge, services).await?;
+                fresh.pump.model_row = Some((model.id, model.display_name));
                 run.track(fresh.agent.handle.stop_control());
                 candidate = Some(fresh);
             }

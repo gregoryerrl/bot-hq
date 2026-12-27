@@ -805,6 +805,7 @@ async fn spawn_session_handle(
     // Per participant, the wire model id it spawns on — the pump's limit
     // mark is per account AND model (0091).
     let mut model_names: Vec<String> = Vec::with_capacity(live.len());
+    let mut model_rows: Vec<Option<(String, String)>> = Vec::with_capacity(live.len());
     let auth_probe = live_auth_probe();
     let codex_probe = live_codex_probe();
     for (slot, p) in live.iter().enumerate() {
@@ -815,6 +816,7 @@ async fn spawn_session_handle(
         // Maintain-CL button, a plugin-created session) resolved straight to `agent_configs`,
         // whose only editor was the Agents tab, retired by D8.
         let cfg = resolve_participant_config(&storage, p).await;
+        model_rows.push(model_row_of(&storage, p).await);
         configured_windows.push(cfg.context_window.and_then(|w| u64::try_from(w).ok()));
         auto_compact_windows.push(crate::agents::compact_window::AutoCompactWindow::of(&cfg).tokens());
         windows_until_reported.push(crate::agents::compact_window::window_until_reported(&cfg));
@@ -1192,6 +1194,7 @@ async fn spawn_session_handle(
                 .or_else(|| p.account_org_at_spawn.clone()),
             account_email: accounts.get(slot).and_then(|(_, a)| a.email.clone()),
             model_name: model_names.get(slot).cloned().unwrap_or_default(),
+            model_row: model_rows.get(slot).cloned().flatten(),
             // rc3 D21 — orientation is not a turn. See `PumpConfig::booting`.
             booting: Some(Arc::clone(&booting)),
             boot_done: Some(boot_done_tx.clone()),
@@ -3403,15 +3406,15 @@ async fn role_default_model(
     }
 }
 
-/// The saved model row a participant runs on, by the order of
-/// [`resolve_participant_config`]; `None` on the per-agent row behind it.
-pub(crate) async fn model_row_of(storage: &Storage, participant: i64) -> Option<crate::storage::Model> {
-    let p = storage.participant_by_id(participant).await.ok()??;
+/// The id and the name of the saved model row a participant is spawned on, by
+/// the order of [`resolve_participant_config`]; `None` on the per-agent row
+/// behind it.
+async fn model_row_of(storage: &Storage, p: &crate::storage::Participant) -> Option<(String, String)> {
     let id = match &p.model_id {
         Some(own) => own.clone(),
-        None => role_default_model(storage, &p).await?,
+        None => role_default_model(storage, p).await?,
     };
-    storage.get_model(&id).await.ok()?
+    storage.get_model(&id).await.ok()?.map(|m| (m.id, m.display_name))
 }
 
 /// Start the turn ring for a session and hand its control channel to the bridge.
@@ -4822,11 +4825,16 @@ mod tests {
             picked.model_name, "claude-picked",
             "the participant's own model must outrank the role's default"
         );
+        // The row that is named is the one the spawn runs on.
+        assert_eq!(model_row_of(&s, &picked_row).await, Some(("m-picked".into(), "Picked".into())));
+        let of_role = model_row_of(&s, eyes).await.expect("the role's row").0;
+        assert_eq!(s.get_model(&of_role).await.unwrap().unwrap().model_name, "claude-from-the-role");
 
         // A participant pointing at no role has no role default to read.
         let mut roleless = eyes.clone();
         roleless.role_id = None;
         assert!(role_default_model(&s, &roleless).await.is_none());
+        assert_eq!(model_row_of(&s, &roleless).await, None);
     }
 
     /// **The dialogless create paths land on one participant (rc3 D13).**

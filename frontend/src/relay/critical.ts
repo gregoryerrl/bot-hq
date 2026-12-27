@@ -54,8 +54,8 @@ export interface CriticalInput {
   cards: Pick<Card, "choice_id" | "session_id" | "urgent_reason" | "user_only_reason">[];
   runtime: Pick<SessionRuntime, "session_id" | "activity" | "slot0_health" | "slot1_health" | "rest_health" | "attention" | "no_visible_work_ms" | "failing">[];
   drivers: ReadonlySet<string>;
-  /** Which open Driver last instructed each session; `undefined` while that is
-   *  not read. */
+  /** Which open Driver last instructed each session; `undefined` when the
+   *  last read of it gave no answer. */
   driverOf: DriverOf | undefined;
   stuck: StuckDriverView[];
   needs: Record<string, NeedsYou>;

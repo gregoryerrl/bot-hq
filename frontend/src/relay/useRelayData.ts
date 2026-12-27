@@ -342,7 +342,7 @@ export interface Desk {
   controllers: ControllerSessionView[];
   /** Which open Driver last instructed each session. */
   driverOf: DriverOf;
-  /** The read that says it, and whether it ever answered. */
+  /** The read that says it, and whether its last one answered. */
   direction: Q & { known: boolean };
   /** What that Driver last wrote into each, where it wrote anything. */
   said: SessionDriverView[];
@@ -424,7 +424,7 @@ export function useDesk(): Desk {
     sessions,
     controllers,
     driverOf,
-    direction: { isPending: directionRead.isPending, isError: directionRead.isError, known: directionRead.data !== undefined },
+    direction: { isPending: directionRead.isPending, isError: directionRead.isError, known: directionRead.isSuccess },
     said,
     cards,
     halts: needs.halts,

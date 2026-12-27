@@ -2097,6 +2097,49 @@ async fn a_closing_owner_can_cancel_a_worker_waiting_for_its_lifecycle_barrier()
     f.end().await;
 }
 
+/// The pump of a switched runtime names the saved row it was started on, also
+/// when that row got another name since.
+#[tokio::test]
+async fn a_switched_runtime_that_fails_is_named_by_the_row_it_was_started_on() {
+    let f = Fixture::new(false).await;
+    let name = async |name: &str| {
+        sqlx::query("UPDATE models SET base_url = 'http://gateway.example', display_name = ? WHERE id = 'new'")
+            .bind(name).execute(f.state.storage.pool()).await.unwrap();
+    };
+    name("Work key").await;
+    let (services, mut spawned) = services(false);
+    f.start("switch", f.switch(), services).await;
+    assert_eq!(f.done("switch").await.status, "applied");
+    let mut fresh = spawned.recv().await.unwrap();
+    name("Another name").await;
+    f.state.storage.post_to_channel("s1", "user", None, "text", "continue", None).await.unwrap();
+    f.ring.send(SequencerCommand::UserMessage { mentions: vec![], restarts_rotation: true, answers_for: vec![] }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), fresh.seat.input.recv()).await.unwrap().unwrap();
+    let refused = AgentEvent::api_error(crate::agents::api_error::ApiErrorClass::Refused, None, "no credit".into());
+    let end = AgentEvent::TurnComplete {
+        stop_reason: None,
+        subtype: None,
+        is_error: true,
+        api_error_status: None,
+        context: crate::agents::spawn::ContextReport::none(crate::agents::spawn::ContextVerdict::NoWindow),
+    };
+    for event in [refused, end] {
+        fresh.seat.events.send(event).await.unwrap();
+    }
+    let failing = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match f.state.bridge.turns_failing("s1", &f.rows[0].slug) {
+                Some(failing) => break failing,
+                None => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    })
+    .await
+    .expect("halted");
+    assert_eq!((failing.account.as_str(), failing.row.as_deref()), ("gateway Work key", Some("new")));
+    f.end().await;
+}
+
 #[tokio::test]
 async fn worker_switches_both_connectors_without_restarting_peers_and_receives_next_turn() {
     for codex in [false, true] {

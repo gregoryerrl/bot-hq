@@ -2081,10 +2081,14 @@ describe("the Driver radio", () => {
     renderRelay();
     const strip = () => within(radio().getByRole("region", { name: "Critical" }));
     expect(await strip().findByRole("button", { name: /^1 critical its turns fail since .* — beta chore$/ })).toBeInTheDocument();
-    cleanup();
+    // A later read that fails leaves the old answer, which counts no more.
     driversFail = true;
+    act(() => fire("agent:messages:batch", [msg(10, "driver", "text", "a line")]));
+    const unsure = { name: /^1 to look at · not everything could be read/ };
+    expect(await strip().findByRole("button", unsure, { timeout: 4000 })).toBeInTheDocument();
+    cleanup();
     renderRelay();
-    fireEvent.click(await strip().findByRole("button", { name: /^1 to look at · not everything could be read/ }, { timeout: 4000 }));
+    fireEvent.click(await strip().findByRole("button", unsure, { timeout: 4000 }));
     expect(strip().getByRole("alert")).toHaveTextContent("Could not be read: which Driver directs each session.");
   });
 

@@ -147,6 +147,9 @@ pub struct PumpConfig {
     pub account_org: Option<String>,
     pub account_email: Option<String>,
     pub model_name: String,
+    /// The id and the name of the saved model row it was spawned on, as the
+    /// spawn read them: the row and the role's default may change after it.
+    pub model_row: Option<(String, String)>,
     /// The epoch of the turn this participant currently holds, written by the
     /// sequencer at handover.
     ///
@@ -284,6 +287,7 @@ impl PumpConfig {
             account_org: None,
             account_email: None,
             model_name: String::new(),
+            model_row: None,
             turn_epoch: None,
             interrupted_epoch,
             recovered_epoch,
@@ -1413,14 +1417,9 @@ fn refusal_move(cfg: &PumpConfig) -> &'static str {
 /// Whose turns fail, as `TurnsFailing` says it: the account and, where a model
 /// row has a key of its own, that row by its name and its id. Two such rows may
 /// run the same model.
-async fn failing_account(storage: &Storage, cfg: &PumpConfig) -> (String, Option<String>) {
-    let row = match cfg.participant_id.filter(|_| !cfg.bills_subscription) {
-        Some(id) => crate::core::session::model_row_of(storage, id).await,
-        None => None,
-    };
-    // A row that was given another model since is not the one that failed.
-    match row.filter(|m| m.model_name == cfg.model_name) {
-        Some(m) => (ProviderAccount::gateway(&shown_line(&m.display_name)).to_string(), Some(m.id)),
+fn failing_account(cfg: &PumpConfig) -> (String, Option<String>) {
+    match cfg.model_row.as_ref().filter(|_| !cfg.bills_subscription) {
+        Some((id, name)) => (ProviderAccount::gateway(&shown_line(name)).to_string(), Some(id.clone())),
         None => (cfg.provider_account().to_string(), None),
     }
 }
@@ -1442,7 +1441,7 @@ async fn halt_refused(storage: &Storage, cfg: &PumpConfig, line: &str) {
     crate::core::post_system_notice(storage, cfg.bridge.as_deref(), &cfg.session_id, kind, row, None).await;
     let Some(bridge) = &cfg.bridge else { return };
     // Whose move it is first: the journal keeps the first 200 bytes.
-    let (of, model_row) = failing_account(storage, cfg).await;
+    let (of, model_row) = failing_account(cfg);
     bridge.turns_fail(&cfg.session_id, slug, FailingOn::Refused, line, of, model_row);
     bridge.notify_provider_limit(&cfg.session_id, slug, &account, format!("refused: {next}; \"{line}\""));
     bridge.notify_agent_health(cfg.session_id.to_string(), slug, "stalled");
@@ -3219,7 +3218,7 @@ pub async fn pump_agent(
                         error_halts.push(std::time::Instant::now());
                         if let Some(bridge) = &cfg.bridge {
                             let on = failing_on(cfg.runtime, named, api_error_status, &last_line);
-                            let (account, row) = failing_account(&storage, &cfg).await;
+                            let (account, row) = failing_account(&cfg);
                             bridge.turns_fail(&cfg.session_id, &cfg.slug, on, &quoted, account, row);
                             let _ = bridge
                                 .mark_awaiting_user_for_incarnation(
@@ -3771,6 +3770,7 @@ mod tests {
             account_org: None,
             account_email: None,
             model_name: String::new(),
+            model_row: None,
             turn_epoch: None,
             recovered_epoch: Default::default(),
             interrupted_epoch: Arc::new(std::sync::atomic::AtomicU64::new(
@@ -9085,19 +9085,14 @@ mod tests {
     async fn a_gateway_whose_turns_fail_is_named_by_its_model_row() {
         let (storage, state) = setup().await;
         let id = seed_marked_participant(&storage).await;
-        for (row, name) in [("r-1", "Work key"), ("r-2", "Home key someone@example.com")] {
-            sqlx::query("INSERT INTO models (id, display_name, provider, model_name, base_url) VALUES (?, ?, 'gateway', ?, 'http://gateway.example')")
-                .bind(row).bind(name).bind(FABLE).execute(storage.pool()).await.unwrap();
-        }
         let bridge = SignalingBridge::new();
         bridge.set_storage(storage.clone()).await;
-        let failing = async |row: Option<&str>, subscription: bool, model: &str, end: AgentEvent| {
-            sqlx::query("UPDATE session_participants SET model_id = ? WHERE id = ?").bind(row).bind(id).execute(storage.pool()).await.unwrap();
+        let failing = async |row: Option<(&str, &str)>, subscription: bool, end: AgentEvent| {
             let (mut cfg, _ring) = cfg_with_ring("hands");
             cfg.participant_id = Some(id);
             on_account(&mut cfg);
             cfg.bills_subscription = subscription;
-            cfg.model_name = model.into();
+            cfg.model_row = row.map(|(id, name)| (id.into(), name.into()));
             cfg.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(1)));
             cfg.bridge = Some(Arc::clone(&bridge));
             let (to, ev_rx) = mpsc::channel::<AgentEvent>(8);
@@ -9113,10 +9108,12 @@ mod tests {
         };
         let own = |name: &str, row: &str| (format!("gateway {name}"), Some(row.to_string()));
         let failed = AgentEvent::Text("API Error: no".into());
-        assert_eq!(failing(Some("r-1"), false, FABLE, refusal_event()).await, own("Work key", "r-1"));
-        assert_eq!(failing(Some("r-2"), false, FABLE, failed.clone()).await, own("Home key [address]", "r-2"));
-        assert_eq!(failing(Some("r-1"), false, "another", failed.clone()).await, ("gateway another".into(), None), "the row changed since");
-        assert_eq!(failing(Some("r-1"), true, FABLE, failed).await, ("claude ~/.claude".into(), None));
+        let work = Some(("r-1", "Work key"));
+        assert_eq!(failing(work, false, refusal_event()).await, own("Work key", "r-1"));
+        let home = Some(("r-2", "Home key someone@example.com"));
+        assert_eq!(failing(home, false, failed.clone()).await, own("Home key [address]", "r-2"));
+        assert_eq!(failing(None, false, failed.clone()).await, (format!("gateway {FABLE}"), None), "no saved row");
+        assert_eq!(failing(work, true, failed).await, ("claude ~/.claude".into(), None));
     }
 
     /// The network is named only where the words speak of a connection; a
