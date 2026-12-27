@@ -316,10 +316,12 @@ function GlobalEventSync() {
       agent: string;
       used_tokens: number;
       context_window: number;
+      compacts_at?: number | null;
     }) => {
       setContext(p.session_id, p.agent, {
         usedTokens: p.used_tokens,
         contextWindow: p.context_window,
+        compactsAt: p.compacts_at,
       });
     },
     [setContext],

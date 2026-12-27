@@ -238,6 +238,7 @@ describe("namedNotice", () => {
 
   it.each([
     ["⚠ hands's context is at 91 %", "⚠ HANDS's context is at 91 %"],
+    ["⚠ hands's context is at 310,000 of 367,000 tokens", "⚠ HANDS's context is at 310,000 of 367,000 tokens"],
     ["⚠ [bot-hq] eyes hit a provider limit", "⚠ [bot-hq] operator hit a provider limit"],
     ["⚠ transient error on hands's turn (x) — retrying", "⚠ transient error on HANDS's turn (x) — retrying"],
     ["⏳ hands has been on one turn for 40 min", "⏳ HANDS has been on one turn for 40 min"],

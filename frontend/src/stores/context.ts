@@ -9,8 +9,12 @@ import { create } from "zustand";
  *  Backed by the `session:agent_context` event, which the backend emits only
  *  when claude-code reported a `contextWindow`. A gateway model whose provider
  *  omits it produces no event at all — so "no entry" means *unknown*, never
- *  *empty*, and the UI must render a gap rather than 0%. */
-export type AgentContext = { usedTokens: number; contextWindow: number };
+ *  *empty*, and the UI must render a gap rather than 0%.
+ *
+ *  `compactsAt`: the tokens at which the context is compacted, when the
+ *  backend reckons one. A 1M model may be compacted at 367K, so "37%" of its
+ *  window was a context about to be summarised. */
+export type AgentContext = { usedTokens: number; contextWindow: number; compactsAt?: number | null };
 
 /** Participant slug → context occupancy. The slug is an internal key and is
  *  never rendered (rc3 D10) — see `lib/participants.ts` for what is. */
@@ -52,14 +56,15 @@ export const useContextStore = create<ContextStore>((set) => ({
     }),
 }));
 
-/** Occupancy as a 0..1 fraction, or `undefined` when unknown.
+/** Occupancy as a 0..1 fraction, or `undefined` when unknown: of the way to
+ *  the compaction where that point is known, else of the whole window.
  *
  *  Guards a zero window defensively: the backend already refuses to emit one,
  *  but a NaN leaking into a width style silently breaks the bar rather than
  *  failing loudly. */
 export function contextFraction(c: AgentContext | undefined): number | undefined {
   if (!c || c.contextWindow <= 0) return undefined;
-  return c.usedTokens / c.contextWindow;
+  return c.usedTokens / (c.compactsAt || c.contextWindow);
 }
 
 /** Severity band for colouring. Thresholds are about *user action*, not

@@ -108,6 +108,17 @@ describe("Providers — the slot-shaped runtime wire", () => {
     expect(client!.getQueryState(key)?.isInvalidated).toBe(true);
   });
 
+  it("keeps the point at which a context is compacted with its reading", async () => {
+    render(<Providers><span /></Providers>);
+    await waitFor(() => expect(handlers.has("session:agent_context")).toBe(true));
+    const reading = { session_id: "s1", used_tokens: 300_000, context_window: 1_000_000 };
+    emit("session:agent_context", { ...reading, agent: "hands", compacts_at: 367_000 });
+    emit("session:agent_context", { ...reading, agent: "eyes", compacts_at: null });
+    const { hands, eyes } = useContextStore.getState().bySession.s1;
+    expect(hands).toEqual({ usedTokens: 300_000, contextWindow: 1_000_000, compactsAt: 367_000 });
+    expect(eyes?.compactsAt).toBeNull();
+  });
+
   it("refreshes effort metadata without dropping the existing context meter", async () => {
     let client: import("@tanstack/react-query").QueryClient | undefined;
     function Probe() { client = useQueryClient(); return null; }

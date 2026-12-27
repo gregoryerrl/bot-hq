@@ -112,7 +112,7 @@ function StoredReading({ sessionId, slug, name }: { sessionId: string; slug: str
   }
   return (
     <>
-      <ContextMeter context={{ usedTokens: last.used_tokens, contextWindow: last.reported_window }} name={name} />
+      <ContextMeter context={{ usedTokens: last.used_tokens, contextWindow: last.reported_window, compactsAt: last.compacts_at }} name={name} />
       <span>
         {" at the end of its last turn, "}
         <When at={last.created_at} />

@@ -12,7 +12,9 @@ const TEXT: Record<"ok" | "warn" | "critical", string> = {
   critical: "text-error",
 };
 
-/** Per-agent context-window occupancy, sized to sit inline beside a HealthDot.
+/** Per-agent context occupancy, sized to sit inline beside a HealthDot: how far
+ *  it is on the way to its compaction, where the backend knows that point, else
+ *  how full its window is.
  *
  *  Renders nothing at all when occupancy is unknown — an agent that hasn't
  *  finished a turn yet, or one on a provider that doesn't report a window
@@ -65,9 +67,13 @@ export function ContextMeter({
   // Round toward the user's interest: 99.6% should read "99%", not "100%",
   // because "100%" implies a wall that hasn't been hit yet.
   const pct = Math.min(100, Math.floor(fraction * 100));
+  const used = formatTokens(context.usedTokens);
+  const window = formatTokens(context.contextWindow);
   const title =
-    `${name}: ${formatTokens(context.usedTokens)} of ` +
-    `${formatTokens(context.contextWindow)} context used (${pct}%), ` +
+    (context.compactsAt
+      ? `${name}: ${used} of the ${formatTokens(context.compactsAt)} tokens at which ` +
+        `its context is compacted (${pct}%), in a window of ${window}, `
+      : `${name}: ${used} of ${window} context used (${pct}%), `) +
     `as of the last completed turn. This can go down — the agent ` +
     `auto-compacts when it fills up.` +
     (onOpenHistory ? " Click for the recorded readings." : "");

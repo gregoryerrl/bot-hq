@@ -2533,6 +2533,15 @@ describe("the radio's Log and Control", () => {
     await waitFor(() => expect(ctx).toHaveTextContent(/42% at the end of its last turn, Dec 21/));
     cleanup();
 
+    // The same measure as the live meter where the compaction point is known.
+    readings = [{ ...reading(330_000, "usable", "2026-12-21T09:00:00Z"), compacts_at: 367_000 }];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    const near = await radio().findByRole("region", { name: "Context" });
+    await waitFor(() => expect(near).toHaveTextContent(/89% at the end of its last turn, Dec 21/));
+    cleanup();
+
     readings = [reading(null, "no_usage", "2026-12-21T09:00:00Z")];
     renderRelay();
     await radio().findByRole("region", { name: "Driver of alpha" });

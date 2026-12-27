@@ -1207,6 +1207,19 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
 
 ### Fixed
 
+- **The reminder before a compaction comes before it again.** Claude Code
+  2.1.334 began to compact its current 1M models at about 367,000 tokens,
+  while bot-hq still waited for 907,000 to warn an agent. For 25 days no agent
+  was told to write its handoff document in time. bot-hq now sets that point
+  itself, at Claude Code's own default, so the cost stays as it is and a
+  resumed conversation keeps to it too. The warnings come at 307,000 and
+  347,000 tokens and say how many of the 367,000 are used. A window that a
+  model's own Claude CLI settings name still counts. Models of another
+  provider and smaller windows are treated as before. If Claude Code moves the
+  point again, the app log says so.
+- **The context meter shows how close a compaction is.** It read 36 % of a
+  million just before an agent's context was summarised. It now measures up to
+  that point, and its tooltip gives the tokens used, the point and the window.
 - **A Codex worker keeps working when the `codex` on your PATH is updated.**
   bot-hq asked the worker daemon's version, and started it, with the `codex`
   found on the app's PATH; once that CLI was newer than the worker's pinned
