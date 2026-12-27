@@ -138,7 +138,9 @@ impl Runner {
     /// findings, from `page.offset` on, as many as fit in
     /// [`READ_PAGE_BYTES`] (one at least); the raw answer kept for a review
     /// that did not complete, [`RAW_PAGE_BYTES`] from `page.raw_offset`.
-    /// `next_offset` and `next_raw_offset` say where the rest begins.
+    /// `next_offset` and `next_raw_offset` say where the rest begins. A
+    /// review that has not ended is only how it stands: what it was asked its
+    /// caller knows, and the rest is not there yet.
     pub async fn review_read(&self, project: &str, review: i64, page: ReviewPage) -> Result<Option<serde_json::Value>> {
         type Read = (
             i64, String, String, String, String, Option<String>, Option<i64>, String, Option<String>, i64,
@@ -162,6 +164,16 @@ impl Runner {
         .bind(review)
         .fetch_one(self.db.pool())
         .await?;
+        if ended_at.is_none() {
+            let mut open = json!({"review": id, "project": project, "request_id": request_id, "state": state, "created_at": created_at, "deadline_at": deadline_at});
+            // A stop that could not be confirmed says so while the review is open.
+            for (name, said) in [("because", because), ("error", error)] {
+                if let Some(said) = said {
+                    open[name] = json!(said);
+                }
+            }
+            return Ok(Some(open));
+        }
         let parse = |text: Option<String>| text.and_then(|t| serde_json::from_str::<Vec<serde_json::Value>>(&t).ok());
         let pinned: serde_json::Value = serde_json::from_str(&target).unwrap_or(serde_json::Value::Null);
         let (findings, prior_findings) = (parse(findings), parse(prior_findings));

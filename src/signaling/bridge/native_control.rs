@@ -284,6 +284,16 @@ const TARGET_SHAPES: &str = "`target` is {\"kind\": \"range\", \"base\", \"head\
 /// What a review's answer means.
 const REVIEW_MEANS: &str = "A review on call: a reviewer model read the pinned commits in a read-only copy and answered findings bot-hq checked (each names a file, a side and lines of that copy; anchored false: outside the change). state: queued, preparing, dispatching, running, stopping, then completed, invalid_output (raw kept), snapshot_altered (the reviewer's copy changed: never delivered), failed, timed_out, interrupted or cancelled. native_review_done is journaled at its end. A review carries no merge or publication authority.";
 
+/// `answer` about a review with its `read`, and with the explanation once the
+/// review has ended: an open one's read is short (`Runner::review_read`).
+fn with_review(mut answer: Value, read: Value) -> Value {
+    if read.get("ended_at").is_some() {
+        answer["means"] = json!(REVIEW_MEANS);
+    }
+    answer["read"] = read;
+    answer
+}
+
 /// How long a call waits for a review to end: 0 (the default) to 110 000 ms.
 fn wait_ms(args: &mut Map<String, Value>) -> Result<u64> {
     match args.remove("wait_ms") {
@@ -726,7 +736,7 @@ impl SignalingBridge {
                 nothing_left(&args, operation)?;
                 let ask = crate::native::runner::ReviewAsk { request_id, target, model_id, effort, prior_review_id, deadline_secs };
                 match owner.admit()?.review_start(&project, ask, wait, by).await? {
-                    Ok(read) => Ok(json!({"did": true, "project": project, "review": read["review"], "state": read["state"], "again": read["again"], "read": read, "means": REVIEW_MEANS})),
+                    Ok(read) => Ok(with_review(json!({"did": true, "project": project, "review": read["review"], "state": read["state"], "again": read["again"]}), read)),
                     Err((code, text)) => Ok(json!({"did": false, "project": project, "code": code, "text": text})),
                 }
             }
@@ -739,7 +749,7 @@ impl SignalingBridge {
                 let page = crate::native::runner::ReviewPage { offset: at(whole(&mut args, "offset")?, "offset")?, raw_offset: at(whole(&mut args, "raw_offset")?, "raw_offset")? };
                 nothing_left(&args, operation)?;
                 let read = owner.admit()?.review_read(&project, review, page, wait).await?.with_context(|| format!("there is no review {review} of `{project}`"))?;
-                Ok(json!({"project": project, "review": review, "read": read, "means": REVIEW_MEANS}))
+                Ok(with_review(json!({"project": project, "review": review}), read))
             }
             "review_deliver" => {
                 let review = needed(&mut args, "review")?;
@@ -1355,6 +1365,21 @@ mod chain {
             let detail = detail.unwrap_or_default();
             (operation, outcome, serde_json::from_str(&detail).unwrap_or(Value::String(detail)))
         }
+    }
+
+    /// An open review is answered in under 500 bytes, in the shape an ended
+    /// one has; that one brings the explanation.
+    #[test]
+    fn an_open_review_is_answered_short() {
+        let mut read = json!({"review": 123_456, "project": "a-project-with-a-name", "request_id": "r".repeat(120), "state": "dispatching",
+            "created_at": "2026-01-02T03:04:05.678Z", "deadline_at": "2026-01-02T03:14:05.678Z", "again": false});
+        let started = json!({"did": true, "project": read["project"], "review": read["review"], "state": read["state"], "again": false});
+        let answer = with_review(started.clone(), read.clone());
+        assert!(answer.to_string().len() < 500 && answer.get("means").is_none(), "{} bytes: {answer}", answer.to_string().len());
+        assert_eq!((&answer["did"], &answer["read"]), (&json!(true), &read));
+        read["ended_at"] = json!("2026-01-02T03:09:05.678Z");
+        let answer = with_review(started, read.clone());
+        assert_eq!((&answer["read"], &answer["means"]), (&read, &json!(REVIEW_MEANS)));
     }
 
     fn refused(answer: Result<Value>) -> String {

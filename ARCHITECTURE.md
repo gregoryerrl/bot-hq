@@ -6100,7 +6100,10 @@ worker); no Claude reviewer and no desktop command.
 - **Bounded reads.** `review_read` pages the findings and the prior
   review's answers from `offset` (24 KiB a page, one at least) and a raw
   answer from `raw_offset` (16 KiB); `review_start`'s read is the first
-  page. The project is checked before any wait.
+  page. Until the review has ended, both answer only how it stands (`state`,
+  `created_at`, `deadline_at`, and `because` and `error` when a stop could not
+  be confirmed), under 500 bytes: what was asked its caller knows, and the pins
+  and the rest come with the ended review. The project is checked before any wait.
 
 ### A classic session's controller in the planner (`app_control`, action `native`)
 

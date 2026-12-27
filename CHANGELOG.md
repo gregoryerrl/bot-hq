@@ -16,6 +16,8 @@ priority when the hook asks. The receipt says when the app handed it over.
 
 **The short machine read says when you last wrote.** `machine_state {brief: true}` now has `last_user`, the time and the session of your last message, without its words. A Driver needed the whole machine read for that, which is many times as long.
 
+**A review that still runs answers in a few words.** `review_start` and `review_read` repeated the whole request and its explanation while a review was open. They now say only how it stands, and give everything once it has ended.
+
 **One resume is enough when a paused session's agents have ended.** When the agents of a session ended while a Driver's Pause stood, the Driver's `resume` or `send` with `deliver: "now"` started them, then mistook its own start for somebody else's and refused. A second call was needed, and the Pause showed the time of that start. The first call now releases the Pause, and the Pause keeps its own time also when a release is given up. A newer Pause, a runtime that somebody else started and a withdrawn grant refuse the call as before.
 
 **A part of a document costs a part.** `app_control document` can give one section, a range of lines or the lines that match a search, as `session_doc_read` does, instead of pages from the start. A search shows a matching line of more than 600 bytes as the pieces around its matches, since a document with long lines gave whole paragraphs for one word. The accounts' addresses are masked before the document is cut or searched.

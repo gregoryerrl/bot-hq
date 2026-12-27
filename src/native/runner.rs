@@ -8734,9 +8734,9 @@ mod tests {
         let refused = runner.review_start("pilot", ask("q0", &"0".repeat(40)), Actor::Controller).await.unwrap().unwrap_err();
         assert_eq!(refused.0, "review_unknown_rev", "{refused:?}");
         let accepted = runner.review_start("pilot", ask("q1", "work"), Actor::Controller).await.unwrap().unwrap();
-        let read = runner.review_read("pilot", accepted.review, ReviewPage::default()).await.unwrap().unwrap();
-        assert_eq!((read["pinned"]["base"].as_str(), read["pinned"]["head"].as_str()), (Some(base.as_str()), Some(head.as_str())), "{read}");
-        assert_eq!(read["target"], json!({"kind": "range", "base": "HEAD", "head": "work"}), "the target as it was asked");
+        let row: serde_json::Value = serde_json::from_str(&w.one::<String>(&format!("SELECT target FROM reviews WHERE id = {}", accepted.review)).await).unwrap();
+        assert_eq!((row["base"].as_str(), row["head"].as_str()), (Some(base.as_str()), Some(head.as_str())), "{row}");
+        assert_eq!(row["target"], json!({"kind": "range", "base": "HEAD", "head": "work"}), "the target as it was asked");
         assert_eq!(git(&clone, &["rev-parse", "HEAD"]), base);
         assert!(git(&clone, &["branch", "--list", "work"]).is_empty());
     }
@@ -8763,6 +8763,19 @@ mod tests {
         assert_eq!(runner.review_start(&project, ask("q0", "nobody"), Actor::Controller).await.unwrap().unwrap_err().0, "model_unknown");
         let accepted = runner.review_start(&project, ask("q1", "builder"), Actor::Controller).await.unwrap().unwrap();
         let review = accepted.review;
+        // Until it ends it is only how it stands, with why when a stop was not confirmed.
+        let open = runner.review_read(&project, review, ReviewPage::default()).await.unwrap().unwrap();
+        let fields = |read: &serde_json::Value| read.as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();
+        let short = ["created_at", "deadline_at", "project", "request_id", "review", "state"].map(String::from);
+        assert_eq!(fields(&open), short.clone().into(), "{open}");
+        assert_eq!((&open["review"], &open["request_id"], &open["state"]), (&json!(review), &json!("q1"), &json!("running")));
+        let state = |state: &'static str, because: Option<&'static str>, error: Option<&'static str>| {
+            sqlx::query("UPDATE reviews SET state = ?, because = ?, error = ? WHERE id = ?").bind(state).bind(because).bind(error).bind(review).execute(w.db.pool())
+        };
+        state("stopping", Some("stop_unconfirmed"), Some("a command runs on")).await.unwrap();
+        let stuck = runner.review_read(&project, review, ReviewPage::default()).await.unwrap().unwrap();
+        assert_eq!((&stuck["state"], &stuck["because"], &stuck["error"]), (&json!("stopping"), &json!("stop_unconfirmed"), &json!("a command runs on")));
+        state("running", None, None).await.unwrap();
         let thread = w.one::<String>(&format!("SELECT thread_id FROM reviews WHERE id = {review}")).await;
         let pinned = w.one::<String>(&format!("SELECT target FROM reviews WHERE id = {review}")).await;
         assert!(pinned.contains(committed.hash.as_deref().unwrap()), "{pinned}");
