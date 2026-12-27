@@ -956,7 +956,7 @@ fn ssh_command(mut words: &[Word]) -> &[Word] {
             return rest;
         }
         words = rest;
-        if let Some(at) = text.find(|c| "bcDEeFIiJLlmOopQRSWw".contains(c)) {
+        if let Some(at) = text.find(|c| "BbcDEeFIiJLlmOoPpQRSWw".contains(c)) {
             if at + 1 == text.len() {
                 words = words.get(1..).unwrap_or_default();
             }

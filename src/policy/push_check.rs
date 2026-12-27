@@ -1158,7 +1158,7 @@ mod tests {
     #[test]
     fn ssh_option_values_do_not_replace_the_host() {
         let at = place();
-        for letter in "bcDEeFIiJLlmOopQRSWw".chars() {
+        for letter in "BbcDEeFIiJLlmOoPpQRSWw".chars() {
             for option in [format!("-{letter} 22"), format!("-{letter}22"), format!("-v{letter} 22")] {
                 let line = format!("ssh {option} \"$host\" 'git push --force'");
                 assert!(refused(at.judge(&asks(), &line), &line).contains("forces"), "{line}");
