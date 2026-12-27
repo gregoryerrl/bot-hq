@@ -224,7 +224,7 @@ interface ChatInputProps {
    *  is taken back — clears the box and the draft. */
   deliveredTick?: number;
   onStage?: (text: string) => Promise<void> | void;
-  onUnstage?: () => Promise<void> | void;
+  onUnstage?: (saveDraft: () => void) => Promise<void> | void;
 }
 
 /**
@@ -481,9 +481,11 @@ export function ChatInput({
     setTakeBackLocked(true);
     setError(null);
     try {
-      await onUnstage();
-      // Editing resumes: the text is a draft again, so it persists again.
-      if (draftKey && value) localStorage.setItem(draftKey, value);
+      // Save at acceptance, before editing resumes. A delayed refresh
+      // must never write these words back over a later edit or deletion.
+      await onUnstage(() => {
+        if (draftKey && value) localStorage.setItem(draftKey, value);
+      });
     } catch (err) {
       setError(errorMessage(err));
     } finally {

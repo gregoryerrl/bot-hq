@@ -281,31 +281,24 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
         await refetchStaged();
       }
     },
-    onUnstage: async () => {
+    onUnstage: async (saveDraft?: () => void) => {
       try {
         // After a change that is on its way, which would come back after it.
         await inTurn(sessionId, async () => {
           // What this page shows, whole, and nothing else: the box takes its
           // words for a draft again when this ends well, and words that were
           // delivered would be sent twice, those staged since be lost.
+          const read = { held: stagedResp };
+          const keep = stagedResp?.text.trim() && stagedResp.picks.length ? stagedResp : null;
           try {
-            const read = { held: stagedResp };
-            if (stagedResp?.text.trim() && stagedResp.picks.length) {
+            if (keep) {
               // After a reload these answers may exist only in the slot.
               // Keep their original picks and timestamps there, including
               // answers that only the user could give.
-              await invoke("stage_user_response", { sessionId, text: "", picks: stagedResp.picks, read });
-              // Delivery must see no message, but a pick change still needs
-              // a slot to edit even if the refresh fails. The pick effect
-              // reads the actual slot and its new id before writing.
-              const key = ["get_staged_response", { sessionId }];
-              await queryClient.cancelQueries({ queryKey: key });
-              queryClient.setQueryData(key, { ...stagedResp, text: "" });
-              useTrayStaging.getState().tookBack(sessionId);
-              setEditingBeside(sessionId);
-              return;
+              await invoke("stage_user_response", { sessionId, text: "", picks: keep.picks, read });
+            } else {
+              await invoke("unstage_user_response", { sessionId, read });
             }
-            await invoke("unstage_user_response", { sessionId, read });
           } catch (e) {
             const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
             if (now) throw e;
@@ -315,7 +308,20 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
             setDeliveredTick((t) => t + 1);
             throw new Error("nothing is staged any more: it was delivered, or taken back elsewhere");
           }
+          if (keep) {
+            // Delivery must see no message, but a pick change still needs
+            // a slot to edit even if the refresh fails. The pick effect
+            // reads the actual slot and its new id before writing.
+            const key = ["get_staged_response", { sessionId }];
+            await queryClient.cancelQueries({ queryKey: key });
+            queryClient.setQueryData(key, { ...keep, text: "" });
+            useTrayStaging.getState().tookBack(sessionId);
+            setEditingBeside(sessionId);
+            saveDraft?.();
+            return;
+          }
           useTrayStaging.getState().tookBack(sessionId);
+          saveDraft?.();
           // Those another page staged meanwhile too.
           const mine = stagedFor(useTrayStaging.getState().staged, sessionId);
           handOver(sessionId, trayRows.filter((r) => r.user_only_reason && mine[r.choice_id]).map((r) => r.choice_id), false);

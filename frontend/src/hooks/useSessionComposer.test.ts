@@ -502,6 +502,28 @@ describe("useSessionComposer", () => {
         expect(at.shows("page")).toEqual(["later", false]);
       });
 
+      it.each(["new words", ""])("remembers an edit to %j while the take-back refresh waits", async (text) => {
+        slot = { text: "later", picks: [pick("c-1")] };
+        const at = open();
+        await at.staged();
+        const answer = mockInvoke.getMockImplementation()!;
+        let finish = () => {};
+        const pending = new Promise<void>(resolve => { finish = resolve; });
+        mockInvoke.mockImplementation(async (cmd, args) => {
+          if (cmd === "get_staged_response") await pending;
+          return answer(cmd, args);
+        });
+        at.edit();
+        await waitFor(() => expect(at.shows("page")).toEqual(["later", false]));
+        fireEvent.change(at.field("page"), { target: { value: text } });
+        finish();
+        await settled();
+        at.show({ page: false, station: true });
+        at.show({ page: true, station: true });
+        expect(at.field("page")).toHaveValue(text);
+        expect(localStorage.getItem(draft)).toBe(text || null);
+      });
+
       it("keeps the returned draft through a failed refresh and later answer delivery", async () => {
         slot = { text: "later", picks: [pick("c-1")] };
         const at = open();

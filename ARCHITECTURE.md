@@ -500,7 +500,9 @@ answered cards even if a newer stage or draft stays.
 When the session composer takes back a message with answers, it compares
 the whole slot and stages the same answers without the message. This works
 after a window reload because the backend still has the answers. The page
-returns the words to the editor. Delivery of answers alone leaves that draft in place.
+saves the draft when the change succeeds, before its final refresh. The
+cached copy keeps the picks without the message, so changes to answers
+still trigger a fresh read. Delivery of answers alone leaves that draft in place.
 
 When the session composer changes picks on an existing stage, a refused
 write gets at most two more attempts in the same queue turn. Each attempt

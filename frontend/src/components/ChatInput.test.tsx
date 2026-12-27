@@ -268,7 +268,7 @@ describe("ChatInput turn-status + Stop", () => {
   // to the backend, so the draft key goes with it — nothing left to resurrect.
   it("drops the persisted draft at stage time and writes it back on unstage", async () => {
     const onStage = vi.fn().mockResolvedValue(undefined);
-    const onUnstage = vi.fn().mockResolvedValue(undefined);
+    const onUnstage = vi.fn((saveDraft: () => void) => saveDraft());
     const { rerender } = render(
       <ChatInput
         draftKey="bothq:draft:s-stage"

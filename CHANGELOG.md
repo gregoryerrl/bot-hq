@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Edits made while a message comes back are kept.** Changing or undoing an answer still works after a failed refresh. A slow refresh can no longer overwrite new typing or bring back words you erased.
+
 **Agents get a warning before an unsafe document name is saved.** Names longer than 64 characters or containing text that would be masked are refused. Older documents remain readable.
 
 **More room for answers in Relay.** A session title takes at most two lines. Hover to read it in full. Cards on the session’s page keep the author and omit the repeated title.
