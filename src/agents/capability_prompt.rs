@@ -32,7 +32,8 @@
 //! | every tool in [`capability::required_for`], `close_session` included (rc3 D16; `jsonrpc::PARITY_HOLD` is empty) | the tool gate, per call |
 //! | `edit_files` | spawn: the child's permission posture + which MCP servers it inherits |
 //! | `read_channel` | `session_history` calls; ordinary turn delivery remains instruction-carried |
-//! | `post_channel`, `run_bash` | described here only |
+//! | `post_channel` | `say` calls; a turn's own text remains instruction-carried |
+//! | `run_bash` | described here only |
 //!
 //! The instruction-carried permissions are why the preamble in [`render`] tells the agent to
 //! treat a refusal as binding rather than promising that the call would fail.

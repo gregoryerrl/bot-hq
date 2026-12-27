@@ -3383,9 +3383,40 @@ impl Storage {
             .await
     }
 
-    /// The INSERT behind both doors.
+    /// [`Self::post_to_channel`] for what a participant's tool call says: its
+    /// own row, written under the call's commit fence. `still` is asked once
+    /// the writer is held, so what it admits cannot end before the row stands.
+    pub(crate) async fn post_to_channel_fenced(
+        &self,
+        session_id: Arc<str>,
+        participant_slug: &str,
+        kind: &str,
+        content: String,
+        still: impl FnOnce() -> Result<()>,
+    ) -> Result<PersistedMessage> {
+        let content = redact_for_storage(kind, content);
+        let mut tx = self.fenced_writer().await?;
+        still()?;
+        let row = Self::insert_channel_row_on(&mut *tx, session_id, "participant", Some(participant_slug), kind, content, None).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// The INSERT behind the unfenced doors.
     async fn insert_channel_row(
         &self,
+        session_id: impl Into<Arc<str>>,
+        origin: &str,
+        participant_slug: Option<&str>,
+        kind: &str,
+        content: String,
+        envelope: Option<Envelope>,
+    ) -> Result<PersistedMessage> {
+        Self::insert_channel_row_on(&self.pool, session_id, origin, participant_slug, kind, content, envelope).await
+    }
+
+    async fn insert_channel_row_on<'e>(
+        db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
         session_id: impl Into<Arc<str>>,
         origin: &str,
         participant_slug: Option<&str>,
@@ -3475,7 +3506,7 @@ impl Storage {
         // turn-evidence guard. The frontend would also have read every new row
         // as local time: the staleness hallucination `now_utc` exists to stop.
         .bind(&posted_at)
-        .execute(&self.pool)
+        .execute(db)
         .await
         .with_context(|| format!("posting to channel for {session_id}"))?
         .last_insert_rowid();

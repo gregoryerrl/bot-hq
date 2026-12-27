@@ -6138,18 +6138,26 @@ impl TurnEnding {
 /// The pass gate is a PREFIX guarded by `passed`, so with `passed == false`
 /// this function is byte-for-byte the ladder it was: #8-#11 are untouched, not
 /// merely re-verified.
-pub fn turn_ending(peer_ack: bool, peer_ack_final: bool, passed: bool, body: &str) -> TurnEnding {
+///
+/// # Lines said in the turn (`say`)
+///
+/// `said` is text of the turn like `body`, and both are measured together. The
+/// end waits for no write: a line that is still being written then does not
+/// count, except that an ack without `final` casts no vote beside it. Whether
+/// that ack is content-free is not known, and a vote could halt the session on
+/// a review; a pass costs a lap at most, and `final` does not go by length.
+pub fn turn_ending(peer_ack: bool, peer_ack_final: bool, passed: bool, body: &str, said: crate::core::activity::Said) -> TurnEnding {
     // Trimmed before measuring, like the router — whitespace must not push a
     // content-free turn over the floor. One reading, shared by both ladders, so
     // a pass and an ack cannot disagree about what "content-free" means.
-    let content_free = body.trim().len() <= PEER_ACK_MAX_SUPPRESSED_LEN;
+    let content_free = body.trim().len() + said.bytes <= PEER_ACK_MAX_SUPPRESSED_LEN;
     if passed && content_free {
         return TurnEnding::Passed;
     }
     if !peer_ack {
         return TurnEnding::Spoke;
     }
-    if peer_ack_final || content_free {
+    if peer_ack_final || (content_free && !said.undecided) {
         return TurnEnding::Done;
     }
     // A peer_ack on a substantive turn does not count: the turn is an ordinary
@@ -6192,6 +6200,8 @@ mod tests {
     const SPOKE: TurnEnding = TurnEnding::Spoke;
     const DONE: TurnEnding = TurnEnding::Done;
     const PASSED: TurnEnding = TurnEnding::Passed;
+    /// A turn that said nothing through `say`.
+    const NOTHING_SAID: crate::core::activity::Said = crate::core::activity::Said { bytes: 0, undecided: false };
 
     /// The default stubbed stdin buffer.
     ///
@@ -14845,7 +14855,7 @@ mod tests {
     /// hiding a message.
     #[test]
     fn peer_ack_suppresses_and_doesnt_count() {
-        assert_eq!(turn_ending(true, false, false, "ack"), TurnEnding::Done);
+        assert_eq!(turn_ending(true, false, false, "ack", NOTHING_SAID), TurnEnding::Done);
     }
 
     /// Router inventory **#9** — the guard that exists because four full reviews
@@ -14856,14 +14866,14 @@ mod tests {
     fn peer_ack_on_substantive_turn_forwards_anyway() {
         let review = "x".repeat(PEER_ACK_MAX_SUPPRESSED_LEN + 1);
         assert_eq!(
-            turn_ending(true, false, false, &review),
+            turn_ending(true, false, false, &review, NOTHING_SAID),
             TurnEnding::Spoke
         );
         // The floor itself is still an ack — `<=`, not `<`. One byte decides
         // which of the two rows above applies, so it is worth pinning that the
         // boundary sits where the router put it.
         let at_floor = "x".repeat(PEER_ACK_MAX_SUPPRESSED_LEN);
-        assert_eq!(turn_ending(true, false, false, &at_floor), TurnEnding::Done);
+        assert_eq!(turn_ending(true, false, false, &at_floor, NOTHING_SAID), TurnEnding::Done);
     }
 
     /// Router inventory **#10**. `final: true` is the agent asserting this is
@@ -14871,7 +14881,7 @@ mod tests {
     #[test]
     fn peer_ack_final_suppresses_a_substantive_turn() {
         let closing = "y".repeat(PEER_ACK_MAX_SUPPRESSED_LEN + 1);
-        assert_eq!(turn_ending(true, true, false, &closing), TurnEnding::Done);
+        assert_eq!(turn_ending(true, true, false, &closing, NOTHING_SAID), TurnEnding::Done);
     }
 
     /// Router inventory **#11**, the inverse of #10 — and the pair is what makes
@@ -14881,18 +14891,18 @@ mod tests {
     fn substantive_turn_without_final_still_forwards() {
         let body = "z".repeat(PEER_ACK_MAX_SUPPRESSED_LEN + 1);
         assert_eq!(
-            turn_ending(true, false, false, &body),
+            turn_ending(true, false, false, &body, NOTHING_SAID),
             TurnEnding::Spoke
         );
         assert_eq!(
-            turn_ending(false, false, false, &body),
+            turn_ending(false, false, false, &body, NOTHING_SAID),
             TurnEnding::Spoke,
             "no ack at all is substantive, and carries no override tag"
         );
         // Trimmed before measuring, like the router: whitespace must not push a
         // bare ack over the floor.
         let padded = format!("   {}   ", "w".repeat(PEER_ACK_MAX_SUPPRESSED_LEN));
-        assert_eq!(turn_ending(true, false, false, &padded), TurnEnding::Done);
+        assert_eq!(turn_ending(true, false, false, &padded, NOTHING_SAID), TurnEnding::Done);
     }
 
     /// **The pass, as a derivation.** Design §1's third ending: a participant
@@ -14903,16 +14913,16 @@ mod tests {
     /// into `Done` or `SPOKE`.
     #[test]
     fn a_content_free_pass_is_its_own_ending() {
-        assert_eq!(turn_ending(false, false, true, ""), TurnEnding::Passed);
+        assert_eq!(turn_ending(false, false, true, "", NOTHING_SAID), TurnEnding::Passed);
         assert_eq!(
-            turn_ending(false, false, true, "  \n "),
+            turn_ending(false, false, true, "  \n ", NOTHING_SAID),
             TurnEnding::Passed,
             "whitespace is not content — trimmed like the ack ladder"
         );
         // The floor is shared with the ack, `<=` and all: one reading of
         // "content-free", so a pass and an ack cannot disagree about a body.
         let at_floor = "p".repeat(PEER_ACK_MAX_SUPPRESSED_LEN);
-        assert_eq!(turn_ending(false, false, true, &at_floor), TurnEnding::Passed);
+        assert_eq!(turn_ending(false, false, true, &at_floor, NOTHING_SAID), TurnEnding::Passed);
     }
 
     /// A pass and an ack in one turn CONTRADICT — the ack casts a done vote,
@@ -14924,9 +14934,9 @@ mod tests {
     /// being waited on.
     #[test]
     fn a_pass_outranks_an_ack_on_the_same_turn() {
-        assert_eq!(turn_ending(true, false, true, "ack"), TurnEnding::Passed);
+        assert_eq!(turn_ending(true, false, true, "ack", NOTHING_SAID), TurnEnding::Passed);
         assert_eq!(
-            turn_ending(true, true, true, "ack"),
+            turn_ending(true, true, true, "ack", NOTHING_SAID),
             TurnEnding::Passed,
             "even `final: true` — the pass is the non-halting reading of the two"
         );
@@ -14945,7 +14955,7 @@ mod tests {
     fn a_substantive_pass_is_overridden_and_carries_no_tag() {
         let verdict = "v".repeat(PEER_ACK_MAX_SUPPRESSED_LEN + 1);
         assert_eq!(
-            turn_ending(false, false, true, &verdict),
+            turn_ending(false, false, true, &verdict, NOTHING_SAID),
             TurnEnding::Spoke,
             "the pass is overridden, and an overridden pass is NOT tagged"
         );
@@ -14953,15 +14963,33 @@ mod tests {
         // pass left behind — #9 and #10 unchanged, which is the point: once the
         // pass is gone there is nothing left for it to outrank.
         assert_eq!(
-            turn_ending(true, false, true, &verdict),
+            turn_ending(true, false, true, &verdict, NOTHING_SAID),
             TurnEnding::Spoke,
             "#9 still applies once the pass is overridden"
         );
         assert_eq!(
-            turn_ending(true, true, true, &verdict),
+            turn_ending(true, true, true, &verdict, NOTHING_SAID),
             TurnEnding::Done,
             "#10 still applies once the pass is overridden"
         );
+    }
+
+    /// What was said in the turn is measured with its text, and a line whose
+    /// write is undecided takes the vote from an ack without `final` alone.
+    #[test]
+    fn lines_said_in_the_turn_count_with_its_text() {
+        use crate::core::activity::Said;
+        let said = |bytes| Said { bytes, undecided: false };
+        let body = "b".repeat(PEER_ACK_MAX_SUPPRESSED_LEN - 10);
+        for (bytes, passed, acked) in [(10, TurnEnding::Passed, TurnEnding::Done), (11, TurnEnding::Spoke, TurnEnding::Spoke)] {
+            assert_eq!(turn_ending(false, false, true, &body, said(bytes)), passed);
+            assert_eq!(turn_ending(true, false, false, &body, said(bytes)), acked);
+            assert_eq!(turn_ending(true, true, false, &body, said(bytes)), TurnEnding::Done, "`final` does not go by length");
+        }
+        let undecided = Said { bytes: 0, undecided: true };
+        assert_eq!(turn_ending(false, false, true, "", undecided), TurnEnding::Passed);
+        assert_eq!(turn_ending(true, false, false, "", undecided), TurnEnding::Spoke);
+        assert_eq!(turn_ending(true, true, false, "", undecided), TurnEnding::Done);
     }
 
     // ---- task 13: the delivery record ---------------------------------------

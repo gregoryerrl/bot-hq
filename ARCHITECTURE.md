@@ -1315,9 +1315,9 @@ submodule tree). Surface:
   tools.
 - **Methods:** `initialize`, `ping`, `tools/list`, `tools/call`.
 
-**Internal tools (54)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
+**Internal tools (55)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
 for the documented list with descriptions): `ask_user_choice`,
-`mark_awaiting_user`, `peer_ack`, `pass_turn`, `halt`, `advance_phase` (a VOTE
+`mark_awaiting_user`, `peer_ack`, `pass_turn`, `say`, `halt`, `advance_phase` (a VOTE
 since D37 — see "The phase-advance vote"),
 `web_search`, `request_phase_advance`, `file_feedback`, `read_feedback`, `resolve_feedback`, `request_approval`,
 `action_gate`, `read_gate` (group K: the reviewer's own path to a listed read), `prod_read` (group K: read-only Postgres SQL on the project's production database, parked with its SQL), `prod_read_configure` (Stage B: an agent proposes the `prod_read:` block's values, one approval card writes them), `gate_status`, `gate_history`, `check_commit_message`, `flag_finding` (alias `eyes_flag`),
@@ -1721,6 +1721,26 @@ still disappear after the last check. A timer that actually releases its
 halt over a minute late names the scheduled and actual times and delay in
 the same notice, including on Resume. It gives no cause (#183).
 
+**A line in the middle of a turn** (`say {text}`; `signaling::bridge::say`).
+What a participant writes before a tool call can arrive as thinking, which is
+never posted. A participant that holds `post_channel` can put a line in its
+session's chat at once: its own `text` row through `post_to_channel`, masked
+like any row, shown to the user and dealt to its peers in their next batch
+(a `boot` row while it orients, which its peers never get). It asks nothing,
+wakes nobody and leaves a halt standing. At most 2,000 bytes a line and
+8 lines a turn (`activity::LINES_A_TURN`); a line that is refused or not stored
+does not count. The write runs in a task of its own, under the call's commit
+fence (`post_to_channel_fenced`): the Pause and the caller's credential are
+checked with the database's writer held, so a line that waited for it is not
+posted after a Pause or by a runtime that was replaced. The session's
+`ActivityTracker` counts the lines by the turn dealt to the participant: a tool
+call names no turn, so a line belongs to the one that is in flight when it is
+taken, and an ended turn keeps its count until the next deal. At the turn's end the pump reads the count once
+(`end_said`) and `turn_ending` measures it with the turn's text: a pass or an
+ack beside more than 200 bytes is none. The end waits for no write. A line that
+is still being written then does not count, except that an ack without `final`
+casts no vote beside it; stored later it is charged to no turn.
+
 **A line for the Driver** (`tell_driver {text}`, feedback #261;
 `signaling::bridge::tell_driver`). A participant that may halt can say one
 line, at most 1000 bytes, to the Driver that directs its session, and goes on
@@ -1967,7 +1987,7 @@ adds its address to a list that only grows (`Storage::note_account_address`, one
 one, which fails when it does), and an address that cannot be added is left out of
 the notices. The addresses are read again after a call; while they can't be, its
 answer is held back and only says whether the request went through. The pages of a halt, a document, a card and a history, the parts of a document and the start of an event's text are cut from the masked
-text and not masked again, so their offsets and `total_bytes` are that text's. A history's bodies are
+text, so their offsets and `total_bytes` are that text's; all but a halt's are not masked again. A history's bodies are
 read whole for it, their sizes first, up to 8 MiB in one answer; one beyond that is
 left out by name (`body_left_out`). `session_history`, a session's read of its own,
 masks nothing. A card's `sha256` is

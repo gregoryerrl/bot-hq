@@ -906,6 +906,13 @@ async fn call_tool(
                 Err(error) => Ok(ToolCallResult::error(format!("{error:#}"))),
             }
         }
+        "say" => {
+            let text = arg_required_str(&args, "text")?;
+            match bridge.say(&caller.session_id, &caller.agent, &text, caller.token_proof.as_ref()).await {
+                Ok(value) => Ok(ToolCallResult::text(value.to_string())),
+                Err(error) => Ok(ToolCallResult::error(format!("{error:#}"))),
+            }
+        }
         "tell_driver" => {
             let text = arg_required_str(&args, "text")?;
             match bridge.tell_driver(&caller.session_id, &caller.agent, &text).await {
@@ -3126,6 +3133,37 @@ mod tests {
         let failed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM application_control_audit WHERE operation = 'watch' AND outcome = 'failed'")
             .fetch_one(storage.pool()).await.unwrap();
         assert_eq!(failed, 4, "the three refused shapes and the ninth watch are audited as failed");
+    }
+
+    /// `say` runs on the grant to post and on no other, for the
+    /// caller's own session and under its own name.
+    #[tokio::test]
+    async fn a_line_in_the_turn_needs_the_grant_to_post() {
+        use crate::agents::{CapabilitySet, ResolvedCapabilities};
+        let (bridge, storage) = two_role_session().await;
+        bridge.register_mcp_token("s1", "hands", "token");
+        let activity = crate::core::ActivityTracker::new("s1", Default::default(), Arc::clone(&bridge), vec!["hands".into(), "eyes".into()]);
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&activity)).await;
+        let with = |grants: &[&str]| CallerIdentity {
+            capabilities: ResolvedCapabilities::Known(CapabilitySet::from_slugs(grants)),
+            token_proof: bridge.mcp_token_proof("s1", "hands", Some("token")),
+            ..caller()
+        };
+        let all: Vec<&str> = CapabilitySet::preset_hands().to_slugs().into_iter().filter(|c| *c != "post_channel").collect();
+        let line = json!({"text": "the suite is green"});
+        let refused = tool(&bridge, with(&all), "say", line.clone()).await.unwrap();
+        assert!(refused.contains("needs the `post_channel` capability"), "{refused}");
+        // bot-hq's own row says the refusal; the participant has none.
+        let own = || async {
+            let mut rows = storage.messages_for_session("s1", None).await.unwrap();
+            rows.retain(|row| row.author == "hands");
+            rows
+        };
+        assert!(own().await.is_empty());
+        let said = parsed(&tool(&bridge, with(&["post_channel"]), "say", line).await.unwrap());
+        let rows = own().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!((json!(rows[0].id), rows[0].author.as_str(), rows[0].content.as_str()), (said["message_id"].clone(), "hands", "the suite is green"));
     }
 
     /// `tell_driver` runs on the grant of a halt and on no other (feedback

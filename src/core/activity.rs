@@ -136,9 +136,83 @@ struct Inner {
     /// The turn starts last emitted: a participant handed a new turn while its
     /// flag was still up changes nothing else, and its age would run on.
     last_since: HashMap<String, String>,
+    /// What each participant said (`say`) in the turn it holds.
+    said: HashMap<String, SaidLines>,
+    /// The serial of the newest account in `said`.
+    said_serial: u64,
+}
+
+/// How many lines a participant may say in one turn.
+pub(crate) const LINES_A_TURN: u32 = 8;
+
+/// The lines of one turn, or of what a runtime does with no turn dealt
+/// (`epoch` none). A new deal opens a new account.
+struct SaidLines {
+    serial: u64,
+    epoch: Option<u64>,
+    /// The turn's end was judged. The account stays until the next deal, so
+    /// that a call of the ended turn finds its count and no fresh one.
+    judged: bool,
+    /// Taken: stored ones and those still being written.
+    lines: u32,
+    writing: u32,
+    bytes: usize,
+}
+
+/// What a turn said (`say`) besides its text, read once at its end.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Said {
+    /// Of the lines stored by then.
+    pub bytes: usize,
+    /// A line was still being written: whether it stands is not known.
+    pub undecided: bool,
+}
+
+/// A line taken from its turn's account before it is written, so that calls
+/// made at once cannot pass the bound together. Dropped without
+/// [`stored`](Self::stored) it is free again.
+pub(crate) struct SaidLine {
+    tracker: Arc<ActivityTracker>,
+    slug: String,
+    serial: u64,
+    left: u32,
+    bytes: Option<usize>,
+}
+
+impl SaidLine {
+    pub(crate) fn left(&self) -> u32 {
+        self.left
+    }
+
+    pub(crate) fn stored(mut self, bytes: usize) {
+        self.bytes = Some(bytes);
+    }
+}
+
+impl Drop for SaidLine {
+    fn drop(&mut self) {
+        let mut g = self.tracker.inner.lock().unwrap_or_else(|p| p.into_inner());
+        // Another account since: that turn ended, and this line counts in none.
+        if let Some(account) = g.said.get_mut(&self.slug).filter(|a| a.serial == self.serial) {
+            account.writing -= 1;
+            match self.bytes {
+                Some(bytes) => account.bytes += bytes,
+                None => account.lines -= 1,
+            }
+        }
+    }
 }
 
 impl Inner {
+    /// `slug`'s account, or a new one for `epoch`.
+    fn said_by(&mut self, slug: &str, epoch: Option<u64>) -> &mut SaidLines {
+        let serial = &mut self.said_serial;
+        self.said.entry(slug.to_string()).or_insert_with(|| {
+            *serial += 1;
+            SaidLines { serial: *serial, epoch, judged: false, lines: 0, writing: 0, bytes: 0 }
+        })
+    }
+
     fn busy_of(&self, slug: &str) -> bool {
         self.busy.get(slug).copied().unwrap_or(false)
     }
@@ -148,6 +222,7 @@ impl Inner {
     fn begin(&mut self, slug: &str, epoch: Option<u64>) {
         if !self.busy_of(slug) || self.busy_epochs.get(slug).copied() != epoch {
             self.busy_since.insert(slug.to_string(), crate::storage::now_utc());
+            self.said.remove(slug);
         }
         self.busy.insert(slug.to_string(), true);
         match epoch {
@@ -286,6 +361,9 @@ pub struct ActivityTracker {
     /// outside a turn, by slug: what a stop of bot-hq would cut although
     /// nobody holds a turn. No entry: nothing was reported.
     background: Mutex<HashMap<String, BackgroundWork>>,
+    /// Whether the participant of a slug is orienting, as its pump reads it:
+    /// set once by the spawn, unset for a session that does not boot.
+    orienting: std::sync::OnceLock<Box<dyn Fn(&str) -> bool + Send + Sync>>,
 }
 
 /// Where to read how many commands a runtime runs in the background.
@@ -334,6 +412,7 @@ impl ActivityTracker {
         g.busy.retain(|slug, _| slugs.contains(slug));
         g.busy_epochs.retain(|slug, _| slugs.contains(slug));
         g.busy_since.retain(|slug, _| slugs.contains(slug));
+        g.said.retain(|slug, _| slugs.contains(slug));
         g.strays.retain(|slug, _| slugs.contains(slug));
         self.prompt_gate.retain(&slugs);
         *self.slugs.lock().unwrap_or_else(|p| p.into_inner()) = slugs;
@@ -364,6 +443,8 @@ impl ActivityTracker {
                 last: SessionActivity::Idle,
                 last_busy: HashMap::new(),
                 last_since: HashMap::new(),
+                said: HashMap::new(),
+                said_serial: 0,
             }),
             awaiting,
             paused: AtomicBool::new(false),
@@ -376,6 +457,7 @@ impl ActivityTracker {
             slugs: Mutex::new(slugs),
             prompt_gate: Default::default(),
             background: Mutex::default(),
+            orienting: Default::default(),
         })
     }
 
@@ -826,6 +908,63 @@ impl ActivityTracker {
     /// honest answer for a participant that has never taken a turn.
     pub(crate) fn busy_epoch(&self, slug: &str) -> Option<u64> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).busy_epochs.get(slug).copied()
+    }
+
+    pub(crate) fn orients_by(&self, orienting: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        let _ = self.orienting.set(Box::new(orienting));
+    }
+
+    /// What `slug` says now is said while it orients: kept from its peers.
+    pub(crate) fn is_orienting(&self, slug: &str) -> bool {
+        self.orienting.get().is_some_and(|orienting| orienting(slug))
+    }
+
+    /// A line of `slug`'s turn now, or none when that turn has taken them all.
+    /// The turn is the one dealt to it; without one the lines are counted
+    /// until the next deal.
+    pub(crate) fn take_line(self: &Arc<Self>, slug: &str) -> Option<SaidLine> {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let epoch = g.busy_epochs.get(slug).copied();
+        if g.said.get(slug).is_some_and(|account| account.epoch != epoch) {
+            g.said.remove(slug);
+        }
+        let account = g.said_by(slug, epoch);
+        if account.lines >= LINES_A_TURN {
+            return None;
+        }
+        account.lines += 1;
+        account.writing += 1;
+        Some(SaidLine { tracker: Arc::clone(self), slug: slug.to_string(), serial: account.serial, left: LINES_A_TURN - account.lines, bytes: None })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lines_being_written(&self, slug: &str) -> u32 {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).said.get(slug).map_or(0, |account| account.writing)
+    }
+
+    /// What the turn `epoch` said, as its end is judged. It is read once and
+    /// waits for nothing: a line still being written, and one asked for from
+    /// here on, is charged to no turn.
+    pub(crate) fn end_said(&self, slug: &str, epoch: Option<u64>) -> Said {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if g.said.get(slug).is_none_or(|account| account.epoch != epoch) {
+            // The late end of a turn before says nothing of the one that runs.
+            if g.busy_epochs.get(slug).copied() != epoch {
+                return Said::default();
+            }
+            g.said.remove(slug);
+        }
+        let account = g.said_by(slug, epoch);
+        if account.judged {
+            return Said::default();
+        }
+        let said = Said { bytes: account.bytes, undecided: account.writing > 0 };
+        account.judged = true;
+        // What a runtime does with no turn dealt has no deal that parts it.
+        if epoch.is_none() {
+            g.said.remove(slug);
+        }
+        said
     }
 
     /// The turns in flight, by turn slot: what the live event carries, for a

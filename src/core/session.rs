@@ -1069,6 +1069,15 @@ async fn spawn_session_handle(
     // for the session at once, even on a timeout; this set is what keeps a
     // participant that was still reading out of the ring until it finishes.
     let orienting = crate::core::sequencer::seed_orienting(is_first_spawn, live.iter().map(|p| p.id));
+    // A line said while orienting is a `boot` row, by what the pumps go by.
+    activity.orients_by({
+        let (booting, orienting) = (Arc::clone(&booting), Arc::clone(&orienting));
+        let ids: std::collections::HashMap<String, i64> = live.iter().map(|p| (p.slug.clone(), p.id)).collect();
+        move |slug| {
+            booting.load(std::sync::atomic::Ordering::Acquire)
+                || ids.get(slug).is_some_and(|id| crate::core::sequencer::lock_orienting(&orienting).contains(id))
+        }
+    });
     let (sequencer_tx, ring_kick) = {
         let mut inputs = std::collections::HashMap::new();
         let mut epochs = std::collections::HashMap::new();

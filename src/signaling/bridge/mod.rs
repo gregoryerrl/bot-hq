@@ -46,6 +46,7 @@ pub(crate) mod control_watches;
 pub(crate) mod control_ci;
 pub(crate) mod control_conditions;
 mod control_halt;
+mod say;
 mod tell_driver;
 pub(crate) mod control_since;
 pub(crate) mod control_inbox;

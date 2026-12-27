@@ -2685,6 +2685,9 @@ pub async fn pump_agent(
                 // Set when a retry of this failed turn is on its way.
                 let mut retry_follows = false;
                 turn_started_at = None;
+                // Read once, whatever the end is: a later line is no part of
+                // this turn. It waits for no write (`Said`).
+                let said = cfg.activity.as_ref().map(|activity| activity.end_said(&cfg.slug, completed_epoch)).unwrap_or_default();
                 let ending = if is_error {
                     crate::core::sequencer::TurnEnding::Spoke
                 } else {
@@ -2693,6 +2696,7 @@ pub async fn pump_agent(
                         peer_ack_final_pending,
                         pass_pending,
                         &buffer,
+                        said,
                     )
                 };
                 if is_error {
@@ -3336,6 +3340,7 @@ async fn tell_gate_unarmed(storage: &Storage, cfg: &PumpConfig) {
 mod tests {
     use super::*;
     include!("pump_incarnation_tests.rs");
+    include!("say_tests.rs");
     use crate::agents::spawn::{ContextReport, ContextVerdict};
 
     /// `recv()` with a deadline.

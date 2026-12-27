@@ -173,6 +173,7 @@ fn gated_by(tool: &'static str, rest: &str) -> &'static str {
 pub const ALWAYS_LOADED_TOOLS: &[&str] = &[
     "pass_turn",
     "peer_ack",
+    "say",
     "advance_phase",
     "halt",
     "mark_awaiting_user",
@@ -284,10 +285,19 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
         },
         ToolDescriptor {
             name: "pass_turn",
-            description: "Decline this turn. Use it when the turn has come round to you and you genuinely have nothing to add — no finding, no correction, no next step of your own. Your pass is recorded in the chat so the user can see you were asked and chose to stay quiet; the turn then moves on.\n\nThis is NOT the same as saying you are finished. Being finished (peer_ack, or simply having nothing left to do) counts toward the session settling; a pass counts toward nothing and deliberately cannot end the session on its own. Reach for it when the work is someone else's this round — the reviewer with nothing yet to review, the executor waiting on a decision — and reach for the finished verbs instead when you actually believe the work is done.\n\nCalling it costs nothing and no argument is needed. If you write substantive text in the same turn (more than ~200 characters), that text wins: the turn counts as a real turn and the pass is ignored, because a pass has to mean silence to mean anything. So do not use it as a preface to a point you are about to make. ONE pass per turn: a second call in the same turn is refused (the count clears when the ring deals you a new turn) — end the turn instead. A pass is not a read: a gate queued for your review stays queued after it.",
+            description: "Decline this turn: it has come round to you and you have nothing to add — no finding, no correction, no next step of your own. The pass is recorded in the chat, so the user sees that you were asked, and the turn moves on.\n\nIt is NOT peer_ack. An ack says you are finished and counts toward the session settling; a pass counts toward nothing and cannot end the session on its own. Pass when the work is someone else's this round; ack when you believe the work is done.\n\nText wins over a pass: with more than ~200 characters written in the same turn (`say` included) it is a real turn and the pass is ignored, so do not use it as a preface. ONE pass per turn: a second call is refused until the ring deals you a new turn. A pass is not a read: a gate queued for your review stays queued after it.",
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {}
+            }),
+        },
+        ToolDescriptor {
+            name: "say",
+            description: gated_by("say", "Put a line in the session's chat NOW, in the middle of your turn: the user sees it at once, your peers read it in their next batch (not while you orient at the start). For what must not wait for the turn's end: an answer, a warning, a result. No question, no wake, no message to another session. At most 2000 bytes a line and 8 lines a turn. It counts as text of this turn: after more than ~200 characters a pass is no pass."),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "text": { "type": "string", "description": "The line. Secrets are masked." } },
+                "required": ["text"]
             }),
         },
         ToolDescriptor {
@@ -1330,6 +1340,7 @@ mod tests {
                 "mark_awaiting_user",
                 "peer_ack",
                 "pass_turn",
+                "say",
                 "halt",
                 "advance_phase",
                 "action_gate",
@@ -1350,6 +1361,7 @@ mod tests {
             vec![
                 "peer_ack",
                 "pass_turn",
+                "say",
                 "advance_phase",
                 "gate_status",
                 "flag_finding",
@@ -1365,7 +1377,7 @@ mod tests {
         let unreadable = crate::agents::ResolvedCapabilities::Unreadable { reason: "test" };
         let loaded = always_loaded(&unreadable);
         assert!(loaded.contains(&"pass_turn") && loaded.contains(&"session_doc_read"), "{loaded:?}");
-        for gated in ["ask_user_choice", "halt", "action_gate", "flag_finding", "check_commit_message"] {
+        for gated in ["ask_user_choice", "say", "halt", "action_gate", "flag_finding", "check_commit_message"] {
             assert!(!loaded.contains(&gated), "{gated} is not marked for an unreadable roster");
         }
         // Every name in the set is a registered tool: a typo would silently
