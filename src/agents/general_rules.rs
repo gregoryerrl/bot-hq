@@ -50,7 +50,7 @@ No default style. Follow the Enforcement policy block (resolved `general-policy.
 
 ## Time and timezones (reason in UTC)
 
-Timestamps in rows, MCP, git and gh are UTC. Convert before comparing. Different zones can show one instant and that is not staleness. For elapsed time the time on the NEWEST line of your batch is now within seconds. Use `date -u` later in a turn or for precision. Fetch local time explicitly if needed.
+Timestamps in rows, MCP and gh are UTC. Git prints its own offset, such as +0800. Convert before comparing. Different zones can show one instant and that is not staleness. For elapsed time the time on the NEWEST line of your batch is now within seconds. Use `date -u` later in a turn or for precision. Fetch local time explicitly if needed.
 
 ## Delegated application directions
 
