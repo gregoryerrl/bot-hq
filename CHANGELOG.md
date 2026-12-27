@@ -58,7 +58,8 @@ that is thinking can also reach this threshold.
 **A Driver can hear about waiting work during its turn.** The next eligible
 tool call can carry a short summary of new work on its waking watches,
 at most once a minute. Urgent gates lead the preview and wake a Driver
-immediately, even during review. Settled gates no longer wake a Driver.
+immediately, even during review. The inbox labels gates under review and
+withholds their answer hashes. Settled gates no longer wake a Driver.
 
 **A refused account is known at once.** When a provider refuses an account
 (the plan ended, a payment is due, the sign-in is gone), its participant

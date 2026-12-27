@@ -459,6 +459,36 @@ async fn watch_news_previews_the_urgent_card_even_when_already_counted() {
 }
 
 #[tokio::test]
+async fn watch_news_names_an_urgent_review_and_the_inbox_offers_no_answer_hash() {
+    let (h, runtime) = watching(false, true).await;
+    let core = &h.f.state;
+    core.storage.insert_tray_entry("worker", "review", "hands", crate::storage::QuestionKind::Approval,
+        "Proceed?", None, None, None).await.unwrap();
+    sqlx::query("UPDATE session_tray SET status = 'queued', urgent_reason = 'incident' WHERE choice_id = 'review'")
+        .execute(core.storage.pool()).await.unwrap();
+    news(&h, "decision_pending", Some("review")).await;
+    news(&h, "gate_urgent", Some("review")).await;
+    let line = core.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current")).await;
+    assert!(line.contains("queued, the reviewer reads it first"), "{line}");
+    for whole in [false, true] {
+        let page = driver_rpc(core, json!({"action":"inbox","whole":whole})).await.unwrap();
+        let result = &page["result"];
+        assert_eq!(result["events"].as_array().unwrap().len(), 1);
+        assert_eq!(result["events"][0]["kind"], "gate_urgent");
+        assert_eq!(result["events"][0]["status"], "queued");
+        let card = &result["cards"][0];
+        assert_eq!(card["choice_id"], "review");
+        assert_eq!(card["status"], "queued");
+        assert!(card.get("sha256").is_none());
+    }
+    sqlx::query("UPDATE session_tray SET status = 'withdrawn' WHERE choice_id = 'review'")
+        .execute(core.storage.pool()).await.unwrap();
+    let page = driver_rpc(core, json!({"action":"inbox","whole":true})).await.unwrap();
+    assert_eq!(page["result"]["cards"], json!([]));
+    h.f.end().await;
+}
+
+#[tokio::test]
 async fn watch_news_an_urgent_card_and_a_condition_share_the_line() {
     let (h, runtime) = watching(false,true).await;
     let (s, bridge) = (&h.f.state.storage, &h.f.state.bridge);

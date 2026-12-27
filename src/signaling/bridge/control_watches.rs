@@ -90,8 +90,15 @@ struct StandingHalt {
 pub(super) struct Standing {
     // Session, time asked, and whether the review still stands between
     // the card and a decision. A forced urgent gate alerts at both stages.
-    cards: Option<HashMap<String, (String, String, bool)>>,
+    cards: Option<HashMap<String, (String, String, String)>>,
     halts: Option<HashMap<String, StandingHalt>>,
+}
+
+pub(super) const QUEUED_REVIEW: &str = "queued, the reviewer reads it first";
+
+/// Shared by the wake decision, notice, inbox and hook preview.
+pub(super) fn card_stands(event: &ControlEvent, session: &str, status: &str) -> bool {
+    event.session_id == session && (status == "pending" || (status == "queued" && event.kind == "gate_urgent"))
 }
 
 impl Standing {
@@ -101,14 +108,14 @@ impl Standing {
         let mut standing = Self::default();
         if event.is_none_or(|e| matches!(e.kind.as_str(), "decision_pending" | "gate_urgent")) {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "SELECT t.choice_id, t.session_id, t.asked_at, t.status = 'queued' FROM session_tray t JOIN sessions s ON s.id = t.session_id \
+                "SELECT t.choice_id, t.session_id, t.asked_at, t.status FROM session_tray t JOIN sessions s ON s.id = t.session_id \
                  WHERE t.status IN ('pending', 'queued') AND s.closed_at IS NULL",
             );
             if let Some(e) = event {
                 query.push(" AND t.choice_id = ").push_bind(e.ref_id.as_deref());
             }
-            let rows = query.build_query_as::<(String, String, String, bool)>().fetch_all(storage.pool()).await;
-            standing.cards = rows.ok().map(|rows| rows.into_iter().map(|(id, session, at, queued)| (id, (session, at, queued))).collect());
+            let rows = query.build_query_as::<(String, String, String, String)>().fetch_all(storage.pool()).await;
+            standing.cards = rows.ok().map(|rows| rows.into_iter().map(|(id, session, at, status)| (id, (session, at, status))).collect());
         }
         if event.is_none_or(|e| e.kind == "halt_declared") {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
@@ -129,8 +136,8 @@ impl Standing {
         match event.kind.as_str() {
             "decision_pending" | "gate_urgent" => {
                 let (Some(cards), Some(id)) = (&self.cards, &event.ref_id) else { return WakeDue::Now };
-                let Some((session, asked, queued)) = cards.get(id) else { return WakeDue::Gone };
-                if session != &event.session_id || (*queued && event.kind != "gate_urgent") {
+                let Some((session, asked, status)) = cards.get(id) else { return WakeDue::Gone };
+                if !card_stands(event, session, status) {
                     return WakeDue::Gone;
                 }
                 if event.kind == "decision_pending" && super::util::parse_tray_ts(asked).is_some_and(|at| now - at < chrono::Duration::seconds(5)) {
@@ -1318,7 +1325,7 @@ mod tests {
         let card = ControlEvent { ref_id: Some("q".into()), ..ev("t", "decision_pending") };
         let halt = ControlEvent { ref_id: Some("h".into()), ..ev("t", "halt_declared") };
         let mut look = Standing::default();
-        look.cards = Some(HashMap::from([("q".into(), ("t".into(), at.into(), false))]));
+        look.cards = Some(HashMap::from([("q".into(), ("t".into(), at.into(), "pending".into()))]));
         assert_eq!(look.due(&ev("t", "decision_pending"), now), WakeDue::Now);
         let ms = chrono::Duration::milliseconds;
         assert_eq!(look.due(&halt, now), WakeDue::Now);
@@ -1515,6 +1522,9 @@ mod tests {
         let id = r.storage.control_watch_by_id(w.id).await.unwrap().unwrap().pending_since.unwrap();
         assert_eq!(r.storage.control_event_by_id(id).await.unwrap().unwrap().kind, "gate_urgent");
         assert_eq!(pump(&r.bridge, "c", &mut r.rx).await, [(r.hands, w.id, id)]);
+        let notice = r.storage.messages_for_session("c", None).await.unwrap().into_iter()
+            .find(|m| m.content.contains("watch urgent woke")).unwrap();
+        assert!(notice.content.contains("queued, the reviewer reads it first"), "{}", notice.content);
     }
 
     #[tokio::test]

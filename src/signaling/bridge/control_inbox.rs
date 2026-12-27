@@ -17,7 +17,7 @@
 //! lies above it; one pass over the journal serves every watch.
 use super::application_control::condition_row_visible;
 use super::control_since::{line, longest};
-use super::control_watches::{watch_covers_session, watch_matches};
+use super::control_watches::{card_stands, watch_covers_session, watch_matches, QUEUED_REVIEW};
 use super::*;
 use crate::storage::{condition_event_session, ControlActor, ControlEvent, ControlWatch, SessionTrayEntry, ANSWERED_KIND, EVENT_DETAIL_BYTES, FOR_DRIVER_KIND, JOURNAL_SESSION};
 use anyhow::Context;
@@ -169,11 +169,14 @@ impl SignalingBridge {
         // is a number, whatever its event said.
         let open: Vec<SessionTrayEntry> = sqlx::query_as(
             "SELECT t.* FROM session_tray t JOIN sessions s ON s.id = t.session_id \
-             WHERE t.status = 'pending' AND s.closed_at IS NULL ORDER BY t.urgent_reason IS NULL, t.id",
+             WHERE s.closed_at IS NULL AND (t.status = 'pending' OR (t.status = 'queued' AND EXISTS (\
+                 SELECT 1 FROM control_events e WHERE e.kind = 'gate_urgent' AND e.session_id = t.session_id \
+                 AND e.ref_id = t.choice_id AND e.id <= ?))) ORDER BY t.urgent_reason IS NULL, t.id",
         )
+        .bind(frontier)
         .fetch_all(storage.pool())
         .await?;
-        let card = |id: Option<&str>| open.iter().find(|c| Some(c.choice_id.as_str()) == id);
+        let card = |e: &ControlEvent| open.iter().find(|c| Some(&c.choice_id) == e.ref_id.as_ref() && card_stands(e, &c.session_id, &c.status));
 
         let mut scan = Scan { reached: frontier, ..Scan::default() };
         let (mut at, mut rows) = (from, 0);
@@ -199,7 +202,7 @@ impl SignalingBridge {
                     continue;
                 }
                 let of_a_card = matches!(event.kind.as_str(), "decision_pending" | "gate_urgent");
-                let settled = of_a_card && card(event.ref_id.as_deref()).is_none();
+                let settled = of_a_card && card(&event).is_none();
                 if !by.is_empty() && !settled && !COUNTED_KINDS.contains(&event.kind.as_str()) {
                     scan.listed.push(Taken { event, by });
                 } else if !by.is_empty()
@@ -219,7 +222,7 @@ impl SignalingBridge {
 
         let mut events = Vec::new();
         for taken in scan.listed.iter().take(RENDERED) {
-            events.push(self.inbox_event(storage, &taken.event, card(taken.event.ref_id.as_deref())).await?);
+            events.push(self.inbox_event(storage, &taken.event, card(&taken.event)).await?);
         }
         let open_cards: Vec<(&SessionTrayEntry, Value)> = open
             .iter()
@@ -347,6 +350,11 @@ impl SignalingBridge {
         for (row, summary, cost, reserved) in waiting {
             if reserved { left += cost; }
             if cost > left { continue; }
+            if row.status == "queued" {
+                left -= cost;
+                shown.push(summary);
+                continue;
+            }
             let mut item = self.choice_page(storage, actor, row, &mask, 0, WHOLE_BYTES).await?;
             if item["next_offset_bytes"].is_null() {
                 // The JSON body has already been masked whole, as in choice.
@@ -383,7 +391,10 @@ impl SignalingBridge {
                 add_card(&mut shown, card);
                 return Ok(shown);
             }
-            ("gate_urgent", Some(card)) => shown["choice_id"] = json!(card.choice_id),
+            ("gate_urgent", Some(card)) => {
+                shown["choice_id"] = json!(card.choice_id);
+                if card.status == "queued" { shown["status"] = json!("queued"); }
+            }
             ("halt_declared", _) => {
                 let halt = storage.session_halt_snapshot(&event.session_id).await?;
                 let stands = halt.filter(|h| h.halt_id.is_none() || h.halt_id == event.ref_id);
@@ -439,7 +450,7 @@ impl SignalingBridge {
             ("decision_pending" | "gate_urgent", Some(id)) => storage.get_tray_entry(id).await?,
             _ => None,
         };
-        let open = card.as_ref().filter(|c| c.status == "pending");
+        let open = card.as_ref().filter(|c| card_stands(event, &c.session_id, &c.status));
         let mut shown = self.inbox_event(storage, event, open).await?;
         if shown["text_bytes"].is_number() {
             shown["text"] = json!(clean_line(event.detail.as_deref().unwrap_or(""), DETAIL_BYTES));
@@ -471,7 +482,12 @@ impl SignalingBridge {
             said += &format!(", card {} ({}) {ended}", card.choice_id, card.kind);
         }
         if let Some(card) = open {
-            said += &format!(", card {} ({}), reviewer's read: {}", card.choice_id, card.kind, crate::storage::review_state(card).as_str());
+            said += &format!(", card {} ({}), ", card.choice_id, card.kind);
+            if card.status == "queued" {
+                said += QUEUED_REVIEW;
+            } else {
+                said += &format!("reviewer's read: {}", crate::storage::review_state(card).as_str());
+            }
         }
         if let Some(ends) = word("window_ends") {
             said += &format!(", window ends {ends}");
@@ -508,6 +524,10 @@ pub(super) fn clean_line(text: &str, bytes: usize) -> String {
 /// An open card's fields: what it asks, how the reviewer's read stands
 /// (`review_state`'s own word), and what makes it pressing.
 fn add_card(shown: &mut Value, card: &SessionTrayEntry) {
+    if card.status == "queued" {
+        shown["status"] = json!("queued");
+        shown["note"] = json!(QUEUED_REVIEW);
+    }
     shown["choice_id"] = json!(card.choice_id);
     shown["asks"] = json!(card.kind);
     shown["review"] = json!(crate::storage::review_state(card).as_str());

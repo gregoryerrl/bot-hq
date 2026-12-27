@@ -2,7 +2,7 @@
 //! and ids are offered. The ordinary deliveries and receipts are untouched.
 use super::*;
 use crate::signaling::bridge::{account_mask::AccountMask, control_inbox::clean_line,
-    control_watches::{watch_matches, Standing, WakeDue, WAKE_MIN_GAP}};
+    control_watches::{card_stands, watch_matches, Standing, WakeDue, QUEUED_REVIEW, WAKE_MIN_GAP}};
 use crate::storage::{ControlEvent, ControlWatch};
 use std::collections::HashSet;
 use std::sync::Mutex as SyncMutex;
@@ -321,10 +321,13 @@ async fn news_line(storage: &Storage, events: &[ControlEvent]) -> Result<String>
     let mut detail = format!("{target}: {}", event.kind);
     if is_card(event) {
         if let Some(id) = &event.ref_id {
-            if let Some(card) = storage.get_tray_entry(id).await?.filter(|c| c.status == "pending" && c.session_id == event.session_id) {
-                let review = match crate::storage::review_state(&card) {
-                    crate::storage::ReviewState::Reviewed => ", read by its reviewer",
-                    _ => "",
+            if let Some(card) = storage.get_tray_entry(id).await?.filter(|c| card_stands(event, &c.session_id, &c.status)) {
+                let review = if card.status == "queued" {
+                    format!(", {QUEUED_REVIEW}")
+                } else if crate::storage::review_state(&card) == crate::storage::ReviewState::Reviewed {
+                    ", read by its reviewer".to_owned()
+                } else {
+                    String::new()
                 };
                 let only = if card.user_only_reason.is_some() { ", only the user" } else { "" };
                 let urgent = if card.urgent_reason.is_some() { "urgent " } else { "" };
