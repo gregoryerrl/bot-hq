@@ -3042,23 +3042,28 @@ mod tests {
         let delivered: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM participant_deliveries").fetch_one(storage.pool()).await.unwrap();
         assert_eq!(delivered, 0);
         assert_eq!(storage.control_audit_page(None, None).await.unwrap().iter().filter(|a| a.operation == "events").count(), 4);
-        assert_eq!(page["result"]["markers"].as_array().unwrap().len(), 0, "no marker among those rows");
+        assert_eq!(page["result"]["markers"], json!({}), "no marker among those rows");
         // The journal's loss markers ride a filtered page that excludes them
         // (eyes-2: a filtered read must not consume the only loss evidence).
         journal.gap(3).await;
         let page = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"events","since_id":last,"sessions":["target"],"kinds":["health"],"limit":10})).await.unwrap());
         assert_eq!(page["result"]["events"].as_array().unwrap().len(), 0, "{page}");
-        assert_eq!(page["result"]["markers"][0]["kind"], "journal_gap");
-        assert!(page["result"]["markers"][0]["detail"].as_str().unwrap().starts_with("3 bridge events were dropped before the journal read them"), "{page}");
-        let gap_id = page["result"]["markers"][0]["id"].as_i64().unwrap();
+        let gap = &page["result"]["markers"]["journal_gap"];
+        assert_eq!(gap["count"], 1);
+        assert_eq!(gap["first_at"], gap["last_at"]);
+        let gap_id = gap["last_id"].as_i64().unwrap();
+        assert_eq!(gap["first_id"], gap_id);
+        let replay = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"events","since_id":last,"kinds":["journal_gap"]})).await.unwrap());
+        assert!(replay["result"]["events"][0]["detail"].as_str().unwrap().starts_with("3 bridge events were dropped before the journal read them"), "{replay}");
+        assert_eq!(replay["result"]["markers"], json!({}));
         assert_eq!(page["result"]["next_since_id"], gap_id);
         assert_eq!(page["result"]["scanned"], 1);
         // Retention: once rows below the cursor are gone, the read says so.
         sqlx::query("DELETE FROM control_events WHERE id <= ?").bind(rows[1]["id"].as_i64().unwrap()).execute(storage.pool()).await.unwrap();
         let page = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"events","since_id":0,"limit":10})).await.unwrap());
         assert_eq!(page["result"]["truncated"], true, "{page}");
-        assert_eq!(page["result"]["events"].as_array().unwrap().len(), 3);
-        assert_eq!(page["result"]["markers"].as_array().unwrap().len(), 1);
+        assert_eq!(page["result"]["events"].as_array().unwrap().len(), 2);
+        assert_eq!(page["result"]["markers"]["journal_gap"]["count"], 1);
         // The largest cursor is a legal, empty read.
         let page = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"events","since_id":i64::MAX})).await.unwrap());
         assert_eq!((page["result"]["scanned"].as_u64(), page["result"]["truncated"].as_bool()), (Some(0), Some(false)));

@@ -241,7 +241,7 @@ mod tests {
         }
         let page = control(&r, json!({"action": "events", "kinds": ["halt_declared"], "limit": 100})).await.unwrap();
         let shown = page["events"].as_array().unwrap();
-        assert_eq!((shown.len(), page["markers"].as_array().unwrap().len()), (100, 1), "the gap's own row is a marker and takes no place");
+        assert_eq!((shown.len(), page["markers"]["journal_gap"]["count"].as_u64().unwrap()), (100, 1), "the gap's own row is a marker and takes no place");
         assert!(shown.iter().all(|e| e["detail"].as_str().unwrap().len() <= EVENT_DETAIL_BYTES));
         assert_eq!(shown[0]["detail_bytes"], json!(ready.len()));
         let row = r.storage.halt_event("t", None, i64::MAX).await.unwrap().unwrap();
