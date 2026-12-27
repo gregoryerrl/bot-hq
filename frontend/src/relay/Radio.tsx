@@ -298,7 +298,10 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
             : "The document asked for does not stand here any more; Day lists every one, the done ones too."}
         </p>
       )}
-      {!place && tuned && state.state === "ready" && (
+      {!place && tuned === NO_DRIVER && state.state === "ready" && (
+        <p className="rl-note">{!rest && "Nothing is left without a Driver. "}Pick a station above.</p>
+      )}
+      {!place && tuned && tuned !== NO_DRIVER && state.state === "ready" && (
         <p className="rl-alert" role="alert">
           {title ? `The station “${title}” left the radio.` : `The Driver session asked for (${tuned}) is not open.`}{" "}
           Pick a station above.

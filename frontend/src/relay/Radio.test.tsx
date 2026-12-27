@@ -1615,7 +1615,8 @@ describe("the Driver radio", () => {
     drivers = [{ session_id: "s-b", driver: "s-drv" }];
     act(() => fire("agent:messages:batch", [msg(1, "driver", "text", "x")]));
     await waitFor(() => expect(radio().queryByRole("region", { name: "No Driver" })).toBeNull(), { timeout: 4000 });
-    expect(radio().getByRole("alert")).toHaveTextContent("No Driver");
+    expect(radio().queryByRole("alert")).toBeNull();
+    expect(radio().getByText("Nothing is left without a Driver. Pick a station above.")).toBeInTheDocument();
     expect(radio().queryByRole("tab")).toBeNull();
     const alpha = within(radio().getByRole("region", { name: "Driver of alpha" }));
     fireEvent.click(alpha.getByRole("button", { pressed: false }));

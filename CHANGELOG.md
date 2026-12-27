@@ -27,7 +27,8 @@ station draft. When a card is settled, its draft goes too.
 **Relay keeps the radio tuned while you browse.** Opening a project,
 task or session keeps your station, pane, open card and choice to show
 the stations. If that station disappears, Relay names it and leaves the
-message box closed until you pick a station. A link to a particular
+message box closed until you pick a station. When “No Driver” empties,
+Relay shows a note without raising an alert. A link to a particular
 station, card or document still takes you there.
 
 **A shorter wake notice.** Drivers see the first 200 characters of the
