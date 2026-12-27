@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**The reader checks folder changes inside environment split strings.** Quoted values keep their argument boundaries, and options inside the string get the same checks as options outside it.
+
 **Environment settings no longer hide a folder change.** An assigned value that looks like a program name no longer stops the reader before it checks the wrapper.
 
 **Gates refuse commands that change the filesystem root.** An absolute path inside a different root can point to a different file from the one reviewed.

@@ -3289,7 +3289,11 @@ three stays refused, and so does every form the check does not know.
   bodies account for later words too. The wrapper itself still ends before
   the nested program when checking what else could write a body file.
   The reader follows quoted commands, listed jobs and literal standard input
-  to `parallel`, and simple literal split strings given to `env`. When input
+  to `parallel`, and simple literal split strings given to `env`. It inserts
+  the split words as arguments of the same invocation, keeping redirects
+  with their shell. Two expansions are allowed before the reader treats
+  another split as opaque. An unresolved split also makes relative files
+  on the following command unsafe to resolve in the session folder. When input
   supplies the command and the reader cannot resolve it (including a job
   file), the outward check treats it like an unreadable shell program.
   That includes a fixed shell whose command string contains a job

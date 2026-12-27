@@ -586,13 +586,17 @@ fn wrapper_option(tool: &str, option: &str) -> (bool, Standing) {
             "env" => matches!(key, "unset" | "argv0" | "split-string"),
             _ => matches!(key, "user" | "group" | "prompt" | "close-from" | "host" | "role" | "type" | "other-user" | "command-timeout"),
         };
-        return (value && !long.contains('='), if key == "chdir" { Standing::Unknown } else { Standing::Known });
+        // A split option still present after expand_env was unresolved.
+        // It can change the folder for a separately visible suffix.
+        let uncertain = key == "chdir" || (tool == "env" && key == "split-string");
+        return (value && !long.contains('='), if uncertain { Standing::Unknown } else { Standing::Known });
     }
     let (values, directory) = if tool == "env" { (ENV_VALUE_OPTIONS, 'C') } else { ("ugpCDhrtUTR", 'D') };
     for (index, letter) in option.char_indices().skip(1) {
         if values.contains(letter) {
             let change = if letter == 'R' { Standing::ChangedRoot }
-                else if letter == directory { Standing::Unknown } else { Standing::Known };
+                else if letter == directory || (tool == "env" && letter == 'S') { Standing::Unknown }
+                else { Standing::Known };
             return (index + 1 == option.len(), change);
         }
     }
@@ -641,7 +645,8 @@ impl Cmd {
             }
         }
         // The top-level path scan sees the wrapper, not its child.
-        if self.behind.is_empty() && self.program.contains('/') && self.wrapper_folder() != Standing::Known {
+        if self.behind.is_empty() && self.program.contains('/') && (self.wrapper_folder() != Standing::Known
+            || self.prefix.iter().any(|word| basename(word) == "env") && !self.program.contains(['$', '`'])) {
             files.push(self.program.clone());
         }
         files
@@ -810,7 +815,8 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
         std::iter::once((idx, std::borrow::Cow::Borrowed(seg)))
             .chain(read_without_both_outputs(seg).into_iter().map(move |rest| (idx, std::borrow::Cow::Owned(rest))))
     });
-    for (idx, seg) in readings {
+    for (idx, mut seg) in readings {
+        let unresolved = command_sources::expand_env(&mut seg);
         let seg = seg.as_ref();
         let words = &seg.words;
         // Behind `||` a command may be skipped, and what follows its `&&` runs
@@ -853,18 +859,14 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
             }
         }
         // Wrappers can receive their entire command through an input.
-        let mut unknown = false;
-        for name in ["parallel", "env", "xargs"] {
+        let mut unknown = unresolved.is_some();
+        if starts.is_empty() { starts.extend(unresolved); }
+        for name in ["parallel", "xargs"] {
             let Some(k) = command_sources::wrapper(words, primary, name) else { continue };
             let args = &words[k + 1..];
-            let mut prefix = own_texts(&words[..=k]);
+            let prefix = own_texts(&words[..=k]);
             let (scripts, opaque) = match name {
                 "parallel" => command_sources::parallel_scripts(seg, k, idx, &segs),
-                "env" => match command_sources::env_split(args, &mut prefix) {
-                    ShellScript::Text(script) => (vec![script], false),
-                    ShellScript::Opaque => (vec![], true),
-                    ShellScript::None => continue,
-                },
                 _ => (vec![], command_sources::xargs_program(args)),
             };
             unknown |= opaque || (depth >= MAX_NESTING && !scripts.is_empty());
@@ -2997,6 +2999,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unresolved_env_split_does_not_pin_a_relative_suffix() {
+        for prefix in [r#"env -S "$opts""#, r"env -iS '-C sub\_dir'", r"env --split-string='-C sub\_dir'", "env -S '-S -S' '-C sub'"] {
+            let script = format!("{prefix} sh task.sh");
+            assert!(is_outward(&script), "{script}");
+            assert_eq!(executed_scripts_split(&script), (vec![], vec!["task.sh".to_string()]), "{script}");
+            assert!(wrapper_path_refusal(&script).is_some());
+            let body = format!("{prefix} gh issue comment 5 --body-file note.md");
+            assert_eq!(body_files_out_of_reach(&body), ["note.md"], "{body}");
+            assert!(wrapper_path_refusal(&body).is_some());
+            assert!(crate::policy::tool_gate::match_keyword("Bash", &body, &[]).is_some());
+            assert!(wrapper_path_refusal(&format!("{prefix} sh -c 'sh task.sh'")).is_some());
+        }
+        assert_eq!(wrapper_path_refusal("env -S '-i sh' task.sh"), None);
+    }
+
+    #[test]
+    fn split_words_are_environment_arguments_in_the_same_segment() {
+        for command in [
+            "env -S '-C sub sh task.sh'",
+            "env -iS '-u NAME --chdir=sub python3 task.py'",
+            "env --split-string='-P /bin -C \"sub dir\" -- sh' task.sh",
+            "env -S '-S \"-C sub sh task.sh\"'",
+            "env -S '-C sub' sh task.sh",
+            "env -S '-i -C sub gh issue comment 5 --body-file note.md'",
+        ] {
+            assert!(wrapper_path_refusal(command).is_some_and(|s| s.contains("absolute path")), "{command}");
+        }
+        assert_eq!(body_files_out_of_reach("env -S '-C sub gh issue comment 5 --body-file note.md'"), ["note.md"]);
+        assert_eq!(executed_scripts_split("env -S '-u NAME -P /bin -i -- python3' 'my file.py'").0, ["my file.py"]);
+        assert_eq!(executed_scripts_split("env -S '-i sh' <task.sh").0, ["task.sh"]);
+        assert!(is_outward("env -S '-S -S' 'echo test'"), "a third split stays opaque");
+        assert!(is_outward("env -S 'echo' \"$value\""), "retain uncertainty in the suffix");
+        assert_eq!(executed_scripts_split("env -S '-i ./task.sh'").0, ["./task.sh"]);
+        assert!(!is_outward("env -S '-i -- echo hello'"));
+        assert!(crate::policy::tool_gate::match_keyword("Bash", "env -S '-i -u NAME gh pr ready 1'", &[]).is_some());
+    }
+
+    #[test]
     fn assignments_do_not_end_the_wrapper_walk() {
         for setting in ["PAGER=/bin/cat", "A=1 B=/usr/bin/grep", "A=/bin/echo"] {
             let script = format!("{setting} env -C sub sh task.sh");
@@ -3222,7 +3262,8 @@ mod tests {
     fn command_sources_are_distinct_from_data_arguments() {
         let runs = commands_run("env -C sub -S 'git push'");
         let push = runs.iter().find(|run| run.tool == "git").unwrap();
-        assert_eq!(push.around[0].words, ["env", "-C", "sub"]);
+        assert!(push.around.is_empty());
+        assert_eq!(push.prefix, ["env", "-C", "sub"]);
         for c in [
             "echo 'gh pr ready 1' | parallel",
             "parallel <<'END'\ngh pr ready 1\nEND",

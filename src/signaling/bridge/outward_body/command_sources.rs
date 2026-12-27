@@ -28,60 +28,111 @@ pub(super) fn wrapper(words: &[Word], primary: usize, name: &str) -> Option<usiz
     Some(k)
 }
 
-/// For env's split string, only treat literal quoting and plain words as
-/// shell-like. env has its own escapes, substitutions and comment syntax.
-pub(super) fn env_split(args: &[Word], prefix: &mut Vec<String>) -> ShellScript {
-    let args = own_words(args);
-    let mut at = 0;
-    while let Some(arg) = args.get(at) {
-        let option = at;
-        at += 1;
-        let text = arg.text.as_str();
-        if text == "--" || !text.starts_with('-') {
+/// env inserts split words into its own argument list. Preserve redirect
+/// tokens on the original segment, including a redirect between -S and its
+/// value. Return the wrapper index for a split that must be treated as opaque.
+pub(super) fn expand_env(seg: &mut std::borrow::Cow<'_, Segment>) -> Option<usize> {
+    if !seg.words.iter().any(|w| basename(&w.text) == "env") {
+        return None;
+    }
+    const MAX_SPLITS: usize = 2;
+    let mut uncertain = None;
+    for pass in 0..=MAX_SPLITS {
+        let words = &seg.words;
+        let Some(env) = wrapper(words, super::skips_to_command(words), "env") else {
+            return uncertain;
+        };
+        let mut positions = super::own_positions(words).into_iter().filter(|i| *i > env);
+        loop {
+            let Some(at) = positions.next() else {
+                return uncertain;
+            };
+            let option = &words[at];
+            let text = &option.text;
+            if text == "--" {
+                return uncertain;
+            }
+            if !text.starts_with('-') {
+                if basename(text) == "env" {
+                    continue;
+                }
+                return uncertain;
+            }
+            let short = (!text.starts_with("--"))
+                .then(|| {
+                    text.char_indices()
+                        .find(|(_, c)| super::ENV_VALUE_OPTIONS.contains(*c))
+                })
+                .flatten();
+            let mut retained = None;
+            let attached = if let Some(value) = text.strip_prefix("--split-string=") {
+                Some(value)
+            } else if text == "--split-string" {
+                None
+            } else if let Some((index, 'S')) = short {
+                if index > 1 {
+                    let mut flag = option.clone();
+                    flag.text.truncate(index);
+                    flag.literal_prefix.clone_from(&flag.text);
+                    retained = Some(flag);
+                }
+                text.get(index + 1..).filter(|tail| !tail.is_empty())
+            } else {
+                if super::wrapper_option("env", text).0 {
+                    if positions.next().is_none() {
+                        return uncertain;
+                    }
+                }
+                continue;
+            };
+            let (value, remove) = match attached {
+                Some(value) => (value, None),
+                None => {
+                    let Some(value_at) = positions.next() else {
+                        return Some(env);
+                    };
+                    if !words[value_at].is_literal() {
+                        return Some(env);
+                    }
+                    (words[value_at].text.as_str(), Some(value_at))
+                }
+            };
+            // env's escapes, substitution and comment rules differ from
+            // shell syntax. Only parse the common literal subset.
+            if pass == MAX_SPLITS
+                || !option.is_literal()
+                || value.trim().is_empty()
+                || !quotes_balance(value)
+                || value.contains([
+                    '\\', '$', '#', '\n', '\r', ';', '|', '&', '<', '>', '(', ')', '`',
+                ])
+            {
+                return Some(env);
+            }
+            let mut parts = super::segments(value);
+            let Some(split) = parts.pop() else {
+                return Some(env);
+            };
+            if !parts.is_empty()
+                || split.words.is_empty()
+                || split.words.iter().any(|w| w.op || w.dynamic)
+            {
+                return Some(env);
+            }
+            // Keep the original conservative decision about computed
+            // arguments, while still inspecting the literal split program.
+            if own_words(&words[env + 1..]).iter().any(|w| !w.is_literal()) {
+                uncertain = Some(env);
+            }
+            let words = &mut seg.to_mut().words;
+            if let Some(i) = remove {
+                words.remove(i);
+            }
+            words.splice(at..=at, retained.into_iter().chain(split.words));
             break;
         }
-        let short = (!text.starts_with("--"))
-            .then(|| text.chars().find(|&c| super::ENV_VALUE_OPTIONS.contains(c)))
-            .flatten();
-        let value = if let Some(value) = text.strip_prefix("--split-string=") {
-            value
-        } else if text == "--split-string" || short == Some('S') {
-            match text.split_once('S') {
-                Some((_, tail)) if !tail.is_empty() => tail,
-                _ => {
-                    let Some(word) = args.get(at) else {
-                        return ShellScript::Opaque;
-                    };
-                    at += 1;
-                    &word.text
-                }
-            }
-        } else {
-            at += usize::from(super::wrapper_option("env", text).0);
-            continue;
-        };
-        if value.trim().is_empty()
-            || !quotes_balance(value)
-            || value.contains([
-                '\\', '$', '#', '\n', '\r', ';', '|', '&', '<', '>', '(', ')', '`',
-            ])
-            || args.iter().any(|w| !w.is_literal())
-        {
-            return ShellScript::Opaque;
-        }
-        // Carry the wrapper's earlier options (including the working
-        // directory for a push) into the nested command.
-        prefix.extend(args[..option].iter().map(|w| w.text.clone()));
-        // Trailing arguments remain individual words, even one with spaces.
-        let mut script = value.to_owned();
-        for w in &args[at..] {
-            script.push_str(" '");
-            script.push_str(&w.text.replace('\'', "'\\''"));
-            script.push('\'');
-        }
-        return ShellScript::Text(script);
     }
-    ShellScript::None
+    uncertain
 }
 
 /// xargs has a default echo command. Only input that supplies an executable
