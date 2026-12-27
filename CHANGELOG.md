@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay distinguishes a turn from a tool waiting for a result.** A
+timed halt stays visible while the session waits for a tool. When a
+Driver has a wake scheduled, Standing tells you a message can resume it
+sooner. You can expand the original record of an automatic stop.
+
 **The Desk shows what your Drivers ask under All and Your move.**
 Open a request directly from the list above the work items. The tiles
 keep their order.

@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
 import { useActivityStore } from "../stores/activity";
+import { useChatStore } from "../stores/chat";
 import { useHealthStore } from "../stores/health";
 import RelayApp from "./RelayApp";
 
@@ -49,6 +50,7 @@ const BODY_FILE_GATE = "gh issue comment 5 --body-file /tmp/x.md";
 beforeEach(() => {
   useActivityStore.setState(useActivityStore.getInitialState());
   useHealthStore.setState(useHealthStore.getInitialState());
+  useChatStore.setState(useChatStore.getInitialState());
   closedAt = null;
   rows = [];
   trayRead = "ok";
@@ -95,6 +97,8 @@ beforeEach(() => {
         return docs;
       case "list_session_findings":
         return findings;
+      case "get_session_halt":
+        return halts[0] ?? null;
       case "list_session_halts":
         return halts;
       case "cl_index_search":
@@ -387,6 +391,25 @@ describe("Relay's session page", () => {
     await moveTo("plan");
   });
 
+  it("separates a timed halt, an inactive turn and a tool awaiting its result", async () => {
+    const now = Date.now();
+    halts = [{ session_id: "s-1", declared_by: "hands", reason: "Check again soon.",
+      declared_at: new Date(now - 60000).toISOString(), wake_at: new Date(now + 600000).toISOString() }];
+    renderPage();
+    const roster = within(await screen.findByRole("list", { name: "Who is in this session" }));
+    await screen.findByText(/Check again soon/);
+    act(() => useActivityStore.getState().setActivity("s-1", "awaiting_user", { hands: false }));
+    expect(await roster.findByText("No active turn")).toBeInTheDocument();
+    const call = { id: 11, session_id: "s-1", author: "hands", kind: "tool_use",
+      content: JSON.stringify({ name: "Read", tool_use_id: "lookup" }), created_at: new Date(now).toISOString() };
+    act(() => useChatStore.getState().applyBatch([call]));
+    expect(await roster.findByText(/Awaiting tool result/)).toBeInTheDocument();
+    expect(screen.getByText(/Check again soon/)).toBeInTheDocument();
+    act(() => useChatStore.getState().applyBatch([{ ...call, id: 12, kind: "tool_result" }]));
+    expect(roster.queryByText(/Awaiting tool result/)).toBeNull();
+    expect(roster.getByText("No active turn")).toBeInTheDocument();
+  });
+
   it("says a participant's trouble in words, with since when once an event told it", async () => {
     const heard: [string, (e: unknown) => void][] = [];
     mockListen.mockImplementation(async (event, cb) => {
@@ -396,13 +419,13 @@ describe("Relay's session page", () => {
     renderPage();
     const roster = within(await screen.findByRole("list", { name: "Who is in this session" }));
     const hands = () => roster.getAllByRole("listitem")[0]!;
-    await waitFor(() => expect(hands()).toHaveTextContent("not working"));
+    await waitFor(() => expect(hands()).toHaveTextContent("Turn unknown"));
     const tell = (payload: unknown) =>
       act(() => heard.filter(([e]) => e === "session:agent_health").forEach(([event, cb]) => cb({ event, id: 0, payload })));
     tell({ session_id: "s-1", agent: "hands", health: "stalled" });
     expect(hands()).toHaveTextContent(/silent, possibly stuck since \d/);
     tell({ session_id: "s-1", agent: "hands", health: "running" });
-    expect(hands()).toHaveTextContent("not working");
+    expect(hands()).toHaveTextContent("Turn unknown");
   });
 
   it("has Pause once, among the page's tools, while a turn runs", async () => {

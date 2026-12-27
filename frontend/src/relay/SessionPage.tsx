@@ -26,6 +26,7 @@ import type { DocPlace } from "../lib/docPlace";
 import { driverMoves } from "../lib/heldBy";
 import { authorLabel, participantLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
 import { pausedByLine } from "../lib/pause";
+import { runningTool } from "../lib/runningTool";
 import { formatShort } from "../lib/time";
 import { useStoredPause } from "../hooks/useStoredPause";
 import { useActivityStore } from "../stores/activity";
@@ -156,6 +157,13 @@ export function SessionPage() {
   // open dialog belongs to the session it was opened on, and must not survive
   // a move to another session — a Close confirmed there would close this one.
   return <SessionPageOf key={sessionId} sessionId={sessionId} />;
+}
+
+/** Subscribe only to the outstanding-call flag. An unanswered call does not
+ * show that a process is still running, or that its participant has a turn. */
+function PendingTool({ sessionId, slug }: { sessionId: string; slug: string }) {
+  const waiting = useChatStore((s) => !!runningTool(s.messages[sessionId], slug));
+  return waiting ? " · Awaiting tool result" : null;
 }
 
 function SessionPageOf({ sessionId }: { sessionId: string }) {
@@ -416,7 +424,10 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
                           ? "working"
                           : p.participation_mode === "on_mention"
                             ? "on mention"
-                            : "not working"}
+                            : activity === undefined
+                              ? "Turn unknown"
+                              : "No active turn"}
+                    {p.enabled && state === "running" && <PendingTool sessionId={sessionId} slug={p.slug} />}
                     {p.enabled && state !== "running" && since !== undefined && (
                       <>
                         {" since "}
@@ -436,7 +447,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
       <div className="rl-sessbody rl-hosted rl-skin">
         <section className="rl-sesschat" aria-label="Chat">
           <div className="rl-sesslog">
-            <ChatPane sessionId={sessionId} onViewFile={onViewFile} foldNotices />
+            <ChatPane sessionId={sessionId} onViewFile={onViewFile} foldNotices pendingToolLabel="Awaiting tool result" />
           </div>
           {closed ? (
             <ClosedSessionBar sessionId={sessionId} closedAt={session.data.closed_at!} />

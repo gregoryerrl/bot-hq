@@ -138,7 +138,7 @@ export function RadioChat({ station }: { station: Station }) {
       </p>
     );
   const effect =
-    station.state === "paused"
+    station.resumesItself ? "Message to resume sooner." : station.state === "paused"
       ? "This Driver is paused: a message releases the Pause."
       : station.state === "halted" || station.state === "waking"
         ? "This Driver is halted: a message ends the halt."

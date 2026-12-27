@@ -28,11 +28,13 @@ import { Button } from "./ui/Button";
  */
 export function ToolBurst({
   burst,
+  pendingLabel = "running",
   expanded,
   onToggle,
   onViewFile,
 }: {
   burst: BurstRow;
+  pendingLabel?: string;
   expanded: boolean;
   onToggle: () => void;
   onViewFile?: (path: string) => void;
@@ -79,8 +81,8 @@ export function ToolBurst({
           {failed > 0 && <span className="text-error">{` · ${failed} failed`}</span>}
         </span>
         {running.length > 0 && running[0].use && (
-          <span className="shrink-0 text-primary">
-            running <Elapsed since={running[0].use.created_at} />
+          <span className={pendingLabel === "running" ? "shrink-0 text-primary" : "max-w-[50%] text-primary"}>
+            {pendingLabel} <Elapsed since={running[0].use.created_at} />
           </span>
         )}
       </button>
@@ -97,7 +99,7 @@ export function ToolBurst({
       {expanded && (
         <ol className="mt-1 space-y-1 border-l border-outline-variant pl-3">
           {calls.map((call, i) => (
-            <CallLine key={call.id ?? i} call={call} onViewFile={onViewFile} />
+            <CallLine key={call.id ?? i} call={call} pendingLabel={pendingLabel} onViewFile={onViewFile} />
           ))}
         </ol>
       )}
@@ -139,14 +141,14 @@ function CallText({ call }: { call: ToolCall }) {
   );
 }
 
-function CallLine({ call, onViewFile }: { call: ToolCall; onViewFile?: (path: string) => void }) {
+function CallLine({ call, pendingLabel, onViewFile }: { call: ToolCall; pendingLabel: string; onViewFile?: (path: string) => void }) {
   const [raw, setRaw] = useState(false);
   const path = viewablePath(call);
   const summary = call.result ? firstLine(call.text) : "";
   return (
     <li className="font-code-sm text-code-sm text-on-surface-variant">
       <div className="flex items-start gap-2">
-        <StatusMark call={call} />
+        <StatusMark call={call} pendingLabel={pendingLabel} />
         <span className="min-w-0 flex-1 break-words">
           <CallText call={call} />
           {summary && (
@@ -185,10 +187,10 @@ function CallLine({ call, onViewFile }: { call: ToolCall; onViewFile?: (path: st
   );
 }
 
-function StatusMark({ call }: { call: ToolCall }) {
+function StatusMark({ call, pendingLabel }: { call: ToolCall; pendingLabel: string }) {
   if (isRunning(call)) {
     return (
-      <span className="mt-0.5 flex size-3 shrink-0 items-center justify-center" title="running">
+      <span className="mt-0.5 flex size-3 shrink-0 items-center justify-center" title={pendingLabel}>
         <span className="size-1.5 animate-pulse rounded-full bg-primary" />
       </span>
     );

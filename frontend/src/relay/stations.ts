@@ -49,6 +49,8 @@ export interface Station {
   /** That halt as every Relay surface says it (`lib/standing.ts`), and when a
    *  watch of its own wakes it. */
   haltWords: string | null;
+  /** A watch or timed halt can wake this Driver without a message. */
+  resumesItself?: boolean;
   /** What stands under it. */
   items: WorkItem[];
   yours: StationYours;
@@ -230,7 +232,9 @@ export function stations(input: {
       const yours = stationYours({ sessionId: c.session_id, needs: needs[c.session_id], cards, docs, items });
       const said = newestOwn(c.last, c.slugs, input.turn(c.session_id));
       const wakes = input.wakes?.[c.session_id];
-      const stands = haltWords(needs[c.session_id], true, now);
+      const need = needs[c.session_id];
+      const stands = haltWords(need, true, now);
+      const timed = need?.wakesAt && !need.wakeWaits && !need.approvals && !halt?.driver?.held;
       return [
         {
           sessionId: c.session_id,
@@ -248,6 +252,7 @@ export function stations(input: {
           ),
           saidAt: said?.at ?? null,
           halt,
+          resumesItself: !paused(c.session_id) && !!(wakes || timed),
           haltWords: stands && wakes ? `${stands}, ${wakesWords(wakes, now)}` : stands,
           items,
           yours,

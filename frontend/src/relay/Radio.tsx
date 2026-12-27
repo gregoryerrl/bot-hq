@@ -570,7 +570,13 @@ function DriverRecord({ station, now }: { station: Station; now: number }) {
               </>
             )}
           </small>
-          <p>{h.reason}</p>
+          {station.resumesItself && <p>Message to resume sooner.</p>}
+          {station.resumesItself && h.at_rest ? (
+            <details>
+              <summary>Original record</summary>
+              <p>{h.reason}</p>
+            </details>
+          ) : <p>{h.reason}</p>}
         </section>
       )}
     </>

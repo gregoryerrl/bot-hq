@@ -83,6 +83,7 @@ export function ChatPane({
   sessionId,
   onViewFile,
   foldNotices = false,
+  pendingToolLabel,
 }: {
   sessionId: string;
   /** Opens a file named by a tool call in the session's file viewer (round 8). */
@@ -91,6 +92,7 @@ export function ChatPane({
    *  each with its time, and name no model above a change of it (Relay's
    *  session page). */
   foldNotices?: boolean;
+  pendingToolLabel?: string;
 }) {
   // The mount read is the TAIL, not the whole history (round 8, N2): the
   // largest session held 3,412 rows / 6.5 MB, all of it pulled into one Vec
@@ -340,6 +342,7 @@ export function ChatPane({
                     )}
                     <ToolBurst
                       burst={row}
+                      pendingLabel={pendingToolLabel}
                       expanded={expandedIds.has(row.key)}
                       onToggle={() => onToggleExpand(row.key)}
                       onViewFile={onViewFile}

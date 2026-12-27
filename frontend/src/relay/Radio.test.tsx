@@ -669,6 +669,10 @@ describe("the Driver radio", () => {
       await waitFor(async () => expect(await line()).toHaveTextContent(`, wakes at ${at} — watching the queue`));
       fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
       expect(await radio().findByRole("heading", { name: `At rest, wakes at ${at}` })).toBeInTheDocument();
+      expect(radio().getByText("Message to resume sooner.")).toBeInTheDocument();
+      const original = radio().getByText(resting.reason).closest("details");
+      expect(original).not.toHaveAttribute("open");
+      expect(original).toHaveTextContent("Original record");
     });
 
     it("says it in the one line of a station that is not tuned in, and in Agents", async () => {

@@ -563,6 +563,16 @@ describe("ChatPane", () => {
     expect(screen.getAllByRole("button", { name: /^View / })).toHaveLength(2);
   });
 
+  it("labels an unanswered call in Relay without claiming the job runs", async () => {
+    renderPane({ pendingToolLabel: "Awaiting tool result" });
+    await screen.findByText("hello one");
+    act(() => eventHandlers["agent:messages:batch"]?.({
+      payload: [msg(10, JSON.stringify({ name: "Read", input: {}, tool_use_id: "lookup" }), "tool_use")],
+    }));
+    expect(await screen.findByText(/^Awaiting tool result/)).toBeInTheDocument();
+    expect(screen.queryByText(/^running/)).toBeNull();
+  });
+
   it("marks a tool call running until its result lands", async () => {
     // A five-minute `cargo build --release` and a 20ms `Read` used to render
     // identically, with nothing on screen changing while the build ran.
