@@ -2247,6 +2247,9 @@ impl SignalingBridge {
         command: &str,
         pinned_json: Option<&str>,
     ) -> Result<Vec<String>, (String, String)> {
+        if let Some(reason) = super::outward_body::wrapper_path_refusal(command) {
+            return Err((reason.into(), reason.into()));
+        }
         let pinned = pins_of(pinned_json);
         match self.broken_script_pin(session_id, command, &pinned).await {
             Some((script, BrokenPin::Missing)) => {
@@ -2293,6 +2296,11 @@ impl SignalingBridge {
         command: &str,
         pinned: &std::collections::BTreeMap<String, String>,
     ) -> Option<(String, BrokenPin)> {
+        // Older cards may have recorded a host file in the wrong folder.
+        // Approval refuses these commands before comparing any files.
+        if !pinned.is_empty() && super::outward_body::wrapper_path_refusal(command).is_some() {
+            return None;
+        }
         for (script, then) in pinned {
             match self.script_hash_of(session_id, command, script).await {
                 ScriptHash::Missing => return Some((script.clone(), BrokenPin::Missing)),
@@ -5809,6 +5817,19 @@ mod tests {
         assert_eq!(recorded, Some(now.clone()));
         std::fs::write(elsewhere.path().join("note.md"), "Edited after the read.").unwrap();
         assert_ne!(bridge.body_files_digest("s1", &command).await.unwrap().unwrap(), now);
+    }
+
+    #[tokio::test]
+    async fn changed_root_cannot_pin_a_host_file() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let path = repo.path().join("task.sh");
+        std::fs::write(&path, "echo local").unwrap();
+        let command = format!("sudo --chroot=jail sh '{}'", posix_path(&path));
+        let (pins, _) = bridge.script_pins("s1", &command).await;
+        assert!(!pins.contains_key(&posix_path(&path)));
+        let err = bridge.park_gated_command("s1", "hands", &command).await.unwrap_err();
+        assert!(err.to_string().contains("without the wrapper"));
     }
 
     #[tokio::test]

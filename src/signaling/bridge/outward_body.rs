@@ -570,30 +570,36 @@ const ENV_VALUE_OPTIONS: &str = "uCSaP";
 /// Whether a wrapper option consumes another word and whether it changes
 /// the child's directory. Stop at the first letter that takes a value:
 /// later letters are data, even when they resemble another option.
-fn wrapper_option(tool: &str, option: &str) -> (bool, bool) {
+fn wrapper_option(tool: &str, option: &str) -> (bool, Standing) {
     if !matches!(tool, "env" | "sudo") {
-        return (tool == "exec" && option == "-a", false);
+        return (tool == "exec" && option == "-a", Standing::Known);
     }
     if let Some(long) = option.strip_prefix("--") {
         let key = long.split('=').next().unwrap_or("");
+        if tool == "sudo" && key == "chroot" {
+            return (!long.contains('='), Standing::ChangedRoot);
+        }
         let value = key == "chdir" || match tool {
             "env" => matches!(key, "unset" | "argv0" | "split-string"),
             _ => matches!(key, "user" | "group" | "prompt" | "close-from" | "host" | "role" | "type" | "other-user" | "command-timeout"),
         };
-        return (value && !long.contains('='), key == "chdir");
+        return (value && !long.contains('='), if key == "chdir" { Standing::Unknown } else { Standing::Known });
     }
-    let (values, directory) = if tool == "env" { (ENV_VALUE_OPTIONS, 'C') } else { ("ugpCDhrtUT", 'D') };
+    let (values, directory) = if tool == "env" { (ENV_VALUE_OPTIONS, 'C') } else { ("ugpCDhrtUTR", 'D') };
     for (index, letter) in option.char_indices().skip(1) {
         if values.contains(letter) {
-            return (index + 1 == option.len(), letter == directory);
+            let change = if letter == 'R' { Standing::ChangedRoot }
+                else if letter == directory { Standing::Unknown } else { Standing::Known };
+            return (index + 1 == option.len(), change);
         }
     }
-    (false, false)
+    (false, Standing::Known)
 }
 
 /// Only inspect wrapper options before the program, never its arguments.
-fn changes_directory(prefix: &[String]) -> bool {
+fn wrapper_folder(prefix: &[String]) -> Standing {
     let mut at = 0;
+    let mut folder = Standing::Known;
     while let Some(word) = prefix.get(at) {
         at += 1;
         let tool = basename(word);
@@ -601,17 +607,19 @@ fn changes_directory(prefix: &[String]) -> bool {
         if !matches!(tool, "env" | "sudo" | "exec") { continue; }
         while let Some(option) = prefix.get(at).filter(|s| s.starts_with('-')) {
             let (value, changes) = wrapper_option(tool, option);
-            if changes { return true; }
+            folder = folder.max(changes);
             at += 1 + usize::from(value);
             if option == "--" { break; }
         }
     }
-    false
+    folder
 }
 
 impl Cmd {
-    fn in_wrapper_directory(&self) -> bool {
-        changes_directory(&self.prefix) || self.around.iter().any(|outer| changes_directory(&outer.words))
+    fn wrapper_folder(&self) -> Standing {
+        self.around.iter().fold(wrapper_folder(&self.prefix), |folder, outer| {
+            folder.max(wrapper_folder(&outer.words))
+        })
     }
 
     fn scripts(&self) -> Vec<String> {
@@ -629,7 +637,7 @@ impl Cmd {
             }
         }
         // The top-level path scan sees the wrapper, not its child.
-        if self.behind.is_empty() && self.program.contains('/') && self.in_wrapper_directory() {
+        if self.behind.is_empty() && self.program.contains('/') && self.wrapper_folder() != Standing::Known {
             files.push(self.program.clone());
         }
         files
@@ -639,17 +647,20 @@ impl Cmd {
 /// Refuse before consulting a same-named local file. A wrapper affects
 /// only its child, not a later independent command in the parent shell.
 pub(super) fn wrapper_path_refusal(command: &str) -> Option<&'static str> {
+    let mut relative = false;
     for c in simple_commands(command, 0) {
-        if !c.in_wrapper_directory() { continue; }
+        match c.wrapper_folder() {
+            Standing::Known => continue,
+            Standing::ChangedRoot => return Some("NOT RUN: the command changes its filesystem root. Even absolute paths can name different files. Issue it without the wrapper."),
+            Standing::Unknown => {}
+        }
         let mut bodies = OutwardBodies::default();
         if matches!(c.tool.as_str(), "gh" | "curl") {
             let _ = extract_one(&c.tool, &c.words, &mut bodies);
         }
-        if bodies.files.iter().chain(c.scripts().iter()).any(|p| !is_fixed_path(p)) {
-            return Some("NOT RUN: a wrapper changes the working directory. Give the body file or script by its absolute path.");
-        }
+        relative |= bodies.files.iter().chain(c.scripts().iter()).any(|p| !is_fixed_path(p));
     }
-    None
+    relative.then_some("NOT RUN: a wrapper changes the working directory. Give the body file or script by its absolute path.")
 }
 
 /// The basename of a command word: `/opt/homebrew/bin/gh` → `gh`.
@@ -1269,12 +1280,14 @@ pub(crate) fn leading_folder(command: &str) -> Option<String> {
 
 /// Where the shell stands, as far as bot-hq can follow it, while it walks a
 /// line's commands.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Standing {
     /// In the session's folder, or in the line's [`leading_folder`].
     Known,
     /// After any other `cd` or `pushd`.
     Unknown,
+    /// Strongest uncertainty: even absolute paths change their meaning.
+    ChangedRoot,
 }
 
 impl Standing {
@@ -1320,13 +1333,14 @@ pub(crate) fn body_files_out_of_reach(command: &str) -> Vec<String> {
     for (index, c) in simple_commands(command.trim_start(), 0).iter().enumerate() {
         match c.tool.as_str() {
             "cd" | "pushd" => standing = standing.after_cd(index, leading),
-            "gh" | "curl" if standing == Standing::Unknown || !own_home || c.in_wrapper_directory() => {
-                let standing = if c.in_wrapper_directory() { Standing::Unknown } else { standing };
+            "gh" | "curl" if standing == Standing::Unknown || !own_home || c.wrapper_folder() != Standing::Known => {
+                let standing = standing.max(c.wrapper_folder());
                 // A form the extractor refuses is refused by its own caller.
                 let mut bodies = OutwardBodies::default();
                 let _ = extract_one(&c.tool, &c.words, &mut bodies);
                 out.extend(bodies.files.into_iter().filter(|f| {
-                    if f.starts_with("~/") { !own_home } else { standing == Standing::Unknown && !is_fixed_path(f) }
+                    if standing == Standing::ChangedRoot { true }
+                    else if f.starts_with("~/") { !own_home } else { standing == Standing::Unknown && !is_fixed_path(f) }
                 }));
             }
             _ => {}
@@ -1375,7 +1389,8 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
     let leading = leading_folder(command).is_some();
     let own_home = !sets_home(command);
     let mut note = |standing: Standing, path: &str| {
-        let known = if path.starts_with("~/") { own_home } else { standing == Standing::Known || is_fixed_path(path) };
+        let known = standing != Standing::ChangedRoot &&
+            if path.starts_with("~/") { own_home } else { standing == Standing::Known || is_fixed_path(path) };
         let sink = if known { &mut out } else { &mut after_cd };
         if !sink.iter().any(|s| s == path) {
             sink.push(path.to_string());
@@ -1387,10 +1402,10 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
             standing = standing.after_cd(index, leading);
             continue;
         }
-        let child = if c.in_wrapper_directory() { Standing::Unknown } else { standing };
+        let wrapper = c.wrapper_folder();
         for path in c.scripts() {
-            if looks_like_file(&path) || child == Standing::Unknown && c.in_wrapper_directory() {
-                note(child, &path);
+            if looks_like_file(&path) || wrapper != Standing::Known {
+                note(standing.max(wrapper), &path);
             }
         }
     }
@@ -2976,6 +2991,26 @@ pub(crate) fn replaces_a_body(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_root_invalidates_absolute_paths_too() {
+        for prefix in ["sudo -R jail", "sudo -Rjail", "sudo --chroot=jail", "/usr/bin/sudo --chroot jail",
+                       "sudo -D sub -nR jail", "sudo -u user -R jail", "env -C sub sudo -R jail"] {
+            for path in ["task.sh", "/fixed/task.sh"] {
+                let line = format!("{prefix} sh {path}");
+                assert!(wrapper_path_refusal(&line).is_some_and(|s| s.contains("without the wrapper")), "{line}");
+                let (known, unknown) = executed_scripts_split(&line);
+                assert!(!known.contains(&path.to_string()) && unknown.contains(&path.to_string()), "{line}");
+            }
+            let publish = format!("{prefix} gh issue comment 5 --body-file /fixed/note.md");
+            assert_eq!(body_files_out_of_reach(&publish), ["/fixed/note.md"], "{prefix}");
+            assert!(wrapper_path_refusal(&publish).is_some_and(|s| s.contains("without the wrapper")));
+        }
+        for data in ["echo sudo -R jail", "env -u TEST sh task.sh -R data",
+                     "sudo -u user gh -R example/repo pr view 1", "sudo -p '-R' sh task.sh"] {
+            assert_eq!(wrapper_path_refusal(data), None, "{data}");
+        }
+    }
 
     #[test]
     fn bsd_env_search_path_precedes_the_split_string() {

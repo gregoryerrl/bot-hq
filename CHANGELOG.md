@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Gates refuse commands that change the filesystem root.** An absolute path inside a different root can point to a different file from the one reviewed.
+
 **The reader recognizes the BSD environment search path.** It follows a split command after the search path and still checks a script passed to an interpreter.
 
 **Review checks shell templates in parallel jobs.** A fixed shell name no longer hides a command supplied by job input. Extra arguments to a fixed shell program stay data.
