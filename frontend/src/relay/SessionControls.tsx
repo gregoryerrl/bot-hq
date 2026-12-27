@@ -6,11 +6,11 @@ import { deleteWord, DELETE_TOO, LIST_CHANGED, worktreeLines, type AtClose } fro
 import { pausedByLine } from "../lib/pause";
 import { cn } from "../lib/cn";
 import { formatShort } from "../lib/time";
-import { useActivityStore } from "../stores/activity";
+import { anyBusy, useActivityStore } from "../stores/activity";
 import { PAUSE_DETAIL_WORDS } from "./agentState";
 import { useAim } from "./useAim";
 import { useStanding } from "./useRelayData";
-import { useWorking } from "./useStaged";
+import { busyBySlot } from "../stores/runtime";
 
 const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}.`;
 
@@ -24,7 +24,10 @@ export function useSessionStateLine(sessionId: string) {
   const detail = useActivityStore((s) => s.pauseDetailBySession[sessionId]) ??
     (live === undefined ? runtime?.pause_detail : null);
   const paused = activity === "paused";
-  const working = useWorking(sessionId) || activity === "busy" || activity === "cancelling";
+  // A waiting card outranks busy in the activity word. The roster still
+  // knows who is working. A live empty map supersedes an older snapshot.
+  const busy = useActivityStore((s) => s.busyBySession[sessionId]) ?? (runtime ? busyBySlot(runtime) : undefined);
+  const working = anyBusy(busy) || activity === "busy" || activity === "cancelling";
   const pause = useTauriQuery<SessionPause | null>("get_session_pause", { sessionId }, { enabled: paused });
   const only = onlyYou ? ` (${onlyYou})` : "";
   const waits = [

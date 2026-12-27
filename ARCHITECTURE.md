@@ -1255,7 +1255,9 @@ that opens the Session Settings panel (the per-session policy snapshot).
 For an open session in either shell, a successful `get_session_runtime`
 read with no matching row puts a grey dot and “not running” beside each
 enabled participant. A pending or failed read cannot establish absence.
-Runtime changes refresh the list. Relay keeps the card and halt text beside
+Runtime changes refresh the list. Relay reads busy slots from the snapshot
+until live flags arrive, including an empty set. A pending question can
+coexist with a working participant. Relay keeps the card and halt text beside
 the roster, and classic refreshes the runtime list after its start request.
 A CLOSED session's view is read-only history (round 10): its mount respawns
 nothing (`ensure_session_started` refuses a closed row on every path), and the

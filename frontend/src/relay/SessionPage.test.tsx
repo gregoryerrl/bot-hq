@@ -447,6 +447,26 @@ describe("Relay's session page", () => {
     expect(await head.findByText("Idle.")).toBeInTheDocument();
   });
 
+  it("shows the snapshot's working slot beside a question until live busy flags arrive", async () => {
+    rows = [tray("pending", "choice", "Which view first?")];
+    let runtimes: unknown[] = [];
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd, args) =>
+      cmd === "get_session_runtime" ? Promise.resolve(runtimes) : base(cmd, args),
+    );
+    renderPage();
+    const roster = within(await screen.findByRole("list", { name: "Who is in this session" }));
+    await waitFor(() => expect(roster.getAllByText("not running")).toHaveLength(2));
+    runtimes = [{ session_id: "s-1", activity: "awaiting_user", busy_slots: [0] }];
+    act(() => useHealthStore.setState({ bySession: {} }));
+    expect(await roster.findByText("working")).toBeInTheDocument();
+    const line = document.querySelector(".rl-sessstate");
+    expect(line).toHaveTextContent("1 open card waits for you. A turn is running.");
+    act(() => useActivityStore.getState().setActivity("s-1", "awaiting_user", {}));
+    expect(line).toHaveTextContent(/^1 open card waits for you\.$/);
+    expect(roster.queryByText("working")).toBeNull();
+  });
+
   it("keeps the roster unknown on a failed read after a confirmed absence", async () => {
     let fail = false;
     const base = mockInvoke.getMockImplementation()!;
