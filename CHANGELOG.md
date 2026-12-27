@@ -13,7 +13,7 @@ and in `docs/rebuild-archive/`.
 
 **FOR YOU items always have a tab.** An agent cannot mark an archive name such as `draft@1` as an action item.
 
-**Edits made while a message comes back are kept.** Changing or undoing an answer still works after a failed refresh. A slow refresh can no longer overwrite new typing or bring back words you erased.
+**Edits made while a message comes back are kept.** Changing or undoing an answer still works after a failed refresh. A slow refresh can no longer overwrite new typing or bring back words you erased. If you stage the message again and it goes out immediately, the box clears so you cannot send it twice.
 
 **Agents get a warning before an unsafe document name is saved.** Names longer than 64 characters or containing text that would be masked are refused. Older documents remain readable.
 

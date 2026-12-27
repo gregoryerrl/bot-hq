@@ -78,7 +78,7 @@ export function StageDeliverySync({ onResync }: { onResync?: () => void } = {}) 
     // Check the press's result in turn, even if its reply came after this event.
     const known = client.getQueryData<StagedResponseView | null>(key);
     const empty = known === null;
-    // Answers alone took no words along: a draft beside them was not sent.
+    // Cached answers alone protect a draft unless this box staged words since.
     const answersOnly = !!known && !known.text.trim();
     const active = checks.current;
     const check = {
@@ -120,7 +120,7 @@ export function StageDeliverySync({ onResync }: { onResync?: () => void } = {}) 
       if (!slot && ours) markBox(sessionId, false);
       // ChatInput itself drops the draft key once the press succeeds.
       const current = draft();
-      const clearBox = !slot && !answersOnly && (!empty || !!ours) && before === returned() && attachments === files()
+      const clearBox = !slot && (!answersOnly || !!ours) && (!empty || !!ours) && before === returned() && attachments === files()
         && (words === current || (!!ours && current === null));
       if (clearBox) {
         localStorage.removeItem(draftKeyFor(sessionId));

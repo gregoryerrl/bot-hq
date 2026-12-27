@@ -336,6 +336,60 @@ describe("Providers — the slot-shaped runtime wire", () => {
     useTrayStaging.getState().clear("s2");
   });
 
+  it.each(["restaged", "draft", "taken back"])(
+    "clears only words delivered after cached answers (%s)", async (scenario) => {
+      const sessionId = "beside-" + scenario;
+      let client!: import("@tanstack/react-query").QueryClient;
+      const draft = "bothq:draft:" + sessionId;
+      const picks = [{ choice_id: "q", picked: "Yes" }];
+      const answers = { id: "answers", text: "", picks };
+      let slot: typeof answers | null = scenario === "draft" ? answers : { id: "first", text: "later", picks };
+      if (scenario === "draft") localStorage.setItem(draft, "later");
+      const deliver = () => {
+        slot = null;
+        emit("session:stage_delivered", { session_id: sessionId, choice_ids: ["q"] });
+      };
+      mockInvoke.mockImplementation(async (cmd, args) => {
+        if (cmd === "get_staged_response") return slot;
+        if (cmd === "stage_user_response") {
+          const { text, read } = args as { text: string; read: { held: unknown } };
+          expect(read.held).toEqual(slot);
+          if (text) deliver(); // Before Stage returns or the slot is read again.
+          else slot = answers;
+        }
+        return [];
+      });
+      function Box() {
+        client = useQueryClient();
+        const { inputProps } = useSessionComposer(sessionId, []);
+        return <ChatInput {...inputProps} activity="busy" />;
+      }
+      const page = render(<Providers><Box /></Providers>);
+      const box = page.getByRole("textbox");
+      try {
+        if (scenario !== "draft") {
+          await waitFor(() => expect(box).toHaveValue("later"));
+          fireEvent.click(page.getByRole("button", { name: "Staged" }));
+          await waitFor(() => expect(localStorage.getItem(draft)).toBe("later"));
+        }
+        await waitFor(() => expect(page.getByRole("button", { name: "Stage" })).toBeEnabled());
+        await waitFor(() => expect(client.getQueryData(["get_staged_response", { sessionId }])).toEqual(answers));
+        expect(slot).toEqual(answers);
+        await act(async () => {
+          if (scenario === "restaged") fireEvent.click(page.getByRole("button", { name: "Stage" }));
+          else deliver();
+          await inTurn(sessionId, async () => {});
+        });
+        await waitFor(() => expect(slot).toBeNull());
+        await waitFor(() => expect(box).not.toHaveAttribute("readonly"));
+        expect(box).toHaveValue(scenario === "restaged" ? "" : "later");
+        expect(localStorage.getItem(draft)).toBe(scenario === "restaged" ? null : "later");
+      } finally {
+        localStorage.removeItem(draft);
+      }
+    },
+  );
+
   it.each(["sent", "before reply", "refused", "too late", "took back", "typed since"])(
     "distinguishes a locally staged box from an editable one with an empty cache (%s)", async (scenario) => {
       const { useTrayStaging } = await import("./stores/trayStaging");
