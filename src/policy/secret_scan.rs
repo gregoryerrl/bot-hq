@@ -615,7 +615,8 @@ mod tests {
     /// plugin's text, a library push's words, a relayed peer message, a
     /// task's report, last words, messages and fields, what its session is
     /// started with, review on call; a push line that a hook would note is not
-    /// written down with one).
+    /// written down with one). A session document’s name is checked too.
+    /// A match refuses the write so the name never reaches a tab or journal.
     /// Kept verbatim on purpose: what the user types (`post_to_channel_
     /// verbatim`) and a follow-up the user typed for a task (a controller's
     /// or a review's is stored and handed over redacted: `native::
@@ -754,7 +755,7 @@ mod tests {
             ("signaling/bridge/peer_relay.rs", 1),
             ("signaling/bridge/prod_read_configure.rs", 6),
             ("signaling/bridge/review_reads.rs", 1),
-            ("signaling/bridge/session_docs.rs", 4),
+            ("signaling/bridge/session_docs.rs", 5),
             ("signaling/bridge/tell_driver.rs", 1),
             ("signaling/bridge/tray.rs", 17),
             ("signaling/bridge/turn_digest.rs", 2),
