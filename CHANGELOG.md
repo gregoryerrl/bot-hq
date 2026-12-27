@@ -179,6 +179,14 @@ and in `docs/rebuild-archive/`.
 
 **Relay: small things from the eleventh look.** A halted session's row in Agents begins with how long ago it halted. A session's row in Control says "only you" before its reason, as the other rows do. Where only one kind of thing waits at a station, Standing says its number once. In a session's chat a participant's change of model or effort is drawn calm and by the participant's name, with its list behind "show the whole notice". A long log that is cut inside a code block marked with `~~~` is drawn right.
 
+**Relay: a message taken back stands in one box.** A staged message that you took back at a station stood in the session's own box too, ready to go out a second time. It moves to the box where you took it back. If that box closes before it has the words, the session's box keeps them.
+
+**A chat's yellow lines are its warnings.** Every line of bot-hq's own in a session's chat was yellow. Yellow is now only one that begins with a warning sign, in both interfaces, and it names the participant by its role.
+
+**Relay: a line says from when it is.** A session that works tells its latest line with its age, "before this turn:" where the turn that runs has said nothing yet, and in colour only where it has. A line written before a participant's change of model names no model. The station of a Driver at rest says at what time a watch of its own wakes it, unless something holds that wake back. Agents says of a halt that wakes by itself since when it stands and why, and puts the newest halt first under "Its Driver's move".
+
+**Relay: small things from the twelfth look.** Beside a card that is gone, the Queue says how many others wait in its list. The help of a message box says "Enter stages" beside Stage, and so does the classic box. A watch names the CI run, the path or the process it waits for. Standing at No Driver does not repeat the line above it.
+
 **Relay: five small words and places.** "Show the whole document" in Find in record goes to the match you were at, not to the first of its part. A card that was withdrawn no longer says that it waits for the reviewer. An answered request lists the option you did not pick. The log says when the usage during a Pause was reported.
 
 **Relay: a Driver's Chat has room.** Between the stations and the message box about four lines of it stood in view. A station you are not tuned to takes one line now, or a few where its words are long: its name, whether a card is open there, its state and "Yours". All of the tuned one stays in view. At 1400 by 900 the Chat shows twice as much as before, and in a smaller window more than that. "Yours" is yellow only while something waits on you.
