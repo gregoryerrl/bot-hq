@@ -42,6 +42,7 @@ let busyDone = false;
 let cards: unknown[];
 let haltDriver: unknown = null;
 let haltWakes: string | null = null;
+let haltReason: string;
 let openDocs = 0;
 let moreTasks: unknown[] = [];
 /** The Driver's runtime and its newest own row. */
@@ -56,6 +57,7 @@ beforeEach(() => {
   cards = [];
   haltDriver = null;
   haltWakes = null;
+  haltReason = "pick one";
   runtimeFails = false;
   busyDone = false;
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
@@ -75,7 +77,7 @@ beforeEach(() => {
         if (runtimeFails) throw { kind: "DbError", message: "unreadable" };
         return [driverRun, live("s-busy", busyDone ? "idle" : "busy"), live("s-halt", "idle"), live("s-rest", "paused", "at_rest")];
       case "list_session_halts":
-        return [{ session_id: "s-halt", declared_by: "hands", reason: "pick one", declared_at: "2026-12-21T10:00:00Z", wake_at: haltWakes, driver: haltDriver }];
+        return [{ session_id: "s-halt", declared_by: "hands", reason: haltReason, declared_at: "2026-12-21T10:00:00Z", wake_at: haltWakes, driver: haltDriver }];
       case "list_pending_tray":
         return cards;
       case "get_session_project_info":
@@ -182,6 +184,20 @@ describe("Agents", () => {
     renderAgents();
     const working = within(await main().findByRole("region", { name: "Working" }));
     expect((await working.findByText(/ago/)).parentElement).toHaveTextContent(/ago · before this turn: The install is asked for\.$/);
+  });
+
+  it("shortens a commit's hash in a session's row, and has it whole on hover", async () => {
+    const hash = "0123456789abcdef0123456789abcdef01234567";
+    haltReason = `READY at ${hash}.`;
+    // Longer than a commit's: another number, left as it is.
+    const sum = `${hash}${hash.slice(0, 24)}`;
+    driverLast = { ...driverLast, content: `Installed ${hash}, image ${sum}.` };
+    renderAgents();
+    const note = async (title: string) => (await main().findByText(title)).closest("li")!.querySelector(".rl-anote")!;
+    expect(await note("review the cache")).toHaveTextContent(/ago — READY at 01234567\.$/);
+    expect(await note("review the cache")).toHaveAttribute("title", expect.stringContaining(`READY at ${hash}.`));
+    expect(await note("alpha driver")).toHaveTextContent(`Installed 01234567, image ${sum}.`);
+    expect(await note("alpha driver")).toHaveAttribute("title", expect.stringContaining(`Installed ${hash}, image ${sum}.`));
   });
 
   it("keeps a halted session with an open card under the user's move", async () => {

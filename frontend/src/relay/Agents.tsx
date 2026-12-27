@@ -34,6 +34,10 @@ import { startsBySlot } from "../stores/runtime";
 const sessionPath = relaySessionPath;
 const taskPath = (project: string, task: TaskView) => relayTaskPath(project, task.id);
 
+/** A session's row is short and was cut just before a commit's 40 characters: it
+ *  has the first eight, and the row's title the whole. */
+const shortHashes = (text: string) => text.replace(/\b[0-9a-f]{40}\b/g, (hash) => hash.slice(0, 8));
+
 /** `55 tasks`, and how many of them are not at rest: held, or with a session
  *  that still works or stands at a prompt. */
 function finishedWords(tasks: TaskView[]): string {
@@ -194,7 +198,7 @@ export function Agents() {
                       title={[onlyYouWords(needs.pending, r.session.id), r.note, r.said?.text].filter(Boolean).join(" · ") || undefined}
                     >
                       <OnlyYouOf rows={needs.pending} sessionId={r.session.id} />
-                      {r.note}
+                      {r.note && shortHashes(r.note)}
                       {r.note && r.said && " · "}
                       {r.said?.at && (
                         <>
@@ -202,7 +206,7 @@ export function Agents() {
                           {" · "}
                         </>
                       )}
-                      {r.said?.text}
+                      {r.said && shortHashes(r.said.text)}
                     </span>
                   </Link>
                 </li>
