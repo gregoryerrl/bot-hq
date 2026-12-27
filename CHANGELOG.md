@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Staged stays available after a turn ends.** In a paused or idle
+session, use Staged to take a message back and edit it. After a fast
+delivery, Enter, Send and Stage wait for confirmation or your first edit.
+
 **A delivered message can no longer be sent twice during cleanup.**
 In both interfaces the session composer clears delivered text before
 you can edit it or send it again with Enter or Send.

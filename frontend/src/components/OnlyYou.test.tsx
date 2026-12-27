@@ -68,7 +68,8 @@ beforeEach(() => {
   slot = null;
   resolveReply = () => ({ kind: "resolved" });
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
-  useTrayStaging.setState({ staged: {}, held: {} });
+  // A successful Stage in the previous composer test can leave a delivery mark.
+  useTrayStaging.setState({ staged: {}, held: {}, stagedBox: {} });
   localStorage.clear();
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {

@@ -411,6 +411,10 @@ export function ChatInput({
   const [clearedTick, setClearedTick] = useState(deliveredTick);
   const clearing = clearedTick !== deliveredTick;
   const boxReadOnly = staging || staged || moving || clearing;
+  // A fast delivery can empty the slot before its event arrives. The first
+  // edit releases this mark, so it guards submission but not editing.
+  const awaitingDelivery = useTrayStaging((s) => !!sessionId && !!s.stagedBox[sessionId]);
+  const submitBlocked = boxReadOnly || awaitingDelivery;
   // Rehydrate the box from the backend's staged content (a reload while
   // staged). Only while staged — the box is readOnly then, so this can never
   // fight the user's typing. Only with words: answers staged without a message
@@ -430,7 +434,7 @@ export function ChatInput({
   }, [staged, stagedText]);
 
   const handleStage = async () => {
-    if (!onStage || boxReadOnly) return;
+    if (!onStage || submitBlocked) return;
     const text = value.trim();
     if (!text && stagedAnswers === 0) return;
     setStaging(true);
@@ -495,12 +499,12 @@ export function ChatInput({
   );
   const pausedLine =
     pauseDetail === "turn_in_flight"
-      ? " — a turn is still stopping. Type below to steer, or"
+      ? " — a turn is still stopping."
       : pauseDetail === "stopping"
-        ? " — its stop is still settling. Type below to steer, or"
+        ? " — its stop is still settling."
         : pauseDetail === "exit_unconfirmed"
-        ? " — a runtime was not seen to stop or to exit. Type below to steer, or"
-        : " — agents halted. Type below to steer, or";
+        ? " — a runtime was not seen to stop or to exit."
+        : " — agents halted.";
   // Drop the local "Resuming…" latch once the backend leaves paused.
   useEffect(() => {
     if (!paused) setResuming(false);
@@ -711,7 +715,8 @@ export function ChatInput({
   // keyboard path can call it with its own event and no cast.
   const handleSubmit = async (e: { preventDefault(): void }) => {
     e.preventDefault();
-    if (boxReadOnly) return;
+    // The mark can have landed since the button was drawn.
+    if (submitBlocked || (sessionId && useTrayStaging.getState().stagedBox[sessionId])) return;
     // While the ring runs, submit means STAGE — nothing ever sends mid-turn.
     if (locked) {
       await handleStage();
@@ -775,6 +780,7 @@ export function ChatInput({
             </span>
             {pausedBy && <span> {pausedBy}</span>}
             {pausedLine}
+            {!boxReadOnly && " Type below to steer, or"}
           </span>
           {onResume && (
             <Button
@@ -966,7 +972,11 @@ export function ChatInput({
             }}
             disabled={sending || activity === "cancelling"}
             readOnly={boxReadOnly}
-            title={`Enter to ${locked ? "stage" : "send"} · Shift+Enter for a newline`}
+            title={staged
+              ? "Use Staged to take this message back to edit."
+              : awaitingDelivery
+                ? "Waiting for delivery confirmation. Edit to start a new draft."
+                : `Enter to ${locked ? "stage" : "send"} · Shift+Enter for a newline`}
             className={cn(
               "relative w-full resize-none bg-transparent",
               staged && "opacity-80",
@@ -1002,7 +1012,11 @@ export function ChatInput({
               // Feedback #45: a staged message said where it stood only in a
               // tooltip; the user pressed Pause to be heard.
               <span className="text-primary" data-testid="staged-caption">
-                · your message is queued — it lands when the current turn or orientation ends (Pause interrupts)
+                {paused
+                  ? "· your message is staged: Resume delivers it, Staged gives it back to edit"
+                  : locked
+                    ? "· your message is queued — it lands when the current turn or orientation ends (Pause interrupts)"
+                    : "· your message is staged and not delivered yet"}
               </span>
             )}
             {stagedAnswers > 0 && (
@@ -1011,42 +1025,40 @@ export function ChatInput({
               </Chip>
             )}
           </div>
-          {locked ? (
-            staged ? (
-              <Button
-                type="button"
-                variant="secondary"
-                disabled={checking || clearing}
-                onClick={handleUnstage}
-                className="min-w-[5.5rem]"
-                title="Staged — delivers at the next turn break, with your staged answers. Click to edit."
-              >
-                Staged
-                <CheckIcon className="size-3.5" />
-              </Button>
-            ) : (
-              <Button
-                type="submit"
-                onClick={pressSubmit}
-                variant="primary"
-                disabled={
-                  (!value.trim() && stagedAnswers === 0) ||
-                  !onStage ||
-                  boxReadOnly ||
-                  activity === "cancelling"
-                }
-                className="min-w-[5.5rem]"
-                title="Queue this message — it delivers at the next turn break, never mid-turn. Pause is the interrupt."
-              >
-                {staging ? "Staging…" : "Stage"}
-              </Button>
-            )
+          {staged ? (
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={checking || clearing}
+              onClick={handleUnstage}
+              className="min-w-[5.5rem]"
+              title="Staged — take it back to edit."
+            >
+              Staged
+              <CheckIcon className="size-3.5" />
+            </Button>
+          ) : locked ? (
+            <Button
+              type="submit"
+              onClick={pressSubmit}
+              variant="primary"
+              disabled={
+                (!value.trim() && stagedAnswers === 0) ||
+                !onStage ||
+                submitBlocked ||
+                activity === "cancelling"
+              }
+              className="min-w-[5.5rem]"
+              title="Queue this message — it delivers at the next turn break, never mid-turn. Pause is the interrupt."
+            >
+              {staging ? "Staging…" : "Stage"}
+            </Button>
           ) : (
             <Button
               type="submit"
               onClick={pressSubmit}
               variant="primary"
-              disabled={(!value.trim() && stagedAnswers === 0) || sending || boxReadOnly}
+              disabled={(!value.trim() && stagedAnswers === 0) || sending || submitBlocked}
               // Fixed min-width so the label cycle (Send → Sending… → Send)
               // doesn't dance the layout on every submit.
               className="min-w-[5.5rem]"

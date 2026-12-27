@@ -1,4 +1,5 @@
-import { Profiler } from "react";
+import { Profiler, useState } from "react";
+import { useTrayStaging } from "../stores/trayStaging";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
@@ -483,18 +484,83 @@ describe("ChatInput turn-status + Stop", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it.each(["Send", "Enter", "submit"])("blocks %s while the turn has ended but the slot is still staged", (action) => {
+  it.each(["paused", "idle"] as const)("offers take-back and retry with a message still staged while %s", async (activity) => {
     const onSend = vi.fn();
-    const { rerender } = render(<ChatInput activity="idle" staged stagedText="already sent" onSend={onSend} />);
+    const onUnstage = vi.fn();
+    function Box() {
+      const [staged, setStaged] = useState(true);
+      return <ChatInput activity={activity} staged={staged} stagedText={staged ? "retry this" : null}
+        onSend={onSend} onUnstage={async () => { onUnstage(); setStaged(false); }} />;
+    }
+    render(<Box />);
     const box = screen.getByRole("textbox");
-    const send = screen.getByRole("button", { name: "Send" });
-    if (action === "Send") fireEvent.click(send);
-    else if (action === "Enter") fireEvent.keyDown(box, { key: "Enter" });
-    else fireEvent.submit(box.closest("form")!);
+    expect(box).toHaveValue("retry this");
+    expect(box).toHaveAttribute("readonly");
+    expect(box).toHaveAttribute("title", "Use Staged to take this message back to edit.");
+    if (activity === "paused") expect(screen.queryByText(/Type below to steer/)).toBeNull();
+    expect(screen.getByTestId("staged-caption")).toHaveTextContent(activity === "paused"
+      ? "your message is staged: Resume delivers it, Staged gives it back to edit"
+      : "your message is staged and not delivered yet");
+    expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.submit(box.closest("form")!);
     expect(onSend).not.toHaveBeenCalled();
-    expect(send).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Staged" }));
+    expect(onUnstage).toHaveBeenCalledTimes(1);
+    expect(box).not.toHaveAttribute("readonly");
+    expect(box).toHaveValue("retry this");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledExactlyOnceWith("retry this"));
+  });
+
+  it.each(["Send", "Enter", "submit", "Stage"])("blocks %s after a fast delivery until an edit", async (action) => {
+    const sessionId = "fast-delivery";
+    const onSend = vi.fn();
+    const onStage = vi.fn();
+    const busy = action === "Stage";
+    const { unmount } = render(<ChatInput activity={busy ? "busy" : "idle"} sessionId={sessionId}
+      staged={false} onSend={onSend} onStage={onStage} />);
+    const box = screen.getByRole("textbox");
+    const button = screen.getByRole("button", { name: busy ? "Stage" : "Send" });
+    fireEvent.change(box, { target: { value: "already sent" } });
+    try {
+      act(() => {
+        useTrayStaging.getState().markBox(sessionId, true);
+        // Before React has painted the disabled button.
+        if (action === "Enter") fireEvent.keyDown(box, { key: "Enter" });
+        else if (action === "submit") fireEvent.submit(box.closest("form")!);
+        else fireEvent.click(button);
+      });
+      expect(onSend).not.toHaveBeenCalled();
+      expect(onStage).not.toHaveBeenCalled();
+      expect(button).toBeDisabled();
+      expect(box).not.toHaveAttribute("readonly");
+      fireEvent.change(box, { target: { value: "a newer message" } });
+      expect(useTrayStaging.getState().stagedBox[sessionId]).toBe(false);
+      expect(button).toBeEnabled();
+      fireEvent.click(button);
+      await waitFor(() => expect(busy ? onStage : onSend).toHaveBeenCalledExactlyOnceWith("a newer message"));
+    } finally {
+      unmount();
+      useTrayStaging.getState().markBox(sessionId, false);
+    }
+  });
+
+  it("keeps Staged through the turn end until delivery releases an empty box", () => {
+    const onSend = vi.fn();
+    const view = (busy: boolean) => <ChatInput activity={busy ? "busy" : "idle"} staged stagedText="already sent" onSend={onSend} />;
+    const { rerender } = render(view(true));
+    const box = screen.getByRole("textbox");
+    const button = screen.getByRole("button", { name: "Staged" });
+    rerender(view(false));
+    expect(screen.getByRole("button", { name: "Staged" })).toBe(button);
+    expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.submit(box.closest("form")!);
+    expect(onSend).not.toHaveBeenCalled();
     rerender(<ChatInput activity="idle" deliveredTick={1} onSend={onSend} />);
     expect(box).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     fireEvent.change(box, { target: { value: "a newer message" } });
     fireEvent.keyDown(box, { key: "Enter" });
     expect(onSend).toHaveBeenCalledExactlyOnceWith("a newer message");
