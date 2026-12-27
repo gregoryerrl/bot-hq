@@ -100,12 +100,13 @@ export function RadioChat({ station, onPreview, expanded, position }: {
     atEnd.current = yes;
     setAway(!yes);
   };
-  const newest = `${rows[rows.length - 1]?.id} ${halt?.declared_at}`;
+  // A sliding history window can lose the first row, even when the last
+  // stays put. Both edges affect the position of a message in the middle.
+  const edges = `${rows[0]?.id} ${rows.at(-1)?.id} ${rows.length} ${halt?.declared_at}`;
   const follow = () => {
     const el = pane.current;
     if (el && atEnd.current) el.scrollTop = el.scrollHeight;
   };
-  useLayoutEffect(follow, [newest]);
   useResized(pane, follow);
   // Keep a reader on the same part of the same message when its lines
   // reflow. A reader following the end stays at the end instead.
@@ -128,7 +129,7 @@ export function RadioChat({ station, onPreview, expanded, position }: {
       const box = row.getBoundingClientRect();
       el.scrollTop += box.top - el.getBoundingClientRect().top + box.height * saved.fraction;
     }
-  }, [expanded, !!chat, position]);
+  }, [expanded, edges, !!chat, position]);
   const onScroll = () => {
     const el = pane.current;
     if (el) follows(el.scrollHeight - el.scrollTop - el.clientHeight < AT_END_PX);

@@ -526,6 +526,36 @@ describe("the Driver radio", () => {
       }
     });
 
+    it.each([false, true])("holds the middle message when the first leaves the chat (expanded %s)", async (wide) => {
+      const line = (id: number) => msg(id, "driver", "text", "Entry " + id);
+      messages = [1, 2, 3, 4, 5, 6].map(line);
+      renderRelay();
+      await radio().findByText("Entry 3");
+      if (wide) await expand();
+      const pane = radio().getByLabelText("Chat with this Driver");
+      Object.defineProperties(pane, { clientHeight: { value: 100 }, scrollHeight: { value: 600 } });
+      const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        const top = this.matches(".rl-msg") ? [...pane.querySelectorAll(".rl-msg")].indexOf(this) * 100 - pane.scrollTop : 0;
+        return { top, height: 100, bottom: top + 100 } as DOMRect;
+      });
+      try {
+        pane.scrollTop = 240;
+        fireEvent.scroll(pane);
+        messages = [2, 3, 4, 5, 6, 7].map(line);
+        act(() => fire("session:resync", {}));
+        await radio().findByText("Entry 7");
+        expect(pane.scrollTop).toBe(140);
+        // A change of the first row alone also moves what is being read.
+        messages = [3, 4, 5, 6, 7].map(line);
+        act(() => fire("session:resync", {}));
+        await waitFor(() => expect(radio().queryByText("Entry 2")).toBeNull());
+        expect(pane.scrollTop).toBe(40);
+        expect(radio().getByText("Entry 3").closest(".rl-msg")?.getBoundingClientRect().top).toBe(-40);
+      } finally {
+        box.mockRestore();
+      }
+    });
+
     it("remains escapable if a link asks for a missing station", async () => {
       const router = renderRelay();
       await expand();
