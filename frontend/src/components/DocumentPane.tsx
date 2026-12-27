@@ -655,7 +655,7 @@ function DocArticle({
       {editing && onSave ? (
         <div className="flex flex-col gap-2">
           {putAway && (
-            <p role="status" className="text-sm text-on-surface">
+            <p role="status" className="font-body-md text-body-md text-on-surface">
               This document was put away while you were editing. Save restores it under the same name. The earlier text stays in the archive.
             </p>
           )}
