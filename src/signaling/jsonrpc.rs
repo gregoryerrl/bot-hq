@@ -1728,7 +1728,7 @@ async fn call_tool(
         "session_doc_write" => {
             let slug = arg_required_str(&args, "slug")?;
             // Reject before routing or a diagnostic can quote the name.
-            SignalingBridge::check_agent_doc_name(&slug)
+            SignalingBridge::check_agent_doc_name(&slug, &caller.agent)
                 .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, e.to_string()))?;
             // `body` inline, or `content_path`: a body that already exists on
             // disk (feedback #71 / #77) — a test log the reviewer should be
@@ -7350,6 +7350,24 @@ mod tests {
         assert!(err.message.contains("untagged doc"), "{}", err.message);
         let err = write(json!({"slug": "d", "body": "x", "kind": "reviewed"})).await.unwrap_err();
         assert!(err.message.contains("the one kind is 'user_action'"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_long_handoff_name_belongs_only_to_its_writer_and_is_still_scanned() {
+        let (bridge, s) = two_role_session().await;
+        let mut owner = caller();
+        owner.agent = "a".repeat(57);
+        let name = crate::agents::handoff::doc_slug(&owner.agent);
+        let write = |name: &str| json!({"slug":name,"body":"tomorrow"});
+        tool(&bridge, owner.clone(), "session_doc_write", write(&name)).await.unwrap();
+        assert_eq!(doc_body(&s, &name).await.as_deref(), Some("tomorrow"));
+        let err = tool(&bridge, caller(), "session_doc_write", write(&name)).await.unwrap_err();
+        assert!(err.message.contains("64 characters"));
+        owner.agent.push_str(&format!("-{}", crate::policy::secret_scan::CANARY_ASSIGNMENT));
+        let masked = crate::agents::handoff::doc_slug(&owner.agent);
+        let err = tool(&bridge, owner, "session_doc_write", write(&masked)).await.unwrap_err();
+        assert!(err.message.contains("mask") && !err.message.contains(crate::policy::secret_scan::CANARY_VALUE));
+        assert!(doc_body(&s, &masked).await.is_none());
     }
 
     #[tokio::test]

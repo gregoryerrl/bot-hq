@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Long role names keep their handoff.** The 64-character limit exempts only the writer’s own handoff name. The masking check still applies.
+
 **FOR YOU items always have a tab.** An agent cannot mark an archive name such as `draft@1` as an action item.
 
 **Edits made while a message comes back are kept.** Changing or undoing an answer still works after a failed refresh. A slow refresh can no longer overwrite new typing or bring back words you erased.

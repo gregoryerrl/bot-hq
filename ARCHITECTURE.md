@@ -2708,7 +2708,8 @@ inside a string is read one escape level down.
   again as the backstop for the close card and the queued outward gate. The
   re-ask dedupe compares redacted prompts.
 - **Agent document names.** `session_doc_write` refuses names over 64 characters
-  or with a `find_redactable` match before routing or writing the document.
+  except for a writer's own `handoff-<slug>`. It refuses a `find_redactable`
+  match even on that name, before routing or writing the document.
   The error omits the name. Existing documents remain readable.
 - **Everything else agents write:** session docs (`session_doc_write`,
   `session_doc_write_eyes` — the new text, before an append is composed — and

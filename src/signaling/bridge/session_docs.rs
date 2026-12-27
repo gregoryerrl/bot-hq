@@ -701,8 +701,11 @@ impl SignalingBridge {
 
     /// Names reach tabs and journal identifiers. Refuse an unsafe one
     /// instead of storing it under a different name.
-    pub(crate) fn check_agent_doc_name(name: &str) -> Result<()> {
-        anyhow::ensure!(name.chars().nth(64).is_none(), "a document name is at most 64 characters");
+    pub(crate) fn check_agent_doc_name(name: &str, writer: &str) -> Result<()> {
+        // The role determines this name. Only its own writer can use the
+        // longer name, and the mask still applies to the entire name.
+        anyhow::ensure!(name.chars().nth(64).is_none() || crate::agents::handoff::participant_of(name) == Some(writer),
+            "a document name is at most 64 characters except for your own handoff");
         anyhow::ensure!(crate::policy::secret_scan::find_redactable(name).is_empty(),
             "the document name contains text that would be masked. Choose another name.");
         Ok(())
@@ -759,9 +762,9 @@ impl SignalingBridge {
         append: bool,
         mark: ActionMark,
     ) -> Result<(i64, Option<String>, bool)> {
-        Self::check_agent_doc_name(slug)?;
+        Self::check_agent_doc_name(slug, writer)?;
         if let Some(key) = phase {
-            Self::check_agent_doc_name(key)?;
+            Self::check_agent_doc_name(key, writer)?;
         }
         let retire = matches!(mark, ActionMark::Retire);
         let require_custom = matches!(mark, ActionMark::Add);
@@ -1329,7 +1332,7 @@ impl SignalingBridge {
         let body = crate::policy::secret_scan::redact(body);
         let body: &str = &body;
         let slug = format!("{phase}-eyes");
-        Self::check_agent_doc_name(&slug)?;
+        Self::check_agent_doc_name(&slug, author_slug)?;
         let author = self.participant_display_name(session_id, author_slug).await;
         let heading = match &author {
             Some(name) => format!("### Review findings — {name}"),

@@ -720,7 +720,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                 "properties": {
                     "slug": {
                         "type": "string",
-                        "description": "Name for untagged docs, up to 64 characters. Names that need masking are refused. With a phase, use its name (e.g. 'plan')."
+                        "description": "Name up to 64 characters except your own handoff. Names that need masking are refused. With a phase, use its name (e.g. 'plan')."
                     },
                     "body": {
                         "type": "string",
