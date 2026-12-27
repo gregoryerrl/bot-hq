@@ -38,7 +38,7 @@ impl SignalingBridge {
                 "no Driver directs this session now: no open session that holds control has instructed it. Nothing was sent. What the user should read belongs in your turn's text."
             ),
             Told::NotBefore(at) => anyhow::bail!(
-                "this session has said its share to its Driver (one line a minute, four in an hour): the next one is taken from {at}. Nothing was sent; go on working, or say it in one line then."
+                "Nothing was sent (one line a minute, four an hour). The next line is taken from {at}. Do not wait. Put the rest in your halt reason, which reaches the Driver at once."
             ),
         };
         let driver = event.ref_id.clone().context("a line for the Driver names it")?;
@@ -241,6 +241,7 @@ mod tests {
         // Another participant's line counts as well.
         let refused = r.bridge.tell_driver("t", "eyes", "again").await.unwrap_err().to_string();
         assert!(refused.contains("one line a minute") && refused.contains("taken from 20"), "{refused}");
+        assert!(refused.contains("Do not wait") && refused.contains("halt reason") && refused.contains("at once"), "{refused}");
         for _ in 0..3 {
             later(&r, 61).await;
             tell(&r, "next").await.unwrap();
