@@ -144,6 +144,7 @@ function SessionTileImpl({
             )}
           </div>
           <RelativeTime
+            opened
             iso={session.created_at}
             className="shrink-0 font-code-sm text-code-sm text-on-surface-variant"
           />

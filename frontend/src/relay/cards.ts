@@ -16,6 +16,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { isApproval, isTrayItem } from "../components/HaltBanner";
 import type { ResolveResult, SessionTrayView } from "../lib/bindings";
 import { driverWords, earlierReadWords } from "../lib/cardNotes";
+import { UNKNOWN_PARTICIPANT } from "../lib/participantNames";
 import { plainLine } from "../lib/plainLine";
 import { formatShort, parseUtcMs } from "../lib/time";
 
@@ -121,11 +122,17 @@ export function cardRow(c: Card): { what: string; line: string } {
 
 /** The reviewer's read, as the classic gate says it (`reviewLine`), from the
  *  row's structured state; `null` when there is nothing to say. */
-export function reviewWords(c: Pick<Card, "review_state" | "reviewed_by" | "reviewed_at" | "earlier_read" | "command_text">): string | null {
+export function reviewWords(
+  c: Pick<Card, "review_state" | "reviewed_by" | "reviewed_at" | "earlier_read" | "command_text">,
+  names: Record<string, string> = {},
+): string | null {
+  // A read records the slug, not which model was running at the time.
+  const name = (slug: string) =>
+    Object.hasOwn(names, slug) && names[slug] !== UNKNOWN_PARTICIPANT ? names[slug] : slug;
   switch (c.review_state) {
     case "reviewed": {
       const at = c.reviewed_at ? ` · ${formatShort(c.reviewed_at)}` : "";
-      return c.reviewed_by ? `Reviewed by ${c.reviewed_by}${at}` : `Reviewed${at} — reader not recorded`;
+      return c.reviewed_by ? `Reviewed by ${name(c.reviewed_by)}${at}` : `Reviewed${at} — reader not recorded`;
     }
     case "skipped":
       return "Review skipped — reached you without the reviewer's read (the request says why)";
@@ -134,7 +141,7 @@ export function reviewWords(c: Pick<Card, "review_state" | "reviewed_by" | "revi
     case "not_applicable":
       return c.command_text ? "No reviewer step (push gate) — it parks for you directly" : null;
     default:
-      return earlierReadWords(c.earlier_read);
+      return earlierReadWords(c.earlier_read?.by ? { ...c.earlier_read, by: name(c.earlier_read.by) } : c.earlier_read);
   }
 }
 
@@ -220,6 +227,7 @@ export function ledgerWords(c: Card, titleOf: (sessionId: string) => string, nam
  *  exit code has not begun, goes on, or is older than the codes. */
 export function runFacts(
   c: Pick<Card, "status" | "review_state" | "reviewed_by" | "reviewed_at" | "command_text" | "exit_code">,
+  names?: Record<string, string>,
 ): { read: string | null; ended: string | null; failed: boolean } {
   const read =
     c.review_state === "not_applicable"
@@ -227,7 +235,7 @@ export function runFacts(
       : c.review_state === "queued_for_review"
         ? // A settled card waits for nobody.
           "No reviewer's read was recorded before it was settled"
-        : reviewWords({ ...c, earlier_read: null });
+        : reviewWords({ ...c, earlier_read: null }, names);
   // An allowed run's exit stands in `ledgerWords`.
   const code = c.status === "answered" ? c.exit_code : null;
   // 124 is bot-hq's own time limit, and what `timeout` gives for its.

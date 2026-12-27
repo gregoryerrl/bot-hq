@@ -39,6 +39,12 @@ describe("SessionTile", () => {
     expect(screen.getByText(/Refactor auth flow/i)).toBeInTheDocument();
   });
 
+  it("labels the age as time since opening", () => {
+    const created_at = new Date(Date.now() - 26 * 86400000).toISOString();
+    renderTile({ session: { ...session, created_at } });
+    expect(screen.getByText("Opened 26 d ago")).toHaveAttribute("datetime", created_at);
+  });
+
   it("shows the whole session id, as typed", () => {
     renderTile();
     expect(screen.getByText("s-abcd1234")).toBeInTheDocument();

@@ -12,11 +12,14 @@ import { formatRelative, formatTimestamp, parseUtcMs } from "../lib/time";
 export function RelativeTime({
   iso,
   fallback = "",
+  opened = false,
   className,
 }: {
   iso: string;
   /** Shown when the timestamp is empty or unreadable. */
   fallback?: string;
+  /** On session tiles the age is since opening, not the last message. */
+  opened?: boolean;
   className?: string;
 }) {
   useSharedNow();
@@ -29,7 +32,7 @@ export function RelativeTime({
       title={absolute}
       className={className}
     >
-      {label}
+      {opened && label ? `Opened ${label.replace(/^(\d+)([smhd]) /, "$1 $2 ")}` : label}
     </time>
   );
 }

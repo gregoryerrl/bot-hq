@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Session tiles label the opening time.** In both interfaces, “Opened”
+makes clear that the age is measured from session creation. Relay names
+reviewers by their label or role where known and otherwise keeps the
+recorded name. It leaves out the current model on a past review.
+
 **Control starts with the Driver’s context reading.** The percentage
 says how close the context is to compaction or, when that limit is
 unknown, how much of the window is used. Saved readings show the time

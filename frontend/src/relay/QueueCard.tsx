@@ -73,14 +73,14 @@ export function QueueCard({
   beside?: string;
 }) {
   const queryClient = useQueryClient();
-  const { labels } = useParticipantLabels(card.session_id);
+  const { labels, names } = useParticipantLabels(card.session_id);
   const who = authorLabel(card.agent, labels) || "A participant";
   const kind = cardKind(card);
   const gate = kind === "urgent" || kind === "gate" || kind === "close";
   const close = kind === "close";
   const canonical = isCanonicalMenu(card.options);
   const locked = gate && approveLocked(card);
-  const review = gate ? reviewWords(card) : null;
+  const review = gate ? reviewWords(card, names) : null;
 
   const draft = useCardDraft(card);
   const { busy, text } = draft;

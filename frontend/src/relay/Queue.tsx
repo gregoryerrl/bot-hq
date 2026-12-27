@@ -120,9 +120,8 @@ function Ledger({ sessions, titleOf }: { sessions: SessionInfo[]; titleOf: (id: 
  *  whole with its command; and what became of it. */
 function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: string) => string }) {
   const [open, setOpen] = useState(false);
-  const { read, ended, failed } = runFacts(r);
-  // Only a withdrawal's words name one.
-  const { labels } = useParticipantLabels(r.status === "withdrawn" ? r.session_id : "");
+  const { labels, names } = useParticipantLabels(r.status === "withdrawn" || r.reviewed_by ? r.session_id : "");
+  const { read, ended, failed } = runFacts(r, names);
   const line = cardLine(r);
   // A gate's own Approve and Reject say nothing that its answer does not; a
   // plain request's are what its asker offered.

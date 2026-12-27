@@ -877,6 +877,18 @@ describe("the queue's reads", () => {
     expect(offered(rows[3])).toEqual(["Reject"]);
   });
 
+  it("names a recorded reviewer without inferring a model, and preserves an unknown reader", async () => {
+    pending = [gate({ reviewed_by: "hands" })];
+    const answered = { status: "answered", picked_option: "Approve", answered_at: "2026-12-21T12:00:00Z" };
+    settled = [gate({ ...answered, reviewed_by: "hands" }), gate({ ...answered, choice_id: "other", reviewed_by: "former" })];
+    renderQueue();
+    const label = /^Reviewed by HANDS · /;
+    expect(await screen.findByText(label)).not.toHaveTextContent("Model A");
+    fireEvent.click(screen.getByRole("button", { name: "Answered" }));
+    expect(await screen.findByText(label)).not.toHaveTextContent("Model A");
+    expect(screen.getByText(/^Reviewed by former · /)).toBeInTheDocument();
+  });
+
   it("tells the reviewer's read once on an opened receipt, in the window's clock", async () => {
     const asked = "Run gated command in this session's repo?\n`git push origin feature`\n\nIt publishes the branch.";
     const hosts = "\n\n✅ Review completed by eyes at 10:01Z (Dec 21) — they received the whole text in a turn they completed, and filed nothing blocking.";
