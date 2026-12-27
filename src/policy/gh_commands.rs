@@ -71,8 +71,28 @@ impl GhChange {
     }
 }
 
+/// A literal help request must occupy the entire line. Match the original
+/// text so wrappers, redirects, expansions and option values cannot vanish
+/// in tokenization. Leave explicit gate keywords to the normal matcher.
+pub(crate) fn standalone_help(command: &str) -> bool {
+    let words: Vec<_> = command.split([' ', '\t']).filter(|w| !w.is_empty()).take(5).collect();
+    let builtin = |noun: &str| NOUNS.contains(&noun) || READ_NOUNS.contains(&noun) || noun == "api";
+    match words.as_slice() {
+        ["gh", "help" | "--help"] => true,
+        ["gh", "help", noun] | ["gh", noun, "--help"] => builtin(noun),
+        ["gh", "help", noun, verb] | ["gh", noun, verb, "--help"] => {
+            builtin(noun) && verb.starts_with(|c: char| c.is_ascii_lowercase())
+                && verb.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+        }
+        _ => false,
+    }
+}
+
 /// The `gh` commands `command` runs that are no plain read, in their order.
 pub fn changes(command: &str) -> Vec<GhChange> {
+    if standalone_help(command) {
+        return Vec::new();
+    }
     let runs = commands_run(command);
     let mut found: Vec<GhChange> = runs.iter().filter_map(change).collect();
     if is_redefined(command, &runs) {
@@ -220,6 +240,32 @@ fn basename(word: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_standalone_builtin_help_is_exempt_from_publish_review() {
+        use crate::policy::{read_only_rules, tool_gate, GateMode, GatedKeyword};
+        use crate::signaling::is_outward;
+        for command in [
+            "gh pr ready --help", "gh help pr create", "gh pr create --help",
+            "gh issue comment --help", "gh help", "gh pr --help", "gh --help",
+        ] {
+            assert!(changes(command).is_empty(), "{command}");
+            assert!(!is_outward(command), "{command}");
+            assert!(read_only_rules::command_denial(command).is_none(), "{command}");
+            assert_eq!(tool_gate::match_keyword("Bash", command, &[]), None, "{command}");
+        }
+        for command in [
+            "gh pr comment --body --help", "gh pr ready --repo --help", "gh --repo --help pr create",
+            "gh pr create --help && gh pr ready 5", "echo text | gh help pr create",
+            "gh pr ready --help >out", "gh help pr\ncreate", "gh pr ready --help; echo x",
+            "gh extension-name --help", "gh pr $cmd --help", "xargs gh pr ready --help",
+        ] {
+            assert!(is_outward(command), "{command}");
+            assert_eq!(tool_gate::match_keyword("Bash", command, &[]), Some(GateMode::Gate), "{command}");
+        }
+        let explicit = GatedKeyword { keyword: "gh pr ready".into(), mode: GateMode::Gate };
+        assert_eq!(tool_gate::match_keyword("Bash", "gh pr ready --help", &[explicit]), Some(GateMode::Gate));
+    }
 
     fn said(command: &str) -> Vec<String> {
         changes(command).into_iter().map(|c| c.said).collect()
@@ -493,7 +539,7 @@ mod tests {
             "gh project create", "gh project item-add 1", "gh project delete 1", "gh org set x", "gh browse",
             "gh repo clone o/r", "gh repo fork o/r", "gh repo set-default o/r",
             "gh repo sync", "gh repo edit", "gh release download v1", "gh release upload v1 f",
-            "gh attestation verify x", "gh help", "gh pr create --help", "gh pr", "gh pr --help", "gh copilot suggest x",
+            "gh attestation verify x", "gh help && echo done", "gh pr create --help >out", "gh pr", "gh pr --help | cat", "gh copilot suggest x",
             "gh -- pr view 5",
         ] {
             assert_eq!(said(command).len(), 1, "{command}");

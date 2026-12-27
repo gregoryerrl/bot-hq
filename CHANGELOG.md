@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Standalone GitHub CLI help skips publishing review.** The exception applies only to a literal help request for a built-in command. Explicit gate keywords still apply.
+
 **SSH push cards say where the push runs.** The card explains that approval binds no local commit or ref. A local push on the same line keeps its repository checks.
 
 **Read checks continue past punctuation.** An argument containing only spaces and symbols no longer hides a later write verb or SQL statement.

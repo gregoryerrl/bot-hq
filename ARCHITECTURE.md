@@ -3273,7 +3273,10 @@ three stays refused, and so does every form the check does not know.
 - **`gh` commands are held without a keyword** (`policy/gh_commands.rs`; the
   user's pick of 2026-12-25) unless the verb is `view`, `list`, `status`,
   `checks` or `diff`, the command is `gh search` (his pick of 2026-12-26), or
-  the call is a `gh api` GET. That is a list of reads, not of writes, so a verb
+  the call is a `gh api` GET, or the entire line asks for built-in help
+  (`standalone_help`). The help exception excludes option values, wrappers,
+  redirections and compound commands. Explicit keyword gates still apply.
+  That is a list of reads, not of writes, so a verb
   nobody thought of waits. An `auto_allow` keyword lets a command through only
   when it names it from its beginning in whole words (`gh`, `gh pr`, `gh pr
   comment`); a line with several is held for the first that no keyword names.

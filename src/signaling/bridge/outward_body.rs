@@ -880,6 +880,9 @@ fn shell_script(args: &[Word], seg: &Segment, idx: usize, segs: &[Segment]) -> S
 /// or a shell whose script cannot be read (see [`Cmd::opaque`])? `git push`
 /// is deliberately absent: the pre-push hook owns it end to end.
 pub(crate) fn is_outward(command: &str) -> bool {
+    if crate::policy::gh_commands::standalone_help(command) {
+        return false;
+    }
     simple_commands(command, 0)
         .iter()
         .any(|c| c.opaque || (OUTWARD_TOOLS.contains(&c.tool.as_str()) && !is_gh_api_get(c)))

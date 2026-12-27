@@ -251,6 +251,9 @@ pub fn claude_denial(command: &str, opened: bool) -> Option<Denial> {
 
 /// One denial for each command of the line that has one.
 fn denials(command: &str, for_claude: bool) -> Vec<Denial> {
+    if gh_commands::standalone_help(command) {
+        return Vec::new();
+    }
     let runs = commands_run(command);
     let redefined = gh_commands::is_redefined(command, &runs);
     let judge = |run: RunCommand| {
