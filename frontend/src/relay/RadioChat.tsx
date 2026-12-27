@@ -11,7 +11,7 @@ import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { MessageBox } from "./MessageBox";
 import { RelayMarkdown } from "./RelayMarkdown";
 import { relaySessionPath } from "./shellSetting";
-import { chatRows, saysSomething, withHalt, withReleased, type Station } from "./stations";
+import { chatRows, saysSomething, withHalt, withReleased, type ChatRow, type Station } from "./stations";
 import { haltsSeen } from "./useStations";
 import { readState, useBatchRefresh } from "./useRelayData";
 import { When } from "./When";
@@ -22,6 +22,9 @@ export interface ChatPosition {
   most: boolean;
   anchor: { id: string; fraction: number } | null;
 }
+
+// Synthetic halt ids are reused when a halt is released or ages out.
+const rowKey = (row: ChatRow) => row.halt ? `halt:${row.at}` : `message:${row.id}`;
 
 /** How much of a Driver's record the chat reads: the newest user words and the
  *  newest lines of the Driver itself, however many tool rows stand between. */
@@ -100,9 +103,9 @@ export function RadioChat({ station, onPreview, expanded, position }: {
     atEnd.current = yes;
     setAway(!yes);
   };
-  // A sliding history window can lose the first row, even when the last
-  // stays put. Both edges affect the position of a message in the middle.
-  const edges = `${rows[0]?.id} ${rows.at(-1)?.id} ${rows.length} ${halt?.declared_at}`;
+  // The two history reads can replace interior rows without changing
+  // either end of the conversation or its length.
+  const rowKeys = rows.map(rowKey).join("|");
   const follow = () => {
     const el = pane.current;
     if (el && atEnd.current) el.scrollTop = el.scrollHeight;
@@ -129,7 +132,7 @@ export function RadioChat({ station, onPreview, expanded, position }: {
       const box = row.getBoundingClientRect();
       el.scrollTop += box.top - el.getBoundingClientRect().top + box.height * saved.fraction;
     }
-  }, [expanded, edges, !!chat, position]);
+  }, [expanded, rowKeys, !!chat, position]);
   const onScroll = () => {
     const el = pane.current;
     if (el) follows(el.scrollHeight - el.scrollTop - el.clientHeight < AT_END_PX);
@@ -204,9 +207,9 @@ export function RadioChat({ station, onPreview, expanded, position }: {
         )}
         {chat && !chat.cut && rows.length === 0 && <p className="rl-empty">Nothing said between you and this Driver yet.</p>}
         {rows.map((r) => (
-          <Fragment key={r.id}>
+          <Fragment key={rowKey(r)}>
             {r === chat?.gap && earlier("The Driver's lines before this")}
-            <div data-chat-row={r.id} className={cn("rl-msg", r.slug === null ? "rl-mine" : "rl-theirs")}>
+            <div data-chat-row={rowKey(r)} className={cn("rl-msg", r.slug === null ? "rl-mine" : "rl-theirs")}>
               <small>
                 <b>{r.slug === null ? "You" : r.halt ? by(r.slug) : authorLabel(r.slug, names)}</b>
                 {r.halt && ` ${r === standing ? station.haltWords : "halted"}`} · <When at={r.at} age />

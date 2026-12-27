@@ -526,6 +526,57 @@ describe("the Driver radio", () => {
       }
     });
 
+    // Every visible message occupies 100 px. Start 40 px into the third.
+    function chatLayout(pane: HTMLElement) {
+      Object.defineProperties(pane, { clientHeight: { value: 100 }, scrollHeight: { value: 600 } });
+      return vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        const top = this.matches(".rl-msg") ? [...pane.querySelectorAll(".rl-msg")].indexOf(this) * 100 - pane.scrollTop : 0;
+        return { top, height: 100, bottom: top + 100 } as DOMRect;
+      });
+    }
+
+    it("keeps the reading position when only the interior Driver rows change", async () => {
+      const line = (id: number) => msg(id, "driver", "text", "Entry " + id);
+      words = [1, 7].map((message_id) => ({ message_id, created_at: line(message_id).created_at, text: "User " + message_id }));
+      messages = [2, 3, 4, 5].map(line);
+      renderRelay();
+      await radio().findByText("Entry 3");
+      const pane = radio().getByLabelText("Chat with this Driver");
+      const box = chatLayout(pane);
+      try {
+        pane.scrollTop = 240;
+        fireEvent.scroll(pane);
+        messages = [3, 4, 5, 6].map(line);
+        act(() => fire("session:resync", {}));
+        await within(pane).findByText("Entry 6");
+        expect(within(pane).getByText("Entry 3").closest(".rl-msg")?.getBoundingClientRect().top).toBe(-40);
+      } finally {
+        box.mockRestore();
+      }
+    });
+
+    it("follows a released halt when the next standing halt reuses its synthetic id", async () => {
+      const halt = (reason: string, minute: number) => ({
+        session_id: "s-drv", declared_by: "eyes", reason, declared_at: `2026-12-21T10:0${minute}:00Z`, wake_at: null,
+      });
+      messages = [1, 2, 4, 6].map((id) => ({ ...msg(id, "driver", "text", "Entry " + id), created_at: `2026-12-21T10:0${id}:00Z` }));
+      halts = [halt("First stop", 3)];
+      renderRelay();
+      const pane = await radio().findByLabelText("Chat with this Driver");
+      await within(pane).findByText("First stop");
+      const box = chatLayout(pane);
+      try {
+        pane.scrollTop = 240;
+        fireEvent.scroll(pane);
+        halts = [halt("Next stop", 5)];
+        act(() => fire("session:awaiting_user", { session_id: "s-drv" }));
+        await within(pane).findByText("Next stop");
+        expect(within(pane).getByText("First stop").closest(".rl-msg")?.getBoundingClientRect().top).toBe(-40);
+      } finally {
+        box.mockRestore();
+      }
+    });
+
     it.each([false, true])("holds the middle message when the first leaves the chat (expanded %s)", async (wide) => {
       const line = (id: number) => msg(id, "driver", "text", "Entry " + id);
       messages = [1, 2, 3, 4, 5, 6].map(line);
@@ -533,11 +584,7 @@ describe("the Driver radio", () => {
       await radio().findByText("Entry 3");
       if (wide) await expand();
       const pane = radio().getByLabelText("Chat with this Driver");
-      Object.defineProperties(pane, { clientHeight: { value: 100 }, scrollHeight: { value: 600 } });
-      const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-        const top = this.matches(".rl-msg") ? [...pane.querySelectorAll(".rl-msg")].indexOf(this) * 100 - pane.scrollTop : 0;
-        return { top, height: 100, bottom: top + 100 } as DOMRect;
-      });
+      const box = chatLayout(pane);
       try {
         pane.scrollTop = 240;
         fireEvent.scroll(pane);
