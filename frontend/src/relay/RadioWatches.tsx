@@ -22,20 +22,24 @@ export function parseCondition(w: Pick<WatchView, "condition">): ({ kind: string
   }
 }
 
-/** What a condition waits for (`control_conditions.rs`, `Condition`). */
+/** What a condition waits for (`control_conditions.rs`, `Condition`), by the
+ *  name that tells it from another of its kind. */
 function conditionWords(c: ReturnType<typeof parseCondition>): string {
   switch (c?.kind) {
     case "ci_run": {
-      const what = typeof c.job === "string" ? `the ${c.job} job of a CI run` : "a CI run";
+      const run = typeof c.run_id === "number" ? `CI run ${c.run_id}` : "a CI run";
+      const what = typeof c.job === "string" ? `the ${c.job} job of ${run}` : run;
       const later = typeof c.after_attempt === "number" ? `, attempt ${c.after_attempt + 1} or later` : "";
       return `when ${what} ${c.until === "started" ? "starts" : "ends"}${later}`;
     }
     case "git_ref":
       return `when ${typeof c.ref === "string" ? c.ref : "a git ref"} moves`;
-    case "path":
-      return c.until === "exists" ? "when a file appears" : c.until === "gone" ? "when a file is gone" : "when a file changes";
+    case "path": {
+      const what = typeof c.path === "string" ? c.path : "a file";
+      return `when ${what} ${c.until === "exists" ? "appears" : c.until === "gone" ? "is gone" : "changes"}`;
+    }
     case "process":
-      return "when a process ends";
+      return `when ${typeof c.pid === "number" ? `process ${c.pid}` : "a process"} ends`;
     case "time":
       return typeof c.at === "string" ? `at ${formatShort(c.at)}` : "at a set time";
     case "disk": {

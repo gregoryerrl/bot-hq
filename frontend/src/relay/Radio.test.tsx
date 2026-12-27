@@ -2479,7 +2479,7 @@ describe("the radio's Watches", () => {
     expect(events.getByText(/Kinds: decision_pending/)).toBeInTheDocument();
     expect(events.getByText(/Pending since journal row 42 \(decision_pending\)/)).toBeInTheDocument();
     const ci = within(radio().getByRole("region", { name: "Watch ci" }));
-    expect(ci.getByRole("heading", { name: "Wakes this Driver when a CI run ends" })).toBeInTheDocument();
+    expect(ci.getByRole("heading", { name: "Wakes this Driver when CI run 7 ends" })).toBeInTheDocument();
     expect(ci.getByText(/^Still waiting · gives up /)).toBeInTheDocument();
     fireEvent.click(ci.getByRole("button", { name: /As stored/ }));
     expect(ci.getByText('{"kind":"ci_run","run_id":7}')).toBeInTheDocument();
@@ -2536,7 +2536,11 @@ describe("the radio's Watches", () => {
     );
     const on = (condition: Record<string, unknown>) => say({ condition: JSON.stringify(condition) });
     expect(on({ kind: "git_ref", ref: "main" })).toBe("Wakes this Driver when main moves");
-    expect(on({ kind: "ci_run", run_id: 47 })).toBe("Wakes this Driver when a CI run ends");
+    expect(on({ kind: "ci_run", run_id: 47 })).toBe("Wakes this Driver when CI run 47 ends");
+    expect(on({ kind: "ci_run", run_id: 47, job: "macos", until: "started" })).toBe(
+      "Wakes this Driver when the macos job of CI run 47 starts",
+    );
+    expect(on({ kind: "ci_run" })).toBe("Wakes this Driver when a CI run ends");
     expect(on({ kind: "ci_run", job: "macos", after_attempt: 2 })).toBe(
       "Wakes this Driver when the macos job of a CI run ends, attempt 3 or later",
     );
@@ -2544,7 +2548,11 @@ describe("the radio's Watches", () => {
       "Wakes this Driver when the macos job of a CI run starts",
     );
     expect(on({ kind: "path", until: "gone" })).toBe("Wakes this Driver when a file is gone");
-    expect(on({ kind: "process", pid: 7 })).toBe("Wakes this Driver when a process ends");
+    expect(on({ kind: "path", path: "/tmp/gate.log", until: "gone" })).toBe("Wakes this Driver when /tmp/gate.log is gone");
+    expect(on({ kind: "path", path: "/tmp/gate.log", until: "exists" })).toBe("Wakes this Driver when /tmp/gate.log appears");
+    expect(on({ kind: "path", path: "/tmp/gate.log", until: "changed" })).toBe("Wakes this Driver when /tmp/gate.log changes");
+    expect(on({ kind: "process", pid: 7 })).toBe("Wakes this Driver when process 7 ends");
+    expect(on({ kind: "process" })).toBe("Wakes this Driver when a process ends");
     expect(on({ kind: "time", at: "2026-12-21T10:00:00Z" })).toMatch(/^Wakes this Driver at \S/);
     expect(on({ kind: "disk", path: "/Volumes/work", below_gib: 30 })).toBe(
       "Wakes this Driver when the disk that holds /Volumes/work has less than 30 GiB free",

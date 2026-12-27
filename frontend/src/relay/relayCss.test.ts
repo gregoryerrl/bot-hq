@@ -116,6 +116,8 @@ describe("relay.css", () => {
     expect(body(".relay .rl-qcard")).toMatch(/overflow-wrap: anywhere/);
     expect(body(".relay .rl-qcard")).toMatch(/grid-template-columns: minmax\(0, 1fr\)/);
     expect(body(".relay .rl-files .rl-soft")).toMatch(/white-space: normal/);
+    // A watch names the path it waits for.
+    expect(body(".relay .rl-record h3")).toMatch(/overflow-wrap: anywhere/);
   });
 
   it("sets where a marked card is answered on a line of its own, and its mark on a row in one piece", () => {

@@ -577,7 +577,7 @@
 .relay .rl-outbox .rl-alert,
 .relay .rl-outbox .rl-claim { margin: 8px 0 0; }
 .relay .rl-record { margin: 12px 16px 4px; padding: 11px 13px; border-radius: 10px; background: var(--surf2); }
-.relay .rl-record h3 { margin: 0 0 4px; font-size: 13px; font-weight: 650; color: var(--ink); }
+.relay .rl-record h3 { margin: 0 0 4px; font-size: 13px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
 /* The halt's colour: only on a halt that waits for the user. */
 .relay .rl-record.rl-owed { background: var(--halt-dim); }
 .relay .rl-record.rl-owed h3 { color: var(--halt); }
