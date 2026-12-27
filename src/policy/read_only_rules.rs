@@ -106,6 +106,18 @@ pub const DENIED_TOOL_NAMES: &[&str] = &["Edit", "Write", "NotebookEdit", "Agent
 /// Native delegation is unavailable to every participant.
 pub const NATIVE_DELEGATION_TOOL_NAMES: &[&str] = &["Agent", "Workflow", "Task"];
 
+/// Keep scheduling, communication and workspace changes within bot-hq's turn
+/// and session controls, even for a participant allowed to edit files.
+const OUT_OF_TURN_TOOL_NAMES: &[&str] = &[
+    "ScheduleWakeup", "CronCreate", "CronDelete", "CronList", "RemoteTrigger",
+    "SendMessage", "ListAgents", "PushNotification", "SavePlugin", "ReportFindings",
+    "EnterWorktree", "ExitWorktree",
+];
+
+pub fn claude_participant_denials() -> String {
+    [NATIVE_DELEGATION_TOOL_NAMES, OUT_OF_TURN_TOOL_NAMES].concat().join(" ")
+}
+
 /// Space-joined `Bash(<tool> <verb>:*)` deny patterns for a deny-by-write-verb
 /// tool. Read forms (no listed verb) fall through to allowed `Bash`.
 fn deny_write_verbs(tool: &str, verbs: &[&str]) -> String {
@@ -171,11 +183,7 @@ fn opened_bans() -> Vec<String> {
 /// apply` ([`claude_denial`]), so their whole bans give way to narrower ones.
 /// Without that hook the three stay banned whole.
 pub fn claude_disallowed_tools(opened: bool) -> String {
-    let mut parts: Vec<String> = ["Edit", "Write", "NotebookEdit"]
-        .iter()
-        .chain(NATIVE_DELEGATION_TOOL_NAMES)
-        .map(|s| s.to_string())
-        .collect();
+    let mut parts = vec!["Edit Write NotebookEdit".to_owned(), claude_participant_denials()];
     // `commit` and `push` come before the branch verbs, as the list always
     // read; the rest of the nouns follow it.
     parts.push("Bash(git commit:*)".to_string());
@@ -645,8 +653,8 @@ fn gh_rule(args: &[String]) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// The claude rendering is byte-for-byte what `build_command` shipped
-    /// before the list moved here (`eyes_denies_*` in `agents::spawn` iterate
+    /// The Claude rendering keeps the existing write bans alongside the
+    /// shared exclusions (`eyes_denies_*` in `agents::spawn` iterate
     /// the same consts): static denies, the verb-denied `git branch`, the
     /// full-noun git mutations, the verb-denied `gh` nouns, and `gh api`.
     #[test]

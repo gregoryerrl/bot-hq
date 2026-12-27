@@ -2862,7 +2862,7 @@ fn build_command_with_skill_budget(
         pass_settings(&mut cmd, Value::Object(settings));
     } else {
         cmd.arg("--dangerously-skip-permissions");
-        cmd.args(["--disallowedTools", &crate::policy::read_only_rules::NATIVE_DELEGATION_TOOL_NAMES.join(" ")]);
+        cmd.args(["--disallowedTools", &crate::policy::read_only_rules::claude_participant_denials()]);
 
         // Mechanical backstop for a role that may edit. It runs in bypass mode,
         // where permission prompts are skipped. Bare-name native delegation
@@ -5039,6 +5039,31 @@ mod tests {
     }
 
     #[test]
+    fn claude_excludes_out_of_turn_tools_in_each_posture() {
+        for mut c in [cfg(), eyes_cfg()] {
+            for opened in [false, true] {
+                c.opened_reads = opened;
+                let argv = debug_command(&c);
+                let denied = argv.windows(2).find(|w| w[0] == "--disallowedTools").unwrap()[1]
+                    .split_whitespace().collect::<Vec<_>>();
+                for name in [
+                    "ScheduleWakeup", "CronCreate", "CronDelete", "CronList", "RemoteTrigger",
+                    "SendMessage", "ListAgents", "PushNotification", "SavePlugin", "ReportFindings",
+                    "EnterWorktree", "ExitWorktree",
+                ] {
+                    assert!(denied.contains(&name), "{} opened={opened} exposes {name}", c.agent_name);
+                }
+                for name in [
+                    "Skill", "ToolSearch", "Monitor", "WebFetch", "WebSearch", "TaskStop",
+                    "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskOutput", "TodoWrite", "LSP",
+                ] {
+                    assert!(!denied.contains(&name), "{} opened={opened} loses {name}", c.agent_name);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_delegation_is_removed_for_every_role() {
         for edits in [false, true] {
             let mut c = cfg();
@@ -5122,7 +5147,9 @@ mod tests {
         assert!(!argv.iter().any(|a| a == "--permission-mode"));
         assert!(!argv.iter().any(|a| a == "--allowedTools"));
         let denied = argv.windows(2).find(|w|w[0]=="--disallowedTools").unwrap();
-        assert_eq!(denied[1], "Agent Workflow Task");
+        assert_eq!(denied[1], "Agent Workflow Task ScheduleWakeup CronCreate CronDelete CronList \
+            RemoteTrigger SendMessage ListAgents PushNotification SavePlugin ReportFindings \
+            EnterWorktree ExitWorktree");
         // Brian hits the real Anthropic API, which tolerates the system-role
         // message claude-code injects from plugin SessionStart hooks, so he
         // does NOT need --bare (and would lose CLAUDE.md/LSP if he had it).

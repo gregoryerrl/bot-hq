@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Claude Code participants start with fewer tools.** Sessions omit twelve
+native tools that can schedule work, communicate outside the session record,
+save plugins or switch worktrees. Monitoring, task tracking and search stay
+available under the same permissions.
+
 **Claude Code starts with shorter skill descriptions.** In sessions, the
 skill list gets an 8,000-character budget by default. You can still call
 every skill. An explicit budget takes precedence. Planner tasks are unchanged.

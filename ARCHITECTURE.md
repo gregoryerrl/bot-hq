@@ -113,6 +113,13 @@ inventory. bot-hq's own managed helpers (`delegate_tasks`, `helper_result`, the
 ignored wherever a role's capabilities are applied, and dropped when the role
 is saved (the Roles tab, a controller's `save_role`).
 
+**Claude tools outside the turn ring.** Both permission paths use the same
+`--disallowedTools` entries for native delegation and for scheduling, remote
+triggers, messaging, agent discovery, notifications, plugin saving, reporting
+and worktree switching. The exact names live in `policy::read_only_rules`.
+This affects newly launched classic Claude participants. The prompt gate still
+checks self-started turns, including those from monitors and background jobs.
+
 ### One agent backend
 
 `spawn_session_handle`'s per-participant loop has no branch: every participant goes through
