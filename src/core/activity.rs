@@ -159,6 +159,15 @@ struct SaidLines {
     bytes: usize,
 }
 
+impl SaidLines {
+    /// Whether a call belongs here while the turn `epoch` is dealt. A judged
+    /// account stands for calls with no turn dealt too: the pump lowers the
+    /// turn's mark right after it read the account.
+    fn is_of(&self, epoch: Option<u64>) -> bool {
+        self.epoch == epoch || (epoch.is_none() && self.judged)
+    }
+}
+
 /// What a turn said (`say`) besides its text, read once at its end.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Said {
@@ -925,7 +934,7 @@ impl ActivityTracker {
     pub(crate) fn take_line(self: &Arc<Self>, slug: &str) -> Option<SaidLine> {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let epoch = g.busy_epochs.get(slug).copied();
-        if g.said.get(slug).is_some_and(|account| account.epoch != epoch) {
+        if g.said.get(slug).is_some_and(|account| !account.is_of(epoch)) {
             g.said.remove(slug);
         }
         let account = g.said_by(slug, epoch);
@@ -947,7 +956,7 @@ impl ActivityTracker {
     /// here on, is charged to no turn.
     pub(crate) fn end_said(&self, slug: &str, epoch: Option<u64>) -> Said {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if g.said.get(slug).is_none_or(|account| account.epoch != epoch) {
+        if g.said.get(slug).is_none_or(|account| !account.is_of(epoch)) {
             // The late end of a turn before says nothing of the one that runs.
             if g.busy_epochs.get(slug).copied() != epoch {
                 return Said::default();

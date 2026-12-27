@@ -191,9 +191,9 @@ mod said_in_the_turn {
         assert_eq!(s.ends("pass_turn", json!({})).await, TurnEnding::Passed, "said while no turn was dealt");
     }
 
-    /// Between the judged end of a turn and its lowered busy mark a call still
-    /// belongs to that turn: it has what is left of its lines, not eight new
-    /// ones, and what it says is charged to nobody.
+    /// A call after the judged end of a turn still belongs to that turn, before
+    /// and after the pump lowers its busy mark: it has what is left of its
+    /// lines, not eight new ones, and what it says is charged to nobody.
     #[tokio::test]
     async fn an_ended_turn_has_no_new_lines_until_the_next_deal() {
         let s = Saying::new().await;
@@ -204,20 +204,31 @@ mod said_in_the_turn {
             }
             let said = s.activity.end_said("hands", Some(epoch));
             assert_eq!((said.bytes, said.undecided), (before * 10, false));
-            for _ in before..LINES_A_TURN as usize {
+            s.activity.take_line("hands").unwrap().stored(300);
+            assert_eq!(s.activity.end_said("hands", Some(epoch)), Default::default(), "judged once");
+            // As the pump does right after it has judged the turn.
+            assert!(s.activity.clear_busy_for_epoch("hands", Some(epoch)));
+            for _ in before + 1..LINES_A_TURN as usize {
                 s.activity.take_line("hands").unwrap().stored(300);
             }
             assert!(s.activity.take_line("hands").is_none(), "turn {epoch}, which said {before} lines before its end");
-            assert_eq!(s.activity.end_said("hands", Some(epoch)), Default::default(), "judged once");
+            assert_eq!(s.activity.end_said("hands", None), Default::default());
+            assert!(s.activity.take_line("hands").is_none(), "an end without a deal opens nothing");
         }
         s.deal(3);
         assert_eq!(s.activity.end_said("hands", Some(3)), Default::default(), "charged to nobody");
         s.deal(4);
         assert_eq!(s.activity.take_line("hands").unwrap().left(), LINES_A_TURN - 1);
+        // A turn the runtime starts by itself has lines of its own.
+        assert_eq!(s.activity.end_said("hands", Some(4)), Default::default());
+        assert!(s.activity.clear_busy_for_epoch("hands", Some(4)));
+        s.activity.set_busy_slug("hands", true);
+        assert_eq!(s.activity.take_line("hands").unwrap().left(), LINES_A_TURN - 1);
+        s.deal(5);
         // The late end of an earlier turn closes nothing of this one.
         s.activity.take_line("hands").unwrap().stored(7);
-        assert_eq!(s.activity.end_said("hands", Some(3)), Default::default());
-        assert_eq!(s.activity.end_said("hands", Some(4)).bytes, 7);
+        assert_eq!(s.activity.end_said("hands", Some(4)), Default::default());
+        assert_eq!(s.activity.end_said("hands", Some(5)).bytes, 7);
     }
 
     /// A line that waits for the database when its session is paused, or its
