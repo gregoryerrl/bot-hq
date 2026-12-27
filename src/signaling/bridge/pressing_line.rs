@@ -247,12 +247,14 @@ impl SignalingBridge {
             }
             let allowed = self.line_allowed(&storage, session, &offer.turn, &offer.sender, &offer.proof).await;
             checked.push((id, allowed));
+            self.reached("line checked");
         }
         // Commit the entire group together. No await or file operation under
         // the book lock. A parallel caller may have taken the lines already.
         let mut output = String::new();
         let mut book = self.lines.by_session.lock().unwrap_or_else(|e| e.into_inner());
         let Some(rows) = book.get_mut(session) else { return output };
+        let blocked = checked.iter().any(|(_, allowed)| allowed.is_err());
         for (id, allowed) in checked {
             let Some(row) = rows.get_mut(&id) else { continue };
             let Line::Offered(offer) = row else { continue };
@@ -260,6 +262,7 @@ impl SignalingBridge {
                 *row = Line::Queued(why.to_string());
                 continue;
             }
+            if blocked { continue; }
             let sep = if output.is_empty() { "" } else { "\n\n" };
             if output.len() + sep.len() + offer.frame.len() > budget {
                 break;

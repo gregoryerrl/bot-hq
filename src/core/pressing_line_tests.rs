@@ -263,3 +263,29 @@ async fn pressing_line_only_rides_for_the_called_holder() {
     assert!(h.f.state.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current")).await.is_empty());
     h.f.end().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pressing_line_group_waits_if_a_word_is_staged_between_checks() {
+    let (h, runtime) = working().await;
+    let first = offered(&h).await;
+    let bridge = &h.f.state.bridge;
+    bridge.age_line_for_test("s1").await;
+    let second = h.rpc(press("s1", "second", "Then continue.")).await.unwrap()["result"]["message_id"].as_i64().unwrap();
+    assert_eq!(receipt(&h, second).await["next_tool"]["state"], "offered");
+    let core = h.f.state.clone();
+    bridge.at("line checked", move || {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(core.stage_user_response("s1", "wait", vec![], None)).unwrap();
+        });
+    });
+    let got = bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current")).await;
+    assert!(got.is_empty(), "the earlier check cannot release a partial group: {got}");
+    assert_eq!(receipt(&h, first).await["next_tool"]["state"], "offered");
+    let later = receipt(&h, second).await;
+    assert_eq!(later["next_tool"]["state"], "queued_only");
+    assert!(later["next_tool"]["why"].as_str().unwrap().contains("staged"));
+    h.f.state.unstage_user_response("s1", None).await.unwrap();
+    let got = bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current")).await;
+    assert!(got.contains("Wait for my change.") && !got.contains("Then continue."), "{got}");
+    h.f.end().await;
+}

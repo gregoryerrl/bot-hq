@@ -1438,8 +1438,10 @@ when the early copy cannot travel. A retry of the same request never offers
 a second copy. `rides` says whether the called participant holding the turn
 has an offer, and `why` explains a miss. The host checks the child, turn,
 Driver's authority, unread user input, staged words and picks, Pause, halt,
-hold, approval and meeting again when the hook asks. A permitted claim takes
-the waiting lines in order, within the context budget. An empty hint beside
+hold, approval and meeting again when the hook asks. If any check fails, the
+hook takes no lines. The blocked lines stay in the ordinary queue and the
+others stay offered. A permitted claim takes the waiting lines in order,
+within the context budget. An empty hint beside
 Claude's handoff reminder avoids a request on most calls. Codex learns that
 a line waits from its posture reply and asks only after the gate passes.
 The child label identifies a process, never a grant. The host also matches
