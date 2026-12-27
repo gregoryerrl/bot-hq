@@ -74,6 +74,8 @@ mod retrieval_events;
 mod session_direction;
 pub use session_direction::{answer_detail, answer_parts, held_by, hold_owner, AuditedDirection, DirectedBy, DrivenSession};
 mod session_docs;
+mod document_settlements;
+pub use document_settlements::SettledDocument;
 mod session_pauses;
 pub use session_pauses::{PausedBy, SessionPause, PAUSED_BY_CONTROLLER, PAUSED_BY_USER};
 mod session_history;

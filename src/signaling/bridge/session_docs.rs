@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::storage::MarkRetired;
+use anyhow::Context;
 
 /// Resolve the storage slug for a doc write. Phase-tagged docs are keyed by
 /// their phase, so there is exactly ONE rewritable doc per IPAV phase: an
@@ -946,6 +947,59 @@ impl SignalingBridge {
                 Ok((id, marked))
             }
         }
+    }
+
+    /// A settlement changes only the list, never the session's direction or ring.
+    pub(super) async fn control_settle_document(
+        &self, claim: &super::control_claim::ControlClaim, audit: i64, id: Option<i64>,
+        slug: &str, updated_at: &str, why: &str,
+    ) -> Result<serde_json::Value> {
+        use crate::storage::DirectedBy;
+        anyhow::ensure!(
+            !why.trim().is_empty() && why.chars().count() <= 300
+                && !why.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+            "give one line of 1 to 300 characters saying why"
+        );
+        let storage = self.storage_handle().await.context("storage unavailable")?;
+        let addresses = super::account_mask::AccountMask::read(&storage).await?;
+        let masked = |text: String| {
+            let clean = crate::policy::secret_scan::redact_string(text);
+            addresses.string(&clean).unwrap_or(clean)
+        };
+        let why = masked(why.trim().into());
+        let (session, actor) = (claim.target(), &claim.actor);
+        // A custom name is data, even when it looks like a second chat row.
+        // Use the exact slug only as the document key.
+        let shown = masked(slug.into())
+            .replace(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'), " ")
+            .replace(['“', '”'], "\"");
+        let notice = masked(format!("Driver {} of {} took “{shown}” off the user's list: {why}. The user can put it back for seven days.",
+            actor.slug, actor.session_id));
+        let mut tx = self.begin_session_control(claim, session).await?;
+        if session != actor.session_id {
+            anyhow::ensure!(!Storage::session_holds_controller_on(&mut tx, session).await?,
+                "the session holds a controller of its own");
+            anyhow::ensure!(Storage::session_directed_by_on(&mut tx, session).await? == DirectedBy::Controller(actor.session_id.clone()),
+                "only the Driver that directs this session can take a document off the list");
+        }
+        Storage::settle_document_on(&mut tx, session, slug, id, updated_at, &why, audit).await?;
+        let message = sqlx::query("INSERT INTO messages (session_id, origin, kind, content, author, created_at) VALUES (?, 'system', 'system_notice', ?, 'user', ?)")
+            .bind(session).bind(notice).bind(crate::storage::now_utc()).execute(&mut *tx).await?.last_insert_rowid();
+        claim.check(self)?;
+        tx.commit().await?;
+        self.notify_message_persisted(Arc::from(session), message);
+        self.notify_doc_changed(session, None);
+        self.tell_user_action(session, slug, &actor.slug, UserActionChange::Settled { source: actor.session_id.clone(), why });
+        Ok(serde_json::json!({"status":"settled", "session_id":session, "slug":slug}))
+    }
+
+    /// The user's own press, available only through the window.
+    pub async fn put_document_back(&self, id: i64, audit_id: i64) -> Result<()> {
+        let storage = self.storage_handle().await.context("storage unavailable")?;
+        let (session, slug) = storage.restore_settled_document(id, audit_id).await?;
+        self.notify_doc_changed(&session, None);
+        self.tell_user_action(&session, &slug, USER_WRITER, UserActionChange::Restored);
+        Ok(())
     }
 
     /// The USER's Done, or Not done, on a FOR YOU document (Relay's Day);

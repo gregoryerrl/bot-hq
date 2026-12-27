@@ -365,6 +365,9 @@ mod hold_tests;
 #[path = "card_note_tests.rs"]
 mod card_note_tests;
 
+#[path = "settlement_tests.rs"]
+mod settlement_tests;
+
 #[path = "deliver_tests.rs"]
 mod deliver_tests;
 

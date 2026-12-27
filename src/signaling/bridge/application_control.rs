@@ -80,6 +80,7 @@ pub(crate) enum AppControlRequest {
     ActionItems {
         before_id: Option<i64>,
     },
+    SettleDocument { session_id: String, slug: String, updated_at: String, why: String },
     History {
         session_id: String,
         #[serde(default)]
@@ -189,6 +190,7 @@ impl AppControlRequest {
             Self::Note { .. } => (crate::storage::CARD_NOTE, None),
             Self::Sessions { .. } => ("sessions", None),
             Self::ActionItems { .. } => ("action_items", None),
+            Self::SettleDocument { session_id, .. } => ("settle_document", Some(session_id)),
             Self::Session { session_id, .. } => ("session", Some(session_id)),
             Self::Halt { session_id, .. } => ("halt", Some(session_id)),
             Self::History { session_id, .. } => ("history", Some(session_id)),
@@ -432,6 +434,7 @@ impl SignalingBridge {
             AppControlRequest::Admin { request } if request.identity().2 => Some(self.control_message_ticket(actor.clone(), proof, request.identity().1.unwrap_or(source_session).to_string()).await?),
             AppControlRequest::Pause { session_id } | AppControlRequest::Close { session_id, .. } | AppControlRequest::Reopen { session_id } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
             AppControlRequest::Create { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
+            AppControlRequest::SettleDocument { session_id, .. } |
             AppControlRequest::Start { session_id } | AppControlRequest::Resume { session_id } | AppControlRequest::Hold { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
             AppControlRequest::Send { session_id, .. } => Some(
                 self.control_message_ticket(actor.clone(), proof, session_id.clone())
@@ -460,10 +463,17 @@ impl SignalingBridge {
             ),
             _ => None,
         };
+        // A delete and recreation under the same slug while the audit waits
+        // must not substitute a different document, even at the same time.
+        let document_id = if let AppControlRequest::SettleDocument { session_id, slug, .. } = &request {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM session_documents WHERE session_id = ? AND slug = ?")
+                .bind(session_id).bind(slug).fetch_optional(storage.pool()).await?
+        } else { None };
         let audit = storage
             .start_control_audit(&actor, target.as_deref(), operation)
             .await?;
         let _admission = match &request {
+            AppControlRequest::SettleDocument { .. } |
             AppControlRequest::Create {..} | AppControlRequest::Reopen {..} | AppControlRequest::Start {..} | AppControlRequest::Resume {..} | AppControlRequest::Hold {..} |
             AppControlRequest::Answer {..} | AppControlRequest::Send {..} | AppControlRequest::ChangeParticipant {..} | AppControlRequest::CancelParticipantChange {..} => {
                 match self.restart_barrier.admit() {
@@ -503,6 +513,8 @@ impl SignalingBridge {
                 }
             }
             AppControlRequest::Hold { session_id, reason } => self.control_hold(&session_id, reason, claim.as_ref().unwrap()).await,
+            AppControlRequest::SettleDocument { slug, updated_at, why, .. } =>
+                self.control_settle_document(claim.as_ref().unwrap(), audit, document_id, &slug, &updated_at, &why).await,
             // A start's futures stay out of the stack frame of every RPC.
             AppControlRequest::Send { session_id, request_id, text, deliver: Some(super::control_deliver::Deliver::Now) } => {
                 Box::pin(self.control_send_now(&storage, &session_id, &request_id, &text, claim.as_ref().unwrap(), audit)).await
@@ -701,6 +713,7 @@ impl SignalingBridge {
             } => self.control_message_status(storage, &session_id, message_id).await?,
             Answer { .. } => anyhow::bail!("answer is a write operation"),
             Note { .. } => anyhow::bail!("note is a write operation"),
+            SettleDocument { .. } => anyhow::bail!("settle_document is a write operation"),
             Sessions {
                 before_id,
                 include_closed,
@@ -729,7 +742,7 @@ impl SignalingBridge {
                     .filter(|r| !super::session_docs::is_archive_slug(&r.slug))
                     .map(|r| action_item_json(&r))
                     .collect();
-                json!({"action_items": items, "next_before_id": next})
+                json!({"action_items": items, "next_before_id": next, "settled_count": storage.settled_documents().await?.len()})
             }
             Halt { session_id, halt_id, offset_bytes } => self.control_halt(storage, &session_id, halt_id.as_deref(), offset_bytes).await?,
             Session { session_id, brief } => {

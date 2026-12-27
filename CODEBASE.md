@@ -247,6 +247,7 @@ check.
 | `src/core/participant_runtime_tests.rs` | injected connector tests through the runtime worker, real ring, storage and close path | — |
 | `src/core/card_note_tests.rs` | a controller's note through the real tool call: where the user reads it, and that no table or read of the asking session holds it | — |
 | `src/core/pressing_line_tests.rs` | Controller sends during a turn, hook claims, stops and receipts | — |
+| `src/core/settlement_tests.rs` | A Driver taking an item off the user's list through the authenticated tool, attribution, stale writes and return | — |
 | `src/core/hold_tests.rs` | a controller's hold through the real tool call: whose session, what it never replaces, what releases it | — |
 | `src/core/deliver_tests.rs` | a message delivered now through the real tool call: what it starts and resumes, what it never releases, what changes during the start | — |
 | `src/core/gate_native_tests.rs` | native Claude/Codex MCP clients over a disposable turn fixture, IGNORED (each spends a turn): a direct gated command past sixty seconds, and its cancellation on Pause; the HTTP drop check, run always; the gate fixtures `direct_command_tests.rs` uses (unix only) | — |
@@ -548,6 +549,7 @@ applied migration again, add a forward no-op). One timestamp helper
 | `src/storage/tray.rs` | `session_tray` (questions/approvals/gated commands), `withdraw_card_as` and the `WITHDRAW` update for dated reasons, `pending_gate_ids`, `active_close_card` / `insert_close_card` (archive intent persisted before review), purge, closed/orphan withdraw | M |
 | `src/storage/findings.rs` | EYES findings CRUD + `count_open_blocking_findings`; `OPEN_BLOCKING_FOR_SESSION`, the one rule of what stops a commit, and `findings_that_stopped_a_card` | M |
 | `src/storage/session_docs.rs` | per-session IPAV docs + archives | M |
+| `src/storage/document_settlements.rs` | `settle_document_on` connects a document to its audit. `settled_documents` and `restore_settled_document` share the seven-day check. The bridge checks direction and posts the notice in `control_settle_document` in `session_docs.rs`. | M |
 | `src/storage/session_pauses.rs` | a classic session's Pause kept across a relaunch (`session_pauses`, 0120, #199): record at the latch, the reading, clear on release and close, `carry_pauses_at_boot` (marks `carried`, clears those sessions' turn record) | S |
 | `src/storage/session_history.rs` | caller-scoped channel/human-ledger pages (`said`: the channel without `tool_use`/`tool_result`) and UTF-8 byte chunks, encoded reply bounds, no cursor/receipt mutation; consumed by the `session_history` MCP dispatch | S |
 | `src/storage/application_control.rs`, `src/signaling/bridge/application_control.rs`, `src/signaling/bridge/application_admin.rs`, `src/signaling/bridge/control_claim.rs` | explicit controller authority, current-role revocation and application audit; cross-session reads, answer/send, lifecycle, dialog-backed creation, configuration administration and delegated roster claims | S / M |

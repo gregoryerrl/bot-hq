@@ -1141,8 +1141,8 @@ phase=<x>)`, followed by one tab per **custom document** — an untagged
 write-up; round 11, the user's ideas.md), named by its slug; the phase docs'
 archived versions (`<slug>@<n>`) are not tabs. A custom doc written with
 `kind: "user_action"` (feedback #89, the user's first slice — no review step)
-is one of the user's action items: its pill carries a FOR YOU badge, until its
-writer takes the mark back with `kind: "none"` on `session_doc_edit` or
+is one of the user's action items. Its pill carries a FOR YOU badge until a
+Driver settles it (below) or its writer takes the mark back with `kind: "none"` on `session_doc_edit` or
 `session_doc_write` (refused on a phase document and on one another
 participant wrote last). The user marks an item done, or not done, on Relay's
 Day page and at the radio's stations. Done names the revision that was read
@@ -1406,10 +1406,26 @@ summaries/choice chunks and the audit. `action_items` lists the `user_action`
 first, 20 a page, `before_id` the last row's id — as `{id, session_id, title,
 slug, updated_at, done, first_line}` (`done` = the 0099 `dismissed_at`, set
 and cleared by the user alone, on Relay's Day page and at the radio's
-stations: no action here does it; the mark itself is taken off by the document's
+stations). The mark itself can be taken off by the document's
 last writer, whom a save by the user keeps in the `app_settings` row
-`doc_writers:<session>`);
-`document` reads one whole. `answer` uses the existing core/bridge
+`doc_writers:<session>`. `document` reads one whole.
+
+**Settled documents** (#150). `settle_document {session_id, slug, updated_at,
+why}` lets a Driver take one open item off the list in its own session or
+one it directs. A different session must have no controller and its newest
+instruction must be this Driver's. The writer transaction checks direction,
+authority and the document against the time returned by `action_items` or
+`document`, with the same millisecond limit as Done. The transaction records
+the reason (one line, at most 300 characters), attributed chat notice and
+audit together. No turn is requested. The document keeps its text, writer
+and time. An ordinary edit or write tells the writer who took it off and
+why. Asking again with `kind: "user_action"` puts it back.
+
+`action_items` omits settlements and gives their seven-day `settled_count`.
+Their receipt lives in the audit independently of journal retention.
+After seven days the item stays off the list and its session keeps it.
+
+`answer` uses the existing core/bridge
 resolution path. Its claim holds a database writer transaction, rereads current
 role/snapshot authority, verifies the choice hash and checks the authenticated
 credential plus source/target Pause generations. A Pause followed by Resume
@@ -1592,7 +1608,8 @@ an activity transition (a repeated state once), an urgent gate, a phase vote, a
 findings or roster change, a document change (`ref_id` is the slug it is stored
 under; none when only a FOR YOU mark changed), a `user_action` row when a FOR YOU document is
 written, rewritten or edited by an agent or saved by the user, taken off the
-list by its writer, or marked done or not done by the user
+list by its writer, settled by a Driver (source and reason included),
+put back by the user, or marked done or not done by the user
 (`SignalingEvent::UserActionChanged`, sent once the change is
 stored: who did it as `agent`, slug as `ref_id`, which change in the detail; like `native_turn_end`, it wakes
 only a watch that names it), a `provider_limit` row when the pump halts a
@@ -3966,7 +3983,9 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   untagged: what a replace or an in-place edit superseded) and custom
   documents (untagged, own tab). `kind` (0099) is `user_action` for one of
   the user's action items, `dismissed_at` when the user marked it done
-  (`Storage::set_user_action_done`). The MCP tools keep a long doc readable: a
+  (`Storage::set_user_action_done`). A private `settled:<audit id>` kind
+  refers to one successful settlement and reads as an ordinary document.
+  The MCP tools keep a long doc readable: a
   reply carries at most 48 KB of body (`DOC_REPLY_BUDGET_BYTES`), a doc past
   it is listed by its size and headings, and `session_doc_read` returns one
   section (`heading`), a line range (`lines`) or the matching lines (`grep`; of

@@ -33,7 +33,8 @@ pub fn phase_doc_slug(slug: &str) -> Option<&'static str> {
 /// Full column projection for a `SessionDocument` row — shared by
 /// `session_documents_for` and `session_document_by_slug`.
 const DOCUMENT_COLUMNS: &str =
-    "id, session_id, slug, body, created_at, updated_at, phase, last_writer, promoted_to, promoted_at, kind";
+    "id, session_id, slug, body, created_at, updated_at, phase, last_writer, promoted_to, promoted_at, \
+     CASE WHEN kind GLOB 'settled:*' THEN NULL ELSE kind END AS kind";
 
 /// The `app_settings` row that keeps, for the documents of a session that the
 /// user has saved, the participant that wrote each last.

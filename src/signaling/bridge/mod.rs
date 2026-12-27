@@ -219,12 +219,15 @@ impl std::fmt::Debug for McpTokenProof {
 }
 
 /// What happened to a FOR YOU document ([`SignalingEvent::UserActionChanged`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserActionChange {
     /// Written, replaced or edited, and marked.
     Written,
     /// Its writer took the mark back (`kind: "none"`); the document stays.
     Retired,
+    /// A Driver took one item off the list, or the user put it back.
+    Settled { source: String, why: String },
+    Restored,
     /// The user marked it done, or took that back.
     Done,
     NotDone,

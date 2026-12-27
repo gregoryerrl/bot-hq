@@ -750,7 +750,7 @@ mod tests {
             ("signaling/bridge/peer_relay.rs", 1),
             ("signaling/bridge/prod_read_configure.rs", 6),
             ("signaling/bridge/review_reads.rs", 1),
-            ("signaling/bridge/session_docs.rs", 3),
+            ("signaling/bridge/session_docs.rs", 4),
             ("signaling/bridge/tell_driver.rs", 1),
             ("signaling/bridge/tray.rs", 17),
             ("signaling/bridge/turn_digest.rs", 2),

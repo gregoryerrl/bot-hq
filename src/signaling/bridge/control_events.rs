@@ -408,6 +408,16 @@ impl ControlEventJournal {
                     ..Default::default()
                 }
             }
+            SignalingEvent::UserActionChanged { session_id, slug, by, change: super::UserActionChange::Settled { source, why } } => {
+                // Already masked in the settlement. Keep all 300 characters,
+                // including where the explanation exceeds the usual byte cut.
+                NewControlEvent {
+                    session_id: session_id.clone(), kind: "user_action".into(),
+                    agent: Some(by.clone()), ref_id: Some(slug.clone()),
+                    source_session: Some(source.clone()), source_slug: Some(by.clone()),
+                    detail: Some(format!("Taken off by {by} of {source}: {why}")),
+                }
+            }
             SignalingEvent::UserActionChanged { session_id, slug, by, change } => {
                 use super::UserActionChange::*;
                 let what = match change {
@@ -415,6 +425,8 @@ impl ControlEventJournal {
                     Retired => format!("was taken off the user's list by {by}"),
                     Done => format!("was marked done by {by}"),
                     NotDone => format!("was marked not done by {by}"),
+                    Restored => format!("was put back by {by}"),
+                    Settled { .. } => unreachable!(),
                 };
                 NewControlEvent {
                     session_id: session_id.clone(),

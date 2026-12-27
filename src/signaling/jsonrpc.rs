@@ -788,11 +788,16 @@ const RETIRED_NOTE: &str = "taken off the user's list: its tab no longer says FO
 const DONE_NOTE: &str = "the user marked this done, so it stays off their open list. If it asks something new, \
     session_doc_write it with kind: \"user_action\" to put it back";
 
-/// [`DONE_NOTE`] when `slug` stands done. An unreadable row says nothing: the
-/// write itself has landed.
-async fn done_note(bridge: &SignalingBridge, session_id: &str, slug: &str) -> Option<&'static str> {
+/// An edit alone does not bring back a Done or settled document. Tell its
+/// writer even after the seven-day window for the user's return has passed.
+async fn done_note(bridge: &SignalingBridge, session_id: &str, slug: &str) -> Option<String> {
     let storage = bridge.storage_handle().await?;
-    storage.user_action_is_done(session_id, slug).await.unwrap_or(false).then_some(DONE_NOTE)
+    if storage.user_action_is_done(session_id, slug).await.unwrap_or(false) {
+        return Some(DONE_NOTE.to_string());
+    }
+    let r = storage.document_settlement(session_id, slug).await.ok()??;
+    Some(format!("Driver {} of {} took this off the user's list: {}. It stays off. To put it back, use session_doc_write with kind: \"user_action\".",
+        r.source_slug, r.source_session, r.why))
 }
 
 /// A reviewer's co-doc is never on the user's list, and the slug the caller
@@ -1820,15 +1825,16 @@ async fn call_tool(
                     };
                     let (id, previous, retired) =
                         written.map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}")))?;
-                    let mut note = retired.then_some(RETIRED_NOTE);
+                    let mut note = retired.then(|| RETIRED_NOTE.to_string());
                     if user_action {
                         if let Some(storage) = bridge.storage_handle().await {
                             storage
                                 .set_session_document_kind(&caller.session_id, &slug, Some(crate::storage::DOC_KIND_USER_ACTION))
                                 .await
                                 .map_err(internal_err_no_prefix)?;
+                            bridge.notify_doc_changed(&caller.session_id, None);
                         }
-                        note = Some(USER_ACTION_NOTE);
+                        note = Some(USER_ACTION_NOTE.to_string());
                     }
                     if note.is_none() {
                         note = done_note(bridge, &caller.session_id, &slug).await;
@@ -1836,7 +1842,7 @@ async fn call_tool(
                     // After the body AND the kind are stored: a write of a
                     // doc already marked counts too (Stage B (d)).
                     bridge.note_user_action_write(&caller.session_id, &slug, &caller.agent).await;
-                    Ok(ToolCallResult::text(doc_write_reply(id, &slug, previous.as_deref(), redacted, note)))
+                    Ok(ToolCallResult::text(doc_write_reply(id, &slug, previous.as_deref(), redacted, note.as_deref())))
                 }
             }
         }
@@ -1910,7 +1916,7 @@ async fn call_tool(
             if done.retired {
                 notes.push(RETIRED_NOTE.to_string());
             }
-            notes.extend(done_note(bridge, &caller.session_id, &done.slug).await.map(String::from));
+            notes.extend(done_note(bridge, &caller.session_id, &done.slug).await);
             if !notes.is_empty() {
                 reply["note"] = json!(notes.join("; "));
             }
@@ -7093,6 +7099,34 @@ mod tests {
         assert!(err.message.contains("untagged doc"), "{}", err.message);
         let err = write(json!({"slug": "d", "body": "x", "kind": "reviewed"})).await.unwrap_err();
         assert!(err.message.contains("the one kind is 'user_action'"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_settled_documents_writer_is_told_until_it_is_marked_again() {
+        let (bridge, s) = two_role_session().await;
+        let change = |name: &'static str, args: serde_json::Value| tool(&bridge, caller(), name, args);
+        let ask = json!({"slug":"draft","body":"run this","kind":"user_action"});
+        change("session_doc_write", ask.clone()).await.unwrap();
+        let d = s.session_document_by_slug("s1", "draft").await.unwrap().unwrap();
+        let actor = crate::storage::ControlActor { session_id:"source".into(), participant_id:1, slug:"lead".into() };
+        let audit = s.start_control_audit(&actor, Some("s1"), "settle_document").await.unwrap();
+        let mut tx = s.pool().begin().await.unwrap();
+        crate::storage::Storage::settle_document_on(&mut tx, "s1", "draft", Some(d.id), &d.updated_at, "sent yesterday", audit).await.unwrap();
+        tx.commit().await.unwrap();
+        for (name, args) in [
+            ("session_doc_edit", json!({"slug":"draft","old_string":"run this","new_string":"run that"})),
+            ("session_doc_write", json!({"slug":"draft","mode":"append","body":"and this"})),
+            ("session_doc_write", json!({"slug":"draft","body":"again"})),
+        ] {
+            let reply = change(name, args).await.unwrap();
+            assert!(reply.contains("lead of source") && reply.contains("sent yesterday") && reply.contains("user_action"), "{reply}");
+            assert!(s.user_action_slugs().await.unwrap().is_empty());
+        }
+        let reply = change("session_doc_write", ask).await.unwrap();
+        assert!(!reply.contains("sent yesterday"));
+        assert!(s.settled_documents().await.unwrap().is_empty());
+        assert!(bridge.put_document_back(d.id, audit).await.is_err());
+        assert_eq!(s.user_action_slugs().await.unwrap(), [("draft".to_string(), false)]);
     }
 
     /// A change to a document the user marked Done keeps the Done and says so;
