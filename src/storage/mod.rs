@@ -101,6 +101,7 @@ pub use participants::{
 pub use participant_changes::{ParticipantChange, ParticipantChangeOrigin, ParticipantChangeRequest};
 pub use participant_mutations::{PreparedParticipantChange, ParticipantSpawnMetadata};
 pub use feedback::FEEDBACK_KINDS;
+pub(crate) use session_docs::not_its_to_retire;
 pub use session_docs::{phase_doc_slug, reviewer_codoc_phase, MarkRetired, UserActionDoc, UserActionPage, DOC_KIND_USER_ACTION, REVIEWER_CODOC_SLUGS};
 pub use session_history::{HistoryReading, HistoryRequest, HistorySource, HistoryPage, HistoryRecord, HISTORY_CHANGED_BYTES, HISTORY_REPLY_BYTES};
 #[cfg(test)]

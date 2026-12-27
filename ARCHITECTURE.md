@@ -1445,7 +1445,10 @@ off the list and its session keeps it.
 Only the winning answer writes it. The actor record holds the masked reason
 and audit id. The same transaction appends one line to the caller's
 `driver-log` with the time, target, card, first words of the question,
-answer, reason and audit id. A failed append rolls the answer back. The
+answer, reason and audit id. Ordinary document appends also extend the
+stored body in SQLite, so concurrent appends keep both contributions.
+The writer's seen version advances only from a prefix it knew or a new
+document. A failed log append rolls the answer back. The
 reason is visible in the record. It never becomes part of the delivered
 answer. A rejection that tells the asker why still uses `Reject — <reason>`.
 The window's `SessionTrayView.answer_why` gives the reason on answered cards.

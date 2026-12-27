@@ -227,6 +227,33 @@ async fn inbox_answer_why_is_logged_once_but_not_delivered_as_the_answer() {
     h.f.end().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_driver_append_keeps_an_answer_after_its_read_without_claiming_to_have_seen_it() {
+    let h = Held::new().await;
+    let bridge = &h.f.state.bridge;
+    let write = |text, append| bridge.session_doc_write_as("driver", "hands", "driver-log", text, None, append);
+    write("earlier", false).await.unwrap();
+    let seen = || bridge.doc_seen_version("driver", "hands", "driver-log");
+    let before = seen().await.unwrap();
+    card(&h, "race", "Go?").await;
+    let choice = read(&h, json!({"action":"choice","choice_id":"race"})).await;
+    let core = h.f.state.clone();
+    bridge.at("before document append", move || {
+        let answer = json!({"action":"answer","choice_id":"race","picked":"Yes","why":"review passed",
+            "expected_choice_sha256":choice["sha256"]});
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(super::rpc_as(&core, "driver", "token-driver", answer)).unwrap()
+        });
+    });
+    write("afterwards", true).await.unwrap();
+    let log = h.f.state.storage.session_document_by_slug("driver", "driver-log").await.unwrap().unwrap();
+    assert!(log.body.starts_with("earlier\n- ") && log.body.ends_with("_\n\nafterwards"), "{}", log.body);
+    assert_eq!(log.body.matches("review passed").count(), 1);
+    assert_eq!(log.body.matches("\n\n---\n_appended ").count(), 1);
+    assert_eq!(seen().await, Some(before));
+    h.f.end().await;
+}
+
 #[tokio::test]
 async fn inbox_answer_why_is_one_line_and_a_failed_append_rolls_back() {
     let h = Held::new().await;

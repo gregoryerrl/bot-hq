@@ -42,6 +42,11 @@ fn participant_writers_key(session_id: &str) -> String {
     format!("doc_writers:{session_id}")
 }
 
+/// Why a FOR YOU mark stays: `last` wrote the document last.
+pub(crate) fn not_its_to_retire(slug: &str, last: &str) -> String {
+    format!("`{slug}` was last written by {last}, so taking it off the user's list is {last}'s — say in the channel that it is settled")
+}
+
 /// What became of a document's FOR YOU mark (`retire_session_document_mark`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkRetired {
@@ -91,6 +96,38 @@ impl Storage {
         tx.commit().await?;
         self.sync_handoff_file(session_id, slug).await;
         Ok(id)
+    }
+
+    /// Use the stored prefix at the write itself. The two versions are for
+    /// the seen guard only: never mark a prefix that arrived meanwhile as read.
+    pub(crate) async fn append_session_document(
+        &self, session: &str, slug: &str, body: &str, phase: Option<&str>,
+        writer: &str, retire_for: Option<&str>,
+    ) -> Result<(Option<SessionDocument>, SessionDocument, bool)> {
+        let mut tx = self.fenced_writer().await?;
+        if let Some(user) = retire_for {
+            if let Some(last) = Self::participant_writer_on(&mut tx, session, slug, user).await?.filter(|last| last != writer) {
+                anyhow::bail!("{}. Nothing was changed.", not_its_to_retire(slug, &last));
+            }
+        }
+        let previous = sqlx::query_as::<_, SessionDocument>(&format!(
+            "SELECT {DOCUMENT_COLUMNS} FROM session_documents WHERE session_id = ? AND slug = ?"
+        )).bind(session).bind(slug).fetch_optional(&mut *tx).await?;
+        let now = now_utc();
+        let written = sqlx::query_as::<_, SessionDocument>(&format!(
+            "INSERT INTO session_documents (session_id, slug, body, created_at, updated_at, phase, last_writer) \
+             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id, slug) DO UPDATE SET \
+             body = session_documents.body || ? || excluded.body, updated_at = excluded.updated_at, \
+             phase = COALESCE(excluded.phase, session_documents.phase), \
+             last_writer = COALESCE(excluded.last_writer, session_documents.last_writer) \
+             RETURNING {DOCUMENT_COLUMNS}"
+        )).bind(session).bind(slug).bind(body).bind(&now).bind(&now).bind(phase)
+            .bind((!writer.is_empty()).then_some(writer)).bind(format!("\n\n---\n_appended {now}_\n\n"))
+            .fetch_one(&mut *tx).await?;
+        let retired = retire_for.is_some() && Self::clear_user_action_on(&mut tx, written.id).await?;
+        tx.commit().await?;
+        self.sync_handoff_file(session, slug).await;
+        Ok((previous, written, retired))
     }
 
     async fn upsert_document_on(

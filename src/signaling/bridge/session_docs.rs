@@ -3,7 +3,7 @@
 //! isn't wired (test bridges built via `new()`).
 
 use super::*;
-use crate::storage::MarkRetired;
+use crate::storage::{not_its_to_retire, MarkRetired};
 use anyhow::Context;
 
 /// Resolve the storage slug for a doc write. Phase-tagged docs are keyed by
@@ -522,11 +522,6 @@ async fn codoc_noticed_this_run(
 /// The writer a user's save in the doc's tab is stamped with (0094).
 pub const USER_WRITER: &str = "user";
 
-/// Why a FOR YOU mark stays: `last` wrote the document last.
-fn not_its_to_retire(slug: &str, last: &str) -> String {
-    format!("`{slug}` was last written by {last}, so taking it off the user's list is {last}'s — say in the channel that it is settled")
-}
-
 /// What a participant has seen of a session doc (feedback #102): the version,
 /// and how many leading lines of it were read in ranges — `usize::MAX` once it
 /// has been seen whole.
@@ -765,10 +760,23 @@ impl SignalingBridge {
         // step. The user's own save, `session_doc_save_custom`, is not.
         let body = crate::policy::secret_scan::redact(body);
         let body: &str = &body;
-        let (id, previous, retired, stored) = {
-            let Some(storage) = self.storage.lock().await.clone() else {
-                return Err(anyhow::anyhow!("storage not configured"));
-            };
+        let Some(storage) = self.storage.lock().await.clone() else {
+            return Err(anyhow::anyhow!("storage not configured"));
+        };
+        let (id, previous, retired, stored) = if append {
+            let key = effective_slug(slug, phase);
+            let seen = self.doc_seen_version(session_id, writer, key).await;
+            self.reached("before document append");
+            let (before, written, retired) = storage
+                .append_session_document(session_id, key, body, phase, writer, retire.then_some(USER_WRITER))
+                .await?;
+            // An append is no whole read. Only carry a view of the version
+            // we actually appended to, never of a later concurrent write.
+            if !writer.is_empty() && before.as_ref().is_none_or(|d| seen.as_ref() == Some(&doc_version(d))) {
+                self.note_doc_seen_whole(session_id, writer, &written).await;
+            }
+            (written.id, None, retired, key.to_string())
+        } else {
             // **A phase doc keeps its phase when the caller omits one** (round
             // 13, found live: an executor's `mode=append` without `phase` on
             // the `apply` doc nulled the tag through `phase = excluded.phase`,
@@ -807,57 +815,17 @@ impl SignalingBridge {
             // unstamped row (written before 0094) cannot be attributed, and a
             // writer with no identity (tests) is not guarded.
             let current = storage.session_document_by_slug(session_id, key).await.ok().flatten();
-            if !append && !writer.is_empty() {
+            if !writer.is_empty() {
                 if let Some(current) = &current {
                     if let Some(refusal) = self.replace_refusal(session_id, writer, key, current).await {
                         anyhow::bail!("{refusal}");
                     }
                 }
             }
-            // After the write the writer has seen the doc whole only if it wrote
-            // the whole body (a replace, or a first write) or had seen the
-            // version it appended to (EYES 85ae55a4: an append or an edit used
-            // to mark the writer as having read everything, so one blind
-            // append let the next replace bury the user's answers after all).
-            let mark_seen = match (&current, append) {
-                (Some(c), true) => self.doc_seen_version(session_id, writer, key).await == Some(doc_version(c)),
-                _ => true,
-            };
-            // Append only has meaning against an existing doc; appending to a
-            // missing one is just a write.
-            let existing = if append {
-                storage
-                    .session_document_by_slug(session_id, key)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|d| d.body)
-            } else {
-                None
-            };
-            let composed;
-            let body = match existing {
-                Some(prev) => {
-                    composed = format!(
-                        "{prev}\n\n---\n_appended {}_\n\n{body}",
-                        crate::storage::now_utc()
-                    );
-                    composed.as_str()
-                }
-                None => body,
-            };
-            // Archiving exists to preserve a body about to be REPLACED. An
-            // append replaces nothing, so archiving it would just duplicate the
-            // prefix into the archive on every slice. Untagged (custom) docs
-            // archive too, at a lower cap (feedback #37).
-            let previous = if append {
-                None
-            } else {
-                let cap = if phase.is_some() { MAX_DOC_ARCHIVES } else { MAX_UNTAGGED_DOC_ARCHIVES };
-                Self::archive_superseded_doc(&storage, session_id, key, body, cap).await
-            };
+            let cap = if phase.is_some() { MAX_DOC_ARCHIVES } else { MAX_UNTAGGED_DOC_ARCHIVES };
+            let previous = Self::archive_superseded_doc(&storage, session_id, key, body, cap).await;
             let (id, retired) = self.store_agent_doc(&storage, session_id, key, body, phase, writer, retire).await?;
-            if !writer.is_empty() && mark_seen {
+            if !writer.is_empty() {
                 self.note_own_write_seen(&storage, session_id, key, writer).await;
             }
             (id, previous, retired, key.to_string())
