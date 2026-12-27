@@ -6,6 +6,7 @@ import { PhasePillRow, type Phase } from "./PhasePill";
 import { docSlugsIn, docTabTarget } from "../lib/docLinks";
 import { downOf, headingOf, type DocPlace } from "../lib/docPlace";
 import { CardNotes } from "./CardNotes";
+import { answerReason } from "../lib/cardNotes";
 import { TakenOff, useSettlements } from "./TakenOff";
 import { CardConfirm, OnlyYou } from "./OnlyYou";
 import { useOnlyYou } from "../relay/onlyYou";
@@ -878,6 +879,19 @@ function TrayList({
   // gave one fact two surfaces, and the user's report was a badge counting a
   // halt as "one item on tray" over a tray with nothing in it.
   const pending = entries.filter((e) => e.status === "pending" && isTrayItem(e));
+  const explained = entries.filter((e) => e.status === "answered" && e.answer_why && e.decided_by);
+  const receipts = explained.length > 0 && (
+    <details className="mt-3 font-body-md text-body-md [overflow-wrap:anywhere]">
+      <summary className="cursor-pointer">Driver answers · {explained.length}</summary>
+      {explained.map((row) => (
+        <article key={row.choice_id} className="my-2 border-l-2 border-outline-variant pl-2">
+          <strong>{row.prompt}</strong>
+          <p>{row.picked_option}</p>
+          <p>{answerReason(row, row.decided_by!)}</p>
+        </article>
+      ))}
+    </details>
+  );
   // rc3 D34/D35: a click STAGES the pick — always. There is no send on a
   // question; the composer's Send delivers every staged answer with the typed
   // message as ONE response. The user: "I thought I was clear on this that
@@ -897,9 +911,12 @@ function TrayList({
       return <Skeleton className="space-y-2" rowClassName="h-4 rounded bg-surface-container" />;
     }
     return (
-      <p className="font-code-sm text-code-sm text-muted">
-        No pending input — you're all caught up.
-      </p>
+      <>
+        <p className="font-code-sm text-code-sm text-muted">
+          No pending input — you're all caught up.
+        </p>
+        {receipts}
+      </>
     );
   }
   return (
@@ -965,6 +982,7 @@ function TrayList({
         </li>
         ))}
       </ul>
+      {receipts}
     </>
   );
 }

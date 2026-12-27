@@ -71,6 +71,14 @@ describe("tray card attribution (rc3 D10)", () => {
     mockInvoke.mockReset();
   });
 
+  it("keeps the Driver's reasoning apart from answered picks and out of the pending count", async () => {
+    await openTray([trayRow({ status: "answered", picked_option: "Approve", decided_by: "lead of alpha (delegated controller)", answer_why: "review passed" })]);
+    expect(screen.getByText(/No pending input/)).toBeInTheDocument();
+    fireEvent.click(await screen.findByText("Driver answers · 1"));
+    expect(screen.getByText("Approved by lead of alpha (delegated controller): review passed")).toBeInTheDocument();
+    expect(screen.getByText("Ship it?")).toBeInTheDocument();
+  });
+
   it("names who asked as ROLE · Model, resolved through the session's roster", async () => {
     // Tested as ONE chain: the stored `agent` slug goes through
     // `list_session_participants` and comes out as the card's asked-by line.

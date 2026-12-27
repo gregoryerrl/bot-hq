@@ -1448,6 +1448,9 @@ and audit id. The same transaction appends one line to the caller's
 answer, reason and audit id. A failed append rolls the answer back. The
 reason is visible in the record. It never becomes part of the delivered
 answer. A rejection that tells the asker why still uses `Reject — <reason>`.
+The window's `SessionTrayView.answer_why` gives the reason on answered cards.
+Relay shows it in the Queue’s Answered list. Classic folds those cards under
+Driver answers in the Tray, outside the pending count.
 
 `answer` uses the existing core/bridge
 resolution path. Its claim holds a database writer transaction, rereads current

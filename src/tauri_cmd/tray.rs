@@ -326,6 +326,9 @@ pub struct SessionTrayView {
     /// note`): for the user to read, never a selected option. Set by the list
     /// commands.
     pub notes: Vec<crate::storage::CardNote>,
+    // A Driver's explanation, separate from the pick the asker received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_why: Option<String>,
 }
 
 /// The rows as the window lists them: how old a gate is, and what Drivers
@@ -376,6 +379,10 @@ impl From<crate::storage::SessionTrayEntry> for SessionTrayView {
                 Some(Ok(by)) => (Some(by), None),
                 Some(Err(why)) => (None, Some(why)),
             };
+        let answer_why = decided_by.as_ref().and_then(|_| {
+            let actor: serde_json::Value = serde_json::from_str(e.decision_actor_json.as_deref()?).ok()?;
+            Some(actor.get("why")?.as_str()?.to_owned())
+        });
         Self {
             id: e.id,
             session_id: e.session_id,
@@ -404,6 +411,7 @@ impl From<crate::storage::SessionTrayEntry> for SessionTrayView {
             earlier_read: None,
             decided_by,
             decided_by_unknown,
+            answer_why,
             notes: Vec::new(),
         }
     }
@@ -555,6 +563,7 @@ mod tests {
             earlier_read: None,
             decided_by: None,
             decided_by_unknown: None,
+            answer_why: None,
             notes: Vec::new(),
         }
     }
@@ -717,12 +726,16 @@ mod tests {
             s.answer_tray_entry(id, "Reject — not now").await.unwrap();
         }
         sqlx::query("UPDATE session_tray SET decision_actor_json = ? WHERE choice_id = 'ctl'")
-            .bind(r#"{"slug":"driver","session_id":"s-ctl"}"#).execute(s.pool()).await.unwrap();
+            .bind(r#"{"slug":"driver","session_id":"s-ctl","why":"reviewed the change"}"#).execute(s.pool()).await.unwrap();
         sqlx::query("UPDATE session_tray SET decision_actor_json = '{}' WHERE choice_id = 'bad'").execute(s.pool()).await.unwrap();
         let views: Vec<SessionTrayView> = s.tray_entries_for_session("s").await.unwrap().into_iter().map(SessionTrayView::from).collect();
         let by = |id: &str| views.iter().find(|v| v.choice_id == id).map(|v| (v.decided_by.clone(), v.decided_by_unknown.is_some())).unwrap();
         assert_eq!(by("user"), (Some("the user".into()), false));
         assert_eq!(by("ctl"), (Some("driver of s-ctl (delegated controller)".into()), false));
+        let card = views.iter().find(|v| v.choice_id == "ctl").unwrap();
+        assert_eq!(card.answer_why.as_deref(), Some("reviewed the change"));
+        assert_eq!(card.picked_option.as_deref(), Some("Reject — not now"));
+        assert!(views.iter().filter(|v| v.choice_id != "ctl").all(|v| v.answer_why.is_none()));
         assert_eq!(by("bad"), (None, true), "an unreadable actor is unknown, never the user");
     }
 }

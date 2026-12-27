@@ -4801,7 +4801,7 @@ decided_by: string | null; decided_by_unknown: string | null;
  * note`): for the user to read, never a selected option. Set by the list
  * commands.
  */
-notes: CardNote[] }
+notes: CardNote[]; answer_why?: string | null }
 /**
  * One scalar/env setting with provenance + inheritance.
  */

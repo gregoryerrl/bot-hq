@@ -777,6 +777,19 @@ describe("the queue's reads", () => {
     expect(await screen.findByText(`Withdrawn ${formatShort(at)} by HANDS · Model A — nobody answered it`)).toBeInTheDocument();
   });
 
+  it("shows the Driver's reason beside the answer and keeps the rejection intact", async () => {
+    const by = { status: "answered", decided_by: "driver of s-1 (delegated controller)", answered_at: "2026-12-21T10:00:00Z" };
+    settled = [
+      gate({ ...by, choice_id: "yes", picked_option: "Approve", answer_why: "ready to ship" }),
+      gate({ ...by, choice_id: "no", picked_option: "Reject — fix it", answer_why: "review missing" }),
+    ];
+    renderQueue();
+    fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
+    expect(await screen.findByText("Approved by the Driver “fix the parser #7”: ready to ship")).toBeInTheDocument();
+    expect(screen.getByText("Rejected by the Driver “fix the parser #7”: review missing")).toBeInTheDocument();
+    expect(screen.getByText(/answered: Reject — fix it/)).toBeInTheDocument();
+  });
+
   it("gives an answered row its command, its session's link and a time, and no key hint", async () => {
     settled = [
       gate({ choice_id: "g", status: "answered", picked_option: "Approve", exit_code: 1, decided_by: "driver of s-1 (delegated controller)", answered_at: "2026-12-21T10:00:00Z" }),

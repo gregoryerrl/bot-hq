@@ -6,6 +6,7 @@ import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, SessionTrayView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
+import { answerReason } from "../lib/cardNotes";
 import { CardWhat, OnlyYouMark } from "./CardRow";
 import {
   KIND_LABEL,
@@ -13,6 +14,7 @@ import {
   cardKind,
   cardLine,
   decidedBy,
+  deciderWords,
   isCanonicalMenu,
   ledger,
   ledgerWords,
@@ -154,6 +156,7 @@ function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: stri
       <span>
         <InlineCode text={ledgerWords(r, titleOf, (slug) => authorLabel(slug, labels))} />
       </span>
+      {r.answer_why && r.decided_by && <p className="rl-rr">{answerReason(r, deciderWords(r.decided_by, titleOf))}</p>}
       {open && others.length > 0 && (
         <div className="rl-offered">
           <small>{others.length < r.options.length ? "Not picked" : "What it offered"}</small>

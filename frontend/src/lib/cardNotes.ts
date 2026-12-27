@@ -1,5 +1,12 @@
-import type { CardNote, EarlierRead } from "./bindings";
+import type { CardNote, EarlierRead, SessionTrayView } from "./bindings";
 import { formatShort } from "./time";
+
+/** The reason is the Driver's, separate from the pick sent to the asker. */
+export function answerReason(row: SessionTrayView, by: string): string {
+  const pick = row.picked_option;
+  const verb = pick === "Approve" ? "Approved" : pick === "Reject" || pick?.startsWith("Reject — ") ? "Rejected" : "Answered";
+  return `${verb} by ${by}: ${row.answer_why}`;
+}
 
 /** A Driver's read on an open card (`app_control note`), as every surface says
  *  it: that it is a Driver's, of which session and when, then what it would

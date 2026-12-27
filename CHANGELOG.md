@@ -9,7 +9,8 @@ and in `docs/rebuild-archive/`.
 
 **A Driver can record why it answered a card.** The optional reason stays
 with the answer and goes into the Driver's log in the same call. The asking
-session receives the answer on its own.
+session receives the answer on its own. Read the reason in the Queue under
+Answered or in the classic Tray under Driver answers.
 
 **A Driver can acknowledge its inbox in the same call.** With `ack: true`
 the reply says how far each watch advanced. Events that did not fit stay
