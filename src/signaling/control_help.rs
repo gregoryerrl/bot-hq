@@ -17,7 +17,7 @@ document {session_id, slug, offset_bytes? or heading?/lines?/grep?} — read a p
 halt {session_id, halt_id?, offset_bytes?} — read the named or latest halt, including released ones. +halt
 tray {session_id, before_id?} — page decision summaries.
 choice {choice_id, offset_bytes?} — card, hash, explanation and permitted notes. +choice
-answer {choice_id, expected_choice_sha256, picked, confirm_stale?} — resolve once, get status. Only exact Approve approves a gate. +answer
+answer {choice_id, expected_choice_sha256, picked, confirm_stale?} — resolve once, get status. Only exact Approve approves a gate. To reject, use Reject — <reason>. +answer
 note {choice_id, pick?, text} — leave the user a recommendation on another session’s card. No decision. +note
 audit {session_id?, before_id?} — page controller operations and outcomes.
 send {session_id, request_id, text, deliver?} — queue a message, get message_id. now can start or resume. next_tool offers an early copy. +delivery
@@ -33,13 +33,13 @@ change_participant {session_id, revision, request_id, request} — queue roster 
 cancel_participant_change {session_id, request_id} — cancel a queued change, get cancellation status.
 admin {request} — read or change models, roles, settings, policy or Tool Gate. +admin
 events {since_id?, sessions?, kinds?, limit?} — page journal forward. Continue with next_since_id. +events +event_kinds
-watch {request_id, sessions?, kinds?, wake?} — subscribe, get cursor and pending state. A condition uses condition, deadline and optional every_secs instead of filters. +watch +conditions
+watch {request_id, sessions?, kinds?, wake?} — subscribe, get cursor and pending state. Defaults include cards, halts, urgent gates, lines for you, closed sessions and dead runtimes. A condition uses condition, deadline and optional every_secs instead of filters. +watch +conditions
 watches — list your subscriptions, cursors and pending events.
 unwatch {request_id} — remove one subscription and report whether it existed.
 inbox {sessions?, whole?} — read events, cards, counts and safe marks in 4 KiB. whole includes complete choices that fit in 16 KiB. +inbox
 ack {marks} or {request_id, up_to} — acknowledge through journal ids and return watch states. +ack
 since {session_id, since_id? or since_at?} — one bounded summary of changes. +since
-native {request} — planner reads and actions by operation and project. +native +tasks +commits +reviews +projects +terminal
+native {request} — planner reads and actions by operation and project. Common operations include tasks_list, task_read, task_write, task_mark, task_start, task_follow_up, task_stop, review_start and review_read. +native +tasks +commits +reviews +projects +terminal
 restart {commit, branch, review, request_id?, dry_run?, also_wake?, after_delivered?, alarm?, max_wait_secs?} — preflight or queue install. +restart
 restart_status {restart_id?, before_step?} — milestones and failure details. +restart_status
 restart_cancel {restart_id} — cancel before the stop barrier, report result."#;
