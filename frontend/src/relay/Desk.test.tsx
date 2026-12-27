@@ -335,6 +335,7 @@ describe("the Desk", () => {
     renderDesk();
     await screen.findByRole("heading", { name: "3 documents for you" });
     const mark = (tile: HTMLElement) => tile.querySelector(".rl-tmeta b")!.textContent;
+    expect(screen.queryByRole("list", { name: "Documents of your Drivers" })).toBeNull();
     const move = mark((await screen.findByRole("button", { name: "Document for you: deploy-command" })).closest("article")!);
     expect(move).not.toMatch(/document|Your move/);
     fireEvent.click(screen.getByRole("button", { name: "Your move" }));
@@ -365,10 +366,13 @@ describe("the Desk", () => {
     expect(tile.compareDocumentPosition(documents) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it("names what a Driver itself asks under the user's move, where the headline counts it", async () => {
+  it("names Driver requests under All and Your move, where the headline counts them", async () => {
     cards = [tray("s-drv", "choice")];
     renderDesk();
     await screen.findByRole("heading", { name: "1 card to answer" });
+    const all = within(screen.getByRole("list", { name: "Asked by your Drivers" }));
+    expect(all.getByRole("link", { name: /^alpha driver · Question/ })).toHaveAttribute("href", "/relay?open=c-s-drv");
+    fireEvent.click(screen.getByRole("button", { name: "alpha" }));
     expect(screen.queryByRole("list", { name: "Asked by your Drivers" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Your move" }));
     const asked = within(screen.getByRole("list", { name: "Asked by your Drivers" })).getByRole("link", { name: /^alpha driver · Question/ });

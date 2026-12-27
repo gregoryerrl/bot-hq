@@ -106,13 +106,13 @@ export function Desk() {
     return [{ key: id, title, what: "Halted", line: "Your move, in its chat", to: relayChatPath(id) }];
   };
   const drivers =
-    filter.kind === "yours"
+    filter.kind !== "project"
       ? desk.controllers.map(({ session_id: id }) => ({ id, title: desk.sessions.find((s) => s.id === id)?.title ?? id }))
       : [];
   // A document holds nothing up: none stands above anything that is asked, its
   // own Driver's, another's or a work item's.
   const owed = drivers.flatMap(({ id, title }) => asked(id, title));
-  const documents = drivers.flatMap(({ id, title }) => {
+  const documents = filter.kind !== "yours" ? [] : drivers.flatMap(({ id, title }) => {
     const own = docsIn([id]);
     return own.length > 0
       ? [{ key: id, title, what: docsWords(own.length), line: own[0].slug, to: relayStationDocPath(own[0].id) }]

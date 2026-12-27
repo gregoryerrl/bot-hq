@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**The Desk shows what your Drivers ask under All and Your move.**
+Open a request directly from the list above the work items. The tiles
+keep their order.
+
 **Relay keeps drafts while the window is open.** Each station message
 and each version of a card has its own draft in memory. Drafts disappear
 on restart. The session page’s message stays separate. A failed send
