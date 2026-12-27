@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**SSH options no longer hide a remote push.** A port or jump host before a variable destination no longer prevents review of the literal command that follows.
+
 **Approval checks more script files for changes.** The reader follows input redirected to a group of commands and recognizes more interpreter options. It distinguishes an option value from the script that follows it.
 
 **Standalone GitHub CLI help skips publishing review.** The exception applies only to a literal help request for a built-in command. Explicit gate keywords still apply.

@@ -1143,6 +1143,25 @@ mod tests {
     }
 
     #[test]
+    fn ssh_option_values_do_not_replace_the_host() {
+        let at = place();
+        for letter in "bcDEeFIiJLlmOopQRSWw".chars() {
+            for option in [format!("-{letter} 22"), format!("-{letter}22"), format!("-v{letter} 22")] {
+                let line = format!("ssh {option} \"$host\" 'git push --force'");
+                assert!(refused(at.judge(&asks(), &line), &line).contains("forces"), "{line}");
+            }
+        }
+        for line in [
+            "ssh -o 'ConnectTimeout=5' -p 22 -- \"$host\" 'git push'",
+            "ssh -i key -J jump \"$host\" 'git push'",
+            "ssh -p 22 \"$host\" git push",
+        ] {
+            assert!(held(at.judge(&asks(), line), line).contains(SSH_NOTICE), "{line}");
+        }
+        assert_eq!(at.judge(&asks(), "ssh -p 22 \"$host\" 'echo git push'"), None);
+    }
+
+    #[test]
     fn ssh_push_does_not_inherit_the_local_hook() {
         let at = place();
         for command in [

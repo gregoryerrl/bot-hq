@@ -813,7 +813,7 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
                         // Keep the old reading, but never drop the remote
                         // program's own options (such as a push's force flag).
                         let own = own_words(&args);
-                        let tail: Vec<_> = own.iter().skip_while(|w| w.text.starts_with('-')).skip(1).collect();
+                        let tail: Vec<_> = ssh_command(&own).iter().collect();
                         let short: Vec<_> = tail.iter().copied().filter(|w| !w.text.starts_with('-')).collect();
                         for rest in [&short, &tail].into_iter().take(if tail.len() == short.len() { 1 } else { 2 }) {
                             if rest.iter().any(|w| w.dynamic) {
@@ -844,6 +844,28 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
         }
     }
     out
+}
+
+/// Skip SSH options and exactly one destination. A value-taking letter
+/// consumes the rest of its cluster or the next word. Only substitutions
+/// in the remote words make the remote program itself dynamic.
+fn ssh_command(mut words: &[Word]) -> &[Word] {
+    while let Some((word, rest)) = words.split_first() {
+        let text = word.text.as_str();
+        if text == "--" {
+            return rest.get(1..).unwrap_or_default();
+        }
+        if !text.starts_with('-') || text == "-" {
+            return rest;
+        }
+        words = rest;
+        if let Some(at) = text.find(|c| "bcDEeFIiJLlmOopQRSWw".contains(c)) {
+            if at + 1 == text.len() {
+                words = words.get(1..).unwrap_or_default();
+            }
+        }
+    }
+    &[]
 }
 
 mod command_sources;

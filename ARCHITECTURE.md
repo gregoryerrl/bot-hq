@@ -3298,6 +3298,8 @@ three stays refused, and so does every form the check does not know.
   inspect code run inside an interpreter, pager or extension.
 - **Pushes past the hook** (`policy/push_check.rs`; same date). The push gate is
   a git hook, and a repository inside the session's folder has none of bot-hq's.
+  SSH option values are consumed before the destination. A computed host
+  still leaves literal remote arguments available for review.
   A push through SSH cannot rely on a local hook. Under `push_gate: ask`
   the card says it runs on another machine and binds no local commit or
   ref. The SSH client starts from the session folder. A separate notice
