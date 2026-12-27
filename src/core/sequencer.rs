@@ -15424,7 +15424,7 @@ mod tests {
                     tokio::select! {
                         _ = &mut read => break,
                         _ = poll.tick() => check_agent_stall(&bridge, &session, "worker", &activity,
-                            &owner, 0, STALL_THRESHOLD + Duration::from_secs(1)).await,
+                            &owner, || (0, STALL_THRESHOLD + Duration::from_secs(1))).await,
                     }
                 }
             })

@@ -3199,12 +3199,22 @@ impl SignalingBridge {
     /// the UI subscriber maps it to a `session:agent_health` event. `health` is
     /// the `AgentHealth::as_str` string ("running" / "retrying" / "dead").
     pub fn notify_agent_health(self: &Arc<Self>, session_id: String, agent: &str, health: &str) {
-        // Batch 7: cache the latest health so the fail-closed commit gate can read
-        // it (a Stalled/Dead reviewer blocks commit). Write BEFORE the move.
-        self.agent_health
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert((session_id.clone(), agent.to_string()), health.to_string());
+        self.update_agent_health(session_id, agent, |_| Some(health));
+    }
+
+    /// Decide from the current mark and publish through the usual recovery
+    /// path. A clean finish must never overwrite a concurrent death.
+    pub(crate) fn update_agent_health<'a>(
+        self: &Arc<Self>, session_id: String, agent: &str,
+        decide: impl FnOnce(Option<&str>) -> Option<&'a str>,
+    ) {
+        let health = {
+            let mut cache = self.agent_health.lock().unwrap_or_else(|p| p.into_inner());
+            let key = (session_id.clone(), agent.to_string());
+            let Some(next) = decide(cache.get(&key).map(String::as_str)) else { return };
+            cache.insert(key, next.to_string());
+            next
+        };
         // Batch 7: a recovered reviewer auto-clears any reviewer-down override —
         // the override is scoped to one down-incident, never persistent. Keyed on
         // the session's REGISTERED reviewers (rc3 D10) rather than on the literal

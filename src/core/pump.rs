@@ -2971,6 +2971,13 @@ pub async fn pump_agent(
                     limit_resumes = 0;
                     if let Some(bridge) = &cfg.bridge {
                         bridge.turns_fail_no_more(&cfg.session_id, &cfg.slug);
+                        // Before settling reviews or handing off to the next
+                        // agent, whose very first call may check this reviewer.
+                        bridge.update_agent_health(cfg.session_id.to_string(), &cfg.slug, |health| {
+                            (health == Some("stalled") && cfg.turn_epoch.as_ref().is_none_or(|cell|
+                                Some(cell.load(Ordering::Acquire)) == completed_epoch
+                            )).then_some("running")
+                        });
                     }
                     // Said once per stop. A mark older than this pump is a
                     // stop from before a relaunch: whoever told of it is gone,
@@ -7132,6 +7139,43 @@ mod tests {
         let bodies = turn_bodies(&storage).await;
         assert!(bodies.iter().any(|b| b.contains("step 1")));
         assert!(bodies.iter().any(|b| b.contains("step 2")));
+    }
+
+    #[tokio::test]
+    async fn reviewer_finishing_normally_lifts_a_stall_before_the_next_deal() {
+        for health in ["stalled", "dead"] {
+            let (storage, state) = setup().await;
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            storage.ensure_session_roster("s1", crate::storage::MAX_SESSION_PARTICIPANTS).await.unwrap();
+            bridge.register_session_reviewers("s1".into(), vec!["eyes".into()]);
+            let (mut cfg, mut ring) = cfg_with_ring("eyes");
+            cfg.participant_id = Some(storage.participant_by_slug("s1", "eyes").await.unwrap().unwrap().id);
+            cfg.bridge = Some(Arc::clone(&bridge));
+            cfg.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(1)));
+            let (tx, rx) = mpsc::channel(8);
+            let task = tokio::spawn(pump_agent(cfg, rx, storage.clone(), state));
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while bridge.current_agent_health("s1", "eyes").as_deref() != Some("running") {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            bridge.notify_agent_health("s1".into(), "eyes", health);
+            assert!(bridge.check_open_findings("s1").await.unwrap().contains("reviewer down"));
+            tx.send(turn_end()).await.unwrap();
+            assert!(wait_turn_end(&mut ring).await.is_some());
+            let verdict = bridge.check_open_findings("s1").await.unwrap();
+            if health == "dead" {
+                assert!(verdict.contains("reviewer down"));
+                assert_eq!(bridge.current_agent_health("s1", "eyes").as_deref(), Some("dead"));
+            } else {
+                assert_eq!(verdict, "ok");
+                bridge.queue_close_card("s1", "hands", "ready", "reviewed", false).await.unwrap();
+                assert!(storage.queued_gates_for_session("s1").await.unwrap().iter().any(|r| r.kind == "close"));
+            }
+            drop(tx);
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

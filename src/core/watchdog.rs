@@ -338,21 +338,18 @@ pub(super) async fn check_agent_stall(
     slug: &str,
     activity: &ActivityTracker,
     scope: &Arc<crate::agents::incarnation::Incarnation>,
-    tools_in_flight: u32,
-    silent: Duration,
+    observe: impl FnOnce() -> (u32, Duration),
 ) {
-    let current = bridge.current_agent_health(session_id, slug);
-    let decision = stall_decision(
-        activity.is_busy_slug(slug),
-        tools_in_flight,
-        silent,
-        current.as_deref(),
-        STALL_THRESHOLD,
-    );
-    if let Some(next) = decision {
-        bridge.notify_agent_health(session_id.to_string(), slug, next);
-    }
-    if decision.or(current.as_deref()) == Some("stalled") {
+    // Read silence under the same lock as a turn's recovery. An earlier
+    // sample cannot reinstate a stall after the completion touched liveness.
+    let mut stalled = false;
+    bridge.update_agent_health(session_id.to_string(), slug, |current| {
+        let (tools, silent) = observe();
+        let next = stall_decision(activity.is_busy_slug(slug), tools, silent, current, STALL_THRESHOLD);
+        stalled = next.or(current) == Some("stalled");
+        next
+    });
+    if stalled {
         if let Some(epoch) = activity.busy_epoch(slug) {
             if let Some(tx) = bridge.session_ring(session_id).await {
                 // Best effort on this tick. A full queue is retried on
@@ -428,7 +425,7 @@ pub(crate) async fn watch_session(
                 continue; // this agent's pump has exited
             };
             check_agent_stall(&bridge, &session_id, slug, &activity, &scope,
-                liveness.tools_in_flight(), liveness.idle_for()).await;
+                || (liveness.tools_in_flight(), liveness.idle_for())).await;
             check_visible_work(&activity, slug, &liveness).await;
             // Feedback #44/#45: a turn this long reads, from the tray, like a
             // stopped session. Say so ONCE per turn — as a row, which lands in

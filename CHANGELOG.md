@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A finished review clears a stall immediately.** A reviewer who finishes a quiet turn normally can review the next card without waiting for the watchdog. A dead reviewer stays marked dead.
+
 **Archived document numbers stay with their text.** Once an older version drops out of history, its number no longer points to another edit. A read of a dropped version names the oldest one kept.
 
 **Push cards show what would go out.** The Git hook adds the remote and its address without login details, a commit count, up to five recent subjects and a changed-file count. It flags non-fast-forward updates and names deletions. If local Git cannot supply a preview, the approval still works.

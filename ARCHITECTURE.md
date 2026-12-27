@@ -3463,7 +3463,10 @@ names the matched entry and the executor's `approve_after`.
 `bridge/action_gate.rs`). "Stalled" means no sign for a while, which a long
 turn of thinking also gives. The gate waits for the read like any other; only
 the user's override parks it without one. The commit check and the close card
-still treat both alike.
+still treat both alike. A successful, uninterrupted completion clears the
+current turn’s stall before review settlement and handoff. The watchdog
+samples silence under the same health lock so it cannot restore an obsolete
+stall. A dead or retrying runtime keeps its own status.
 
 **`approve_after` that names a reviewer of the session sends the gate through
 that reviewer first** (feedback #162; `after_whom`, `ReviewIntent::Named`).
