@@ -264,4 +264,46 @@ mod tests {
         r.bridge.notify_agent_health("c".into(), "hands", "dead");
         assert_eq!(why().await.as_deref(), Some("its runtime is dead"));
     }
+
+    /// A controller whose turns fail is named by that, whatever would wake it:
+    /// a watch, its countdown, or nothing with no halt. Not while it has a
+    /// turn, and a Pause and a dead runtime are said first.
+    #[tokio::test]
+    async fn a_controller_whose_turns_fail_is_named_also_with_a_watch() {
+        use crate::signaling::bridge::control_watches::Stuck;
+        use crate::signaling::FailingOn;
+        let r = rig().await;
+        let stuck = || async { r.bridge.controller_stuck(&r.storage, "c", "hands").await };
+        r.bridge.control_watch_upsert(&r.storage, &r.actor, "w", None, None, true).await.unwrap();
+        let limit = format!("{PROVIDER_LIMIT_HALT_PREFIX} \"a limit\"");
+        r.storage.declare_session_halt("c", "hands", &limit).await.unwrap();
+        r.bridge.turns_fail("c", "hands", FailingOn::Refused, "the plan has ended", "claude ~/.claude-2".into());
+        let since = r.bridge.turns_failing("c", "hands").unwrap().since;
+        let refused = Some((Stuck::Failing, format!("the provider refuses claude ~/.claude-2 since {since}: \"the plan has ended\"")));
+        assert_eq!(stuck().await, refused);
+        r.storage.declare_temporary_session_halt_stamped("c", "hands", "a build", "2200-01-01T00:00:00Z").await.unwrap();
+        assert_eq!(stuck().await, refused);
+        r.storage.clear_session_halt("c").await.unwrap();
+        assert_eq!(stuck().await, refused);
+        for (on, words) in [
+            (FailingOn::Network, "its turns fail on the network since "),
+            (FailingOn::Provider, "its turns fail at the provider since "),
+            (FailingOn::Other, "its turns fail since "),
+        ] {
+            r.bridge.turns_fail("c", "hands", on, &"x".repeat(300), "claude ~/.claude".into());
+            let (_, why) = stuck().await.unwrap();
+            assert!(why.starts_with(words) && why.len() < 160, "{why}");
+        }
+        r.tracker.set_paused(true);
+        assert_eq!(stuck().await, Some((Stuck::Other, "paused".into())));
+        r.tracker.set_paused(false);
+        r.tracker.set_busy_slug("hands", true);
+        assert_eq!(stuck().await, None, "a turn runs");
+        r.tracker.set_busy_slug("hands", false);
+        r.bridge.notify_agent_health("c".into(), "hands", "dead");
+        assert_eq!(stuck().await.map(|(kind, _)| kind), Some(Stuck::Dead));
+        r.bridge.notify_agent_health("c".into(), "hands", "running");
+        r.bridge.turns_fail_no_more("c", "hands");
+        assert_eq!(stuck().await, None);
+    }
 }

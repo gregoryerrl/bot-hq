@@ -802,13 +802,20 @@ the round cap ends it.
    banner. Round 12 put a retry ladder in front of that halt for TRANSIENT
    failures (`core/pump.rs::transient_error` — the socket errnos, `fetch
    failed`, `overloaded`, HTTP 502/503/504/529 beside an HTTP word; or the
-   harness's own class for the failure the turn ended on, `class_may_pass`): the pump
+   harness's own class for the failure the turn ended on, `NamedFailure::may_pass`): the pump
    posts a notice, waits 30 s → 2 min → 10 min (`RETRY_LADDER`), posts a nudge
    row and sends `SequencerCommand::Summon` — a D17 summons with no ring reset,
    dealt at once if the ring is idle, after the current turn otherwise; the
    fourth transient failure halts, the banner saying the retries happened, and
    a clean turn resets the ladder. A process that DIES is the supervisor's
    (`spawn.rs::supervise` respawns with `--resume`), never this ladder's.
+   Just before this halt, and before a refusal's, the pump records whose turns
+   fail (`bridge::failing`, in memory): since when, on what (`network`,
+   `provider`, `refused`, `other`: `failing_on`, from the class and the status),
+   the CLI's line and the account by its folder. A turn that works, a limit, a
+   new runtime or the close takes it away; a relaunch forgets it. It is
+   `SessionRuntime.failing` for the window, and `controller_stuck` names such a
+   controller also when a watch would wake it.
 
 **The bilateral router this replaced was deleted 2026-08-13** (task 14). It
 forwarded each of two participants' turns to the other through a central task
@@ -1384,8 +1391,8 @@ It scans no provider record: an account's meters are the ones its participants'
 streams reported, with their times. It lists each open session in one line,
 counts native tasks by state, and names in `cannot_be_woken` each controller
 bot-hq cannot give a turn by itself (`SignalingBridge::controller_cannot_be_woken`):
-limited, paused, dead, with no runtime, behind a gate or a restart, or halted
-with no watch to wake it. That reads the session's half of the check a watch's
+limited, paused, dead, with no runtime, behind a gate or a restart, halted
+with no watch to wake it, or with turns that fail. That reads the session's half of the check a watch's
 wake passes (`session_admission`), so the two cannot disagree. A condition watch
 whose one ending was delivered has no wake left and does not count
 (`has_a_wake_left`). A controller with

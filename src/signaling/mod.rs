@@ -33,7 +33,7 @@ pub use bridge::control_watches::Stuck;
 pub(crate) use bridge::control_hold::{HoldSet, STAGED_IS_DUE};
 pub(crate) use bridge::is_archive_slug;
 pub(crate) use bridge::{task_drivers, QUEUED_WHAT_NOW};
-pub use bridge::TurnEnd;
+pub use bridge::{FailingOn, TurnEnd, TurnsFailing};
 #[cfg(all(unix, test))]
 pub(crate) use bridge::restart_worker::QuietWait;
 #[cfg(test)]

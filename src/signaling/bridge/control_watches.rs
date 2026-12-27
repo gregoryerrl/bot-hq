@@ -161,6 +161,8 @@ impl Standing {
 pub enum Stuck {
     /// Its runtime stopped after errors.
     Dead,
+    /// Its turns fail: a watch's next event would be only another try.
+    Failing,
     ProviderLimit,
     /// Halted, and no countdown or watch of its own ends that.
     NoWatch,
@@ -1004,8 +1006,8 @@ impl SignalingBridge {
         Ok(halt)
     }
 
-    /// Why bot-hq cannot give this controller a turn by itself now, by the
-    /// rules its watches are admitted with; `None` while it has one, while
+    /// Why bot-hq cannot give this controller a turn that works by itself now,
+    /// by the rules its watches are admitted with; `None` while it has one, while
     /// its halt's own countdown or a watch of its will give it one, and while
     /// it stands idle with no halt, where any message does.
     pub(crate) async fn controller_cannot_be_woken(&self, storage: &Storage, session_id: &str, slug: &str) -> Option<String> {
@@ -1021,6 +1023,13 @@ impl SignalingBridge {
         let wake_at = || async {
             storage.session_halt_snapshot(session_id).await.ok().flatten().and_then(|h| h.wake_at)
         };
+        // What fails is said before a halt, a gate or a watch of its; a turn
+        // that runs and a Pause say more, and with no runtime nothing fails.
+        if !matches!(admission, Err("busy" | "halt handoff" | "no ring" | "paused")) {
+            if let Some(failing) = self.turns_failing(session_id, slug) {
+                return Some((Stuck::Failing, failing.why()));
+            }
+        }
         match admission {
             Err("busy" | "halt handoff" | "held for a watch") | Ok(DecidedHalt::None) => None,
             // A condition watch of its starts it when the condition ends.

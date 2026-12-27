@@ -1415,7 +1415,8 @@ async accountSetupCommands(dir: string, runtime: string) : Promise<Result<Accoun
 /**
  * Every account's usage-limit mark (0091), for the Models list and the New
  * Session dialog. Advisory: the UI says "limited until …" on the rows that
- * bill that account and nothing more — never which other account to use.
+ * bill that account and nothing more — never which other account to use. A
+ * refusal of a sign-in that its folder no longer holds is not among them.
  */
 async listAccountMarks() : Promise<Result<AccountMark[], AppError>> {
     try {
@@ -2420,7 +2421,8 @@ config_dir: string;
 org_id: string; 
 /**
  * The wire model id the participant that hit the limit ran on —
- * claude.ai limits are per model.
+ * claude.ai limits are per model. `''`: the provider refuses the account,
+ * whatever the model; there is no reset and no address then.
  */
 model_name: string; 
 /**
@@ -3024,6 +3026,22 @@ continue_queued: boolean;
  * [`crate::native::followups::CONTINUES_IN_A_ROW`] it queues no more.
  */
 continues: number }
+/**
+ * What the turns fail on.
+ */
+export type FailingOn = 
+/**
+ * The provider was not reached.
+ */
+"network" | 
+/**
+ * The provider failed, or took no more requests.
+ */
+"provider" | 
+/**
+ * The provider refuses the account or its key.
+ */
+"refused" | "other"
 /**
  * A file under `tasks/` that is no usable task file, or could not be read.
  */
@@ -4721,7 +4739,12 @@ rest_health: string[];
  * Seeds the "needs direction" chip on mount; live updates arrive via
  * `session:attention`.
  */
-attention: string | null; no_visible_work_ms: number | null }
+attention: string | null; no_visible_work_ms: number | null; 
+/**
+ * The participants whose turns fail, in turn order: from the halt that
+ * says it until a turn works, or until their runtime is replaced or gone.
+ */
+failing: TurnsFailing[] }
 /**
  * One durable `session_tray` row, projected for the session-view Tray tab.
  * Unlike the live in-memory pending view (`list_pending_choices`), this
@@ -4997,7 +5020,11 @@ export type Stuck =
 /**
  * Its runtime stopped after errors.
  */
-"dead" | "provider_limit" | 
+"dead" | 
+/**
+ * Its turns fail: a watch's next event would be only another try.
+ */
+"failing" | "provider_limit" | 
 /**
  * Halted, and no countdown or watch of its own ends that.
  */
@@ -5166,6 +5193,22 @@ turn?: string | null;
  * (research and briefing rows).
  */
 ms?: number | null }
+/**
+ * A participant whose turns fail, as the window and `cannot_be_woken` read it.
+ */
+export type TurnsFailing = { agent: string; 
+/**
+ * The first halt of these failures (UTC); the rest is of the last one.
+ */
+since: string; on: FailingOn; 
+/**
+ * The CLI's line, without secrets, addresses and the home folder.
+ */
+line: string; 
+/**
+ * By its folder's name, or by the model of a row with a key of its own.
+ */
+account: string }
 /**
  * Something that was begun for a task and is not settled: under way
  * (`running`), or with an outcome that is not known (`unknown`).

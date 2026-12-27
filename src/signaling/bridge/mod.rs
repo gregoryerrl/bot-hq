@@ -79,6 +79,8 @@ mod cl_refs;
 mod cl_staleness;
 pub use cl_staleness::RETIREMENT_MARKERS;
 mod cl_write;
+mod failing;
+pub use failing::{FailingOn, TurnsFailing};
 mod feedback;
 mod findings;
 mod gate_lines;
@@ -844,6 +846,9 @@ pub struct SignalingBridge {
     /// registered reviewer is Stalled/Dead. `std::sync::Mutex` (not tokio) because
     /// `notify_agent_health` is sync — mirrors ActivityTracker's pattern.
     agent_health: std::sync::Mutex<HashMap<(String, String), String>>,
+    /// session_id → agent → the failures its session was halted for
+    /// (`failing.rs`).
+    failing: std::sync::Mutex<HashMap<String, HashMap<String, TurnsFailing>>>,
     /// (session_id, agent) → last time this agent made ANY bridge RPC call.
     /// Ground truth for "is the reviewer actually there": the health map above
     /// is event-derived and has reported an agent Stalled 4ms after its own
@@ -1125,6 +1130,7 @@ impl SignalingBridge {
             library_push_lock: Arc::new(tokio::sync::Mutex::new(())),
             running_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             agent_health: std::sync::Mutex::new(HashMap::new()),
+            failing: std::sync::Mutex::new(HashMap::new()),
             agent_rpc_seen: std::sync::Mutex::new(HashMap::new()),
             reviewer_override: std::sync::Mutex::new(HashMap::new()),
             pending_override_requests: std::sync::Mutex::new(HashMap::new()),
@@ -2063,6 +2069,7 @@ impl SignalingBridge {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|(s, _), _| s != session_id);
+        self.failing.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
         // A gate still executing when its session closes: the mark goes with
         // the session (its guard's own drop is then a no-op). Nothing reads
         // `gate_status` for a closed session, and the watchdog must not count
@@ -3808,6 +3815,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert((s.into(), "hands".into()), "running".into());
+            b.turns_fail(s, "hands", FailingOn::Other, "a line", "claude ~/.claude".into());
             b.agent_rpc_seen
                 .lock()
                 .unwrap()
@@ -3909,7 +3917,8 @@ mod tests {
         check!("agent_health", b.agent_health.lock().unwrap(), |m, s| {
             m.keys().any(|(k, _)| k == s)
         });
-        check!("agent_rpc_seen", b.agent_rpc_seen.lock().unwrap(), |m, s| {
+        check!("failing", b.failing.lock().unwrap(), |m, s| m.contains_key(s));
+        check!("agent_rpc_seen",b.agent_rpc_seen.lock().unwrap(), |m, s| {
             m.keys().any(|(k, _)| k == s)
         });
         check!(
@@ -3962,8 +3971,8 @@ mod tests {
         // 19 with `cl_write_log` + `digest_cursor` (feedback #76, 2026-10-13),
         // 20 with `work_hold_locks` (the session meeting's hold, 2026-11-01),
         // 22 with `awaiting_marks` (feedback #263) and `review_reads` (#157),
-        // both 2026-12-25.
-        assert_eq!(report.len(), 22, "a map was dropped from this test's sweep");
+        // both 2026-12-25, 23 with `failing` (2026-12-27).
+        assert_eq!(report.len(), 23,"a map was dropped from this test's sweep");
         let undrained: Vec<&str> = report
             .iter()
             .filter(|(_, doomed, _)| *doomed)

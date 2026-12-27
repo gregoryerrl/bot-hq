@@ -47,9 +47,10 @@ impl ApiErrorClass {
     }
 }
 
-/// A refusal's line as every place shows it, made once where it is read: one
-/// line, without secrets, addresses and the home folder, then cut.
-pub fn refusal_line(text: &str) -> String {
+/// The CLI's words as a mark, an event or the window shows them: one line,
+/// without secrets, addresses and the home folder, then cut. A refusal's is
+/// made once, where it is read.
+pub fn shown_line(text: &str) -> String {
     let home = directories::BaseDirs::new().map(|d| d.home_dir().display().to_string());
     line_without(text, home.as_deref())
 }

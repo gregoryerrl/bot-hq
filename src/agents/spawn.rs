@@ -677,7 +677,7 @@ impl AgentEvent {
     /// shown here, once: a mark, an event and a halt take it as it is.
     pub fn api_error(class: super::api_error::ApiErrorClass, status: Option<u16>, text: String) -> Self {
         let text = match class {
-            super::api_error::ApiErrorClass::Refused => super::api_error::refusal_line(&text),
+            super::api_error::ApiErrorClass::Refused => super::api_error::shown_line(&text),
             _ => text,
         };
         Self::ApiError { class, status, text }

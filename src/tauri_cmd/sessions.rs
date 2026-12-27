@@ -1225,6 +1225,9 @@ pub struct SessionRuntime {
     pub attention: Option<String>,
     // From the same watchdog decision as the controller’s health event.
     pub no_visible_work_ms: Option<u64>,
+    /// The participants whose turns fail, in turn order: from the halt that
+    /// says it until a turn works, or until their runtime is replaced or gone.
+    pub failing: Vec<crate::signaling::TurnsFailing>,
 }
 
 #[tauri::command]
@@ -1273,6 +1276,7 @@ pub(crate) async fn session_runtimes(core: &CoreAppState) -> anyhow::Result<Vec<
             rest_health: handle.participants.iter().skip(2).filter_map(|a| core.bridge.current_agent_health(id, &a.slug)).collect(),
             attention: core.bridge.current_session_attention(id),
             no_visible_work_ms: handle.activity.no_visible_work_ms(),
+            failing: handle.participants.iter().filter_map(|a| core.bridge.turns_failing(id, &a.slug)).collect(),
         });
     }
     for row in stored.iter().filter(|p| !sessions.contains_key(&p.session_id)) {
@@ -1289,6 +1293,7 @@ pub(crate) async fn session_runtimes(core: &CoreAppState) -> anyhow::Result<Vec<
             rest_health: Vec::new(),
             attention: core.bridge.current_session_attention(&row.session_id),
             no_visible_work_ms: None,
+            failing: Vec::new(),
         });
     }
     Ok(out)

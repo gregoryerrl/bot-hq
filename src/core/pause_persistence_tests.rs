@@ -395,9 +395,16 @@ async fn the_readers_show_a_carried_pause_and_who_took_it() {
     let runtime = &session["result"]["runtime"];
     assert_eq!((runtime["activity"].as_str(), runtime["paused"].as_bool(), runtime["pause"].as_str(), runtime["carried"].as_bool()),
         (Some("paused"), Some(true), Some("at_rest"), Some(true)), "{session}");
+    for session in ["s1", "target"] {
+        f.state.bridge.turns_fail(session, &f.rows[0].slug, crate::signaling::FailingOn::Network, "no answer", "claude ~/.claude".into());
+    }
     let rows = crate::tauri_cmd::sessions::session_runtimes(&f.state).await.unwrap();
     let dormant = rows.iter().find(|r| r.session_id == "target").expect("a row for the dormant Pause");
     assert_eq!((dormant.activity.as_str(), dormant.pause_detail.as_deref()), ("paused", Some("at_rest")));
+    // The live one says whose turns fail; the other runs nothing.
+    let live = rows.iter().find(|r| r.session_id == "s1").unwrap();
+    assert_eq!(live.failing.iter().map(|x| (x.agent.as_str(), x.line.as_str())).collect::<Vec<_>>(), [(f.rows[0].slug.as_str(), "no answer")]);
+    assert_eq!(dormant.failing, []);
     // A live Pause stored by a controller: its reading names the controller.
     s.record_pause("s1", &crate::storage::PausedBy::Controller { session: "s9".into(), slug: "driver".into() }, crate::core::activity::PAUSE_AT_REST).await.unwrap();
     let activity = f.state.sessions.lock().await["s1"].activity.clone();

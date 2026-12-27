@@ -4,11 +4,12 @@
 //! (rc3 D19 — no fan-out lives here since the router's deletion).
 
 use crate::agents::api_error::ApiErrorClass;
+use crate::agents::runtime::Runtime;
 use crate::agents::{AgentEvent, AgentHealth};
 use crate::core::activity::{ActivityTracker, BackgroundWork, SessionActivity};
 use crate::core::ipav::{IpavPhase, IpavState};
 use crate::core::provider_limits::{instant, ProviderAccount};
-use crate::signaling::SignalingBridge;
+use crate::signaling::{FailingOn, SignalingBridge};
 use crate::storage::{MessageKind, Storage};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -816,27 +817,10 @@ pub fn compaction_notice(
 /// before the halt the user gets today on strike two.
 pub fn transient_error(last_line: &str) -> bool {
     let lower = last_line.to_lowercase();
-    const TOKENS: &[&str] = &[
-        "econnreset",
-        "econnrefused",
-        // claude-code spells a refused connection out in words
-        // ("API Error: Connection refused … (ConnectionRefused)") — the line
-        // behind feedback #17/#18 never reached the retry ladder.
-        "connection refused",
-        "connectionrefused",
-        "connection reset",
-        "socket hang up",
-        "econnaborted",
-        "enotfound",
-        "etimedout",
-        "eai_again",
-        "fetch failed",
-        "overloaded",
-        // The prompt gate's hook could not reach the app (#216): the turn did
-        // not start, fail-closed, and is retried like a network failure.
-        crate::policy::hooks::PROMPT_GATE_UNCONFIRMED,
-    ];
-    if TOKENS.iter().any(|t| lower.contains(t)) {
+    // The last: the prompt gate's hook could not reach the app (#216), so the
+    // turn did not start, fail-closed, and is retried like a network failure.
+    const TOKENS: &[&str] = &["overloaded", crate::policy::hooks::PROMPT_GATE_UNCONFIRMED];
+    if connection_error(last_line) || TOKENS.iter().any(|t| lower.contains(t)) {
         return true;
     }
     const CODES: &[&str] = &["502", "503", "504", "529"];
@@ -856,13 +840,70 @@ pub fn transient_error(last_line: &str) -> bool {
         && HTTP_SHAPE.iter().any(|w| lower.contains(w))
 }
 
-/// Whether the harness's own word for the failure `text` says that another try
-/// may pass: the server's failure, or too many requests with no limit named (a
-/// limit halts before this is asked). Only of the failure the turn ended on:
-/// `last_line` is the turn's last, as far as it is kept.
-fn class_may_pass(class: ApiErrorClass, text: &str, last_line: &str) -> bool {
-    matches!(class, ApiErrorClass::Server | ApiErrorClass::RateLimit)
-        && text.lines().rev().find(|l| !l.trim().is_empty()).is_some_and(|l| l.chars().take(200).eq(last_line.chars()))
+/// Whether the words of a failure say that the provider was not reached.
+fn connection_error(last_line: &str) -> bool {
+    let lower = last_line.to_lowercase();
+    const TOKENS: &[&str] = &[
+        "econnreset",
+        "econnrefused",
+        // claude-code spells a refused connection out in words
+        // ("API Error: Connection refused … (ConnectionRefused)") — the line
+        // behind feedback #17/#18 never reached the retry ladder.
+        "connection refused",
+        "connectionrefused",
+        "connection reset",
+        "socket hang up",
+        "econnaborted",
+        "enotfound",
+        "etimedout",
+        "eai_again",
+        "fetch failed",
+    ];
+    TOKENS.iter().any(|t| lower.contains(t))
+}
+
+/// A failure the harness named itself ([`AgentEvent::ApiError`]).
+struct NamedFailure {
+    class: ApiErrorClass,
+    status: Option<u16>,
+    text: String,
+}
+
+impl NamedFailure {
+    /// Whether the turn ended on it: `last_line` is the turn's last, as far as
+    /// it is kept.
+    fn is_the_end(&self, last_line: &str) -> bool {
+        self.text.lines().rev().find(|l| !l.trim().is_empty()).is_some_and(|l| l.chars().take(200).eq(last_line.chars()))
+    }
+
+    /// Whether the harness's own word says that another try may pass: the
+    /// server's failure, or too many requests with no limit named (a limit
+    /// halts before this is asked).
+    fn may_pass(&self) -> bool {
+        matches!(self.class, ApiErrorClass::Server | ApiErrorClass::RateLimit)
+    }
+}
+
+/// What a failed turn that halted its session failed on. `named` is the
+/// failure it ended on, `status` the one of its end. The harness calls a lost
+/// connection the server's failure too, without a status of its own, and its
+/// words tell: wider ones than [`connection_error`]'s, which any line may hold.
+/// Codex's adapter then writes 503 for the retries, which nobody answered.
+fn failing_on(runtime: Runtime, named: Option<&NamedFailure>, status: Option<u16>, last_line: &str) -> FailingOn {
+    let answered = named.and_then(|n| n.status).or(status.filter(|s| runtime != Runtime::Codex || *s != 503));
+    let lost = |line: &str| {
+        let line = line.to_lowercase();
+        ["connect", "network", "timed out", "timeout", "no response", "no answer"].iter().any(|word| line.contains(word))
+    };
+    match (answered, named.map(|n| n.class)) {
+        (Some(429 | 500..=599), _) => FailingOn::Provider,
+        (Some(_), _) => FailingOn::Other,
+        (None, Some(ApiErrorClass::Server)) if lost(last_line) => FailingOn::Network,
+        (None, _) if connection_error(last_line) => FailingOn::Network,
+        (None, Some(ApiErrorClass::RateLimit)) => FailingOn::Provider,
+        (None, _) if last_line != crate::policy::hooks::PROMPT_GATE_UNCONFIRMED && transient_error(last_line) => FailingOn::Provider,
+        (None, _) => FailingOn::Other,
+    }
 }
 
 /// The line an errored turn with NO text is reported by (feedback #18): the
@@ -1386,6 +1427,7 @@ async fn halt_refused(storage: &Storage, cfg: &PumpConfig, line: &str) {
     crate::core::post_system_notice(storage, cfg.bridge.as_deref(), &cfg.session_id, kind, row, None).await;
     let Some(bridge) = &cfg.bridge else { return };
     // Whose move it is first: the journal keeps the first 200 bytes.
+    bridge.turns_fail(&cfg.session_id, slug, FailingOn::Refused, line, account.to_string());
     bridge.notify_provider_limit(&cfg.session_id, slug, &account, format!("refused: {next}; \"{line}\""));
     bridge.notify_agent_health(cfg.session_id.to_string(), slug, "stalled");
     let prefix = crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
@@ -1469,6 +1511,7 @@ pub async fn pump_agent(
         let Some(_lease) = cfg.incarnation.enter().await else { return };
         if let Some(bridge) = &cfg.bridge {
             bridge.notify_agent_health(cfg.session_id.to_string(), &cfg.slug, "running");
+            bridge.turns_fail_no_more(&cfg.session_id, &cfg.slug);
         }
     }
     let mut buffer = String::new();
@@ -1575,7 +1618,7 @@ pub async fn pump_agent(
     // errored-turn row must not quote the same line again (EYES, C17 nit).
     let mut turn_had_notice = false;
     // The last failure the CLI named in this turn (`AgentEvent::ApiError`).
-    let mut last_api_error: Option<(ApiErrorClass, String)> = None;
+    let mut last_api_error: Option<NamedFailure> = None;
     // The refusal among them, until the turn ends. The participant's next text
     // or tool call takes it away: the CLI was let in again (a sign-in renewed
     // under way).
@@ -2292,9 +2335,9 @@ pub async fn pump_agent(
                 buffer.push('\n');
             }
             cli_line @ (AgentEvent::Notice(_) | AgentEvent::ApiError { .. }) => {
-                let (class, text) = match cli_line {
-                    AgentEvent::ApiError { class, text, .. } => (Some(class), text),
-                    AgentEvent::Notice(text) => (None, text),
+                let (class, status, text) = match cli_line {
+                    AgentEvent::ApiError { class, status, text } => (Some(class), status, text),
+                    AgentEvent::Notice(text) => (None, None, text),
                     _ => continue,
                 };
                 // Not the participant speaking (feedback #17): claude-code's
@@ -2305,7 +2348,7 @@ pub async fn pump_agent(
                 // and the buffer: the halt banner quotes the turn's last line.
                 // Codex names a failure in its `error` and again at the turn's
                 // end: one row for both.
-                let repeated = class.is_some() && last_api_error.as_ref().is_some_and(|(_, last)| *last == text);
+                let repeated = class.is_some() && last_api_error.as_ref().is_some_and(|last| last.text == text);
                 // A refusal waits for the turn's end, which says whether the
                 // turn failed on it; its row is posted there.
                 let refused = class == Some(ApiErrorClass::Refused);
@@ -2331,7 +2374,7 @@ pub async fn pump_agent(
                 buffer.push('\n');
                 turn_had_notice = true;
                 if let Some(class) = class {
-                    last_api_error = Some((class, text));
+                    last_api_error = Some(NamedFailure { class, status, text });
                 }
             }
             AgentEvent::ToolUse { id, name, input } => {
@@ -2752,6 +2795,10 @@ pub async fn pump_agent(
                     if from_notice && cfg.bills_subscription {
                         mark_account_limited(&storage, &cfg, &line).await;
                     }
+                    // The provider answers again: what stops it now is the limit.
+                    if let Some(bridge) = &cfg.bridge {
+                        bridge.turns_fail_no_more(&cfg.session_id, &cfg.slug);
+                    }
                     limit_halted_turn = true;
                     // #198: resume at the reset the provider names, when it
                     // names one bot-hq can trust.
@@ -2907,6 +2954,9 @@ pub async fn pump_agent(
                 // works again, so the resumes start over (#198).
                 if !is_error && !interrupted_completion && current_completion && !limit_halted_turn {
                     limit_resumes = 0;
+                    if let Some(bridge) = &cfg.bridge {
+                        bridge.turns_fail_no_more(&cfg.session_id, &cfg.slug);
+                    }
                     // Said once per stop. A mark older than this pump is a
                     // stop from before a relaunch: whoever told of it is gone,
                     // and the clear is the one sign left that it is over. A
@@ -2957,8 +3007,8 @@ pub async fn pump_agent(
                     .chars()
                     .take(200)
                     .collect();
-                    let transient = transient_error(&last_line)
-                        || last_api_error.as_ref().is_some_and(|(class, text)| class_may_pass(*class, text, &last_line));
+                    let named = last_api_error.as_ref().filter(|named| named.is_the_end(&last_line));
+                    let transient = transient_error(&last_line) || named.is_some_and(NamedFailure::may_pass);
                     let mut retried = false;
                     if limit_halted {
                         // The provider limit's own halt (above) stands — timed
@@ -3146,6 +3196,8 @@ pub async fn pump_agent(
                         );
                         error_halts.push(std::time::Instant::now());
                         if let Some(bridge) = &cfg.bridge {
+                            let on = failing_on(cfg.runtime, named, api_error_status, &last_line);
+                            bridge.turns_fail(&cfg.session_id, &cfg.slug, on, &last_line, cfg.provider_account().to_string());
                             let _ = bridge
                                 .mark_awaiting_user_for_incarnation(
                                     cfg.session_id.to_string(),
@@ -8891,6 +8943,115 @@ mod tests {
             assert_eq!(storage.list_account_marks().await.unwrap().is_empty(), cleared, "{runtime:?} {org} newer={newer}");
             let over = cleared.then(|| format!("hands · {account}: works again"));
             assert_eq!(limits_told(&mut told), Vec::from_iter(over), "{runtime:?} {org} newer={newer}");
+        }
+    }
+
+    /// Whose turns fail is said once bot-hq stopped trying: not while a retry
+    /// is under way, and from the first halt on. A turn that works ends it, as
+    /// does a limit, which the provider answers with, and a new runtime. The
+    /// late end of a runtime that was replaced changes nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn failing_turns_are_known_from_the_halt_until_a_turn_works() {
+        let (storage, state) = setup().await;
+        let id = seed_marked_participant(&storage).await;
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        let cell = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let start = || {
+            let (mut cfg, ring_rx) = cfg_with_ring("hands");
+            cfg.participant_id = Some(id);
+            on_account(&mut cfg);
+            cfg.turn_epoch = Some(Arc::clone(&cell));
+            cfg.bridge = Some(Arc::clone(&bridge));
+            let incarnation = Arc::clone(&cfg.incarnation);
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+            (ev_tx, tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone())), incarnation, ring_rx)
+        };
+        let fails = async |to: &mpsc::Sender<AgentEvent>, status, text: &str| {
+            to.send(AgentEvent::api_error(ApiErrorClass::Server, status, text.into())).await.unwrap();
+            to.send(turn_complete(true)).await.unwrap();
+            handled(to).await;
+        };
+        let known = || bridge.turns_failing("s1", "hands");
+        let lost = "API Error: Unable to connect to API (ENOTFOUND) for someone@example.com";
+
+        let (one, task, incarnation, _ring) = start();
+        for _ in 0..3 {
+            fails(&one, None, lost).await;
+            assert_eq!(known(), None, "it is tried again");
+        }
+        fails(&one, None, lost).await;
+        let first = known().expect("halted");
+        assert_eq!((first.agent.as_str(), first.on, first.account.as_str()), ("hands", FailingOn::Network, "claude ~/.claude"));
+        assert_eq!(first.line, lost.replace("someone@example.com", "[address]"));
+        // The next halt is of the same failures: their begin stays.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        for _ in 0..2 {
+            fails(&one, Some(529), "API Error: the server is busy").await;
+        }
+        let next = known().unwrap();
+        assert_eq!((next.on, next.line.as_str()), (FailingOn::Provider, "API Error: the server is busy"));
+        assert_eq!(next.since, first.since);
+
+        cell.store(2, Ordering::Release);
+        one.send(AgentEvent::Text("back".into())).await.unwrap();
+        one.send(turn_complete(false)).await.unwrap();
+        handled(&one).await;
+        assert_eq!(known(), None, "a turn worked");
+        let refused = async |to: &mpsc::Sender<AgentEvent>| {
+            to.send(refusal_event()).await.unwrap();
+            to.send(turn_complete(true)).await.unwrap();
+            handled(to).await;
+            assert_eq!(known().map(|f| (f.on, f.line)), Some((FailingOn::Refused, REFUSED.to_string())));
+        };
+        refused(&one).await;
+        one.send(AgentEvent::Notice("You've hit your weekly limit".into())).await.unwrap();
+        one.send(turn_complete(true)).await.unwrap();
+        handled(&one).await;
+        assert_eq!(known(), None, "the limit stops it now");
+
+        refused(&one).await;
+        incarnation.retire().await;
+        let (two, second, _, _ring) = start();
+        handled(&two).await;
+        assert_eq!(known(), None, "a new runtime");
+        refused(&two).await;
+        one.send(AgentEvent::Text("back".into())).await.ok();
+        one.send(turn_complete(false)).await.ok();
+        drop(one);
+        task.await.unwrap();
+        assert!(known().is_some(), "the replaced runtime says nothing of this one");
+        drop(two);
+        second.await.unwrap();
+    }
+
+    /// The network is named only where the words speak of a connection; a
+    /// status is the provider's answer, and with neither nothing is claimed.
+    #[test]
+    fn what_the_turns_fail_on_is_read_from_the_class_and_the_status() {
+        use ApiErrorClass::{Other, RateLimit, Server};
+        let (claude, codex) = (Runtime::ClaudeCode, Runtime::Codex);
+        for (runtime, class, own, end, line, on) in [
+            (claude, Some(Server), None, None, "API Error: the connection was lost", FailingOn::Network),
+            (claude, Some(Server), None, None, "API Error: something went wrong", FailingOn::Other),
+            (claude, Some(Other), None, None, "API Error: no answer to connect", FailingOn::Other),
+            (claude, Some(Server), Some(529), None, "API Error: Overloaded", FailingOn::Provider),
+            (claude, Some(Server), None, Some(503), "API Error: no answer", FailingOn::Provider),
+            (claude, Some(RateLimit), Some(429), None, "API Error: slow down", FailingOn::Provider),
+            (claude, Some(RateLimit), None, None, "API Error: slow down", FailingOn::Provider),
+            (claude, Some(Other), Some(400), None, "API Error: fetch failed for an image", FailingOn::Other),
+            (claude, None, None, None, "API Error: Connection refused", FailingOn::Network),
+            (claude, None, None, Some(502), "upstream: connection refused", FailingOn::Provider),
+            (claude, None, None, None, "API error HTTP 503", FailingOn::Provider),
+            (claude, None, None, None, "Prompt is too long", FailingOn::Other),
+            (claude, None, None, None, crate::policy::hooks::PROMPT_GATE_UNCONFIRMED, FailingOn::Other),
+            // Codex's adapter writes the 503 of a connection that gave none.
+            (codex, Some(Server), None, Some(503), "stream disconnected", FailingOn::Network),
+            (codex, Some(Server), Some(502), Some(502), "no route", FailingOn::Provider),
+            (codex, Some(Server), None, Some(529), "at capacity", FailingOn::Provider),
+        ] {
+            let named = class.map(|class| NamedFailure { class, status: own, text: line.into() });
+            assert_eq!(failing_on(runtime, named.as_ref(), end, line), on, "{line}");
         }
     }
 
