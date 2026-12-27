@@ -170,22 +170,39 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
     // The picks are read when it is this change's turn: another page of the
     // session can have staged an answer or taken one back since.
     const restage = async () => {
-      const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
-      if (!now) return;
-      const { staged, held } = useTrayStaging.getState();
-      const mine = stagedFor(staged, sessionId);
-      const joins = currentPicks(mine).filter((p) => !held[sessionId]?.includes(p.choice_id) || joining.has(p.choice_id));
-      const settled = (id: string) => trayRows.some((r) => r.choice_id === id && r.status !== "pending");
-      const picks = picksOver(now.picks, joins, (id) => settled(id) || (undone.has(id) && !(id in mine)));
-      if (picks.length === 0 && !now.text.trim()) {
-        // The last of the answers was undone. The backend stages no empty
-        // response, and would deliver what it still holds.
-        await invoke("unstage_user_response", { sessionId, read: { held: now } });
-        useTrayStaging.getState().tookBack(sessionId);
-      } else if (picksDiffer(picks, now.picks)) {
-        await invoke("stage_user_response", { sessionId, text: now.text, picks, read: { held: now } });
+      const removed = new Set<string>();
+      let previous: StagedPick[] = [];
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
+        if (!now) return;
+        // Delivery can prune an answered card and change the slot id between
+        // read and write. Its event is queued behind us, so the tray can lag.
+        for (const { choice_id } of previous) {
+          if (!now.picks.some((p) => p.choice_id === choice_id)) removed.add(choice_id);
+        }
+        const { staged, held } = useTrayStaging.getState();
+        const mine = stagedFor(staged, sessionId);
+        const settled = (id: string) => removed.has(id) || trayRows.some((r) => r.choice_id === id && r.status !== "pending");
+        const joins = currentPicks(mine).filter((p) =>
+          !settled(p.choice_id) && (!held[sessionId]?.includes(p.choice_id) || joining.has(p.choice_id)),
+        );
+        const picks = picksOver(now.picks, joins, (id) => settled(id) || (undone.has(id) && !(id in mine)));
+        try {
+          if (picks.length === 0 && !now.text.trim()) {
+            // Undoing the last answer leaves no response to deliver.
+            await invoke("unstage_user_response", { sessionId, read: { held: now } });
+            useTrayStaging.getState().tookBack(sessionId);
+          } else if (picksDiffer(picks, now.picks)) {
+            await invoke("stage_user_response", { sessionId, text: now.text, picks, read: { held: now } });
+          }
+        } catch (error) {
+          if (attempt === 3) throw error;
+          previous = now.picks;
+          continue;
+        }
+        taken(joins);
+        return;
       }
-      taken(joins);
     };
     const joined = () => {
       for (const [id, by] of joining) if (by === run) joining.delete(id);

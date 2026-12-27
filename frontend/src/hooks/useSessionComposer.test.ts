@@ -7,6 +7,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ChatInput } from "../components/ChatInput";
 import { useSessionComposer } from "./useSessionComposer";
 import type { StagedRead, StagedResponseView } from "../lib/bindings";
+import { inTurn } from "../lib/staging";
 import { useStaged } from "../relay/useStaged";
 import { useTrayStaging } from "../stores/trayStaging";
 import type { TrayRow } from "../components/HaltBanner";
@@ -145,6 +146,45 @@ describe("useSessionComposer", () => {
       return result;
     };
     const tray = (choice: string, held = false) => useTrayStaging.getState().stage("s-one", choice, "No", held);
+
+    it.each([
+      ["card answered", ["read", "write", "read", "write"]],
+      ["slot gone", ["read", "write", "read"]],
+      ["three refusals", ["read", "write", "read", "write", "read", "write"]],
+    ] as const)(
+      "re-reads a refused change before leaving its turn (%s)", async (scenario, attempts) => {
+        const first = { id: "before", text: "later", picks: [pick("c-1"), pick("c-2")] };
+        const next = { id: "after", text: "later", picks: [pick("c-2")] };
+        slot = first;
+        for (const p of first.picks) useTrayStaging.getState().stage("s-one", p.choice_id, p.picked);
+        const at = await both();
+        await waitFor(() => expect(at.current.page.stagedResp).toEqual(first));
+        const backend = mockInvoke.getMockImplementation()!;
+        const calls: string[] = [];
+        mockInvoke.mockImplementation(async (cmd, args) => {
+          if (cmd === "get_staged_response") calls.push("read");
+          if (cmd === "stage_user_response") {
+            calls.push("write");
+            if (scenario === "three refusals") throw new Error("write refused");
+            if (slot === first) slot = scenario === "slot gone" ? null : next;
+          }
+          return backend(cmd, args);
+        });
+        // The new answer may join only for this press. The tray still has c-1.
+        act(() => tray("c-2", true));
+        await act(async () => {
+          await inTurn("s-one", async () => { calls.push("next turn"); });
+        });
+        expect(calls).toEqual([...attempts, "next turn", "read"]); // final refetch
+        if (scenario === "card answered") {
+          expect(slot).toEqual({ text: "later", picks: [pick("c-2", "No")] });
+          expect(useTrayStaging.getState().held["s-one"]).toEqual([]);
+        } else {
+          expect(slot).toEqual(scenario === "slot gone" ? null : first);
+          expect(useTrayStaging.getState().held["s-one"]).toEqual(["c-2"]);
+        }
+      },
+    );
 
     it.each([false, true])("keeps the answer that is on its way there when one is picked here (only you: %s)", async (held) => {
       slot = { text: "later", picks: [] };

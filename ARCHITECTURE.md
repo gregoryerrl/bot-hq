@@ -448,6 +448,12 @@ when the session page is closed. A newer stage stays in view. A failed read
 clears nothing. After a successful read, the window removes picks on those
 answered cards even if a newer stage or draft stays.
 
+When the session composer changes picks on an existing stage, a refused
+write gets at most two more attempts in the same queue turn. Each attempt
+reads the slot again. An empty slot ends the change. A card that disappeared
+from the slot stays out even if the tray still shows it. After the last
+refusal the composer refreshes the slot without changing the stored answer.
+
 A null cache entry when the event arrives usually means the user owns the
 draft. But the ring can take a response before the first read
 after staging. The session composer keeps the box read-only during the Stage
