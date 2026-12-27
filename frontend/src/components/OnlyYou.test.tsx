@@ -122,6 +122,9 @@ describe("a card for the user alone, in Relay", () => {
     ["an option of the agent's own on a gate", gate({ options: ["Ship it", "Hold"] }), /Ship it/, "resolve_choice"],
   ])("takes %s from the user's own click alone", async (_, card, name, command) => {
     const onAnswered = show(card);
+    // A question first checks the staged slot. Exercise the hand guard
+    // once the control would otherwise accept the press.
+    await waitFor(() => expect(screen.getByRole("button", { name })).toBeEnabled());
     press(name);
     expect(refusal()).toHaveAttribute("role", "alert");
     expect(sent()).toEqual([]);
@@ -139,6 +142,7 @@ describe("a card for the user alone, in Relay", () => {
   ])("takes the key %s from the user's own hand alone", async (_, card, key, command) => {
     show(card);
     const el = screen.getByRole("region");
+    if (key === "1") await waitFor(() => expect(within(el).getByRole("button", { name: /Yes/ })).toBeEnabled());
     el.focus();
     fireEvent.keyDown(el, { key });
     expect(refusal()).toBeInTheDocument();
@@ -151,6 +155,7 @@ describe("a card for the user alone, in Relay", () => {
   it("sends the words of its own field by the user's own click alone", async () => {
     show(row());
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "neither" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Send answer/ })).toBeEnabled());
     press(/^Send answer/);
     expect(refusal()).toBeInTheDocument();
     expect(sent()).toEqual([]);
