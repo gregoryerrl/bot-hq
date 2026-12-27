@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { Markdown } from "./Markdown";
+import { InlineCode, Markdown } from "./Markdown";
 import { authorColorClass } from "./authorColor";
 import { cn } from "../lib/cn";
 import { RelativeTime } from "./RelativeTime";
@@ -27,7 +27,16 @@ interface ChatMessageProps {
   /** What to draw of a notice in place of its whole text. Whether it warns is
    *  read from the text itself. */
   shown?: string | null;
+  /** Relay's pages: a notice has its time, as a message does, and what stands
+   *  between backticks in `shown` is drawn as code. */
+  dressed?: boolean;
 }
+
+/** What `shown` holds as code: a pair of backticks, or one whose other half was
+ *  cut off with the end of the line. */
+const CODE = /(`[^`\n]+(?:`|…$))/;
+const withCode = (text: string) =>
+  text.split(CODE).map((part, i) => (i % 2 === 1 ? <InlineCode key={i}>{part.replace(/^`|`$/g, "")}</InlineCode> : part));
 
 /**
  * Author + relative-timestamp header, shared by the message rows and the tool
@@ -75,6 +84,7 @@ export const ChatMessage = memo(function ChatMessage({
   authorLabel,
   authorHues,
   shown,
+  dressed = false,
 }: ChatMessageProps) {
   if (message.kind === "phase_change") {
     return (
@@ -93,6 +103,7 @@ export const ChatMessage = memo(function ChatMessage({
     // bot-hq writes many notices with their own leading "⚠ "; the icon is
     // the mark, so the glyph is dropped rather than shown twice.
     const warns = WARNS.test(message.content);
+    const text = (shown ?? message.content).replace(LEADING_WARNING, "");
     return (
       <div
         className={cn(
@@ -100,8 +111,13 @@ export const ChatMessage = memo(function ChatMessage({
           warns ? "text-warning" : "text-muted",
         )}
       >
+        {dressed && (
+          <>
+            <RelativeTime iso={message.created_at} className="mr-1 font-label-caps text-label-caps font-normal text-muted" />{" "}
+          </>
+        )}
         {warns && <WarnIcon className="mr-1 inline-block size-3 align-middle" />}
-        {(shown ?? message.content).replace(LEADING_WARNING, "")}
+        {dressed && shown != null ? withCode(text) : text}
       </div>
     );
   }

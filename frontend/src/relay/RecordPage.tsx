@@ -177,6 +177,7 @@ function Lines({ sessionId, spot, first }: { sessionId: string; spot: RecordSpot
                 message={row.message}
                 groupedWithPrev={grouped}
                 shown={namedNotice(row.message.content, names)}
+                dressed
                 authorLabel={authorLabel(row.message.author, names)}
                 authorHues={hues}
               />

@@ -165,6 +165,35 @@ describe("ChatPane", () => {
     expect(screen.queryByText(/the end/)).toBeNull();
   });
 
+  it.each([true, false])("gives a notice its time and draws its code, on Relay's page alone (there: %s)", async (foldNotices) => {
+    const at = new Date(Date.now() - 5 * 60_000).toISOString();
+    const long = `Delegated message from driver of s-drv:\n\nRead \`plan.md\` first, then ${"go on and ".repeat(16)}run \`cargo test --all-features --locked\`.`;
+    const rows = [msg(1, long, "system_notice", "user"), msg(2, "⚠ `plan.md` is gone", "system_notice", "user")].map((m) => ({ ...m, created_at: at }));
+    vi.mocked(invoke).mockImplementation((cmd: string) => (cmd === "get_session_messages" ? Promise.resolve(rows) : defaultInvoke(cmd)));
+    renderPane({ foldNotices });
+    const row = (await screen.findByText(/first, then go on/)).closest("div")!;
+    const short = screen.getByText(/is gone/).closest("div")!;
+    const code = (el: Element) => [...el.querySelectorAll("code")].map((c) => c.textContent);
+    if (!foldNotices) {
+      expect([row, short].map((el) => el.querySelector("time"))).toEqual([null, null]);
+      expect([...code(row), ...code(short)]).toEqual([]);
+      return;
+    }
+    expect([row, short].map((el) => el.querySelector("time")?.textContent)).toEqual(["5m ago", "5m ago"]);
+    expect(row).toHaveTextContent(/^5m ago From a Driver: Read plan\.md first/);
+    // The second one's other half was cut off with the end of the line.
+    expect(code(row)[0]).toBe("plan.md");
+    expect(code(row)[1]).toMatch(/^cargo .*…$/);
+    expect(row).not.toHaveTextContent("`");
+    expect(code(short)).toEqual(["plan.md"]);
+    expect(short).toHaveClass("text-warning");
+    // Opened, it keeps its time and is read as it is stored.
+    fireEvent.click(screen.getByRole("button", { name: "show the whole notice" }));
+    const whole = screen.getByText(/--locked/).closest("div")!;
+    expect(whole).toHaveTextContent("`cargo test --all-features --locked`.");
+    expect(whole.querySelector("time")).toHaveTextContent("5m ago");
+  });
+
   it.each([true, false])("keeps a notice that warns yellow, folded or whole, and calls its participant by name (folded: %s)", async (foldNotices) => {
     const long = `⚠ hands's context was compacted\n\nhands works from a summary. ${"More of it. ".repeat(30)}`;
     const relayed = "Delegated message from driver of s-drv:\n\nhands's work is done\nhands now rests";

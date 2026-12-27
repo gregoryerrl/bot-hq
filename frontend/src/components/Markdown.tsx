@@ -31,7 +31,7 @@ interface MarkdownProps {
  *  on `236473a7`" reads as stale right where it is written once the gate has
  *  been approved. Tokens that resolve to nothing — a short git sha — get no
  *  chip (EYES P9). */
-function InlineCode({ children }: { children: React.ReactNode }) {
+export function InlineCode({ children }: { children: React.ReactNode }) {
   const chips = useContext(GateChipsContext);
   const text = typeof children === "string" ? children : Array.isArray(children) && children.every((c) => typeof c === "string") ? children.join("") : null;
   const chip = text && looksLikeGateId(text) ? chips.get(text.trim().toLowerCase()) : undefined;

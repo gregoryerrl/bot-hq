@@ -88,7 +88,8 @@ export function ChatPane({
   /** Opens a file named by a tool call in the session's file viewer (round 8). */
   onViewFile?: (path: string) => void;
   /** Draw a long notice of bot-hq as its first line, with a way to open it,
-   *  and name no model above a change of it (Relay's session page). */
+   *  each with its time, and name no model above a change of it (Relay's
+   *  session page). */
   foldNotices?: boolean;
 }) {
   // The mount read is the TAIL, not the whole history (round 8, N2): the
@@ -364,6 +365,7 @@ export function ChatPane({
                   message={m}
                   // Opened, a notice is read as it is stored.
                   shown={open ? null : (short ?? namedNotice(m.content, names))}
+                  dressed={foldNotices}
                   authorLabel={nameAt(m.author, m.id)}
                   authorHues={hues}
                   groupedWithPrev={!HOST_ROWS.has(m.kind) && prevAuthor === m.author}
