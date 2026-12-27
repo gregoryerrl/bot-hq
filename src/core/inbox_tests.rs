@@ -561,6 +561,23 @@ async fn signed_state(h: &Held) -> String {
 }
 
 #[tokio::test]
+async fn compact_state_redacts_the_halt_canary_before_quoting_it() {
+    use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
+    let h = Held::new().await;
+    h.room("worker").await;
+    let s = &h.f.state.storage;
+    s.declare_session_halt("worker", "hands", "waiting").await.unwrap();
+    // A historical raw row exercises this read independently of the mask
+    // that protects a new halt at the time it is written.
+    sqlx::query("UPDATE sessions SET halt_reason = ? WHERE id = 'worker'")
+        .bind(format!("waiting {CANARY_ASSIGNMENT}")).execute(s.pool()).await.unwrap();
+    let block = signed_state(&h).await;
+    assert!(!block.contains(CANARY_VALUE));
+    assert!(block.contains(CANARY_REDACTED));
+    h.f.end().await;
+}
+
+#[tokio::test]
 async fn compact_state_names_unfinished_approvals_and_distinguishes_live_runs() {
     let h = Held::new().await;
     let s = &h.f.state.storage;
