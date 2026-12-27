@@ -982,7 +982,16 @@ impl SignalingBridge {
                     .await?
                     .context("choice does not exist")?;
                 let mask = super::account_mask::AccountMask::read(storage).await?;
-                self.choice_page(storage, actor, &row, &mask, offset_bytes, 5000).await?
+                let mut page = self.choice_page(storage, actor, &row, &mask, offset_bytes, 5000).await?;
+                if row.status == "pending" && row.session_id == actor.session_id && row.agent == actor.slug {
+                    if let Some(core) = self.app_state.get().and_then(Weak::upgrade) {
+                        if let Some(since) = core.answer_staged_since(&row.session_id, Some(&row.choice_id)).await {
+                            page["answer_staged_since"] = json!(since);
+                            page["answer_staged"] = json!("The user's answer is staged and lands at the end of the turn.");
+                        }
+                    }
+                }
+                page
             }
             Document {
                 session_id,

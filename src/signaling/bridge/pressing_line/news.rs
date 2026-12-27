@@ -1,5 +1,5 @@
-//! A running controller can hear about a wake before its turn ends. Only
-//! journal ids are offered. The ordinary watch and its receipts are untouched.
+//! A running controller can hear about waiting input or a wake. Only times
+//! and ids are offered. The ordinary deliveries and receipts are untouched.
 use super::*;
 use crate::signaling::bridge::{account_mask::AccountMask, control_inbox::clean_line,
     control_watches::{watch_matches, Standing, WakeDue, WAKE_MIN_GAP}};
@@ -15,11 +15,14 @@ pub(super) struct News {
 #[derive(Default)]
 struct Session {
     last: Option<Instant>,
+    last_user: Option<Instant>,
     current: Option<Window>,
 }
 
 struct Window {
     turn: Turn,
+    staged: Option<chrono::DateTime<chrono::Utc>>,
+    answer: Option<(i64, chrono::DateTime<chrono::Utc>)>,
     // More than one watch can match an event. Retain the original watch
     // identities, never substitute a new subscription of the same name.
     pending: BTreeMap<i64, Vec<i64>>,
@@ -34,7 +37,7 @@ impl Session {
     fn enter(&mut self, turn: &Turn) -> &mut Window {
         if self.current.as_ref().is_none_or(|w| w.turn != *turn) {
             self.current = Some(Window {
-                turn: turn.clone(), pending: BTreeMap::new(), seen: HashSet::new(),
+                turn: turn.clone(), staged: None, answer: None, pending: BTreeMap::new(), seen: HashSet::new(),
                 cards: HashSet::new(), marks: HashMap::new(), readers: 0, revision: 0,
             });
         }
@@ -43,6 +46,10 @@ impl Session {
 
     fn recent(&self) -> bool {
         self.last.is_some_and(|at| at.elapsed() < WAKE_MIN_GAP)
+    }
+
+    fn user_recent(&self) -> bool {
+        self.last_user.is_some_and(|at| at.elapsed() < WAKE_MIN_GAP)
     }
 }
 
@@ -53,7 +60,7 @@ impl News {
 
     pub(super) fn waiting(&self, session: &str, slug: &str) -> bool {
         self.lock().get(session).and_then(|s| s.current.as_ref())
-            .is_some_and(|w| w.turn.slug == slug && !w.pending.is_empty())
+            .is_some_and(|w| w.turn.slug == slug && (w.staged.is_some() || w.answer.is_some() || !w.pending.is_empty()))
     }
 
     pub(super) fn end(&self, session: &str, slug: Option<&str>, epoch: Option<u64>) -> Option<String> {
@@ -64,7 +71,7 @@ impl News {
             return None;
         }
         let slug = slot.current.take()?.turn.slug;
-        if !slot.recent() { all.remove(session); }
+        if !slot.recent() && !slot.user_recent() { all.remove(session); }
         Some(slug)
     }
 }
@@ -118,6 +125,69 @@ impl Reading<'_> {
 }
 
 impl SignalingBridge {
+    // A stage has no channel row yet. A recorded human answer has one, but
+    // its ordinary delivery is still owed. Keep only times and a receipt id.
+    pub(crate) async fn offer_user_wait(&self, session: &str, answer: Option<i64>) {
+        let Some(turn) = self.line_turn(session).await else { return };
+        let Some(storage) = self.storage_handle().await else { return };
+        if !matches!(storage.controller_actor(session, &turn.slug).await, Ok(a) if a.participant_id == turn.participant) { return; }
+        if self.line_turn(session).await.as_ref() != Some(&turn) { return; }
+        let now = chrono::Utc::now();
+        {
+            let mut all = self.lines.news.lock();
+            let w = all.entry(session.into()).or_default().enter(&turn);
+            if let Some(id) = answer {
+                w.answer.get_or_insert((id, now));
+            } else {
+                w.staged.get_or_insert(now);
+            }
+        }
+        self.refresh_line_hint(session, &turn.slug);
+    }
+
+    pub(crate) fn forget_user_stage(&self, session: &str) {
+        let slug = {
+            let mut all = self.lines.news.lock();
+            let Some(w) = all.get_mut(session).and_then(|s| s.current.as_mut()) else { return };
+            if w.staged.take().is_none() { return; }
+            w.turn.slug.clone()
+        };
+        self.refresh_line_hint(session, &slug);
+    }
+
+    pub(super) async fn claim_user_wait(
+        &self, session: &str, slug: &str, runtime: u64, budget: usize, call: crate::agents::turn_status::HookCall<'_>,
+    ) -> Option<String> {
+        let (turn, staged, answer) = {
+            let all = self.lines.news.lock();
+            let slot = all.get(session)?;
+            let w = slot.current.as_ref()?;
+            if slot.user_recent() || w.turn.slug != slug || w.turn.runtime != runtime ||
+                (w.staged.is_none() && w.answer.is_none()) { return None; }
+            (w.turn.clone(), w.staged, w.answer)
+        };
+        let core = self.app_state.get()?.upgrade()?;
+        let storage = &core.storage;
+        if storage.controller_actor(session, slug).await.ok()?.participant_id != turn.participant { return None; }
+        let (what, since) = if let Some((id, at)) = answer {
+            if storage.wake_notice_delivered(turn.participant, id).await.ok()? { return None; }
+            ("an answer", at)
+        } else {
+            (if core.staged_has_text(session).await? { "a message" } else { "an answer" }, staged?)
+        };
+        let line = format!("[bot-hq] The user has {what} waiting since {} UTC. Finish this step and end your turn: it lands then.", since.format("%H:%M"));
+        if line.len() > budget || self.line_turn(session).await? != turn { return None; }
+        let sessions = core.sessions.lock().await;
+        let handle = sessions.get(session)?;
+        if !handle.by_slug(slug)?.handle.input().matches_hook(turn.epoch, call) { return None; }
+        let mut all = self.lines.news.lock();
+        let slot = all.get_mut(session)?;
+        let w = slot.current.as_ref()?;
+        if slot.user_recent() || w.turn != turn || w.staged != staged || w.answer != answer || handle.activity.holds_wakes() { return None; }
+        slot.last_user = Some(Instant::now());
+        Some(line)
+    }
+
     pub(in crate::signaling::bridge) async fn reading_news(&self, session: &str, slug: &str) -> Option<Reading<'_>> {
         let turn = self.line_turn(session).await.filter(|t| t.slug == slug)?;
         let news = &self.lines.news;

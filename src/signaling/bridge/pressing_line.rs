@@ -225,6 +225,9 @@ impl SignalingBridge {
         call: crate::agents::turn_status::HookCall<'_>,
     ) -> String {
         if self.lines.news.waiting(session, slug) {
+            if let Some(line) = self.claim_user_wait(session, slug, runtime, budget, call).await {
+                return line;
+            }
             let line = self.claim_news(session, slug, runtime, budget, call).await.unwrap_or_default();
             self.refresh_line_hint(session, slug);
             if !line.is_empty() { return line; }

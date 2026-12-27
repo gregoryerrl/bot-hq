@@ -237,6 +237,12 @@ impl SignalingBridge {
         };
 
         let truncated = !watches.is_empty() && oldest.is_some_and(|oldest| from.saturating_add(1) < oldest);
+        // A timestamp for the caller's own session, independent of which
+        // other sessions it watches. Budget it before choosing the page.
+        let staged = match self.app_state.get().and_then(std::sync::Weak::upgrade) {
+            Some(core) => core.answer_staged_since(&actor.session_id, None).await,
+            None => None,
+        };
         let reply = |shown: usize, cards_shown: usize, by_session: bool| {
             let counts = if by_session { json!(scan.counts) } else { json!(totals(&scan.counts)) };
             let cards = beside(shown);
@@ -253,6 +259,9 @@ impl SignalingBridge {
                 "markers": scan.markers,
                 "note": note(&watches),
             });
+            if let Some(since) = &staged {
+                page["answer_staged_since"] = json!(since);
+            }
             // Budget the actual receipt before either a halt or a card
             // expands to fill the last bytes of the page.
             if ack {

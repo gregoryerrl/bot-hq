@@ -1589,6 +1589,20 @@ the model read it. Codex sees it when its step returns, which can take over
 a minute. A process with the user's own rights can ask in a participant's
 name and take the one early copy of a line the ordinary batch still brings.
 
+**Waiting user input.** When the user stages a message or picks, or an
+answer from the user is recorded for later delivery, a running controller
+can hear that input waits through either pressing-line hook. The notice
+gives the kind and time in UTC and asks the Driver to end its turn after
+this step. It contains no words or picks from the user. At most one such
+notice a minute reaches a session, and none during Pause. Taking back a
+stage removes its reminder. Turn completion clears the offer. The ordinary
+delivery still waits for the boundary. On a pending card, `choice` shows
+`answer_staged` and `answer_staged_since` only to the asking participant
+in that session while the pick is in the slot. The stored card and its
+answer hash stay unchanged. `inbox` gives only `answer_staged_since` for
+the earliest staged answer in the caller's session, without naming a card.
+Unchanged picks keep their times across edits to the rest of the stage.
+
 **Watch news during a turn.** A running Driver can receive a one-line
 summary with its next eligible tool call, at most once a minute. The same
 hooks, turn evidence and user priority apply. The recipient must still be

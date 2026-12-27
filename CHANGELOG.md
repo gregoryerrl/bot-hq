@@ -7,6 +7,12 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A working Driver hears that your input is waiting.** A tool call can
+carry a reminder to finish the step and end the turn, once a minute.
+Your words still land between turns. The Driver that asked a question can
+also see when you staged an answer without seeing what you picked. Its
+inbox gives the time of the earliest answer waiting in its own session.
+
 **Put away several document tabs at once.** A participant can archive up
 to 50 of its own custom documents in one call. Each result gives the
 archive name or explains why the tab stayed open. The text remains

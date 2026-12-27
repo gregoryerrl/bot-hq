@@ -204,11 +204,13 @@ pub struct StagedResponse {
     pub id: Option<String>,
     pub text: String,
     pub picks: Vec<StagedPick>,
+    // Host metadata only. Never sent to, or taken from, the composer.
+    pub(crate) pick_since: HashMap<String, String>,
 }
 
 impl StagedResponse {
     fn new(text: String, picks: Vec<StagedPick>) -> Self {
-        Self { id: Some(uuid::Uuid::new_v4().to_string()), text, picks }
+        Self { id: Some(uuid::Uuid::new_v4().to_string()), text, picks, pick_since: HashMap::new() }
     }
 
     /// Is `self`, which a caller read, what the slot holds now?
@@ -261,7 +263,10 @@ impl StagedResponse {
         let replaced: HashSet<_> = newer.picks.iter().map(|(id, _)| id.as_str()).collect();
         self.picks.retain(|(id, _)| !replaced.contains(id.as_str()));
         self.picks.extend(newer.picks);
-        Self::new(joined_stage_text(&self.text, &newer.text), self.picks)
+        self.pick_since.extend(newer.pick_since);
+        self.id = Some(uuid::Uuid::new_v4().to_string());
+        self.text = joined_stage_text(&self.text, &newer.text);
+        self
     }
 }
 
@@ -3183,7 +3188,14 @@ impl AppState {
         still_as_read(&stages.slots, session_id, read.as_ref())?;
         let delivering = stages.taken.contains_key(session_id);
         stages.persist_edit(&self.storage, session_id, Some(text)).await?;
-        stages.slots.insert(session_id.to_string(), StagedResponse::new(text.to_string(), picks));
+        let mut next = StagedResponse::new(text.to_string(), picks);
+        let now = crate::storage::now_utc();
+        let previous = stages.slots.get(session_id);
+        for pick in &next.picks {
+            let since = previous.filter(|s| s.picks.contains(pick)).and_then(|s| s.pick_since.get(&pick.0));
+            next.pick_since.insert(pick.0.clone(), since.unwrap_or(&now).clone());
+        }
+        stages.slots.insert(session_id.to_string(), next);
         // The sender flags any successor after its own send. A second
         // delivery request now could overtake the first at an idle boundary.
         // Changing that successor must not replenish the sender's retries.
@@ -3193,6 +3205,8 @@ impl AppState {
             }
             self.bridge.notify_ring_stage(session_id, true).await;
         }
+        drop(stages);
+        self.bridge.offer_user_wait(session_id, None).await;
         Ok(())
     }
 
@@ -3208,6 +3222,7 @@ impl AppState {
         let delivering = stages.taken.contains_key(session_id);
         stages.persist_edit(&self.storage, session_id, None).await?;
         stages.slots.remove(session_id);
+        self.bridge.forget_user_stage(session_id);
         if !delivering {
             if let Ok(mut a) = self.staged_attempts.lock() {
                 a.remove(session_id);
@@ -3229,6 +3244,19 @@ impl AppState {
     pub(crate) async fn has_staged_input(&self, session: &str) -> bool {
         let stages = self.staged_responses.lock().await;
         stages.slots.contains_key(session) || stages.taken.contains_key(session)
+    }
+
+    pub(crate) async fn staged_has_text(&self, session: &str) -> Option<bool> {
+        self.staged_responses.lock().await.slots.get(session).map(|s| !s.text.trim().is_empty())
+    }
+
+    pub(crate) async fn answer_staged_since(&self, session: &str, choice: Option<&str>) -> Option<String> {
+        let stages = self.staged_responses.lock().await;
+        let times = &stages.slots.get(session)?.pick_since;
+        match choice {
+            Some(id) => times.get(id),
+            None => times.values().min(),
+        }.cloned()
     }
 
     /// The ring reached a boundary with a stage pending
@@ -3280,6 +3308,7 @@ impl AppState {
                 if let Some(next) = stages.slots.get_mut(session_id) {
                     let before = next.picks.len();
                     next.picks.retain(|(choice, _)| !choice_ids.contains(choice));
+                    next.pick_since.retain(|choice, _| !choice_ids.contains(choice));
                     if next.picks.is_empty() && next.text.trim().is_empty() {
                         stages.slots.remove(session_id);
                     } else if next.picks.len() != before {

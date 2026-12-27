@@ -497,3 +497,83 @@ async fn watch_news_skips_an_urgent_event_after_the_inbox_showed_its_card() {
     assert!(line.contains("1 halt") && !line.contains("card") && !line.contains("Go?"), "{line}");
     h.f.end().await;
 }
+
+// The controller learns only that input waits. Neither hook consumes it.
+#[tokio::test]
+async fn waiting_user_input_reaches_both_hooks_once_without_its_words() {
+    for claude in [false, true] {
+        let (h, runtime) = watching(claude, false).await;
+        let core = &h.f.state;
+        let call = if claude { HookCall::Claude("current") } else { HookCall::Codex("current") };
+        core.stage_user_response("s1", "Private draft", vec![], None).await.unwrap();
+        assert!(core.bridge.line_waiting("s1", "hands"));
+        let claim = || core.bridge.claim_lines("s1", "hands", runtime, 9000, call);
+        assert!(core.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("stale")).await.is_empty());
+        assert!(core.bridge.claim_lines("s1", "hands", runtime + 1, 9000, call).await.is_empty());
+        assert!(core.bridge.claim_lines("s1", "hands", runtime, 1, call).await.is_empty());
+        let activity = core.sessions.lock().await["s1"].activity.clone();
+        activity.set_paused(true);
+        assert!(claim().await.is_empty());
+        activity.set_paused(false);
+        let lines = futures::future::join_all((0..11).map(|_| claim())).await;
+        let shown: Vec<_> = lines.iter().filter(|s| !s.is_empty()).collect();
+        assert_eq!(shown.len(), 1, "{lines:?}");
+        let text = shown[0];
+        assert!(text.starts_with("[bot-hq] The user has a message waiting since ") &&
+            text.ends_with(" UTC. Finish this step and end your turn: it lands then.") && !text.contains("Private"), "{text}");
+        assert_eq!(core.staged_response("s1").await.unwrap().text, "Private draft");
+        core.unstage_user_response("s1", None).await.unwrap();
+        core.stage_user_response("s1", "Another", vec![], None).await.unwrap();
+        assert!(claim().await.is_empty(), "same minute");
+        h.f.end().await;
+    }
+}
+
+#[tokio::test]
+async fn waiting_user_pick_is_visible_only_to_its_asker_and_never_disclosed() {
+    let (h, runtime) = watching(false, false).await;
+    let core = &h.f.state;
+    let args = json!({"action":"choice","choice_id":"mine"});
+    core.storage.insert_tray_entry("s1", "mine", "hands", crate::storage::QuestionKind::Choice,
+        "Which?", None, None, None).await.unwrap();
+    let before = driver_rpc(core, args.clone()).await.unwrap();
+    core.stage_user_response("s1", "", vec![("mine".into(), "Private answer".into())], None).await.unwrap();
+    let mine = driver_rpc(core, args.clone()).await.unwrap();
+    assert_eq!(mine["result"]["sha256"], before["result"]["sha256"]);
+    assert!(mine["result"]["answer_staged"].as_str().unwrap().contains("turn"), "{mine}");
+    let since = mine["result"]["answer_staged_since"].as_str().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(since).is_ok());
+    core.stage_user_response("s1", "also a message", vec![("mine".into(), "Private answer".into())], None).await.unwrap();
+    for whole in [false, true] {
+        let inbox = driver_rpc(core, json!({"action":"inbox","whole":whole,"ack":whole})).await.unwrap();
+        assert_eq!(inbox["result"]["answer_staged_since"], since);
+        assert!(!inbox.to_string().contains("Private answer") && !inbox.to_string().contains("mine"), "{inbox}");
+        assert!(h.rpc(json!({"action":"inbox"})).await.unwrap()["result"].get("answer_staged_since").is_none());
+    }
+    core.stage_user_response("s1", "", vec![("mine".into(), "Private answer".into())], None).await.unwrap();
+    assert!(!mine.to_string().contains("Private answer"));
+    assert!(h.rpc(args.clone()).await.unwrap()["result"].get("answer_staged").is_none());
+    let line = core.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current")).await;
+    assert!(line.contains("an answer waiting since") && !line.contains("Private"), "{line}");
+    core.unstage_user_response("s1", None).await.unwrap();
+    assert!(driver_rpc(core, args).await.unwrap()["result"].get("answer_staged").is_none());
+    assert!(driver_rpc(core, json!({"action":"inbox"})).await.unwrap()["result"].get("answer_staged_since").is_none());
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn waiting_user_answer_after_a_take_back_can_still_reach_the_controller() {
+    let (h, runtime) = watching(false, false).await;
+    let core = &h.f.state;
+    let claim = || core.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current"));
+    core.stage_user_response("s1", "Taken back", vec![], None).await.unwrap();
+    core.unstage_user_response("s1", None).await.unwrap();
+    assert!(claim().await.is_empty());
+    core.storage.insert_tray_entry("s1", "answer", "hands", crate::storage::QuestionKind::Choice,
+        "Which?", None, None, None).await.unwrap();
+    core.resolve_choice("answer", "Private answer".into(), false).await.unwrap();
+    let line = claim().await;
+    assert!(line.contains("an answer waiting since") && !line.contains("Private"), "{line}");
+    assert!(claim().await.is_empty());
+    h.f.end().await;
+}

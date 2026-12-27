@@ -185,6 +185,7 @@ impl StagedRead {
     fn held(self) -> Option<StagedResponse> {
         self.held.map(|v| StagedResponse {
             id: v.id,
+            pick_since: Default::default(),
             text: v.text,
             picks: v.picks.into_iter().map(|p| (p.choice_id, p.picked)).collect(),
         })
@@ -243,7 +244,7 @@ pub async fn get_staged_response(
 }
 
 impl From<StagedResponse> for StagedResponseView {
-    fn from(StagedResponse { id, text, picks }: StagedResponse) -> Self {
+    fn from(StagedResponse { id, text, picks, .. }: StagedResponse) -> Self {
         let picks = picks.into_iter().map(|(choice_id, picked)| StagedPick { choice_id, picked }).collect();
         Self { id, text, picks }
     }
@@ -521,6 +522,7 @@ mod tests {
     fn a_staged_response_comes_back_from_the_page_as_the_one_it_was() {
         let held = StagedResponse {
             id: Some("s-1".into()),
+            pick_since: Default::default(),
             text: "words".into(),
             picks: vec![("c-1".into(), "Yes".into())],
         };
