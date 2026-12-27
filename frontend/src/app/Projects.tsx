@@ -12,8 +12,8 @@ import { Button } from "../components/ui/Button";
 import { Card, CardTitle } from "../components/ui/Card";
 
 // ============================================================================
-// Projects — the planner's first screen: the projects whose tasks run as
-// Claude Code's own sessions, and the registered projects that could.
+// Projects — the planner's first screen lists enabled projects and the
+// registered projects that can be enabled.
 //
 // A project is enabled by making its native checkout: a clone of the remote
 // of the repository bot-hq keeps for it, apart from the user's own checkout.
@@ -97,7 +97,7 @@ export function Projects() {
       <header className="mb-6">
         <h2 className="font-headline-lg text-headline-lg">Projects</h2>
         <p className="mt-1 font-body-md text-body-md text-on-surface-variant">
-          Each project's tasks, run as Claude Code sessions of their own.
+          Each project's tasks. Each runs in a session of its own, on Claude Code or on Codex.
         </p>
       </header>
 

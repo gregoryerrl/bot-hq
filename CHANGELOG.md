@@ -7,6 +7,9 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**The Planner names both Claude Code and Codex** as options for a
+task’s session in both interfaces.
+
 **The station tabs stay put when you switch panes.** The tuned Driver
 shows the same status above every pane. Read a halt in Standing or Chat,
 or hover over the station for a preview. Opening a card still folds

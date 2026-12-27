@@ -113,6 +113,7 @@ describe("Projects", () => {
     });
     renderProjects();
     const link = await screen.findByRole("link", { name: "pilot" });
+    expect(screen.getByText("Each project's tasks. Each runs in a session of its own, on Claude Code or on Codex.")).toBeInTheDocument();
     expect(link.getAttribute("href")).toBe("/projects/pilot");
     expect(screen.getByText("3 tasks · no session seen running · at most 2 at a time")).toBeTruthy();
     // A registered project that is not enabled can be, when bot-hq keeps a repository for it.
