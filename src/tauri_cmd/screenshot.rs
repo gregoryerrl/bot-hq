@@ -125,6 +125,7 @@ impl Seen {
 pub(crate) struct Captured {
     pub path: PathBuf,
     pub seen: Option<Seen>,
+    pub cut_bottom: u32,
 }
 
 /// Capture the main bot-hq window to a PNG under `<data_dir>/.local/screenshots/`.
@@ -134,6 +135,7 @@ pub(crate) struct Captured {
 pub(crate) fn capture_main_window(
     app_handle: &tauri::AppHandle,
     data_dir: &Path,
+    page: Option<(u32, u32)>,
 ) -> anyhow::Result<Captured> {
     let window = app_handle
         .get_webview_window("main")
@@ -144,8 +146,14 @@ pub(crate) fn capture_main_window(
 
     let ts = Utc::now().format("%Y%m%dT%H%M%S%3f").to_string();
     let path = dir.join(format!("{ts}.png"));
-    let seen = capture_window(&window, &path)?;
-    Ok(Captured { path, seen })
+    #[cfg(target_os = "macos")]
+    let (seen, cut_bottom) = capture_window(&window, &path, page)?;
+    #[cfg(not(target_os = "macos"))]
+    let (seen, cut_bottom) = {
+        let _ = page;
+        (capture_window(&window, &path)?, 0)
+    };
+    Ok(Captured { path, seen, cut_bottom })
 }
 
 // ---------------------------------------------------------------- macOS ----
@@ -164,7 +172,9 @@ struct Drawn {
 }
 
 #[cfg(target_os = "macos")]
-fn capture_window(window: &tauri::WebviewWindow, path: &Path) -> anyhow::Result<Option<Seen>> {
+fn capture_window(
+    window: &tauri::WebviewWindow, path: &Path, page: Option<(u32, u32)>,
+) -> anyhow::Result<(Option<Seen>, u32)> {
     let (tx, rx) = std::sync::mpsc::channel::<anyhow::Result<Drawn>>();
     window
         .with_webview(move |webview| {
@@ -180,10 +190,9 @@ fn capture_window(window: &tauri::WebviewWindow, path: &Path) -> anyhow::Result<
         }
         Err(_) => anyhow::bail!("WebKit let go of the request without an answer: no picture was taken"),
     };
-    let png = png_of(&drawn.tiff)?;
-    whole_page(&png, drawn.expected)?;
+    let (png, cut_bottom) = checked_page(png_of(&drawn.tiff)?, drawn.expected, page)?;
     std::fs::write(path, &png).with_context(|| format!("writing {}", path.display()))?;
-    Ok(Some(drawn.seen))
+    Ok((Some(drawn.seen), cut_bottom))
 }
 
 /// Ask for the page as it stands after its pending changes; the answer comes
@@ -243,6 +252,59 @@ fn png_of(tiff: &[u8]) -> anyhow::Result<Vec<u8>> {
         };
         Ok(png.context("the picture could not be written as a PNG")?.to_vec())
     })
+}
+
+/// The context is sampled just before capture. A missing or implausible
+/// measurement is never a reason to discard the WebKit picture.
+pub(crate) fn page_pixels(viewport: &serde_json::Value) -> Option<(u32, u32)> {
+    let scale = viewport["scale"].as_f64()?;
+    if !scale.is_finite() || scale <= 0.0 { return None; }
+    let pixels = |key: &str| {
+        let n = (viewport[key].as_f64()? * scale).round();
+        (1.0..=f64::from(u32::MAX)).contains(&n).then_some(n as u32)
+    };
+    Some((pixels("width")?, pixels("height")?))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extra_rows((width, height): (u32, u32), page: Option<(u32, u32)>) -> u32 {
+    match page {
+        Some((w, h)) if w == width && h > 0 && height.saturating_sub(h) <= 200 => height.saturating_sub(h),
+        _ => 0,
+    }
+}
+
+/// Preserve the original in memory until the replacement PNG is complete.
+#[cfg(any(target_os = "macos", test))]
+fn checked_page(png: Vec<u8>, expected: (u32, u32), page: Option<(u32, u32)>) -> anyhow::Result<(Vec<u8>, u32)> {
+    whole_page(&png, expected)?;
+    let cut = extra_rows(expected, page);
+    if cut > 0 {
+        if let Ok(shorter) = top_rows(&png, expected.1 - cut) {
+            return Ok((shorter, cut));
+        }
+    }
+    Ok((png, 0))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn top_rows(png: &[u8], height: u32) -> anyhow::Result<Vec<u8>> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info()?;
+    let mut info = reader.info().clone();
+    anyhow::ensure!(!info.interlaced && info.animation_control.is_none(), "expected a still bitmap");
+    let size = reader.output_buffer_size().context("picture size overflow")?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(size)?;
+    pixels.resize(size, 0);
+    let frame = reader.next_frame(&mut pixels)?;
+    reader.finish()?;
+    let end = frame.line_size.checked_mul(height as usize).context("row size overflow")?;
+    info.height = height;
+    let mut cropped = Vec::new();
+    let mut writer = png::Encoder::with_info(&mut cropped, info)?.write_header()?;
+    writer.write_image_data(pixels.get(..end).context("incomplete rows")?)?;
+    writer.finish()?;
+    Ok(cropped)
 }
 
 /// The picture is the whole page or it is refused: its size is the webview's
@@ -824,6 +886,45 @@ mod own_window_tests {
         assert_eq!(rest, ["spectacle", "grim", "import", "gnome-screenshot"], "and the others stay behind it");
         let wayland: Vec<String> = linux_captures(|_| true, R, None, Path::new("/tmp/s.png")).into_iter().map(|c| c.program).collect();
         assert_eq!(wayland, rest, "without an id nothing changes");
+    }
+
+    #[test]
+    fn only_a_small_extra_band_at_the_measured_width_can_go() {
+        let page = page_pixels(&serde_json::json!({"width": 1400, "height": 868.5, "scale": 2}));
+        assert_eq!(page, Some((2800, 1737)));
+        for (width, height, cut) in [(2800, 1800, 63), (2800, 1937, 200), (2800, 1938, 0),
+            (2799, 1800, 0), (2800, 1737, 0), (2800, 1736, 0)] {
+            assert_eq!(extra_rows((width, height), page), cut);
+        }
+        for bad in [serde_json::Value::Null, serde_json::json!({"width":0,"height":10,"scale":2}),
+            serde_json::json!({"width":100,"height":10,"scale":-1}), serde_json::json!({"width":100,"height":10})] {
+            assert_eq!(page_pixels(&bad), None);
+            assert_eq!(extra_rows((200, 100), page_pixels(&bad)), 0);
+        }
+    }
+
+    #[test]
+    fn a_real_png_keeps_the_top_rows_after_the_whole_image_check() {
+        let mut source = Vec::new();
+        let pixels: Vec<u8> = (0..18).collect();
+        {
+            let mut encoder = ::png::Encoder::new(&mut source, 2, 3);
+            encoder.set_color(::png::ColorType::Rgb);
+            encoder.set_depth(::png::BitDepth::Eight);
+            encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+        }
+        let page = Some((2, 2));
+        assert!(checked_page(source.clone(), (2, 2), page).is_err());
+        assert_eq!(checked_page(source.clone(), (2, 3), None).unwrap(), (source.clone(), 0));
+        let damaged = png(2, 3);
+        assert_eq!(checked_page(damaged.clone(), (2, 3), page).unwrap(), (damaged, 0));
+        let (picture, cut) = checked_page(source, (2, 3), page).unwrap();
+        assert_eq!(cut, 1);
+        let mut reader = ::png::Decoder::new(std::io::Cursor::new(picture)).read_info().unwrap();
+        let mut got = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut got).unwrap();
+        assert_eq!((info.width, info.height), (2, 2));
+        assert_eq!(got, pixels[..12]);
     }
 
     #[test]

@@ -2367,7 +2367,7 @@ script was queued and may still run, never "did not happen"; a missing window
 is `no_webview`. The lease
 (`webview_lease {ttl_secs ≤ 60}` / `webview_release`; `SignalingBridge::
 webview_lease`) is advisory for readers (`webview_screenshot` is never blocked;
-its `context {route, session_id, lease_gen, sampled: "before capture"}` is a
+its `context {route, session_id, lease_gen, viewport, sampled: "before capture"}` is a
 separate evaluation, labelled sampled, not the frame's atomic context) and
 exclusive for mutators: while a live holder exists every other caller's
 mutating tool is refused `leased` before anything is queued. Every mutating
@@ -4674,6 +4674,13 @@ Defaults (env-overridable via `BOT_HQ_DATA_DIR`):
 - **Violations log:** `<data_dir>/.local/violations.jsonl`
 - **Policy-hash cache:** `<data_dir>/.local/.policy-hashes.json`
 - **Screenshots:** `<data_dir>/.local/screenshots/`
+  The route read samples `innerWidth`, `innerHeight` and `devicePixelRatio`.
+  `page_height` is the sampled height in device pixels, or null if unavailable.
+  `cut_bottom` is the number of rows removed. On macOS the original PNG must
+  first match the complete WebKit bounds. A matching measured width and
+  1–200 extra rows allow a crop from the bottom. On missing measurements,
+  a larger mismatch or a crop error the original stays whole. Other platforms
+  do not crop.
 - **Session policy snapshot:** `<data_dir>/.local/session-policies/<sid>.yaml`
 - **Rendered handoff docs:** `<data_dir>/.local/handoffs/<sid>/<participant>.md`
 - **Native tasks (the planner's own state):** `<data_dir>/.local/native/` —

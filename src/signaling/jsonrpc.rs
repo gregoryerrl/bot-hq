@@ -2475,6 +2475,7 @@ async fn call_tool(
         }
         "webview_screenshot" => {
             let context = bridge.webview_context().await;
+            let page = crate::tauri_cmd::screenshot::page_pixels(&context["viewport"]);
             let handle = bridge
                 .app_handle()
                 .ok_or_else(JsonRpcError::app_handle_missing)?;
@@ -2490,7 +2491,7 @@ async fn call_tool(
             let handle = handle.clone();
             let data_dir = data_dir.to_path_buf();
             let taken = tokio::task::spawn_blocking(move || {
-                crate::tauri_cmd::screenshot::capture_main_window(&handle, &data_dir)
+                crate::tauri_cmd::screenshot::capture_main_window(&handle, &data_dir, page)
             })
             .await
             .map_err(|e| {
@@ -2507,6 +2508,8 @@ async fn call_tool(
                 &json!({
                     "path": taken.path.display().to_string(),
                     "window": taken.seen.map(|seen| seen.told()),
+                    "page_height": page.map(|(_, height)| height),
+                    "cut_bottom": taken.cut_bottom,
                     "context": context,
                 }),
                 "{}",

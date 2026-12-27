@@ -248,7 +248,7 @@ impl SignalingBridge {
     /// metadata beside a screenshot, not the frame's atomic context.
     pub(crate) async fn webview_context(&self) -> Value {
         match self.webview_eval(webview_js::context_js()).await {
-            EvalOutcome::Returned(v) => json!({"route": v["route"], "session_id": v["session_id"], "lease_gen": v["lease_gen"], "sampled": "before capture"}),
+            EvalOutcome::Returned(v) => json!({"route": v["route"], "session_id": v["session_id"], "lease_gen": v["lease_gen"], "viewport": v["viewport"], "sampled": "before capture"}),
             other => json!({"sampled": "unavailable", "why": other.into_reply("context read")}),
         }
     }

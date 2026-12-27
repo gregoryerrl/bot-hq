@@ -254,7 +254,8 @@ describe("truthfulness about the DOM (eyes-2, 5d1b4102 / 2e17092b)", () => {
 describe("context", () => {
   it("reads the route, the session segment and the mirrored generation without effects", () => {
     go("/sessions/s-xyz/docs");
-    expect(run("context", {})).toEqual({ outcome: "done", ok: true, matched: true, route: "/sessions/s-xyz/docs", session_id: "s-xyz", lease_gen: 0 });
+    expect(run("context", {})).toEqual({ outcome: "done", ok: true, matched: true, route: "/sessions/s-xyz/docs", session_id: "s-xyz", lease_gen: 0,
+      viewport: { width: window.innerWidth, height: window.innerHeight, scale: window.devicePixelRatio } });
     go("/relay/classic/sessions/s-xyz");
     expect(run("context", {})).toMatchObject({ route: "/relay/classic/sessions/s-xyz", session_id: "s-xyz" });
     go("/relay/sessions/s-xyz");

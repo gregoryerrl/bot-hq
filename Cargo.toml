@@ -77,6 +77,7 @@ libc = "0.2"
 # The window's own picture (`tauri_cmd::screenshot`): WebKit draws it, AppKit
 # writes the PNG. The versions tauri itself is built with.
 [target.'cfg(target_os = "macos")'.dependencies]
+png = "0.18"
 block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSBitmapImageRep", "NSImage", "NSImageRep", "NSResponder", "NSView", "NSWindow"] }
@@ -97,6 +98,7 @@ tauri-build = { version = "2", features = [] }
 cc = "1"
 
 [dev-dependencies]
+png = "0.18"
 tokio = { version = "1", features = ["full", "test-util"] }
 # tests/native_border_test.rs reads `src/native/` as Rust tokens, so a comment or
 # a string can neither hide an import nor fake one. Already in the lockfile:
