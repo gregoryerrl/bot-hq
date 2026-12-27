@@ -5206,9 +5206,13 @@ since: string; on: FailingOn;
  */
 line: string; 
 /**
- * By its folder's name, or by the model of a row with a key of its own.
+ * By its folder's name, or by the name of a model row with a key of its own.
  */
-account: string }
+account: string; 
+/**
+ * That row's id: two rows may bear one name.
+ */
+row: string | null }
 /**
  * Something that was begun for a task and is not settled: under way
  * (`running`), or with an outcome that is not known (`unknown`).

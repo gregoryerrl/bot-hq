@@ -55,6 +55,13 @@ pub fn shown_line(text: &str) -> String {
     line_without(text, home.as_deref())
 }
 
+/// The last line of `text` that says something, as [`shown_line`] shows it: a
+/// secret of several lines is found in the whole.
+pub fn last_shown_line(text: &str) -> String {
+    let masked = crate::policy::secret_scan::redact(text);
+    masked.lines().rev().find(|l| !l.trim().is_empty()).map(shown_line).unwrap_or_default()
+}
+
 fn line_without(text: &str, home: Option<&str>) -> String {
     // Secrets first: the scanner reads the text's own line ends.
     let masked = crate::policy::secret_scan::redact(text);
@@ -139,6 +146,9 @@ mod tests {
         // The scanner finds the end of a cut-short key by its lines.
         let header = format!("-----BEGIN RSA {}-----", "PRIVATE KEY");
         assert_eq!(shown(&format!("bad key:\n{header}\nMIIEfake+/line==\nMIIEfake2\nask the user")), "bad key: [redacted: a PEM private key block] ask the user");
+        // Also when the text's last line is asked for: it is the key's own.
+        assert_eq!(last_shown_line(&format!("bad key:\n{header}\nMIIEfake+/line==\n\n")), "[redacted: a PEM private key block]");
+        assert_eq!(last_shown_line("one\n two \n \n"), "two");
         // Masked before it is cut: no half of an address is left at the end.
         let long = format!("{} someone@example.com and more words behind it", "x".repeat(190));
         let line = shown(&long);

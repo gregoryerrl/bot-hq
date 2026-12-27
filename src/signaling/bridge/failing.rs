@@ -27,8 +27,10 @@ pub struct TurnsFailing {
     pub on: FailingOn,
     /// The CLI's line, without secrets, addresses and the home folder.
     pub line: String,
-    /// By its folder's name, or by the model of a row with a key of its own.
+    /// By its folder's name, or by the name of a model row with a key of its own.
     pub account: String,
+    /// That row's id: two rows may bear one name.
+    pub row: Option<String>,
 }
 
 impl TurnsFailing {
@@ -48,7 +50,7 @@ impl TurnsFailing {
 
 impl SignalingBridge {
     /// Just before the halt that says it.
-    pub(crate) fn turns_fail(&self, session_id: &str, agent: &str, on: FailingOn, line: &str, account: String) {
+    pub(crate) fn turns_fail(&self, session_id: &str, agent: &str, on: FailingOn, line: &str, account: String, row: Option<String>) {
         let mut all = self.failing.lock().unwrap_or_else(|p| p.into_inner());
         let of_session = all.entry(session_id.to_string()).or_default();
         let since = of_session.get(agent).map(|f| f.since.clone());
@@ -58,6 +60,7 @@ impl SignalingBridge {
             on,
             line: crate::agents::api_error::shown_line(line),
             account,
+            row,
         };
         of_session.insert(agent.to_string(), failing);
     }

@@ -123,6 +123,7 @@ let forYouFail: boolean;
 /** The Drivers bot-hq cannot give a turn. */
 let stuck: unknown[];
 let stuckFail: boolean;
+let driversFail: boolean;
 let dirty = 0;
 let worktree: unknown = null;
 /** What a close answers when the files changed since they were shown. */
@@ -189,6 +190,7 @@ beforeEach(() => {
   forYouFail = false;
   stuck = [];
   stuckFail = false;
+  driversFail = false;
   dirty = 0;
   worktree = null;
   changed = null;
@@ -212,6 +214,7 @@ beforeEach(() => {
         if (controllersFail) throw { kind: "DbError", message: "unreadable" };
         return controllers;
       case "list_session_drivers":
+        if (driversFail) throw { kind: "DbError", message: "unreadable" };
         return drivers;
       case "get_session_project_info":
         if (a["sessionId"] === "s-new") return projectOfNew;
@@ -2069,6 +2072,20 @@ describe("the Driver radio", () => {
     expect(strip().getByRole("alert")).toHaveTextContent(
       "Could not be read: which Driver can go on. Something critical may be missing here.",
     );
+  });
+
+  it("counts no failing session as undriven while it cannot be read who directs it, and says so", async () => {
+    const failing = [{ agent: "hands", since: "2026-12-21T09:00:00Z", on: "other", line: "it broke", account: "claude ~/.claude", row: null }];
+    runtime = [{ session_id: "s-b", activity: "idle", slot0_busy: false, slot1_busy: false, busy_slots: [], slot0_health: null, slot1_health: null, attention: null, failing }];
+    drivers = [];
+    renderRelay();
+    const strip = () => within(radio().getByRole("region", { name: "Critical" }));
+    expect(await strip().findByRole("button", { name: /^1 critical its turns fail since .* — beta chore$/ })).toBeInTheDocument();
+    cleanup();
+    driversFail = true;
+    renderRelay();
+    fireEvent.click(await strip().findByRole("button", { name: /^1 to look at · not everything could be read/ }, { timeout: 4000 }));
+    expect(strip().getByRole("alert")).toHaveTextContent("Could not be read: which Driver directs each session.");
   });
 
   it("draws no Docs where there are none, and says when they could not be read", async () => {

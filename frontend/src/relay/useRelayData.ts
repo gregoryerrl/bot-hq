@@ -121,6 +121,7 @@ export function useCritical(desk: Desk): Critical {
   const now = useNow(30_000);
   const reads: [string, Q][] = [
     ...desk.waitReads,
+    ["which Driver directs each session", desk.direction],
     ["the runtimes", runtimes],
     ["which Driver can go on", stuck],
     ["the last restart", restart],
@@ -130,7 +131,7 @@ export function useCritical(desk: Desk): Critical {
     cards: desk.cards,
     runtime: runtimes.data ?? [],
     drivers: new Set(desk.controllers.map((c) => c.session_id)),
-    driverOf: desk.driverOf,
+    driverOf: desk.direction.known ? desk.driverOf : undefined,
     stuck: stuck.data ?? [],
     needs: desk.needs,
     restart: restart.data ?? null,
@@ -341,6 +342,8 @@ export interface Desk {
   controllers: ControllerSessionView[];
   /** Which open Driver last instructed each session. */
   driverOf: DriverOf;
+  /** The read that says it, and whether it ever answered. */
+  direction: Q & { known: boolean };
   /** What that Driver last wrote into each, where it wrote anything. */
   said: SessionDriverView[];
   /** Every open card, in queue order. */
@@ -350,7 +353,7 @@ export interface Desk {
   /** Whether the reads the count rests on have all answered. */
   reads: ReadState;
   /** Those of them that say which sessions are open and what waits in each:
-   *  all that the critical list needs of the Desk. */
+   *  with `direction`, all that the critical list needs of the Desk. */
   waitReads: [string, Q][];
 }
 
@@ -421,6 +424,7 @@ export function useDesk(): Desk {
     sessions,
     controllers,
     driverOf,
+    direction: { isPending: directionRead.isPending, isError: directionRead.isError, known: directionRead.data !== undefined },
     said,
     cards,
     halts: needs.halts,

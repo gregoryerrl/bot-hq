@@ -396,7 +396,7 @@ async fn the_readers_show_a_carried_pause_and_who_took_it() {
     assert_eq!((runtime["activity"].as_str(), runtime["paused"].as_bool(), runtime["pause"].as_str(), runtime["carried"].as_bool()),
         (Some("paused"), Some(true), Some("at_rest"), Some(true)), "{session}");
     for session in ["s1", "target"] {
-        f.state.bridge.turns_fail(session, &f.rows[0].slug, crate::signaling::FailingOn::Network, "no answer", "claude ~/.claude".into());
+        f.state.bridge.turns_fail(session, &f.rows[0].slug, crate::signaling::FailingOn::Network, "no answer", "claude ~/.claude".into(), None);
     }
     let rows = crate::tauri_cmd::sessions::session_runtimes(&f.state).await.unwrap();
     let dormant = rows.iter().find(|r| r.session_id == "target").expect("a row for the dormant Pause");

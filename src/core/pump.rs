@@ -3,7 +3,7 @@
 //! turn's completion to the ring; the ring delivers rows off each peer's cursor
 //! (rc3 D19 — no fan-out lives here since the router's deletion).
 
-use crate::agents::api_error::ApiErrorClass;
+use crate::agents::api_error::{last_shown_line, shown_line, ApiErrorClass};
 use crate::agents::runtime::Runtime;
 use crate::agents::{AgentEvent, AgentHealth};
 use crate::core::activity::{ActivityTracker, BackgroundWork, SessionActivity};
@@ -1410,6 +1410,21 @@ fn refusal_move(cfg: &PumpConfig) -> &'static str {
     }
 }
 
+/// Whose turns fail, as `TurnsFailing` says it: the account and, where a model
+/// row has a key of its own, that row by its name and its id. Two such rows may
+/// run the same model.
+async fn failing_account(storage: &Storage, cfg: &PumpConfig) -> (String, Option<String>) {
+    let row = match cfg.participant_id.filter(|_| !cfg.bills_subscription) {
+        Some(id) => crate::core::session::model_row_of(storage, id).await,
+        None => None,
+    };
+    // A row that was given another model since is not the one that failed.
+    match row.filter(|m| m.model_name == cfg.model_name) {
+        Some(m) => (ProviderAccount::gateway(&shown_line(&m.display_name)).to_string(), Some(m.id)),
+        None => (cfg.provider_account().to_string(), None),
+    }
+}
+
 /// Stop at a refusal: the account's mark, one row for the channel, one event
 /// for controllers and the session's halt. The halt opens as a limit's does,
 /// so that a refused Driver's watches wait instead of waking it into the next
@@ -1427,7 +1442,8 @@ async fn halt_refused(storage: &Storage, cfg: &PumpConfig, line: &str) {
     crate::core::post_system_notice(storage, cfg.bridge.as_deref(), &cfg.session_id, kind, row, None).await;
     let Some(bridge) = &cfg.bridge else { return };
     // Whose move it is first: the journal keeps the first 200 bytes.
-    bridge.turns_fail(&cfg.session_id, slug, FailingOn::Refused, line, account.to_string());
+    let (of, model_row) = failing_account(storage, cfg).await;
+    bridge.turns_fail(&cfg.session_id, slug, FailingOn::Refused, line, of, model_row);
     bridge.notify_provider_limit(&cfg.session_id, slug, &account, format!("refused: {next}; \"{line}\""));
     bridge.notify_agent_health(cfg.session_id.to_string(), slug, "stalled");
     let prefix = crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
@@ -2999,14 +3015,20 @@ pub async fn pump_agent(
                     // Feedback #18: an errored turn with no text used to read
                     // "unknown error" — the result's own subtype and HTTP status
                     // were dropped on the floor. They are the fallback now.
-                    let last_line: String = match buffer.lines().rev().find(|l| !l.trim().is_empty()) {
-                        _ if gate_unconfirmed => crate::policy::hooks::PROMPT_GATE_UNCONFIRMED.to_string(),
-                        Some(line) => line.to_string(),
-                        None => errored_result_line(subtype.as_deref(), api_error_status),
-                    }
-                    .chars()
-                    .take(200)
-                    .collect();
+                    //
+                    // `last_line` is only read. What is `quoted` is masked in
+                    // the whole text and cut after that: a cut first can leave
+                    // a piece of a key or an address that no mask knows.
+                    let said: std::borrow::Cow<str> = if gate_unconfirmed {
+                        crate::policy::hooks::PROMPT_GATE_UNCONFIRMED.into()
+                    } else if buffer.trim().is_empty() {
+                        errored_result_line(subtype.as_deref(), api_error_status).into()
+                    } else {
+                        buffer.as_str().into()
+                    };
+                    let last_line = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default();
+                    let last_line: String = last_line.chars().take(200).collect();
+                    let quoted = last_shown_line(&said);
                     let named = last_api_error.as_ref().filter(|named| named.is_the_end(&last_line));
                     let transient = transient_error(&last_line) || named.is_some_and(NamedFailure::may_pass);
                     let mut retried = false;
@@ -3044,7 +3066,7 @@ pub async fn pump_agent(
                         let what = if turn_had_notice {
                             "the error above".to_string()
                         } else {
-                            last_line.clone()
+                            quoted.clone()
                         };
                         let notice = format!(
                             "⚠ transient error on {}'s turn ({what}) — retrying in {}s \
@@ -3053,7 +3075,7 @@ pub async fn pump_agent(
                             delay.as_secs(),
                             match total { 1 => "first", 2 => "second", 3 => "third", _ => "last" }
                         );
-                        warn!(agent = %cfg.slug, attempt, %last_line, "transient errored turn; retry scheduled");
+                        warn!(agent = %cfg.slug, attempt, last_line = %quoted, "transient errored turn; retry scheduled");
                         if crate::core::post_system_notice(
                             &storage,
                             cfg.bridge.as_deref(),
@@ -3072,7 +3094,7 @@ pub async fn pump_agent(
                             let bridge = cfg.bridge.clone();
                             let session_id = cfg.session_id.clone();
                             let slug = cfg.slug.clone();
-                            let line = last_line.clone();
+                            let line = quoted.clone();
                             let incarnation = cfg.incarnation.clone();
                             // A gate retry expires on a Pause, or once a newer
                             // turn was dealt to this participant (EYES, #216
@@ -3171,7 +3193,7 @@ pub async fn pump_agent(
                                     // External error text stays on later body lines, where
                                     // speaker-like text is quoted. Don't repeat a prior notice.
                                     if !turn_had_notice {
-                                        notice.push_str(&format!("\nLast line:\n{last_line}"));
+                                        notice.push_str(&format!("\nLast line:\n{quoted}"));
                                     }
                                     notice
                                 },
@@ -3191,20 +3213,21 @@ pub async fn pump_agent(
                         // not to repeat.
                         warn!(
                             agent = %cfg.slug,
-                            %last_line,
+                            last_line = %quoted,
                             "back-to-back errored turns; declaring the session's halt"
                         );
                         error_halts.push(std::time::Instant::now());
                         if let Some(bridge) = &cfg.bridge {
                             let on = failing_on(cfg.runtime, named, api_error_status, &last_line);
-                            bridge.turns_fail(&cfg.session_id, &cfg.slug, on, &last_line, cfg.provider_account().to_string());
+                            let (account, row) = failing_account(&storage, &cfg).await;
+                            bridge.turns_fail(&cfg.session_id, &cfg.slug, on, &quoted, account, row);
                             let _ = bridge
                                 .mark_awaiting_user_for_incarnation(
                                     cfg.session_id.to_string(),
                                     cfg.slug.to_string(),
                                     format!(
                                         "⚠ {}'s {streak_marker} \
-                                         (last error: \"{last_line}\"{}). The session \
+                                         (last error: \"{quoted}\"{}). The session \
                                          stopped so you can steer. {} {}",
                                         &cfg.slug,
                                         if retry_attempt > 0 {
@@ -9023,6 +9046,77 @@ mod tests {
         assert!(known().is_some(), "the replaced runtime says nothing of this one");
         drop(two);
         second.await.unwrap();
+    }
+
+    /// What bot-hq quotes of a failed turn is masked first and cut after: a
+    /// key or an address across the cut leaves no piece in the rows, in the
+    /// halt or in what the window reads.
+    #[tokio::test(flavor = "current_thread")]
+    async fn what_is_quoted_of_a_failed_turn_is_masked_before_it_is_cut() {
+        let key = format!("sk-ant-api03-{}", "a1B2".repeat(20));
+        for (opens, turns) in [("API Error: 503", 1), ("API Error: no", 2)] {
+            for (secret, piece) in [("qwerty@example.com", "qwer"), (key.as_str(), "sk-ant")] {
+                let fill = "x".repeat(195 - opens.len() - 2);
+                let line = format!("{opens} {fill} {secret} is behind it");
+                assert!(line.chars().take(200).collect::<String>().contains(&piece[..4]));
+                let mut bridge = None;
+                let failed = [AgentEvent::Text(line), turn_complete(true)];
+                let events = failed.iter().cycle().take(2 * turns).cloned().collect();
+                let left = after_turns(|cfg| bridge = cfg.bridge.clone(), events).await;
+                let halt = left.halt.map(|(reason, _)| reason);
+                assert_eq!(halt.is_some(), turns == 2, "{halt:?}");
+                let known = bridge.unwrap().turns_failing("s1", "hands").map(|f| f.line);
+                assert_eq!(known.is_some(), turns == 2, "{known:?}");
+                // Its own words are the first row of each turn.
+                let own = left.rows.iter().filter(|r| !r.contains('⚠'));
+                assert_eq!(own.count(), turns, "{:?}", left.rows);
+                let quoted: Vec<_> = left.rows.iter().filter(|r| r.contains('⚠')).chain(&halt).chain(&known).filter(|r| r.contains("xxx")).collect();
+                assert_eq!(quoted.len(), if turns == 2 { 3 } else { 2 }, "{:?}", left.rows);
+                for said in quoted {
+                    assert!(!said.contains(&piece[..4]) && !said.contains("a1B2"), "{said}");
+                }
+            }
+        }
+    }
+
+    /// A model row with a key of its own is named by its own name, with its
+    /// id: another one may run the same model. An account's folder has none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gateway_whose_turns_fail_is_named_by_its_model_row() {
+        let (storage, state) = setup().await;
+        let id = seed_marked_participant(&storage).await;
+        for (row, name) in [("r-1", "Work key"), ("r-2", "Home key someone@example.com")] {
+            sqlx::query("INSERT INTO models (id, display_name, provider, model_name, base_url) VALUES (?, ?, 'gateway', ?, 'http://gateway.example')")
+                .bind(row).bind(name).bind(FABLE).execute(storage.pool()).await.unwrap();
+        }
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        let failing = async |row: Option<&str>, subscription: bool, model: &str, end: AgentEvent| {
+            sqlx::query("UPDATE session_participants SET model_id = ? WHERE id = ?").bind(row).bind(id).execute(storage.pool()).await.unwrap();
+            let (mut cfg, _ring) = cfg_with_ring("hands");
+            cfg.participant_id = Some(id);
+            on_account(&mut cfg);
+            cfg.bills_subscription = subscription;
+            cfg.model_name = model.into();
+            cfg.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(1)));
+            cfg.bridge = Some(Arc::clone(&bridge));
+            let (to, ev_rx) = mpsc::channel::<AgentEvent>(8);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
+            for event in [end.clone(), turn_complete(true), end, turn_complete(true)] {
+                to.send(event).await.unwrap();
+            }
+            handled(&to).await;
+            let known = bridge.turns_failing("s1", "hands").expect("halted");
+            drop(to);
+            task.await.unwrap();
+            (known.account, known.row)
+        };
+        let own = |name: &str, row: &str| (format!("gateway {name}"), Some(row.to_string()));
+        let failed = AgentEvent::Text("API Error: no".into());
+        assert_eq!(failing(Some("r-1"), false, FABLE, refusal_event()).await, own("Work key", "r-1"));
+        assert_eq!(failing(Some("r-2"), false, FABLE, failed.clone()).await, own("Home key [address]", "r-2"));
+        assert_eq!(failing(Some("r-1"), false, "another", failed.clone()).await, ("gateway another".into(), None), "the row changed since");
+        assert_eq!(failing(Some("r-1"), true, FABLE, failed).await, ("claude ~/.claude".into(), None));
     }
 
     /// The network is named only where the words speak of a connection; a

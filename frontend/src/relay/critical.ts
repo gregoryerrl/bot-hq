@@ -54,8 +54,9 @@ export interface CriticalInput {
   cards: Pick<Card, "choice_id" | "session_id" | "urgent_reason" | "user_only_reason">[];
   runtime: Pick<SessionRuntime, "session_id" | "activity" | "slot0_health" | "slot1_health" | "rest_health" | "attention" | "no_visible_work_ms" | "failing">[];
   drivers: ReadonlySet<string>;
-  /** Which open Driver last instructed each session. */
-  driverOf: DriverOf;
+  /** Which open Driver last instructed each session; `undefined` while that is
+   *  not read. */
+  driverOf: DriverOf | undefined;
   stuck: StuckDriverView[];
   needs: Record<string, NeedsYou>;
   restart: RestartTroubleView | null;
@@ -104,12 +105,15 @@ function failingIn(id: string, input: CriticalInput): TurnsFailing[] {
   return !run || ["paused", "busy", "cancelling"].includes(run.activity) ? [] : (run.failing ?? []);
 }
 
-/** Whether the Driver of a session can act on it by itself: it runs, does not
- *  fail and is not stuck. */
-function driverCanAct(id: string, input: CriticalInput): boolean {
+/** Whether a session whose turns fail is the user's: a Driver, or one with no
+ *  Driver that can act on it by itself (that runs, does not fail and is not
+ *  stuck). Not claimed while it is not read which Driver directs what. */
+function isTheUsers(id: string, input: CriticalInput): boolean {
+  if (input.drivers.has(id)) return true;
+  if (!input.driverOf) return false;
   const driver = input.driverOf[id];
   const run = driver === undefined ? undefined : runOf(driver, input);
-  return !!run && run.activity !== "paused" && !anyHealth(run, "dead") && !run.failing?.length && !stuckOf(run.session_id, input);
+  return !run || run.activity === "paused" || anyHealth(run, "dead") || !!run.failing?.length || !!stuckOf(run.session_id, input);
 }
 
 /** What the user can do about an account that is refused. */
@@ -135,13 +139,16 @@ function failingRows(sessions: Session[], input: CriticalInput): { rows: Critica
   const said = new Set<string>();
 
   const refused = failing.flatMap(({ s, on }) => on.filter((f) => f.on === "refused").map((f) => ({ id: s.id, f })));
-  for (const account of [...new Set(refused.map((r) => r.f.account))].sort()) {
-    const of = refused.filter((r) => r.f.account === account);
+  // A model row with a key of its own by its id: two may bear one name.
+  const keyOf = ({ account, row }: TurnsFailing) => (row ? `${account} ${row}` : account);
+  for (const key of [...new Set(refused.map((r) => keyOf(r.f)))].sort()) {
+    const of = refused.filter((r) => keyOf(r.f) === key);
+    const { account } = of[0].f;
     const ids = [...new Set(of.map((r) => r.id))];
     ids.forEach((id) => said.add(id));
     const then = `then write to ${ids.length > 1 ? `its ${ids.length} sessions` : "its session"}`;
     const what = `${account} is refused by its provider since ${oldest(of.map((r) => r.f))}: ${remedy(account)}, ${then}`;
-    rows.push({ key: `account ${account}`, title: null, what, counted: true, step: first(ids) });
+    rows.push({ key: `account ${key}`, title: null, what, counted: true, step: first(ids) });
   }
 
   const cut = failing.filter(({ s, on }) => !said.has(s.id) && on.some((f) => f.on === "network"));
@@ -149,16 +156,15 @@ function failingRows(sessions: Session[], input: CriticalInput): { rows: Critica
     const ids = cut.map(({ s }) => s.id);
     ids.forEach((id) => said.add(id));
     const since = oldest(cut.flatMap(({ on }) => on.filter((f) => f.on === "network")));
-    const counted = ids.some((id) => input.drivers.has(id) || !driverCanAct(id, input));
+    const counted = ids.some((id) => isTheUsers(id, input));
     const what = `${ids.length} sessions fail on the network since ${since}: a message tries again`;
     rows.push({ key: "network", title: null, what, counted, step: first(ids) });
   }
 
   for (const { s, on } of failing.filter((f) => !said.has(f.s.id))) {
     said.add(s.id);
-    const counted = input.drivers.has(s.id) || !driverCanAct(s.id, input);
     const fails = `its turns fail${WHERE[on[0].on] ?? ""} since ${oldest([on[0]])}`;
-    rows.push(rowOf(s, input, `${fails}, a message tries again: ${on[0].line}`, counted));
+    rows.push(rowOf(s, input, `${fails}, a message tries again: ${on[0].line}`, isTheUsers(s.id, input)));
   }
   return { rows, said };
 }

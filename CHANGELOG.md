@@ -58,8 +58,10 @@ list and the New Session dialog show it on every row of the account.
 **The critical line names turns that fail.** When bot-hq has halted a session
 after failed turns, Relay's critical line says so until a turn works: a Driver
 whose turns fail, with a way into its chat; one line for a network that several
-sessions fail on; one line for each refused account, with what to do about it.
-A session under a Driver that can act is named and not counted. A Driver's
+sessions fail on; one line for each refused account, or model row with a key of
+its own, with what to do about it. A session under a Driver that can act is
+named and not counted, as is any while it cannot be read who directs it. What
+bot-hq quotes of a failed turn is masked before it is shortened. A Driver's
 machine read lists a controller whose turns fail in `cannot_be_woken`, also
 when a watch would wake it. Nothing is retried, woken or switched by itself
 that was not before.

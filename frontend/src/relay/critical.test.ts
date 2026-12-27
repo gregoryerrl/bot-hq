@@ -86,7 +86,7 @@ describe("what is critical", () => {
     const at = (hour: number) => new Date(2026, 11, 24, hour, 5).toISOString();
     const now = new Date(2026, 11, 24, 20).getTime();
     const fails = (on: FailingOn, over: Partial<TurnsFailing> = {}) => ({
-      failing: [{ agent: "hands", since: at(9), on, line: "the CLI's line", account: "claude ~/.claude", ...over }],
+      failing: [{ agent: "hands", since: at(9), on, line: "the CLI's line", account: "claude ~/.claude", row: null, ...over }],
     });
     const sessions = ["w2", "w1", "d2", "d1"].map((id) => ({ id, title: `title ${id}` }));
     /** Drivers `d1` (over `w1`) and `d2` (over `w2`); what is not named runs well. */
@@ -122,6 +122,13 @@ describe("what is critical", () => {
       ]);
       expect(other[1].what).toContain("sign in there again, or pick a model of another account, then write to its session");
       expect(rows({ w1: fails("refused", { account: "gateway some-model" }) })[0].what).toContain("check the key and the balance");
+      // Two model rows with a key of their own are two, also under one name.
+      const key = (row: string, account = "gateway a row") => fails("refused", { account, row });
+      expect(short(rows({ w1: key("r2"), w2: key("r1"), d1: key("r2") }))).toEqual([
+        ["account gateway a row r1", true, "w2"],
+        ["account gateway a row r2", true, "d1"],
+      ]);
+      expect(rows({ w1: key("r2") })[0].what).toContain("gateway a row is refused by its provider since 09:05: check the key");
       // Its limit halt adds no second line.
       expect(short(rows({ d1: refused }, { stuck: [{ session_id: "d1", kind: "provider_limit", why: "x" }] }))).toHaveLength(1);
     });
@@ -169,6 +176,10 @@ describe("what is critical", () => {
       expect(counted({}, { d1: { slot0_health: "dead" } })).toBe(true);
       expect(counted({}, { d1: fails("other") })).toBe(true);
       expect(counted({}, { d1: { activity: "busy" } })).toBe(false);
+      // Nothing is claimed while it is not read who directs it; a Driver is one.
+      expect(counted({ driverOf: undefined })).toBe(false);
+      expect(short(rows({ w1: fails("network"), w2: fails("network") }, { driverOf: undefined }))).toEqual([["network", false, "w1"]]);
+      expect(short(rows({ d1: fails("other") }, { driverOf: undefined }))).toEqual([["d1", true, "d1"]]);
     });
 
     it("says nothing where none runs, under a Pause and while a turn tries again", () => {

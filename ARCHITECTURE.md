@@ -812,7 +812,10 @@ the round cap ends it.
    Just before this halt, and before a refusal's, the pump records whose turns
    fail (`bridge::failing`, in memory): since when, on what (`network`,
    `provider`, `refused`, `other`: `failing_on`, from the class and the status),
-   the CLI's line and the account by its folder. A turn that works, a limit, a
+   the CLI's line and the account: by its folder, or by the model row that has a
+   key of its own. The line is masked in the whole text and only then cut
+   (`shown_line`), there and wherever the pump quotes a failed turn. A turn that
+   works, a limit, a
    new runtime or the close takes it away; a relaunch forgets it. It is
    `SessionRuntime.failing` for the window, and `controller_stuck` names such a
    controller also when a watch would wake it.

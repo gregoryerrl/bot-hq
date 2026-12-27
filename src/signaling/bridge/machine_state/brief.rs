@@ -277,7 +277,7 @@ mod tests {
         r.bridge.control_watch_upsert(&r.storage, &r.actor, "w", None, None, true).await.unwrap();
         let limit = format!("{PROVIDER_LIMIT_HALT_PREFIX} \"a limit\"");
         r.storage.declare_session_halt("c", "hands", &limit).await.unwrap();
-        r.bridge.turns_fail("c", "hands", FailingOn::Refused, "the plan has ended", "claude ~/.claude-2".into());
+        r.bridge.turns_fail("c", "hands", FailingOn::Refused, "the plan has ended", "claude ~/.claude-2".into(), None);
         let since = r.bridge.turns_failing("c", "hands").unwrap().since;
         let refused = Some((Stuck::Failing, format!("the provider refuses claude ~/.claude-2 since {since}: \"the plan has ended\"")));
         assert_eq!(stuck().await, refused);
@@ -290,7 +290,7 @@ mod tests {
             (FailingOn::Provider, "its turns fail at the provider since "),
             (FailingOn::Other, "its turns fail since "),
         ] {
-            r.bridge.turns_fail("c", "hands", on, &"x".repeat(300), "claude ~/.claude".into());
+            r.bridge.turns_fail("c", "hands", on, &"x".repeat(300), "claude ~/.claude".into(), None);
             let (_, why) = stuck().await.unwrap();
             assert!(why.starts_with(words) && why.len() < 160, "{why}");
         }

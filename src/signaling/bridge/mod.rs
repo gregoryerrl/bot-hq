@@ -3815,7 +3815,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert((s.into(), "hands".into()), "running".into());
-            b.turns_fail(s, "hands", FailingOn::Other, "a line", "claude ~/.claude".into());
+            b.turns_fail(s, "hands", FailingOn::Other, "a line", "claude ~/.claude".into(), None);
             b.agent_rpc_seen
                 .lock()
                 .unwrap()
@@ -3918,7 +3918,7 @@ mod tests {
             m.keys().any(|(k, _)| k == s)
         });
         check!("failing", b.failing.lock().unwrap(), |m, s| m.contains_key(s));
-        check!("agent_rpc_seen",b.agent_rpc_seen.lock().unwrap(), |m, s| {
+        check!("agent_rpc_seen", b.agent_rpc_seen.lock().unwrap(), |m, s| {
             m.keys().any(|(k, _)| k == s)
         });
         check!(
@@ -3972,7 +3972,7 @@ mod tests {
         // 20 with `work_hold_locks` (the session meeting's hold, 2026-11-01),
         // 22 with `awaiting_marks` (feedback #263) and `review_reads` (#157),
         // both 2026-12-25, 23 with `failing` (2026-12-27).
-        assert_eq!(report.len(), 23,"a map was dropped from this test's sweep");
+        assert_eq!(report.len(), 23, "a map was dropped from this test's sweep");
         let undrained: Vec<&str> = report
             .iter()
             .filter(|(_, doomed, _)| *doomed)

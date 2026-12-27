@@ -3403,6 +3403,17 @@ async fn role_default_model(
     }
 }
 
+/// The saved model row a participant runs on, by the order of
+/// [`resolve_participant_config`]; `None` on the per-agent row behind it.
+pub(crate) async fn model_row_of(storage: &Storage, participant: i64) -> Option<crate::storage::Model> {
+    let p = storage.participant_by_id(participant).await.ok()??;
+    let id = match &p.model_id {
+        Some(own) => own.clone(),
+        None => role_default_model(storage, &p).await?,
+    };
+    storage.get_model(&id).await.ok()?
+}
+
 /// Start the turn ring for a session and hand its control channel to the bridge.
 ///
 /// **Creating the channel and registering it are one operation on purpose.** The
