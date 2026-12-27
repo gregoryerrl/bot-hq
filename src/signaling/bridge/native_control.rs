@@ -752,8 +752,10 @@ impl SignalingBridge {
                 let wait = wait_ms(&mut args)?;
                 nothing_left(&args, operation)?;
                 let ask = crate::native::runner::ReviewAsk { request_id, target, model_id, effort, prior_review_id, deadline_secs };
+                // Before the start: a read that fails after it would lose the answer of a review that runs.
+                let mask = super::account_mask::AccountMask::read(storage).await?;
                 match owner.admit()?.review_start(&project, ask, wait, by).await? {
-                    Ok(read) => Ok(with_review(json!({"did": true, "project": project, "review": read["review"], "state": read["state"], "again": read["again"]}), read, &super::account_mask::AccountMask::read(storage).await?)),
+                    Ok(read) => Ok(with_review(json!({"did": true, "project": project, "review": read["review"], "state": read["state"], "again": read["again"]}), read, &mask)),
                     Err((code, text)) => Ok(json!({"did": false, "project": project, "code": code, "text": text})),
                 }
             }
