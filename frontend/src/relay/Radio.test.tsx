@@ -1,3 +1,4 @@
+import { useRelayDrafts } from "../stores/relayDrafts";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -161,6 +162,7 @@ const watch = (over: Record<string, unknown>) => ({
 });
 
 beforeEach(() => {
+  useRelayDrafts.setState(useRelayDrafts.getInitialState());
   useRadio.setState(useRadio.getInitialState());
   localStorage.clear();
   handlers.clear();
@@ -842,9 +844,10 @@ describe("the Driver radio", () => {
     cleanup();
     renderRelay();
     expect(await radio().findByLabelText("Message this Driver")).toHaveValue("beta draft");
-    expect(localStorage.getItem("bothq:station:s-b")).toBe("beta draft");
+    expect(localStorage.length).toBe(1);
+    expect(sessionStorage.length).toBe(0);
     fireEvent.change(box(), { target: { value: "" } });
-    expect(localStorage.getItem("bothq:station:s-b")).toBeNull();
+    expect(localStorage.length).toBe(1);
     fireEvent.click(radio().getByRole("button", { name: /^alpha/ }));
     expect(box()).toHaveValue("  alpha draft");
     expect(localStorage.getItem("bothq:draft:s-drv")).toBe("session only");
@@ -862,7 +865,8 @@ describe("the Driver radio", () => {
     fireEvent.change(box, { target: { value: "one copy" } });
     fireEvent.submit(box.closest("form")!);
     await radio().findByText(/Not sent: .*offline/);
-    expect(localStorage.getItem("bothq:station:s-drv")).toBe("one copy");
+    expect(box).toHaveValue("one copy");
+    expect(localStorage.length).toBe(0);
     fireEvent.submit(box.closest("form")!);
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
     fireEvent.click(radio().getByRole("tab", { name: "Chat" }));
@@ -870,11 +874,9 @@ describe("the Driver radio", () => {
     expect(reopened).toHaveAttribute("readonly");
     fireEvent.submit(reopened.closest("form")!);
     expect(calls("broadcast_message")).toHaveLength(2);
-    // A newer draft that arrived during the send must survive its reply.
-    localStorage.setItem("bothq:station:s-drv", "next copy");
     await act(async () => finish());
-    await waitFor(() => expect(reopened).toHaveValue("next copy"));
-    expect(localStorage.getItem("bothq:station:s-drv")).toBe("next copy");
+    await waitFor(() => expect(reopened).toHaveValue(""));
+    expect(localStorage.length).toBe(0);
   });
 
   it("returns a message to its station draft even when its box closes during take-back", async () => {
@@ -885,10 +887,10 @@ describe("the Driver radio", () => {
     fireEvent.change(radio().getByLabelText("Message this Driver"), { target: { value: "second" } });
     fireEvent.click(back);
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
-    await waitFor(() => expect(localStorage.getItem("bothq:station:s-drv")).toBe("first\n\nsecond"));
+    await waitFor(() => expect(slot).toBeNull());
     expect(localStorage.getItem("bothq:draft:s-drv")).toBeNull();
     fireEvent.click(radio().getByRole("tab", { name: "Chat" }));
-    expect(radio().getByLabelText("Message this Driver")).toHaveValue("first\n\nsecond");
+    await waitFor(() => expect(radio().getByLabelText("Message this Driver")).toHaveValue("first\n\nsecond"));
     expect(calls("unstage_user_response")).toHaveLength(1);
   });
 
@@ -904,35 +906,41 @@ describe("the Driver radio", () => {
     cleanup();
     renderRelay("/relay?open=c-s-drv");
     expect(await radio().findByLabelText("Your own answer")).toHaveValue("tomorrow");
-    expect(localStorage.getItem("bothq:card:c-s-1")).toBe("needs tests");
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
     pending = pending.slice(1);
     act(() => fire("session:choice_resolved", { choice_id: "c-s-1", picked: "(withdrawn)" }));
-    expect(localStorage.getItem("bothq:card:c-s-1")).toBeNull();
-    expect(localStorage.getItem("bothq:card:c-s-drv")).toBe("tomorrow");
+    expect(radio().getByLabelText("Your own answer")).toHaveValue("tomorrow");
     expect(calls("send_user_response")).toHaveLength(0);
     expect(calls("resolve_choice")).toHaveLength(0);
+    // Replay an old tray snapshot to check that the offscreen draft is gone.
+    cleanup();
+    pending.push(tray("s-1", "approval", "Push the branch?"));
+    renderRelay("/relay?open=c-s-1");
+    expect(await radio().findByLabelText("Rejection reason")).toHaveValue("");
   });
 
-  it("only prunes unchanged card drafts after a successful tray read", async () => {
-    localStorage.setItem("bothq:card:old", "obsolete");
-    localStorage.setItem("bothq:card:edited", "before");
-    localStorage.setItem("bothq:card:c-s-drv", "pending");
+  it("prunes only unchanged card drafts on a successful resync", async () => {
+    render(<Providers><div /></Providers>);
+    const row = (text: string) => ({ text, busy: null, settled: false });
+    const before = new Map([["card:old", row("obsolete")], ["card:edited", row("before")], ["card:c-s-drv", row("pending")]]);
+    useRelayDrafts.setState({ drafts: before });
     const original = mockInvoke.getMockImplementation()!;
     let finish = () => {};
     const trayRead = new Promise<void>((resolve) => (finish = resolve));
     mockInvoke.mockImplementation((cmd, args) =>
       cmd === "list_pending_tray" ? trayRead.then(() => original(cmd, args)) : original(cmd, args));
-    render(<Providers><div /></Providers>);
-    localStorage.setItem("bothq:card:edited", "after");
-    localStorage.setItem("bothq:card:new", "new");
+    act(() => fire("session:resync", {}));
+    useRelayDrafts.setState({ drafts: new Map(before).set("card:edited", row("after")).set("card:new", row("new")) });
     await act(async () => finish());
-    expect(localStorage.getItem("bothq:card:old")).toBeNull();
-    expect(localStorage.getItem("bothq:card:edited")).toBe("after");
-    expect(localStorage.getItem("bothq:card:new")).toBe("new");
-    expect(localStorage.getItem("bothq:card:c-s-drv")).toBe("pending");
+    const drafts = () => useRelayDrafts.getState().drafts;
+    expect(drafts().has("card:old")).toBe(false);
+    expect(drafts().get("card:edited")?.text).toBe("after");
+    expect(drafts().get("card:new")?.text).toBe("new");
+    expect(drafts().get("card:c-s-drv")?.text).toBe("pending");
     mockInvoke.mockImplementation((cmd, args) => cmd === "list_pending_tray" ? Promise.reject("offline") : original(cmd, args));
     await act(async () => fire("session:resync", {}));
-    expect(localStorage.getItem("bothq:card:new")).toBe("new");
+    expect(drafts().get("card:new")?.text).toBe("new");
   });
 
   it("sends one message with broadcast_message and never answers a card with it", async () => {

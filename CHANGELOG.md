@@ -7,9 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
-**Relay saves drafts between visits and restarts.** Each station message
-and each card answer has its own draft, separate from the session page’s
-message. A failed send keeps the text. A pending send stays locked even
+**Relay keeps drafts while the window is open.** Each station message
+and each card answer has its own draft in memory. These drafts disappear
+on restart. The session page’s message stays separate. A failed send
+keeps the text. A pending send stays locked even
 if you leave and come back. Taking back a message puts it before any
 station draft. When a card is settled, its draft goes too.
 

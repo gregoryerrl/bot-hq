@@ -1,3 +1,4 @@
+import { useRelayDrafts } from "../stores/relayDrafts";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
@@ -69,7 +70,7 @@ let resolveReply: (args: Record<string, unknown>) => unknown;
 let queryClient: QueryClient;
 
 beforeEach(() => {
-  localStorage.clear();
+  useRelayDrafts.setState(useRelayDrafts.getInitialState());
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
   pending = [];
   settled = [];

@@ -1,3 +1,4 @@
+import { useRelayDrafts } from "../stores/relayDrafts";
 import { createElement, type ReactNode } from "react";
 import { act, fireEvent, render, renderHook, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -42,6 +43,7 @@ function wrapper({ children }: { children: ReactNode }) {
 }
 
 beforeEach(() => {
+  useRelayDrafts.setState(useRelayDrafts.getInitialState());
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (cmd: string) => {
     if (cmd === "session_doc_search" || cmd === "cl_index_search") return [];

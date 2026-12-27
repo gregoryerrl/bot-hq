@@ -419,7 +419,6 @@ function GlobalEventSync() {
   useTauriEvent("session:attention", onAttention, [onAttention]);
   useTauriEvent("session:activity", onActivity, [onActivity]);
   useTauriEvent("session:resync", onResync, [onResync]);
-  useEffect(() => { void pruneCardDrafts(); }, []);
   useTauriEvent("plugin:state-changed", onPlugin, [onPlugin]);
   useTauriEvent("plugin:uninstalled", onPlugin, [onPlugin]);
   useTauriEvent("plugin:crashed", onPlugin, [onPlugin]);
