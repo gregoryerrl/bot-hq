@@ -1,3 +1,4 @@
+import { Profiler } from "react";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
@@ -457,6 +458,46 @@ describe("ChatInput turn-status + Stop", () => {
     act(() => useChatStore.setState({ messages: { s1: page } }));
     expect(screen.getByTestId("turn-age")).toHaveTextContent(`${CHAT_PAGE}+ tools`);
     useChatStore.setState({ messages: {} }); // module-global store: leave it clean
+  });
+
+  it("never commits a delivered value with an editable box or enabled Send", () => {
+    const onSend = vi.fn();
+    const frames: { value: string; editable: boolean; canSend: boolean }[] = [];
+    const snapshot = () => {
+      const box = document.querySelector("textarea")!;
+      const submit = box.form!.querySelector<HTMLButtonElement>('button[type="submit"]');
+      frames.push({ value: box.value, editable: !box.readOnly, canSend: !!submit && !submit.disabled });
+    };
+    const view = (delivered: boolean) => (
+      <Profiler id="delivery" onRender={snapshot}>
+        <ChatInput activity={delivered ? "idle" : "busy"} onSend={onSend}
+          staged={!delivered} stagedText={delivered ? null : "already sent"} deliveredTick={delivered ? 1 : 0} />
+      </Profiler>
+    );
+    const { rerender } = render(view(false));
+    expect(screen.getByRole("textbox")).toHaveValue("already sent");
+    frames.length = 0;
+    rerender(view(true));
+    expect(frames.filter((frame) => frame.value && (frame.editable || frame.canSend))).toEqual([]);
+    expect(frames.find((frame) => frame.editable)).toEqual({ value: "", editable: true, canSend: false });
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it.each(["Send", "Enter", "submit"])("blocks %s while the turn has ended but the slot is still staged", (action) => {
+    const onSend = vi.fn();
+    const { rerender } = render(<ChatInput activity="idle" staged stagedText="already sent" onSend={onSend} />);
+    const box = screen.getByRole("textbox");
+    const send = screen.getByRole("button", { name: "Send" });
+    if (action === "Send") fireEvent.click(send);
+    else if (action === "Enter") fireEvent.keyDown(box, { key: "Enter" });
+    else fireEvent.submit(box.closest("form")!);
+    expect(onSend).not.toHaveBeenCalled();
+    expect(send).toBeDisabled();
+    rerender(<ChatInput activity="idle" deliveredTick={1} onSend={onSend} />);
+    expect(box).toHaveValue("");
+    fireEvent.change(box, { target: { value: "a newer message" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("a newer message");
   });
 
   it("clears the draft when the staged delivery lands", () => {

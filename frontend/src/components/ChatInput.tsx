@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "./ui/Button";
 import { Textarea } from "./ui/Textarea";
 import { ErrorBanner } from "./ErrorBanner";
@@ -405,17 +405,12 @@ export function ChatInput({
   const retryDelivery = useStageRetry(sessionId);
   const checking = useTrayStaging((s) => !!sessionId && s.checking.has(sessionId));
   const moving = useTrayStaging((s) => !!sessionId && sessionId in s.moving) || checking;
-  const boxReadOnly = staging || staged || moving;
-  // A staged delivery consumed the message: clear the draft. Ref-guarded so
-  // the mount value never wipes a draft.
-  const prevTickRef = useRef(deliveredTick);
-  useEffect(() => {
-    if (prevTickRef.current !== deliveredTick) {
-      prevTickRef.current = deliveredTick;
-      updateValue("");
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deliveredTick]);
+  // A delivery can end the turn and empty the slot in the same render.
+  // Keep the old text locked until clearing it and releasing the box commit
+  // together. A tick that predates this mount must not erase a newer draft.
+  const [clearedTick, setClearedTick] = useState(deliveredTick);
+  const clearing = clearedTick !== deliveredTick;
+  const boxReadOnly = staging || staged || moving || clearing;
   // Rehydrate the box from the backend's staged content (a reload while
   // staged). Only while staged — the box is readOnly then, so this can never
   // fight the user's typing. Only with words: answers staged without a message
@@ -468,7 +463,7 @@ export function ChatInput({
   };
 
   const handleUnstage = async () => {
-    if (!onUnstage || checking) return;
+    if (!onUnstage || checking || clearing) return;
     setError(null);
     try {
       await onUnstage();
@@ -691,6 +686,12 @@ export function ChatInput({
     }
   };
 
+  useLayoutEffect(() => {
+    if (!clearing) return;
+    updateValue("");
+    setClearedTick(deliveredTick);
+  }, [clearing, deliveredTick]);
+
   // Auto-grow: reset to `auto` so scrollHeight reflects actual content height,
   // then clamp to 200px (~8 rows). Beyond that the textarea scrolls
   // internally instead of pushing the chat list off-screen. `scrollHeight` is
@@ -710,7 +711,7 @@ export function ChatInput({
   // keyboard path can call it with its own event and no cast.
   const handleSubmit = async (e: { preventDefault(): void }) => {
     e.preventDefault();
-    if (staging || moving) return;
+    if (boxReadOnly) return;
     // While the ring runs, submit means STAGE — nothing ever sends mid-turn.
     if (locked) {
       await handleStage();
@@ -1015,7 +1016,7 @@ export function ChatInput({
               <Button
                 type="button"
                 variant="secondary"
-                disabled={checking}
+                disabled={checking || clearing}
                 onClick={handleUnstage}
                 className="min-w-[5.5rem]"
                 title="Staged — delivers at the next turn break, with your staged answers. Click to edit."
@@ -1031,8 +1032,7 @@ export function ChatInput({
                 disabled={
                   (!value.trim() && stagedAnswers === 0) ||
                   !onStage ||
-                  staging ||
-                  moving ||
+                  boxReadOnly ||
                   activity === "cancelling"
                 }
                 className="min-w-[5.5rem]"
@@ -1046,7 +1046,7 @@ export function ChatInput({
               type="submit"
               onClick={pressSubmit}
               variant="primary"
-              disabled={(!value.trim() && stagedAnswers === 0) || sending || staging || moving}
+              disabled={(!value.trim() && stagedAnswers === 0) || sending || boxReadOnly}
               // Fixed min-width so the label cycle (Send → Sending… → Send)
               // doesn't dance the layout on every submit.
               className="min-w-[5.5rem]"

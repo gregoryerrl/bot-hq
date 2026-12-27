@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A delivered message can no longer be sent twice during cleanup.**
+In both interfaces the session composer clears delivered text before
+you can edit it or send it again with Enter or Send.
+
 **The Planner names both Claude Code and Codex** as options for a
 task’s session in both interfaces.
 
