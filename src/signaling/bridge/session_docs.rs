@@ -164,7 +164,7 @@ const GREP_PARTS: usize = 10;
 
 /// `line` as `grep` shows it, where `needle` is in lower case; `None` when it
 /// does not match. Of a long line: the parts around its matches.
-fn grep_line(number: usize, line: &str, needle: &str) -> Option<serde_json::Value> {
+fn grep_line(number: usize, line: &str, needle: &str, room: usize) -> Option<serde_json::Value> {
     let low = line.to_lowercase();
     if !low.contains(needle) {
         return None;
@@ -208,7 +208,17 @@ fn grep_line(number: usize, line: &str, needle: &str) -> Option<serde_json::Valu
         }
         shown += 1;
     }
-    let text = parts.iter().map(|&(a, b)| &line[a..b]).collect::<Vec<_>>().join(" … ");
+    let mut text = parts.iter().map(|&(a, b)| &line[a..b]).collect::<Vec<_>>().join(" … ");
+    // Escaped text can cost six bytes per character. If this line alone
+    // overflows, show the first window. Count in the source, not in joined
+    // excerpts (their separators could themselves contain the needle).
+    if room != usize::MAX && serde_json::json!(text).to_string().len() + 128 > room {
+        let (start, end) = place(found[0], found[0] + needle.len());
+        text = line[start..end].to_owned();
+        shown = if needle.is_empty() { 1 } else {
+            found.partition_point(|&at| origin.get(at + needle.len() - 1).is_some_and(|o| o.1 <= end)).max(1)
+        };
+    }
     let mut entry = serde_json::json!({ "line": number, "text": text, "cut": true, "line_bytes": line.len() });
     if shown < found.len() {
         entry["more_in_line"] = serde_json::json!(found.len() - shown);
@@ -411,17 +421,10 @@ fn doc_excerpt_within(
                     left_out += usize::from(l.to_lowercase().contains(&needle));
                     continue;
                 }
-                let Some(mut entry) = grep_line(i + 1, l, &needle) else { continue };
-                let mut size = entry.to_string().len() + 1;
-                if size > remaining && matches.is_empty() {
-                    // Even a single excerpt can expand sixfold when escaped.
-                    // Keep its first match window and identify the cut line.
-                    let text = entry["text"].as_str().unwrap_or_default();
-                    entry = serde_json::json!({"line": i + 1, "line_bytes": l.len(), "cut": true,
-                        "text": super::control_halt::cut_to(text, 3 * GREP_AROUND_BYTES + 4)});
-                    size = entry.to_string().len() + 1;
-                    anyhow::ensure!(size <= remaining, "too little room for a grep result");
-                }
+                let room = if matches.is_empty() { remaining } else { usize::MAX };
+                let Some(entry) = grep_line(i + 1, l, &needle, room) else { continue };
+                let size = entry.to_string().len() + 1;
+                anyhow::ensure!(!matches.is_empty() || size <= remaining, "too little room for a grep result");
                 if size > remaining {
                     left_out += 1;
                     continue;
@@ -1661,6 +1664,21 @@ mod tests {
         assert_eq!(review.phase.as_deref(), Some("plan"), "and it keeps its phase tag");
     }
 
+    #[test]
+    fn a_second_grep_cut_counts_only_the_matches_still_visible() {
+        let body = format!("{}\n{}", "\u{1}".repeat(9000), format!("{}hit", "\u{1}".repeat(700)).repeat(30));
+        for (needle, count) in [("\u{1}", 9000), ("hit", 30)] {
+            for room in [DocRoom::OWN, DocRoom::CONTROLLER] {
+                let lines = if needle == "hit" { "2" } else { "1" };
+                let page = doc_part("log", &body, DocPart { grep: Some(needle), lines: Some(lines), heading: None }, room).unwrap();
+                let hit = &page["matches"][0];
+                let shown = hit["text"].as_str().unwrap().matches(needle).count();
+                assert!(shown > 0 && page.to_string().len() <= 8192);
+                assert_eq!(hit["more_in_line"], count - shown);
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_review_write_checks_the_version_it_composed_from() {
         for append in [true, false] {
@@ -2018,7 +2036,7 @@ mod tests {
     /// it whole. Positions hold where a letter's lower case has another length.
     #[test]
     fn a_grep_shows_the_parts_of_a_long_line() {
-        let entry = |line: &str, needle: &str| grep_line(7, line, needle).unwrap();
+        let entry = |line: &str, needle: &str| grep_line(7, line, needle, usize::MAX).unwrap();
         let line = format!("{}NEEDLE one{}Needle two{}", "a".repeat(1_000), "b".repeat(3_000), "c".repeat(980));
         let shown = entry(&line, "needle");
         assert_eq!((line.len(), &shown["line"], &shown["cut"], &shown["line_bytes"]), (5_000, &serde_json::json!(7), &serde_json::json!(true), &serde_json::json!(5_000)));
@@ -2046,7 +2064,7 @@ mod tests {
             let shown = entry(&dense, needle);
             assert!((200..=6_000).contains(&shown["text"].as_str().unwrap().len()), "{needle:.3}");
         }
-        assert!(grep_line(1, &dense, "b").is_none());
+        assert!(grep_line(1, &dense, "b", usize::MAX).is_none());
     }
 
     /// A controller's part is counted as it is written in the reply: letters
