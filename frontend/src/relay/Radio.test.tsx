@@ -384,6 +384,45 @@ const radio = () => within(screen.getByRole("complementary", { name: "Project Dr
 const calls = (command: string) => mockInvoke.mock.calls.filter(([c]) => c === command);
 
 describe("the Driver radio", () => {
+  it("opens one card at another station in a click, and never substitutes its replacement", async () => {
+    controllers.push({ session_id: "s-b", slugs: ["driver"], last: [] });
+    const first = { ...tray("s-b", "choice", "Proceed?"), user_only_reason: "Choose here" };
+    pending.push(first);
+    const original = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd, args) =>
+      cmd === "list_session_tray" && (args as { sessionId: string }).sessionId === "s-b"
+        ? [{ ...first, status: "superseded" }] : original(cmd, args));
+    renderRelay();
+    const beta = within(await radio().findByRole("region", { name: "Driver of beta" }));
+    const count = beta.getByRole("button", { name: "1 open card" });
+    expect(beta.getByRole("button", { pressed: false })).not.toContainElement(count);
+    fireEvent.click(count);
+    const row = await radio().findByRole("button", { expanded: true, name: /Proceed/ });
+    expect(row).toHaveTextContent("only you");
+    expect(row).toHaveTextContent("beta chore");
+    expect(row.querySelector("time")).toHaveAttribute("dateTime", first.asked_at);
+    const field = radio().getByLabelText("Your own answer");
+    field.focus();
+    fireEvent.change(field, { target: { value: "first only" } });
+    pending = [{ ...first, choice_id: "different", prompt: "Try again?" }];
+    act(() => fire("session:choice_resolved", { choice_id: first.choice_id }));
+    expect(await radio().findByText(/Replaced by a newer card/)).toBeInTheDocument();
+    expect(radio().getByRole("button", { expanded: false, name: /Try again/ })).not.toHaveFocus();
+    expect(radio().queryByLabelText("Your own answer")).toBeNull();
+    expect(calls("send_user_response")).toHaveLength(0);
+    expect(calls("resolve_choice")).toHaveLength(0);
+  });
+
+  it("opens the list without choosing among several cards", async () => {
+    renderRelay();
+    fireEvent.click(await radio().findByRole("button", { name: "2 open cards" }));
+    expect(radio().getByRole("tab", { name: "Cards 2", selected: true })).toBeInTheDocument();
+    expect(radio().queryByRole("region", { name: /from/ })).toBeNull();
+    const row = radio().getByRole("button", { name: /Push the branch/, expanded: false });
+    expect(row).toHaveTextContent("fix the parser #7");
+    expect(row.querySelector("time")).toBeInTheDocument();
+  });
+
   it("keeps the second station, open card and station list across remounts until another link tunes it", async () => {
     controllers.push({ session_id: "s-b", slugs: ["driver"], last: [] });
     pending.push(tray("s-b", "approval", "Stop the job?"));
@@ -412,7 +451,8 @@ describe("the Driver radio", () => {
     const station = await radio().findByRole("region", { name: "Driver of alpha" });
     // s-1's approval and the Driver's own question, named before its latest line.
     // The cards' part is one of its own: they wait on the user, the rest may not.
-    expect(within(station).getByText("2 open cards", { selector: ".rl-linecards" }).parentElement).toHaveTextContent(/^2 open cards · watching the queue$/);
+    expect(within(station).getByRole("button", { name: "2 open cards" })).toHaveClass("rl-linecards");
+    expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent("watching the queue");
     expect(within(station).getByRole("button", { name: "Yours 2" })).toBeInTheDocument();
     expect(within(station).getByRole("button", { name: "Watching 0" })).toBeInTheDocument();
     expect(radio().getByTitle("No Driver session open for beta")).toBeInTheDocument();
@@ -450,7 +490,7 @@ describe("the Driver radio", () => {
     expect(words().slice(1)).toEqual(["Yours 1", "Watching 1", "Parked 0"]);
     expect(alpha.queryByRole("button", { name: "Watching 0" })).toBeNull();
     // A turn that runs is said before the halt that is still on record.
-    await waitFor(() => expect(alpha.getByRole("button", { name: /^alpha/ })).toHaveTextContent(/^alpha\s*2 open cards\s*working now$/));
+    await waitFor(() => expect(alpha.getByRole("button", { name: /^alpha/ })).toHaveTextContent(/^alpha\s*working now$/));
     // That a card waits there is said apart from "Yours", which counts documents too.
     expect(alpha.getByText("2 open cards")).toHaveClass("rl-linecards");
     expect(within(gamma).queryByText(/open card/)).toBeNull();
@@ -461,7 +501,7 @@ describe("the Driver radio", () => {
     controllers = [...controllers, { session_id: "s-new", slugs: ["driver"], last: [] }];
     projectOfNew = Promise.resolve({ project: "alpha", provenance: "explicit" });
     renderRelay();
-    expect(await radio().findByRole("button", { name: /^alpha driver\s*2 open cards\s*last said/ })).toHaveAttribute("aria-pressed", "false");
+    expect(await radio().findByRole("button", { name: /^alpha driver\s*last said/ })).toHaveAttribute("aria-pressed", "false");
     expect(radio().getByRole("button", { name: /^alpha\s*alpha at night/ })).toHaveAttribute("aria-pressed", "true");
   });
 
@@ -526,7 +566,8 @@ describe("the Driver radio", () => {
     act(() => fire("agent:messages:batch", [msg(10, "driver", "tool_use", '{"name":"Bash"}')]));
     expect(calls("list_controller_sessions")).toHaveLength(before);
     act(() => fire("agent:messages:batch", [halt]));
-    await waitFor(() => expect(station).toHaveTextContent("2 open cards · Install is in; watching."));
+    await waitFor(() => expect(station).toHaveTextContent("Install is in; watching."));
+    expect(within(station).getByRole("button", { name: "2 open cards" })).toBeInTheDocument();
     expect(station).toHaveTextContent("last said just now");
   });
 
@@ -561,7 +602,8 @@ describe("the Driver radio", () => {
     // By its own name: "No project" beside "No Driver" read as two of a kind.
     const station = await radio().findByRole("region", { name: "alpha driver, a Driver without a project" });
     expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent(/^alpha driver.*no project/);
-    expect(within(station).getByText("1 open card").parentElement).toHaveTextContent(/^1 open card · At rest since .+ — watching the queue$/);
+    expect(within(station).getByRole("button", { name: "1 open card" })).toBeInTheDocument();
+    expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent(/At rest since .+ — watching the queue/);
     fireEvent.click(within(station).getByRole("button", { name: "Yours 1" }));
     expect(await radio().findByRole("button", { name: /Which slice next\?/ })).toBeInTheDocument();
     expect(radio().queryByRole("region", { name: "Watching" })).toBeNull();
@@ -1637,9 +1679,10 @@ describe("the Driver radio", () => {
     pending = [tray("s-b", "choice", "Which colour?")];
     renderRelay();
     const none = within(await radio().findByRole("region", { name: "No Driver" }));
-    expect(none.getByRole("button", { pressed: false })).toHaveTextContent(/^No Driver\s*1 open card\s*what no open Driver directs$/);
+    expect(none.getByRole("button", { pressed: false })).toHaveTextContent(/^No Driver\s*what no open Driver directs$/);
     fireEvent.click(none.getByRole("button", { name: "Yours 1" }));
-    expect(none.getByText("1 open card").parentElement).toHaveTextContent(/^1 open card · No Driver session open for beta$/);
+    expect(none.getByRole("button", { name: "1 open card" })).toBeInTheDocument();
+    expect(none.getByRole("button", { pressed: true })).toHaveTextContent("No Driver session open for beta");
     // Standing says what the entry is, and its line not once more.
     expect(radio().getByText(/^Here stands what no Driver directed yet/)).toBeInTheDocument();
     expect(radio().getAllByText(/No Driver session open for beta/)).toHaveLength(1);

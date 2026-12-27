@@ -25,7 +25,7 @@ import {
 } from "./cards";
 import { InlineCode } from "./InlineCode";
 import { once } from "./once";
-import { CardAfter, QueueCard } from "./QueueCard";
+import { CardAfter, QueueCard, useCardDeparture } from "./QueueCard";
 import { relaySessionPath } from "./shellSetting";
 import { CodeText } from "../components/CodeText";
 import { FileViewerDialog } from "../components/FileViewerDialog";
@@ -235,6 +235,7 @@ export function Queue() {
     // render the answer started in, which still name the answered card.)
     if (!wantedNow.current) setParams({ card: id }, { replace: true });
   };
+  const departure = useCardDeparture(selectedId, selected, selectedId ? settled[selectedId] : undefined);
   const justAnswered = selectedId !== null && !selected && selectedId in settled;
   useEffect(() => {
     if (justAnswered) after.current?.focus();
@@ -295,7 +296,7 @@ export function Queue() {
                 onViewFile={(path) => setViewFile({ sessionId: selected.session_id, path })}
               />
             ) : selectedId ? (
-              <CardAfter ref={after} outcome={settled[selectedId]} waiting={cards.length} />
+              <CardAfter ref={after} outcome={settled[selectedId]} waiting={cards.length} departure={departure} />
             ) : (
               <div className="rl-after">
                 <strong>No card to answer.</strong>

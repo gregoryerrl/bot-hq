@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { forwardRef, useRef, useState, type KeyboardEvent } from "react";
+import { forwardRef, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router-dom";
-import { errorMessage } from "../hooks/useInvoke";
+import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import { CodeText } from "../components/CodeText";
 import { fileArgsInCommand } from "../components/FileViewerDialog";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
@@ -469,15 +469,38 @@ export function QueueCard({
   );
 }
 
+/** A pending list only says the card left. Look up the receipt for that
+ * exact choice in its own session, never the next row in either list. */
+export function useCardDeparture(id: string | null, open: Card | null | undefined, outcome?: Outcome) {
+  const last = useRef<{ choice: string; session: string } | null>(null);
+  useLayoutEffect(() => {
+    if (open) last.current = { choice: open.choice_id, session: open.session_id };
+  }, [open]);
+  const sessionId = !open && !outcome && id && last.current?.choice === id ? last.current.session : null;
+  const read = useTauriQuery<Card[]>("list_session_tray", { sessionId }, { enabled: !!sessionId, staleTime: 0 });
+  if (!sessionId || !read.isSuccess) return;
+  const receipt = read.data.find((r) => r.choice_id === id && r.session_id === sessionId);
+  switch (receipt?.status) {
+    case "withdrawn": return "Withdrawn.";
+    case "superseded": return "Replaced by a newer card.";
+    case "answered": return "Answered.";
+    case "auto_resolved": return "Resolved automatically.";
+  }
+}
+
 /** What stands where an open card stood once it is gone: how the user settled
  *  it, or that it left by another hand (`outcome` undefined); and, beside a list
  *  of them, how many others wait there (`waiting`). None is picked for the user. */
-export const CardAfter = forwardRef<HTMLDivElement, { outcome: Outcome | undefined; waiting?: number }>(({ outcome, waiting = 0 }, ref) => (
+export const CardAfter = forwardRef<HTMLDivElement, {
+  outcome: Outcome | undefined;
+  waiting?: number;
+  departure?: string;
+}>(({ outcome, waiting = 0, departure }, ref) => (
   <div className="rl-after" ref={ref} tabIndex={-1}>
-    <strong>{outcome === "sent" ? "Sent." : outcome ? "Discarded." : "This card is not open any more."}</strong>
+    <strong>{outcome === "sent" ? "Sent." : outcome ? "Discarded." : departure ?? "This card is not open any more."}</strong>
     <span>
       {outcome === undefined
-        ? "It was answered, withdrawn or replaced; the Queue's Answered tab says which."
+        ? departure ? "See the Queue’s Answered tab for the record." : "The Queue’s Answered tab may have the record."
         : `${outcome === "sent" ? "" : "Nothing was sent to the agent. "}Nothing else acts until you pick the next card.`}
     </span>
     {waiting > 0 && <span>{waiting === 1 ? "1 card waits" : `${waiting} cards wait`} in the list of open cards.</span>}

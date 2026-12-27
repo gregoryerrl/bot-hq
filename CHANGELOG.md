@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Click a station’s card count to open its only card or see the list.**
+Each row shows the asking session, age and any “only you” mark. If an
+open card leaves, the station and Queue show its recorded outcome when
+available. A replacement waits for you to select it.
+
 **Take it back checks the answer you saw.** If the pick changed, Relay
 shows the new answer and waits for another click. An earlier read can
 no longer bring a withdrawn answer back.

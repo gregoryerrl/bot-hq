@@ -1,4 +1,5 @@
 import { cardRow, onlyYouWords, type Card } from "./cards";
+import { When } from "./When";
 import { once } from "./once";
 
 /** The mark of a card only the user in person may answer (`user_only_reason`),
@@ -41,9 +42,10 @@ export function StagedMark() {
 
 /** One open card as a row of four lines at most; a double click opens it and no
  *  more. `of`: whose it is, where that is not plain. */
-export function CardRow({ card, of, expanded, staged, onClick }: {
+export function CardRow({ card, of, age, expanded, staged, onClick }: {
   card: Card;
   of?: string;
+  age?: boolean;
   expanded?: boolean;
   staged?: boolean;
   onClick: () => void;
@@ -58,6 +60,7 @@ export function CardRow({ card, of, expanded, staged, onClick }: {
       <small>
         <CardWhat card={card} />
         {of && ` · ${of}`}
+        {age && <> · <When at={card.asked_at} age /></>}
       </small>
       {staged && <StagedMark />}
       {/* Its card stands whole under an open row, and where a closed one leads. */}

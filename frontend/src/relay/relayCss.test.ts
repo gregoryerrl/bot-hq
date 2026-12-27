@@ -193,7 +193,7 @@ describe("relay.css", () => {
 
   it("draws what a station's cards ask in yellow, and a halt that wakes by itself in no colour of its own", () => {
     const yellow = rules.filter((r) => /color: var\(--warn\)/.test(r.body)).flatMap((r) => selectorsOf(r.prelude));
-    expect(yellow).toContain(".relay .rl-tune .rl-linecards");
+    expect(yellow).toContain(".relay .rl-linecards");
     expect(rules.filter((r) => /waking/.test(r.prelude))).toEqual([]);
   });
 

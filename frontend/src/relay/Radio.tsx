@@ -21,7 +21,7 @@ import { MessageBox } from "./MessageBox";
 import { MOVE_LABEL, newestHaltFirst, refLabel, rowWords, sessionNumbers, type Member, type Move } from "./model";
 import { Icon, Sprite } from "./Pixels";
 import { once } from "./once";
-import { CardAfter, QueueCard } from "./QueueCard";
+import { CardAfter, QueueCard, useCardDeparture } from "./QueueCard";
 import { RadioChat } from "./RadioChat";
 import { RadioControl, RadioLog, UndrivenControl } from "./RadioControl";
 import { RadioWatches } from "./RadioWatches";
@@ -114,6 +114,12 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
     useRadio.setState({ tuned: id, pane: to, title: null, lost: false, cardId: card, spread: false, wanted: null });
     setGone(null);
     setLink((was) => (doc === null ? null : { doc, nth: (was?.nth ?? 0) + 1 }));
+  };
+  const showCards = (station: Station | Undriven) => {
+    const cards = station.yours.cards;
+    const id = cards.length === 1 ? cards[0].choice_id : null;
+    picked.current = id;
+    tune(station.sessionId, "cards", id);
   };
   const opened = pane === "cards" && !!cardId && !!place && tuned === place.sessionId;
   const answered = opened && place.yours.cards.length === 0;
@@ -270,15 +276,13 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
                     </small>
                   </>
                 ) : (
-                  <>
-                    <OpenCards place={s} />
-                    <small className={cn(working(s.sessionId) && s.state !== "paused" && "rl-worksnow")}>
-                      {stands(s) ?? <LastSaid at={s.saidAt} />}
-                    </small>
-                  </>
+                  <small className={cn(working(s.sessionId) && s.state !== "paused" && "rl-worksnow")}>
+                    {stands(s) ?? <LastSaid at={s.saidAt} />}
+                  </small>
                 )}
               </span>
             </button>
+            <CardCount place={s} onOpen={showCards} />
             <CountButtons place={s} read={docs} all={s === place} onPick={(p) => tune(s.sessionId, p)} />
           </section>
         ))}
@@ -296,13 +300,11 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
                 {rest === place ? (
                   <PlaceLine place={rest} />
                 ) : (
-                  <>
-                    <OpenCards place={rest} />
-                    <small>{rest.title}</small>
-                  </>
+                  <small>{rest.title}</small>
                 )}
               </span>
             </button>
+            <CardCount place={rest} onOpen={showCards} />
             <CountButtons place={rest} read={docs} all={rest === place} onPick={(p) => tune(NO_DRIVER, p)} />
           </section>
         )}
@@ -375,41 +377,26 @@ const LastSaid = ({ at }: { at: string | null }) =>
     <>nothing said yet</>
   );
 
-/** What a place says, on two lines: the cards in it stand in the colour of what
- *  waits on the user, whatever the rest says. */
-function PlaceLine({ place }: { place: Station | Undriven }) {
-  const [cards, rest] = lineParts(place);
-  return (
-    <small>
-      {cards && <b className="rl-linecards">{cards}</b>}
-      {rest}
-    </small>
-  );
-}
-
-/** The preview is already in Chat. Cards, Pause and wake remain visible. */
-function ChatStatus({ station }: { station: Station }) {
-  const [cards] = lineParts(station);
-  const state = [station.state === "paused" && "Paused", station.haltWords].filter(Boolean).join(" · ");
-  if (!cards && !state) return null;
-  return (
-    <small className="rl-chatstatus">
-      {cards && <b className="rl-linecards">{cards}</b>}
-      {cards && state && " · "}
-      {state}
-    </small>
-  );
-}
-
-/** That a card is open at a place the user is not tuned to: "Yours" beside it
- *  counts documents too, which hold nothing up. */
-function OpenCards({ place }: { place: Station | Undriven }) {
+/** The card count has its own control next to the tuning button. */
+function CardCount({ place, onOpen }: { place: Station | Undriven; onOpen: (p: Station | Undriven) => void }) {
   const [cards] = lineParts(place);
-  return cards && (
-    <small>
-      <b className="rl-linecards">{cards}</b>
-    </small>
+  if (!cards) return null;
+  return (
+    <button type="button" className="rl-linecards" onClick={once(() => onOpen(place))}>
+      {cards}
+    </button>
   );
+}
+
+function PlaceLine({ place }: { place: Station | Undriven }) {
+  const [, rest] = lineParts(place);
+  return rest ? <small>{rest.replace(/^ · /, "")}</small> : null;
+}
+
+/** The preview is already in Chat. Pause and wake remain visible. */
+function ChatStatus({ station }: { station: Station }) {
+  const state = [station.state === "paused" && "Paused", station.haltWords].filter(Boolean).join(" · ");
+  return state ? <small className="rl-chatstatus">{state}</small> : null;
 }
 
 /** The parts of a place's "Yours", and in words. Without an answer about the
@@ -737,7 +724,11 @@ function Moves({
             place.counts[m] === 0 && <p className="rl-empty">Nothing here.</p>
           )}
           {m === "yours" &&
-            place.yours.cards.map((c) => <CardRow key={c.choice_id} card={c} staged={marked.has(c)} onClick={() => onCard(c.choice_id)} />)}
+            place.yours.cards.map((c) => (
+              <CardRow key={c.choice_id} card={c} staged={marked.has(c)} age
+                of={desk.sessions.find((s) => s.id === c.session_id)?.title ?? c.session_id}
+                onClick={() => onCard(c.choice_id)} />
+            ))}
           {m === "yours" && station?.yours.ownHalt && (
             // Its reason stands whole in the record; the chat is where it is answered.
             <button type="button" className="rl-rcard rl-opens" onClick={onChat}>
@@ -915,6 +906,7 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
     focusOf(pane.current?.querySelector<HTMLElement>(".rl-qcard"), { preventScroll: true });
   }, [open.id, picked]);
   const outcome = !opened && open.id ? settled[open.id] : undefined;
+  const departure = useCardDeparture(open.id, opened, outcome);
   useEffect(() => {
     if (outcome) focusOf(after.current);
   }, [outcome]);
@@ -924,13 +916,15 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
   useRowStays(pane, open.id);
   return (
     <div className="rl-rscroll" ref={pane}>
-      {open.id && !opened && <CardAfter ref={after} outcome={outcome} />}
+      {open.id && !opened && <CardAfter ref={after} outcome={outcome} departure={departure} />}
       {rows.length === 0 && !open.id && <p className="rl-empty">No open cards.</p>}
       {rows.map((c, i) => (
         <Fragment key={c.choice_id}>
           <CardRow
             card={c}
             staged={marked.has(c)}
+            of={open.titleOf(c.session_id)}
+            age
             expanded={c === opened}
             onClick={() => open.onOpen(c === opened ? null : c.choice_id)}
           />
@@ -940,7 +934,7 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
               sessionTitle={open.titleOf(c.session_id)}
               onAnswered={(id, how) => setSettled((s) => ({ ...s, [id]: how }))}
               onViewFile={(path) => setViewFile({ sessionId: c.session_id, path })}
-              beside={[open.above, ...rows.slice(0, i + 1).map((r) => r.choice_id + marked.has(r))].join(" ")}
+              beside={[open.above, ...rows.slice(0, i + 1).map((r) => r.choice_id + marked.has(r) + open.titleOf(r.session_id))].join(" ")}
             />
           )}
         </Fragment>
