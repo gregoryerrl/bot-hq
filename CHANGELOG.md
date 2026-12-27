@@ -7,6 +7,9 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Machine state is short by default.** Drivers get up to 4 KB unless they
+ask for full detail with `whole: true` or `brief: false`.
+
 **Drivers start with their everyday tools.** Claude Code loads application
 control and document editing from the first turn, including after compaction.
 Library editing and writing load too when the Driver has that grant.

@@ -7,6 +7,8 @@ use anyhow::Context;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+fn machine_brief_by_default() -> bool { true }
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum AppControlRequest {
@@ -170,8 +172,10 @@ pub(crate) enum AppControlRequest {
     },
     /// `brief`: at most 4096 bytes (`bridge::machine_state::brief`).
     MachineState {
-        #[serde(default)]
+        #[serde(default = "machine_brief_by_default")]
         brief: bool,
+        #[serde(default)]
+        whole: bool,
     },
     /// The native planner (`bridge::native_control`): `request` is
     /// `{operation, project, …}`, read by that operation itself.
@@ -851,8 +855,8 @@ impl SignalingBridge {
         use AppControlRequest::*;
         let value = match request {
             Help { .. } => anyhow::bail!("help is served before session reads"),
-            MachineState { brief } => {
-                let result = if brief {
+            MachineState { brief, whole } => {
+                let result = if brief && !whole {
                     self.machine_state_brief(storage, &actor.session_id).await?
                 } else {
                     self.machine_state(storage, &actor.session_id).await

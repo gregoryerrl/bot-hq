@@ -2734,6 +2734,7 @@ mod tests {
             json!({"action":"help","topic":"watch"}),
             json!({"action":"machine_state"}),
             json!({"action":"machine_state","brief":true}),
+            json!({"action":"machine_state","whole":true}),
             json!({"action":"admin","request":{"operation":"models"}}),
             json!({"action":"change_participant","session_id":"target","request_id":"change","revision":1,"request":{"kind":"add","role_id":1,"model_id":"model","label":"bench"}}),
             json!({"action":"cancel_participant_change","session_id":"target","request_id":"change"}),
@@ -2846,7 +2847,14 @@ mod tests {
         sqlx::query("UPDATE roles SET capabilities='[\"control_bot_hq\"]' WHERE slug='hands'").execute(storage.pool()).await.unwrap();
         assert!(tool(&bridge, driver.clone(), "app_control", args.clone()).await.unwrap().contains("not granted"));
         sqlx::query("UPDATE session_participants SET capabilities='[\"control_bot_hq\"]' WHERE session_id='s1' AND slug='hands'").execute(storage.pool()).await.unwrap();
-        let raw = tool(&bridge, driver.clone(), "app_control", args).await.unwrap();
+        for request in [args, json!({"action":"machine_state","brief":true}), json!({"action":"machine_state","whole":false})] {
+            let reply = parsed(&tool(&bridge, driver.clone(), "app_control", request).await.unwrap());
+            assert!(reply["result"]["sessions"].is_array(), "expected the short form");
+            assert!(reply["result"].to_string().len() <= 4096);
+        }
+        let legacy = tool(&bridge, driver.clone(), "app_control", json!({"action":"machine_state","brief":false})).await.unwrap();
+        assert_eq!(parsed(&legacy)["result"]["app"]["process"]["value"]["pid"], std::process::id());
+        let raw = tool(&bridge, driver.clone(), "app_control", json!({"action":"machine_state","whole":true})).await.unwrap();
         for secret in ["private fixture title", "private ledger text", "private halt continuation"] {
             assert!(!raw.contains(secret));
         }

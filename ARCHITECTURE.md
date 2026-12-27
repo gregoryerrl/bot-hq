@@ -1394,7 +1394,7 @@ since D37 — see "The phase-advance vote"),
 `webview_screenshot`, `webview_lease`, `webview_release`, `webview_click`, `webview_type`, `webview_scroll`,
 `webview_press_key`.
 
-`{"action":"machine_state","brief":true}` is the short form, at most 4096 bytes
+`{"action":"machine_state"}` gives the short form by default, at most 4096 bytes
 (`bridge::machine_state::brief`), for a controller that looks before it acts.
 It scans no provider record: an account's meters are the ones its participants'
 streams reported, with their times. It lists each open session in one line,
@@ -1411,7 +1411,9 @@ session the user last wrote, never the words (`null`: nobody yet; `"unreadable"`
 not be read). What does not fit is cut, sessions with no runtime first, and
 counted in `cut`; `last_user` never is.
 
-A controller can request `{"action":"machine_state"}` without arguments. The
+A controller can request `{"action":"machine_state","whole":true}` for
+full detail. The older `brief: false` also requests full detail.
+`brief: true` keeps the short form unless `whole: true` is set. The
 audited reply gives the running PID, launch time and build, database versions,
 available bytes on the data volume and load averages. It also gives account
 observations, open sessions, native project state and the most recent entry

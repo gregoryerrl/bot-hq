@@ -900,7 +900,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     "deadline":{"type":"string","description":"For a condition watch: RFC 3339 UTC, at most 48 hours ahead."},
                     "every_secs":{"type":"integer","minimum":30,"maximum":3600,"description":"For a condition watch: seconds between checks (default 60; at least 60 for ci_run)."},
                     "since_at":{"type":"string","description":"For since: an RFC 3339 instant, in place of since_id."},
-                    "brief":{"type":"boolean","description":"For machine_state: the short form, at most 4 KB. For session: its state without the roster."},
+                    "brief":{"type":"boolean","description":"For machine_state the 4 KB short form is standard. Use whole:true or brief:false for full detail. For session, brief:true omits the roster."},
                     "halt_id":{"type":"string","description":"For halt: the halt to read; omitted, the session's newest."},
                     "reason":{"type":"string","description":"For hold: what the session rests for; the user reads it. At most 4000 bytes."}});
                 schema["properties"].as_object_mut().unwrap().extend(condition.as_object().unwrap().clone());

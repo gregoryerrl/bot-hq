@@ -1546,7 +1546,7 @@ mod chain {
         assert_eq!(task_drivers(&w.storage).await.unwrap(),[under(task),under(waiting)]);
         w.ask(json!({"operation":"task_mark","project":"pilot","task":waiting,"status":"agreed"})).await.unwrap();
         w.ask(json!({"operation":"task_start","project":"pilot","task":waiting})).await.unwrap();
-        let reply=w.bridge.app_control("s1","hands",AppControlRequest::MachineState{brief:false},w.proof.as_ref()).await.unwrap();
+        let reply=w.bridge.app_control("s1","hands",AppControlRequest::MachineState{brief:true,whole:true},w.proof.as_ref()).await.unwrap();
         assert_eq!(reply["result"]["app"]["planner_schema"]["value"],crate::native::db::SCHEMA_VERSION);
         let projects=reply["result"]["native"]["value"]["items"].as_array().unwrap();
         let tasks=projects[0]["tasks"]["value"]["items"].as_array().unwrap();
@@ -1556,7 +1556,7 @@ mod chain {
         assert_eq!(held["run"]["model"],json!({"asked":"opus","effort_asked":"low","runs_on":{"model":"claude-haiku-5-5","effort":"max","seen_at":"2026-12-02T10:01:00.000Z"}}));
         assert_eq!(tasks.iter().find(|r|r["task"]==waiting).unwrap()["start"]["state"],"pending");
         assert!(!reply.to_string().contains("private native"));
-        let brief=w.bridge.app_control("s1","hands",AppControlRequest::MachineState{brief:true},w.proof.as_ref()).await.unwrap();
+        let brief=w.bridge.app_control("s1","hands",AppControlRequest::MachineState{brief:true,whole:false},w.proof.as_ref()).await.unwrap();
         assert_eq!(brief["result"]["native"],json!([{"project":"pilot","tasks":{"held":1,"starting":1}}]));
         assert!(!brief.to_string().contains("private native"));
     }

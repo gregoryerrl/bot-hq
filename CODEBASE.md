@@ -372,8 +372,8 @@ activity (a dormant stored Pause reads paused, `pause_record::add_stored_pause`)
 joins records, marks and the provider's refusal of one.
 `src/signaling/bridge/machine_state/auth.rs` shares bounded sign-in probes and
 retains their observation times (`last_seen` reads them without a probe).
-`src/signaling/bridge/machine_state/brief.rs` is the 4 KB short form
-(`{brief: true}`): it joins the one-line projections of the files above and
+`src/signaling/bridge/machine_state/brief.rs` is the default 4 KB short form
+unless `whole: true` or `brief: false` requests the full read. It joins the one-line projections above and
 cuts what does not fit.
 
 **What it does.** `SignalingBridge` is the process-wide, session-agnostic hub the
