@@ -100,7 +100,12 @@ fn native_1m(config: &AgentConfig, settings: &Value) -> bool {
     !by_gateway(config, settings) && compacts_near_400k(&config.model_name)
 }
 
-/// Whether the row's requests go to an address of its own.
+/// Whether the row's requests go to an address of its own: the row's, or the
+/// one its CLI settings name.
+pub(crate) fn has_own_address(config: &AgentConfig) -> bool {
+    by_gateway(config, &settings_of(config))
+}
+
 fn by_gateway(config: &AgentConfig, settings: &Value) -> bool {
     let own = |url: Option<&str>| url.is_some_and(|u| !u.trim().is_empty());
     own(config.base_url.as_deref()) || own(settings["env"]["ANTHROPIC_BASE_URL"].as_str())

@@ -798,7 +798,8 @@ the round cap ends it.
    and TWO in a row from one pump fill the halt slot with the error line as the
    banner. Round 12 put a retry ladder in front of that halt for TRANSIENT
    failures (`core/pump.rs::transient_error` — the socket errnos, `fetch
-   failed`, `overloaded`, HTTP 502/503/504/529 beside an HTTP word): the pump
+   failed`, `overloaded`, HTTP 502/503/504/529 beside an HTTP word; or the
+   harness's own class for the failure the turn ended on, `class_may_pass`): the pump
    posts a notice, waits 30 s → 2 min → 10 min (`RETRY_LADDER`), posts a nudge
    row and sends `SequencerCommand::Summon` — a D17 summons with no ring reset,
    dealt at once if the ring is idle, after the current turn otherwise; the

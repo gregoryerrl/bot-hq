@@ -61,9 +61,10 @@ impl SignalingBridge {
 }
 
 /// Each account once, as (connector, folder). A row with its own key or URL
-/// uses no account folder.
+/// uses no account folder (`core::session::bills_a_subscription`).
 async fn accounts_of(storage: &Storage, picked: Picked<'_>) -> Result<Vec<(String, String)>> {
-    let own_sign_in = "nullif(m.auth_token, '') IS NULL AND nullif(m.base_url, '') IS NULL";
+    let own_sign_in = "nullif(m.auth_token, '') IS NULL AND nullif(m.base_url, '') IS NULL AND nullif(trim( \
+        CASE WHEN json_valid(m.cli_settings) THEN json_extract(m.cli_settings, '$.env.ANTHROPIC_BASE_URL') END), '') IS NULL";
     let (sql, id) = match picked {
         Picked::Default => return Ok(vec![(Runtime::ClaudeCode.as_str().to_string(), String::new())]),
         Picked::Row(id) => (format!("SELECT m.runtime, coalesce(m.claude_config_dir, '') FROM models m WHERE m.id = ? AND {own_sign_in}"), id),
@@ -97,6 +98,9 @@ mod tests {
             sqlx::query("INSERT INTO models(id, display_name, model_name, claude_config_dir, runtime, base_url) VALUES (?1, ?1, 'model', ?2, ?3, ?4)")
                 .bind(id).bind(dir).bind(runtime).bind(url).execute(storage.pool()).await.unwrap();
         }
+        sqlx::query("INSERT INTO models(id, display_name, model_name, claude_config_dir, cli_settings) VALUES ('by-settings', 'by-settings', 'model', '/srv/one', ?)")
+            .bind(r#"{"env":{"ANTHROPIC_BASE_URL":"http://gateway.example"}}"#).execute(storage.pool()).await.unwrap();
+        sqlx::query("UPDATE models SET cli_settings = 'not json' WHERE id = 'refused'").execute(storage.pool()).await.unwrap();
         storage.set_account_mark("/srv/one", "org-1", "", None, None, "Your plan has ended").await.unwrap();
         (SignalingBridge::new(), storage)
     }
@@ -112,7 +116,7 @@ mod tests {
         assert_eq!(warned["status"], "started", "the answer stands");
         let line = warned["warning"].as_str().unwrap();
         assert!(line.contains("the provider refused claude /srv/one at ") && line.contains("\"Your plan has ended\""), "{line}");
-        for picked in [Picked::Row("fine"), Picked::Row("gateway"), Picked::Row("codex"), Picked::Row("absent"), Picked::Default] {
+        for picked in [Picked::Row("fine"), Picked::Row("gateway"), Picked::Row("by-settings"), Picked::Row("codex"), Picked::Row("absent"), Picked::Default] {
             assert_eq!(said(picked).await, json!({"status": "started"}));
         }
         s.set_account_mark("/srv/codex", "", "", None, None, "Signed out").await.unwrap();

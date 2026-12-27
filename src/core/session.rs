@@ -1741,10 +1741,12 @@ pub(crate) fn no_auth_probe() -> Box<AuthProbeFn> {
 /// Whether a model configuration bills a Claude subscription (ambient login in
 /// a config dir) rather than a gateway with its own credential. A gateway
 /// participant still spawns into its dir (its session store lives there), but
-/// has no account to check, mark or announce.
+/// has no account to check, mark or announce. Its address may stand in the
+/// row's own CLI settings.
 pub(crate) fn bills_a_subscription(cfg: &AgentConfig) -> bool {
     cfg.auth_token.as_deref().is_none_or(str::is_empty)
         && cfg.base_url.as_deref().is_none_or(str::is_empty)
+        && !crate::agents::compact_window::has_own_address(cfg)
 }
 
 /// What [`resolve_participant_account`] decided: the dir the child is spawned
@@ -2208,7 +2210,7 @@ pub(crate) async fn account_limited_notice(
     }
     // The organisation answering NOW, else the one recorded; the mark is
     // per model, so an exhausted Fable says nothing to an Opus spawn.
-    let org =account.org.clone().or_else(|| p.account_org_at_spawn.clone()).unwrap_or_default();
+    let org = account.org.clone().or_else(|| p.account_org_at_spawn.clone()).unwrap_or_default();
     let mark = storage.get_account_mark(&account.dir, &org, model_name).await.ok()??;
     let now = chrono::Utc::now();
     let until = mark
@@ -6401,6 +6403,11 @@ mod tests {
         cfg.auth_token = None;
         cfg.base_url = Some("https://api.deepseek.com/anthropic".into());
         assert!(!bills_a_subscription(&cfg));
+        cfg.base_url = None;
+        cfg.cli_settings = Some(r#"{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example"}}"#.into());
+        assert!(!bills_a_subscription(&cfg), "the address stands in the row's CLI settings");
+        cfg.cli_settings = Some(r#"{"env":{"ANTHROPIC_BASE_URL":" ","OTHER":"x"}}"#.into());
+        assert!(bills_a_subscription(&cfg));
     }
 
     /// 0079's DB→spawn wire, tier 1 (EYES blocking 2c96a413): the chosen model

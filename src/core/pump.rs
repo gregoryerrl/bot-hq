@@ -856,6 +856,15 @@ pub fn transient_error(last_line: &str) -> bool {
         && HTTP_SHAPE.iter().any(|w| lower.contains(w))
 }
 
+/// Whether the harness's own word for the failure `text` says that another try
+/// may pass: the server's failure, or too many requests with no limit named (a
+/// limit halts before this is asked). Only of the failure the turn ended on:
+/// `last_line` is the turn's last, as far as it is kept.
+fn class_may_pass(class: ApiErrorClass, text: &str, last_line: &str) -> bool {
+    matches!(class, ApiErrorClass::Server | ApiErrorClass::RateLimit)
+        && text.lines().rev().find(|l| !l.trim().is_empty()).is_some_and(|l| l.chars().take(200).eq(last_line.chars()))
+}
+
 /// The line an errored turn with NO text is reported by (feedback #18): the
 /// result's own subtype and HTTP status, instead of a bare "unknown error".
 fn errored_result_line(subtype: Option<&str>, api_error_status: Option<u16>) -> String {
@@ -1564,7 +1573,7 @@ pub async fn pump_agent(
     // errored-turn row must not quote the same line again (EYES, C17 nit).
     let mut turn_had_notice = false;
     // The last failure the CLI named in this turn (`AgentEvent::ApiError`).
-    let mut last_api_error: Option<String> = None;
+    let mut last_api_error: Option<(ApiErrorClass, String)> = None;
     // The refusal among them, until the turn ends. The participant's next text
     // or tool call takes it away: the CLI was let in again (a sign-in renewed
     // under way).
@@ -1842,7 +1851,7 @@ pub async fn pump_agent(
                     }
                 }
             }
-            if let Some(window) = last_window.or(cfg.window_until_reported) {
+            if let Some(window) = last_window.or(cfg.window_until_reported).or(cfg.auto_compact_window) {
                 let at = compaction_point_in(window, cfg.auto_compact_window);
                 let thresholds = context_row_thresholds(window, at);
                 if let Some(first) = thresholds.first() {
@@ -2294,7 +2303,7 @@ pub async fn pump_agent(
                 // and the buffer: the halt banner quotes the turn's last line.
                 // Codex names a failure in its `error` and again at the turn's
                 // end: one row for both.
-                let repeated = class.is_some() && last_api_error.as_ref() == Some(&text);
+                let repeated = class.is_some() && last_api_error.as_ref().is_some_and(|(_, last)| *last == text);
                 // A refusal waits for the turn's end, which says whether the
                 // turn failed on it; its row is posted there.
                 let refused = class == Some(ApiErrorClass::Refused);
@@ -2319,8 +2328,8 @@ pub async fn pump_agent(
                 buffer.push_str(&text);
                 buffer.push('\n');
                 turn_had_notice = true;
-                if class.is_some() {
-                    last_api_error = Some(text);
+                if let Some(class) = class {
+                    last_api_error = Some((class, text));
                 }
             }
             AgentEvent::ToolUse { id, name, input } => {
@@ -2946,6 +2955,8 @@ pub async fn pump_agent(
                     .chars()
                     .take(200)
                     .collect();
+                    let transient = transient_error(&last_line)
+                        || last_api_error.as_ref().is_some_and(|(class, text)| class_may_pass(*class, text, &last_line));
                     let mut retried = false;
                     if limit_halted {
                         // The provider limit's own halt (above) stands — timed
@@ -2959,7 +2970,7 @@ pub async fn pump_agent(
                             epoch = ?this_turn,
                             "interrupted turn (bot-hq's own interrupt); not counted as an error"
                         );
-                    } else if transient_error(&last_line) && retry_attempt < cfg.retry_ladder.len() {
+                    } else if transient && retry_attempt < cfg.retry_ladder.len() {
                         // **A transient failure retries before it halts** (round
                         // 12, the user's Q3). Not counted toward the two-strike
                         // halt: the ring steps past this turn as before, a
@@ -3072,7 +3083,7 @@ pub async fn pump_agent(
                     } else {
                         debug!(agent = %cfg.slug, "errored turn; draining buffer, nothing handed on");
                         consecutive_errored_turns += 1;
-                        if transient_error(&last_line) {
+                        if transient {
                             // The ladder is spent: this transient failure halts
                             // like any other, now — not after a second strike.
                             consecutive_errored_turns = consecutive_errored_turns.max(2);
@@ -6104,20 +6115,21 @@ mod tests {
     /// model's own window until then.
     #[tokio::test(flavor = "current_thread")]
     async fn the_first_turn_of_a_resumed_context_gets_the_reminder() {
-        for (used, told) in [(306_999u64, false), (310_000, true)] {
+        // With nothing known of the model, the window its row compacts in.
+        for (window, used, told) in [(Some(1_000_000), 306_999u64, false), (Some(1_000_000), 310_000, true), (None, 340_000, false), (None, 345_000, true)] {
             let dir = tempfile::tempdir().unwrap();
             let (storage, state) = setup().await;
             let storage = storage.with_handoff_dir(dir.path().to_path_buf());
             let due = crate::agents::handoff::due_path(dir.path(), "s1", "hands").unwrap();
             let (mut cfg, _ring_rx) = cfg_with_ring("hands");
             cfg.auto_compact_window = Some(400_000);
-            cfg.window_until_reported = Some(1_000_000);
+            cfg.window_until_reported = window;
             let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
             let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
             ev_tx.send(AgentEvent::AssistantUsage { used_tokens: used }).await.unwrap();
             drop(ev_tx);
             task.await.unwrap();
-            assert_eq!(due.exists(), told, "{used}");
+            assert_eq!(due.exists(), told, "{window:?} {used}");
         }
     }
 
@@ -8803,6 +8815,25 @@ mod tests {
             assert!(left.rows.iter().any(|r| r.contains("retrying in")), "{:?}", left.rows);
             assert_eq!(left.summons, 1, "{text}");
             assert_eq!((left.halt, left.marks, left.told), (None, vec![], vec![]), "{text}");
+        }
+    }
+
+    /// What the harness calls the server's failure, or too many requests with
+    /// no limit, is retried in words no list has. Not when the turn went on
+    /// and ended on something else, and not for a class that may not pass.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failure_is_retried_by_its_class_when_no_word_says_so() {
+        let text = "API Error: the answer could not be completed";
+        assert!(!transient_error(text));
+        let failed = |class| AgentEvent::api_error(class, None, text.into());
+        for (events, summons) in [
+            (vec![failed(ApiErrorClass::Server), turn_complete(true)], 1),
+            (vec![failed(ApiErrorClass::RateLimit), turn_complete(true)], 1),
+            (vec![failed(ApiErrorClass::Other), turn_complete(true)], 0),
+            (vec![failed(ApiErrorClass::Server), AgentEvent::Text("The build broke".into()), turn_complete(true)], 0),
+        ] {
+            let left = after_turns(|_| {}, events).await;
+            assert_eq!((left.summons, left.halt, left.marks), (summons, None, vec![]), "{:?}", left.rows);
         }
     }
 
