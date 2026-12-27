@@ -41,6 +41,7 @@ let runtimeFails = false;
 let busyDone = false;
 let cards: unknown[];
 let haltDriver: unknown = null;
+let haltWakes: string | null = null;
 let openDocs = 0;
 let moreTasks: unknown[] = [];
 /** The Driver's runtime and its newest own row. */
@@ -54,6 +55,7 @@ beforeEach(() => {
   moreTasks = [];
   cards = [];
   haltDriver = null;
+  haltWakes = null;
   runtimeFails = false;
   busyDone = false;
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
@@ -73,7 +75,7 @@ beforeEach(() => {
         if (runtimeFails) throw { kind: "DbError", message: "unreadable" };
         return [driverRun, live("s-busy", busyDone ? "idle" : "busy"), live("s-halt", "idle"), live("s-rest", "paused", "at_rest")];
       case "list_session_halts":
-        return [{ session_id: "s-halt", declared_by: "hands", reason: "pick one", declared_at: "2026-12-21T10:00:00Z", wake_at: null, driver: haltDriver }];
+        return [{ session_id: "s-halt", declared_by: "hands", reason: "pick one", declared_at: "2026-12-21T10:00:00Z", wake_at: haltWakes, driver: haltDriver }];
       case "list_pending_tray":
         return cards;
       case "get_session_project_info":
@@ -161,6 +163,14 @@ describe("Agents", () => {
     expect(held.getByText(/^halted \d+[mhd] ago — pick one$/)).toBeInTheDocument();
     expect(await main().findByText("Nothing waits on you")).toBeInTheDocument();
     expect(main().queryByRole("region", { name: "Your move" })).toBeNull();
+  });
+
+  it("says of a halt that wakes by itself since when it stands and why", async () => {
+    haltWakes = new Date(Date.now() + 3_600_000).toISOString();
+    renderAgents();
+    const row = (await main().findByText("review the cache")).closest<HTMLElement>("a, li")!;
+    expect(main().getByRole("heading", { name: /^Halted, wakes by itself/ })).toBeInTheDocument();
+    expect(row).toHaveTextContent(/at \d\d:\d\d, halted \d+\w ago — pick one/);
   });
 
   it("says that a working Driver's halt words are from before the turn that runs", async () => {

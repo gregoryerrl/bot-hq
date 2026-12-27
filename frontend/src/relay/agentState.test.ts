@@ -140,6 +140,11 @@ describe("agentRow", () => {
     const driver = { session_id: "d", held: false, cannot_be_woken: null };
     expect(note({ runtime: [live("a", "idle")], halts: [{ ...halt("a"), driver }] })).toBe("halted 3d ago — r");
     expect(note({ halts: [{ ...halt("a"), driver: { ...driver, cannot_be_woken: "paused" } }] })).toMatch(/^halted 3d ago — its Driver cannot be woken: paused; /);
+    // One that wakes by itself says its time first, then since when and why.
+    const waking = { halts: [halt("a", LATER)], haltReason: { a: "The **build** runs.\nmore" } };
+    expect(note({ ...waking, runtime: [live("a", "idle")] })).toMatch(/^at \d\d:\d\d, halted 3d ago — The build runs\.$/);
+    // Without a runtime nothing wakes it: that row stays as it is.
+    expect(note(waking)).toMatch(/^halted, its wake set for \d\d:\d\d$/);
     // Beside a card the row is the card's, and at rest its newest line has an age.
     expect(note({ asked: ["a"], halts: [halt("a")] })).toMatch(/^1 question · halted/);
     expect(note({ halts: [{ ...halt("a"), at_rest: true }] })).toBe("at rest; not running");

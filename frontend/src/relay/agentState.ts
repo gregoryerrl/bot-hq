@@ -92,6 +92,8 @@ export interface AgentInputs {
   driverSaid?: Record<string, NewestLine>;
   /** When each session's halt was declared (`list_session_halts`). */
   haltedAt?: Record<string, string>;
+  /** Why, as declared: `needs` keeps no reason of a halt still to wake. */
+  haltReason?: Record<string, string>;
   /** The Pause of each paused session, in words (`pauseWords`). */
   paused?: Record<string, string>;
   /** Since when a session's runtime is silent, where that is known. */
@@ -132,13 +134,13 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
     driver,
   });
   const said = input.driverSaid?.[session.id] ?? newestLine(session);
-  const reason = plainLine((needs?.halt ?? needs?.held)?.reason ?? "");
-  /** A declared halt's row: every word about its state, since when first, then
-   *  its reason. */
+  const reason = plainLine((needs?.halt ?? needs?.held)?.reason ?? input.haltReason?.[session.id] ?? "");
+  const since = input.haltedAt?.[session.id];
+  const age = since && ` ${span(Math.max(0, input.now - parseUtcMs(since)))} ago`;
+  /** A declared halt's row: every word about its state, since when among them,
+   *  then its reason. */
   const halted = (state: AgentState, how: string | null): AgentRow => {
-    const since = input.haltedAt?.[session.id];
-    const age = since && `$& ${span(Math.max(0, input.now - parseUtcMs(since)))} ago`;
-    const row = make(state, (age && how?.replace(/^halted/, age)) || how, runs);
+    const row = make(state, (age && how?.replace(/^halted/, `$&${age}`)) || how, runs);
     return { ...row, note: [row.note, reason].filter(Boolean).join(" — ") };
   };
   // Whose move a halt is stands in its group's name.
@@ -163,7 +165,8 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
     return { ...rests, said };
   }
   if (standing === "driver" || standing === "held") return halted("held", standing === "held" ? words : stopped);
-  if (standing === "waking" && row) return make("waking", wakeTime(needs!.wakesAt!, input.now), runs);
+  // Its group's name says that it wakes by itself, so the time goes first.
+  if (standing === "waking" && row) return halted("waking", wakeTime(needs!.wakesAt!, input.now) + (age ? `, halted${age}` : ""));
   if (standing === "none" && row?.activity === "awaiting_user") {
     return make("idle", "it says it awaits you, with no card or halt on record");
   }

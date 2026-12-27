@@ -144,6 +144,7 @@ export function Agents() {
             }),
           ),
           haltedAt: Object.fromEntries(needs.halts.map((h) => [h.session_id, h.declared_at])),
+          haltReason: Object.fromEntries(needs.halts.map((h) => [h.session_id, h.reason])),
           paused: Object.fromEntries([...pauses].map(([id, p]) => [id, pauseWords(p, titleOf, needs.now)])),
           silent,
         })
