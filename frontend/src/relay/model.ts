@@ -53,7 +53,8 @@ export function parseRef(title: string): Ref | null {
 export const refLabel = (r: Ref) => (r.kind === "pr" ? `PR ${r.n}` : `#${r.n}`);
 
 /** Does a session's latest line come from the turn that runs (`now`), or from
- *  before it (`before`)? `null` where no turn runs or nobody of it said it. */
+ *  before it (`before`)? `null` where no turn runs, its start is not known, or
+ *  nobody of the session said the line. */
 export type Spoken = "now" | "before" | null;
 
 /** Is a line older than every turn that runs? The turn that said it can still
@@ -152,7 +153,8 @@ export function sessionMember(
   }
   if (paused) return { ...base, cards, stopped: "paused", move: "parked", reason: paused };
   if (halted) return { ...base, cards, stopped, move: "parked", reason: told(words), since: times.halted };
-  const spoken = !turn || !said.at || s.last_author === "user" ? null : beforeTurns(said.at, turn) ? "before" : "now";
+  const known = turn && Object.keys(turn).length > 0 && said.at && s.last_author !== "user";
+  const spoken = !known ? null : beforeTurns(said.at!, turn) ? "before" : "now";
   return { ...base, cards, stopped, move: "watching", reason: said.text, since: said.at, spoken };
 }
 

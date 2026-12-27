@@ -166,8 +166,8 @@ describe("a session's move", () => {
     expect(spoken({ 0: late })).toBe("before");
     // One of two turns can have said it.
     expect(spoken({ 0: late, 1: early })).toBe("now");
-    // A start that is not known proves nothing.
-    expect(spoken({})).toBe("now");
+    // A start that is not known proves neither.
+    expect(spoken({})).toBeNull();
     // Nothing runs, or no participant said it.
     expect(spoken(null)).toBeNull();
     expect(spoken({ 0: early }, { last_author: "user" })).toBeNull();
