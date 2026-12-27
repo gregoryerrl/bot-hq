@@ -4685,8 +4685,9 @@ Defaults (env-overridable via `BOT_HQ_DATA_DIR`):
   `page_height` is the sampled height in device pixels, or null if unavailable.
   `cut_bottom` is the number of rows removed. On macOS the original PNG must
   first match the complete WebKit bounds. A matching measured width and
-  1–200 extra rows allow a crop from the bottom. On missing measurements,
-  a larger mismatch or a crop error the original stays whole. Other platforms
+  1–200 extra rows allow a crop from the bottom only if all pixels across
+  those rows match, including alpha. On missing measurements, a larger
+  mismatch, unsupported pixel format or a crop error the original stays whole. Other platforms
   do not crop.
 - **Session policy snapshot:** `<data_dir>/.local/session-policies/<sid>.yaml`
 - **Rendered handoff docs:** `<data_dir>/.local/handoffs/<sid>/<participant>.md`

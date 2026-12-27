@@ -299,6 +299,19 @@ fn top_rows(png: &[u8], height: u32) -> anyhow::Result<Vec<u8>> {
     let frame = reader.next_frame(&mut pixels)?;
     reader.finish()?;
     let end = frame.line_size.checked_mul(height as usize).context("row size overflow")?;
+    // A resize can put real page content in the apparent excess. Compare
+    // complete pixels, including alpha, against one colour for the whole band.
+    // Leave packed and palette images alone.
+    let sample_bytes = match frame.bit_depth {
+        png::BitDepth::Eight => 1,
+        png::BitDepth::Sixteen => 2,
+        _ => anyhow::bail!("packed screenshot"),
+    };
+    anyhow::ensure!(frame.color_type != png::ColorType::Indexed, "indexed screenshot");
+    let pixel_bytes = frame.color_type.samples() * sample_bytes;
+    let band = pixels.get(end..frame.buffer_size()).context("incomplete bottom band")?;
+    let first = band.get(..pixel_bytes).context("empty bottom band")?;
+    anyhow::ensure!(band.chunks(pixel_bytes).all(|pixel| pixel == first), "bottom band contains detail");
     info.height = height;
     let mut cropped = Vec::new();
     let mut writer = png::Encoder::with_info(&mut cropped, info)?.write_header()?;
@@ -906,7 +919,7 @@ mod own_window_tests {
     #[test]
     fn a_real_png_keeps_the_top_rows_after_the_whole_image_check() {
         let mut source = Vec::new();
-        let pixels: Vec<u8> = (0..18).collect();
+        let pixels: Vec<u8> = (0..12).chain([13, 14, 15, 13, 14, 15]).collect();
         {
             let mut encoder = ::png::Encoder::new(&mut source, 2, 3);
             encoder.set_color(::png::ColorType::Rgb);
@@ -925,6 +938,33 @@ mod own_window_tests {
         let info = reader.next_frame(&mut got).unwrap();
         assert_eq!((info.width, info.height), (2, 2));
         assert_eq!(got, pixels[..12]);
+    }
+
+    #[test]
+    fn a_resize_preserves_any_variation_in_the_proposed_bottom_band() {
+        let picture = |pixels: &[u8]| {
+            let mut source = Vec::new();
+            let mut encoder = ::png::Encoder::new(&mut source, 2, 3);
+            encoder.set_color(::png::ColorType::Rgba);
+            encoder.set_depth(::png::BitDepth::Eight);
+            encoder.write_header().unwrap().write_image_data(pixels).unwrap();
+            source
+        };
+        let check = |original| checked_page(original, (2, 3), Some((2, 1))).unwrap();
+        let mut pixels = [10, 20, 30, 255].repeat(6);
+        pixels[0] = 80; // content retained above the band
+        assert_eq!(check(picture(&pixels)).1, 2);
+        for byte in [8, 13, 19, 23] {
+            let mut changed = pixels.clone();
+            changed[byte] ^= 1;
+            let source = picture(&changed);
+            assert_eq!(check(source.clone()), (source, 0), "changed byte {byte}");
+        }
+        // Two individually solid rows are insufficient if their colours differ.
+        pixels[16] = 3;
+        pixels[20] = 3;
+        let source = picture(&pixels);
+        assert_eq!(check(source.clone()), (source, 0));
     }
 
     #[test]
