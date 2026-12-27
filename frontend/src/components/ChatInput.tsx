@@ -414,7 +414,16 @@ export function ChatInput({
   // A fast delivery can empty the slot before its event arrives. The first
   // edit releases this mark, so it guards submission but not editing.
   const awaitingDelivery = useTrayStaging((s) => !!sessionId && !!s.stagedBox[sessionId]);
-  const submitBlocked = boxReadOnly || awaitingDelivery;
+  // A double click can hit Staged twice, or hit Send or Stage where Staged
+  // just stood. The ref guards presses even before the button redraws.
+  const takingBack = useRef(false);
+  const [takeBackLocked, setTakeBackLocked] = useState(false);
+  const releaseTimer = useRef<number>();
+  useEffect(() => () => {
+    takingBack.current = false;
+    window.clearTimeout(releaseTimer.current);
+  }, []);
+  const submitBlocked = boxReadOnly || awaitingDelivery || takeBackLocked;
   // Rehydrate the box from the backend's staged content (a reload while
   // staged). Only while staged — the box is readOnly then, so this can never
   // fight the user's typing. Only with words: answers staged without a message
@@ -467,7 +476,9 @@ export function ChatInput({
   };
 
   const handleUnstage = async () => {
-    if (!onUnstage || checking || clearing) return;
+    if (!onUnstage || checking || clearing || takingBack.current) return;
+    takingBack.current = true;
+    setTakeBackLocked(true);
     setError(null);
     try {
       await onUnstage();
@@ -475,6 +486,15 @@ export function ChatInput({
       if (draftKey && value) localStorage.setItem(draftKey, value);
     } catch (err) {
       setError(errorMessage(err));
+    } finally {
+      // Start the delay after the reply, even on failure. Editing can
+      // resume as soon as the words return, independently of this latch.
+      if (takingBack.current) {
+        releaseTimer.current = window.setTimeout(() => {
+          takingBack.current = false;
+          setTakeBackLocked(false);
+        }, 400);
+      }
     }
   };
 
@@ -716,7 +736,7 @@ export function ChatInput({
   const handleSubmit = async (e: { preventDefault(): void }) => {
     e.preventDefault();
     // The mark can have landed since the button was drawn.
-    if (submitBlocked || (sessionId && useTrayStaging.getState().stagedBox[sessionId])) return;
+    if (takingBack.current || submitBlocked || (sessionId && useTrayStaging.getState().stagedBox[sessionId])) return;
     // While the ring runs, submit means STAGE — nothing ever sends mid-turn.
     if (locked) {
       await handleStage();
@@ -1029,7 +1049,7 @@ export function ChatInput({
             <Button
               type="button"
               variant="secondary"
-              disabled={checking || clearing}
+              disabled={checking || clearing || takeBackLocked}
               onClick={handleUnstage}
               className="min-w-[5.5rem]"
               title="Staged — take it back to edit."

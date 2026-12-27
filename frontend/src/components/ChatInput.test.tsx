@@ -509,8 +509,81 @@ describe("ChatInput turn-status + Stop", () => {
     expect(onUnstage).toHaveBeenCalledTimes(1);
     expect(box).not.toHaveAttribute("readonly");
     expect(box).toHaveValue("retry this");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(onSend).toHaveBeenCalledExactlyOnceWith("retry this"));
+  });
+
+  it("takes back once when two presses arrive before the first read finishes", async () => {
+    let finish = () => {};
+    const pending = new Promise<void>((done) => (finish = done));
+    const onUnstage = vi.fn(() => pending);
+    const view = (staged: boolean) => <ChatInput activity="busy" staged={staged} stagedText={staged ? "keep this" : null}
+      onSend={vi.fn()} onStage={vi.fn()} onUnstage={onUnstage} />;
+    const { rerender } = render(view(true));
+    const button = screen.getByRole("button", { name: "Staged" });
+    act(() => {
+      button.click();
+      button.click();
+    });
+    expect(onUnstage).toHaveBeenCalledTimes(1);
+    expect(button).toBeDisabled();
+    await act(async () => finish());
+    rerender(view(false));
+    expect(screen.getByRole("textbox")).toHaveValue("keep this");
+  });
+
+  it.each(["paused", "busy"] as const)("blocks the replacement button for 400 ms after take-back while %s", async (activity) => {
+    vi.useFakeTimers();
+    try {
+      const submit = vi.fn();
+      let finish = () => {};
+      const pending = new Promise<void>((done) => (finish = done));
+      function Box() {
+        const [staged, setStaged] = useState(true);
+        return <ChatInput activity={activity} staged={staged} stagedText={staged ? "keep this" : null}
+          onStage={submit} onSend={submit} onUnstage={async () => { await pending; setStaged(false); }} />;
+      }
+      render(<Box />);
+      fireEvent.click(screen.getByRole("button", { name: "Staged" }), { detail: 1 });
+      act(() => vi.advanceTimersByTime(900));
+      await act(async () => finish());
+      const next = screen.getByRole("button", { name: activity === "paused" ? "Send" : "Stage" });
+      const box = screen.getByRole("textbox");
+      fireEvent.click(next, { detail: 2 });
+      expect(submit).not.toHaveBeenCalled();
+      expect(box).not.toHaveAttribute("readonly");
+      fireEvent.change(box, { target: { value: "edited" } });
+      act(() => vi.advanceTimersByTime(399));
+      expect(next).toBeDisabled();
+      fireEvent.keyDown(box, { key: "Enter" });
+      fireEvent.submit(box.closest("form")!);
+      expect(submit).not.toHaveBeenCalled();
+      act(() => vi.advanceTimersByTime(1));
+      await act(async () => { fireEvent.click(next); });
+      expect(submit).toHaveBeenCalledExactlyOnceWith("edited");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds a failed take-back for 400 ms and cancels its timer on unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      const onUnstage = vi.fn(async () => { throw new Error("refused"); });
+      const { unmount } = render(<ChatInput activity="idle" staged stagedText="keep this" onSend={vi.fn()} onUnstage={onUnstage} />);
+      const button = screen.getByRole("button", { name: "Staged" });
+      await act(async () => { fireEvent.click(button); });
+      expect(button).toBeDisabled();
+      act(() => vi.advanceTimersByTime(400));
+      expect(button).toBeEnabled();
+      await act(async () => { fireEvent.click(button); });
+      expect(onUnstage).toHaveBeenCalledTimes(2);
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each(["Send", "Enter", "submit", "Stage"])("blocks %s after a fast delivery until an edit", async (action) => {

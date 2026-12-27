@@ -593,6 +593,7 @@ describe("the last step on a card for the user alone, in both interfaces", () =>
       await waitFor(() => expect(calls("unstage_user_response")).toHaveLength(1));
       await waitFor(() => expect(screen.queryByTestId("staged-caption")).toBeNull());
       expect(useTrayStaging.getState().held["s-1"]).toEqual(["c-1"]);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Stage" })).toBeEnabled());
       press("Stage");
       expect(refusal()).toBeInTheDocument();
       expect(picks("stage_user_response")).toHaveLength(1);
