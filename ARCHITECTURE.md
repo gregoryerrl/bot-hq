@@ -3914,7 +3914,9 @@ bot-hq would read a file of the same name in another folder. A `~/` path is know
 behind any `cd`, but not on a line that sets `HOME` (`sets_home`): the body file
 is refused, the script is not pinned. When `env -C`, `sudo -D` or their
 `--chdir` forms change the child's folder, a relative script or publication
-file requires an absolute path before parking or running a gate. An older
+file requires an absolute path before parking or running a gate. A script
+supplied through a redirect is checked in the folder of the shell that
+opens it, before the immediate wrapper starts. An older
 card gets the same check before any file comparison. A subsequent command
 outside the wrapper keeps its own folder. With `sudo -R` or `--chroot`
 even an absolute path can refer to another file, so the gate refuses

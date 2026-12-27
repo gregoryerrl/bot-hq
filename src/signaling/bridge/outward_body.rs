@@ -624,13 +624,18 @@ fn wrapper_folder(prefix: &[String]) -> Standing {
 }
 
 impl Cmd {
-    fn wrapper_folder(&self) -> Standing {
-        self.around.iter().fold(wrapper_folder(&self.prefix), |folder, outer| {
+    fn parent_folder(&self) -> Standing {
+        self.around.iter().fold(Standing::Known, |folder, outer| {
             folder.max(wrapper_folder(&outer.words))
         })
     }
 
-    fn scripts(&self) -> Vec<String> {
+    fn wrapper_folder(&self) -> Standing {
+        self.parent_folder().max(wrapper_folder(&self.prefix))
+    }
+
+    fn scripts(&self) -> impl Iterator<Item = (String, Standing)> {
+        use script_args::ScriptFile;
         let mut files = Vec::new();
         let tool = self.tool.as_str();
         if SHELLS.contains(&tool) || SCRIPT_RUNNERS.contains(&tool) {
@@ -641,15 +646,22 @@ impl Cmd {
             }
         } else if matches!(tool, "source" | ".") {
             if let Some(w) = self.words.first().filter(|w| !w.dynamic) {
-                files.push(w.text.clone());
+                files.push(ScriptFile::Operand(w.text.clone()));
             }
         }
         // The top-level path scan sees the wrapper, not its child.
         if self.behind.is_empty() && self.program.contains('/') && (self.wrapper_folder() != Standing::Known
             || self.prefix.iter().any(|word| basename(word) == "env") && !self.program.contains(['$', '`'])) {
-            files.push(self.program.clone());
+            files.push(ScriptFile::Operand(self.program.clone()));
         }
-        files
+        // An enclosing shell can itself have been launched in another
+        // folder. The immediate wrapper starts after redirection.
+        let parent = self.parent_folder();
+        let child = parent.max(wrapper_folder(&self.prefix));
+        files.into_iter().map(move |file| match file {
+            ScriptFile::Operand(path) => (path, child),
+            ScriptFile::Redirect(path) => (path, parent),
+        })
     }
 }
 
@@ -667,7 +679,8 @@ pub(super) fn wrapper_path_refusal(command: &str) -> Option<&'static str> {
         if matches!(c.tool.as_str(), "gh" | "curl") {
             let _ = extract_one(&c.tool, &c.words, &mut bodies);
         }
-        relative |= bodies.files.iter().chain(c.scripts().iter()).any(|p| !is_fixed_path(p));
+        relative |= bodies.files.iter().any(|path| !is_fixed_path(path))
+            || c.scripts().any(|(path, folder)| folder != Standing::Known && !is_fixed_path(&path));
     }
     relative.then_some("NOT RUN: a wrapper changes the working directory. Give the body file or script by its absolute path.")
 }
@@ -1408,8 +1421,7 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
             standing = standing.after_cd(index, leading);
             continue;
         }
-        let wrapper = c.wrapper_folder();
-        for path in c.scripts() {
+        for (path, wrapper) in c.scripts() {
             if looks_like_file(&path) || wrapper != Standing::Known {
                 note(standing.max(wrapper), &path);
             }
@@ -2997,6 +3009,29 @@ pub(crate) fn replaces_a_body(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapper_input_belongs_to_the_shell_that_opens_it() {
+        for line in [
+            "env -C sub sh <task.sh", "env -S '-C sub sh' <task.sh",
+            "env -S <task.sh '-C sub sh'", "sudo -D sub python3 - <task.sh",
+            "<task.sh env -C sub bash -s arg.sh", "(env -C sub sh) <task.sh",
+            "sh -c 'env -C sub sh <task.sh'",
+        ] {
+            assert_eq!(wrapper_path_refusal(line), None, "{line}");
+            assert_eq!(executed_scripts_split(line), (vec!["task.sh".into()], vec![]), "{line}");
+        }
+        for line in [
+            "env -C sub sh task.sh", "env -C sub sh -c 'sh <task.sh'",
+            "env -C sub bash --rcfile task.sh <task.sh",
+            "sudo -R jail sh <task.sh",
+        ] {
+            assert!(wrapper_path_refusal(line).is_some(), "{line}");
+        }
+        let both = executed_scripts_split("env -C sub bash --rcfile task.sh <task.sh");
+        assert_eq!(both, (vec!["task.sh".into()], vec!["task.sh".into()]));
+        assert_eq!(executed_scripts_split("cd other && env -C sub sh <task.sh").1, ["task.sh"]);
+    }
 
     #[test]
     fn unresolved_env_split_does_not_pin_a_relative_suffix() {

@@ -5820,6 +5820,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wrapper_input_pin_checks_the_parent_file_only() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        std::fs::create_dir(repo.path().join("sub")).unwrap();
+        let parent = repo.path().join("task.sh");
+        let child = repo.path().join("sub/task.sh");
+        std::fs::write(&parent, "echo parent").unwrap();
+        std::fs::write(&child, "echo child").unwrap();
+        let command = "env -C sub sh <task.sh";
+        let reply = bridge.action_gate("s1".into(), "hands".into(), command.into(), true).await.unwrap();
+        let row = storage.get_tray_entry(&gate_id_in(&reply)).await.unwrap().unwrap();
+        let pins = row.pinned_scripts.as_deref();
+        assert!(pins_of(pins).contains_key("task.sh"));
+        std::fs::write(&child, "echo changed child").unwrap();
+        bridge.check_script_pins("s1", command, pins).await.unwrap();
+        std::fs::write(&parent, "echo changed parent").unwrap();
+        assert!(bridge.check_script_pins("s1", command, pins).await.is_err());
+    }
+
+    #[tokio::test]
     async fn changed_root_cannot_pin_a_host_file() {
         let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
         let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;

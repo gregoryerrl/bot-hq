@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Redirected scripts keep the opening shell’s folder.** When a wrapper changes folders, approval still checks the file the shell opened for input. A script passed as a filename follows the wrapper.
+
 **The reader checks folder changes inside environment split strings.** Quoted values keep their argument boundaries, and options inside the string get the same checks as options outside it.
 
 **Environment settings no longer hide a folder change.** An assigned value that looks like a program name no longer stops the reader before it checks the wrapper.

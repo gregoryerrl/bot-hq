@@ -156,6 +156,13 @@ fn option_kind(tool: &str, option: &str) -> OptionKind {
     }
 }
 
+/// Keep the opener with the path. A startup file and redirected input can
+/// have the same name and refer to different files.
+pub(super) enum ScriptFile {
+    Operand(String),
+    Redirect(String),
+}
+
 /// Separate and attached file operands share the same path handling.
 /// Relative script names follow a known runtime directory. Redirected
 /// files were opened by the parent shell and never follow that change.
@@ -163,7 +170,7 @@ fn option_kind(tool: &str, option: &str) -> OptionKind {
 struct Selection {
     directory: std::path::PathBuf,
     unknown: bool,
-    files: Vec<String>,
+    files: Vec<ScriptFile>,
 }
 
 impl Selection {
@@ -177,18 +184,23 @@ impl Selection {
         } else if literal && reads_input(text) {
             self.stdin(input);
         } else if literal && (!self.unknown || std::path::Path::new(text).is_absolute()) {
-            self.files
-                .push(self.directory.join(text).to_string_lossy().into_owned());
+            self.files.push(ScriptFile::Operand(
+                self.directory.join(text).to_string_lossy().into_owned(),
+            ));
         }
     }
 
     fn stdin(&mut self, input: &[Word]) {
-        self.files
-            .extend(input.iter().filter(|w| !w.dynamic).map(|w| w.text.clone()));
+        self.files.extend(
+            input
+                .iter()
+                .filter(|w| !w.dynamic)
+                .map(|w| ScriptFile::Redirect(w.text.clone())),
+        );
     }
 }
 
-pub(super) fn script_files(tool: &str, args: &[Word], input: &[Word]) -> Vec<String> {
+pub(super) fn script_files(tool: &str, args: &[Word], input: &[Word]) -> Vec<ScriptFile> {
     let mut selected = Selection::default();
     if SHELLS.contains(&tool) {
         let mut startup = Vec::new();
@@ -197,10 +209,12 @@ pub(super) fn script_files(tool: &str, args: &[Word], input: &[Word]) -> Vec<Str
             startup
                 .into_iter()
                 .filter(|w| !w.dynamic)
-                .map(|w| w.text.clone()),
+                .map(|w| ScriptFile::Operand(w.text.clone())),
         );
         match program {
-            Program::File(word) if !word.dynamic => selected.files.push(word.text.clone()),
+            Program::File(word) if !word.dynamic => {
+                selected.files.push(ScriptFile::Operand(word.text.clone()))
+            }
             Program::Input => selected.stdin(input),
             _ => {}
         }
