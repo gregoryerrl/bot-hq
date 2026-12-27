@@ -600,6 +600,24 @@ describe("the selection", () => {
     expect(screen.queryByRole("button", { name: "Approve it as it stands" })).toBeNull();
     expect(calls("resolve_choice")).toHaveLength(1);
   });
+
+  it("says beside a card that is gone how many others wait and where, and picks none", async () => {
+    const others = ["c-2", "c-3"].map((choice_id) => gate({ choice_id, asked_at: "2026-12-21T11:00:00Z" }));
+    pending = [gate(), ...others];
+    renderQueue("/relay/queue?card=c-1");
+    await screen.findByRole("region", { name: /Approval from/ });
+    pending = others;
+    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
+    const gone = (await screen.findByText("This card is not open any more.")).parentElement!;
+    expect(gone).toHaveTextContent(/2 cards wait in the list of open cards\.$/);
+    expect(screen.queryByRole("region", { name: /Approval from/ })).toBeNull();
+    pending = others.slice(1);
+    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
+    await waitFor(() => expect(gone).toHaveTextContent(/1 card waits in the list of open cards\.$/));
+    pending = [];
+    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
+    await waitFor(() => expect(gone).not.toHaveTextContent(/list of open cards/));
+  });
 });
 
 describe("a card only the user may answer", () => {

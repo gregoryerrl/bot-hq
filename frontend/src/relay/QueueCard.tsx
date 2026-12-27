@@ -459,8 +459,9 @@ export function QueueCard({
 }
 
 /** What stands where an open card stood once it is gone: how the user settled
- *  it, or that it left by another hand (`outcome` undefined). */
-export const CardAfter = forwardRef<HTMLDivElement, { outcome: Outcome | undefined }>(({ outcome }, ref) => (
+ *  it, or that it left by another hand (`outcome` undefined); and, beside a list
+ *  of them, how many others wait there (`waiting`). None is picked for the user. */
+export const CardAfter = forwardRef<HTMLDivElement, { outcome: Outcome | undefined; waiting?: number }>(({ outcome, waiting = 0 }, ref) => (
   <div className="rl-after" ref={ref} tabIndex={-1}>
     <strong>{outcome === "sent" ? "Sent." : outcome ? "Discarded." : "This card is not open any more."}</strong>
     <span>
@@ -468,6 +469,7 @@ export const CardAfter = forwardRef<HTMLDivElement, { outcome: Outcome | undefin
         ? "It was answered, withdrawn or replaced; the Queue's Answered tab says which."
         : `${outcome === "sent" ? "" : "Nothing was sent to the agent. "}Nothing else acts until you pick the next card.`}
     </span>
+    {waiting > 0 && <span>{waiting === 1 ? "1 card waits" : `${waiting} cards wait`} in the list of open cards.</span>}
   </div>
 ));
 CardAfter.displayName = "CardAfter";

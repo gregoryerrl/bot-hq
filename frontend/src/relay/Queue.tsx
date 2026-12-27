@@ -284,7 +284,7 @@ export function Queue() {
                 onViewFile={(path) => setViewFile({ sessionId: selected.session_id, path })}
               />
             ) : selectedId ? (
-              <CardAfter ref={after} outcome={settled[selectedId]} />
+              <CardAfter ref={after} outcome={settled[selectedId]} waiting={cards.length} />
             ) : (
               <div className="rl-after">
                 <strong>No card to answer.</strong>
