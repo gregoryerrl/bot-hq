@@ -1143,6 +1143,19 @@ mod tests {
     }
 
     #[test]
+    fn ssh_program_like_operands_keep_the_full_remote_command() {
+        let at = place();
+        for line in [
+            "ssh sh 'git push --force'",
+            "ssh -J gh \"$host\" 'git push --force'",
+            "ssh -p 22 bash 'git push --force'",
+            "ssh -o ssh host 'git push --force'",
+        ] {
+            assert!(refused(at.judge(&asks(), line), line).contains("forces"), "{line}");
+        }
+    }
+
+    #[test]
     fn ssh_option_values_do_not_replace_the_host() {
         let at = place();
         for letter in "bcDEeFIiJLlmOopQRSWw".chars() {

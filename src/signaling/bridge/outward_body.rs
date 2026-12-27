@@ -780,6 +780,9 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
         }
         starts.sort_unstable();
         starts.dedup();
+        // A long run of SSH-looking operands must not recursively expand
+        // every overlapping suffix. The first full reading covers the rest.
+        let mut read_ssh_suffix = false;
         for (n, &k) in starts.iter().enumerate() {
             let end = starts.get(n + 1).copied().unwrap_or(words.len());
             let tool = basename(&words[k].text).to_string();
@@ -813,15 +816,29 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
                         // Keep the old reading, but never drop the remote
                         // program's own options (such as a push's force flag).
                         let own = own_words(&args);
-                        let tail: Vec<_> = ssh_command(&own).iter().collect();
-                        let short: Vec<_> = tail.iter().copied().filter(|w| !w.text.starts_with('-')).collect();
-                        for rest in [&short, &tail].into_iter().take(if tail.len() == short.len() { 1 } else { 2 }) {
-                            if rest.iter().any(|w| w.dynamic) {
-                                opaque = true;
-                            } else if !rest.is_empty() {
-                                let s = rest.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                                out.extend(chained_commands(&s, depth + 1, walk, &within(walk.last_chain, ShellKind::Remote)));
+                        let full = (!read_ssh_suffix && end < words.len()).then(|| own_words(&words[k + 1..]));
+                        read_ssh_suffix = true;
+                        let mut scripts = Vec::new();
+                        for argv in std::iter::once(&own).chain(full.as_ref()) {
+                            let tail = ssh_command(argv);
+                            for omit_options in [true, false] {
+                                let mut parts = Vec::new();
+                                for word in tail.iter().filter(|w| !omit_options || !w.text.starts_with('-')) {
+                                    if word.dynamic {
+                                        opaque = true;
+                                        parts.clear();
+                                        break;
+                                    }
+                                    parts.push(word.text.as_str());
+                                }
+                                let script = parts.join(" ");
+                                if !script.is_empty() && !scripts.contains(&script) {
+                                    scripts.push(script);
+                                }
                             }
+                        }
+                        for script in scripts {
+                            out.extend(chained_commands(&script, depth + 1, walk, &within(walk.last_chain, ShellKind::Remote)));
                         }
                     }
                     _ => {}
