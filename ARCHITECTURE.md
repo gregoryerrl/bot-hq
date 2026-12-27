@@ -4078,8 +4078,11 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   it is listed by its size and headings, and `session_doc_read` returns one
   section (`heading`), a line range (`lines`) or the matching lines (`grep`; of
   a line over 600 bytes the parts around its matches, marked `cut`).
+  Both readers return the newest matches in document order within 8 KiB.
+  When earlier matches remain, `left_out` counts them and `next_lines`
+  names the range to use with the same grep in place of the heading or range.
   `app_control document` gives the same parts (`doc_part`), cut from the masked
-  text and counted as they are written in the reply (40,000 bytes); a line that
+  text and counted as they are written in the reply (40,000 bytes for plain ranges and sections); a line that
   is too long for that is refused with the `offset_bytes` to read it from.
   `session_doc_search` carries bodies when it names a `phase` or asks with
   `bodies: true`; otherwise a row shows the doc's first headings and, for a

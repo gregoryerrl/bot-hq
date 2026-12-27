@@ -2020,12 +2020,12 @@ async fn call_tool(
             let Some(d) = row else {
                 return Ok(ToolCallResult::text("null".to_string()));
             };
-            let meta = json!({
+            let mut meta = json!({
                 "id": d.id,
-                "slug": d.slug,
                 "created_at": d.created_at,
                 "updated_at": d.updated_at,
             });
+            part.add_slug(&mut meta, &d.slug);
             let with = |meta: Value, extra: Value| -> String {
                 let mut out = meta;
                 if let (Some(o), Some(e)) = (out.as_object_mut(), extra.as_object()) {
@@ -6496,11 +6496,26 @@ mod tests {
     /// body over the budget with no selector — the outline in place of a spill.
     #[tokio::test]
     async fn session_doc_read_returns_a_section_a_range_or_the_outline() {
-        let (bridge, _storage) = two_role_session().await;
+        let (bridge, storage) = two_role_session().await;
         let big: String = std::iter::once("# Plan\nintro\n".to_string())
             .chain((1..=900).map(|i| format!("## Group {i}\ndesign of group {i}, in a sentence long enough to count\n")))
             .collect();
         tool(&bridge, caller(), "session_doc_write", json!({"slug": "plan", "phase": "plan", "body": big})).await.unwrap();
+
+        let newest = parsed(&tool(&bridge, caller(), "session_doc_read", json!({"slug":"plan","grep":"DESIGN"})).await.unwrap());
+        assert!(newest.to_string().len() <= 8192);
+        let rows = newest["matches"].as_array().unwrap();
+        assert_eq!(rows.last().unwrap()["line"], 1802);
+        assert_eq!(newest["left_out"], 900 - rows.len());
+
+        let slug = "\"".repeat(5000);
+        storage.upsert_session_document("s1", &slug, "found", None).await.unwrap();
+        for (pattern, count) in [("absent", 0), ("found", 1)] {
+            let page = parsed(&tool(&bridge, caller(), "session_doc_read", json!({"slug":slug,"grep":pattern})).await.unwrap());
+            assert!(page.to_string().len() <= 8192);
+            assert_eq!(page["slug_cut"], true);
+            assert_eq!(page["matches"].as_array().unwrap().len(), count);
+        }
 
         let section = parsed(&tool(&bridge, caller(), "session_doc_read", json!({"slug": "plan", "heading": "group 7"})).await.unwrap());
         assert_eq!(section["heading"], json!("Group 7"));

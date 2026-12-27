@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Document searches show the newest matches first.** Both readers keep
+the lines on each page in document order. Each page fits in 8 KiB and
+gives the number of earlier matches and the range to read next.
+
 **A Driver hears when a turn shows no work for ten minutes.** Runtime
 signals alone no longer hide that interval from a waking watch or Relay’s
 critical line. A tool or command still running defers the notice. A model

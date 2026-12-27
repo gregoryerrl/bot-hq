@@ -804,7 +804,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
         },
         ToolDescriptor {
             name: "session_doc_read",
-            description: "Fetch one session-scratch document by slug. Returns {id, slug, body, created_at, updated_at} or null when the slug isn't in this session. A body over the reply budget (48 KB) is not returned whole: you get its `bytes`, `total_lines` and `headings` instead, and read a part. To read a part of any doc: `heading` returns the section under the first heading containing that text (to the next heading of the same or a higher level); `lines` (\"a-b\", 1-based; \"a-\" runs to the end) returns that range, cut at the budget with a note naming where to continue; `grep` returns only the matching lines (case-insensitive) with their numbers (one over 600 bytes as the parts around its matches, marked `cut`; `lines: \"n\"` reads it whole), inside the `lines` or `heading` range when one is given. An earlier version of a rewritten doc is `<slug>@<n>` (see session_doc_search include_archives).",
+            description: "Fetch one session-scratch document by slug. Returns {id, slug, body, created_at, updated_at} or null when the slug isn't in this session. Over 48 KB you get size and headings. Read a section by heading or a 1-based lines range (\"a-b\" or \"a-\"). grep within either or the whole doc shows newest matches in line order (8 KiB, case-insensitive, lines over 600 bytes excerpted as cut). For earlier hits use next_lines as lines with the same grep, omitting heading. An earlier version of a rewritten doc is `<slug>@<n>` (see session_doc_search include_archives).",
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {

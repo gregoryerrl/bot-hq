@@ -928,7 +928,7 @@ impl SignalingBridge {
                 if heading.is_some() || lines.is_some() || grep.is_some() {
                     anyhow::ensure!(offset_bytes == 0, "offset_bytes pages the whole body: leave it out with heading, lines or grep");
                     let mut shown = super::doc_part(&doc.slug, &body, part, super::DocRoom::CONTROLLER)?;
-                    shown["slug"] = json!(doc.slug);
+                    part.add_slug(&mut shown, &doc.slug);
                     shown["updated_at"] = json!(doc.updated_at);
                     shown["total_bytes"] = json!(body.len());
                     return Ok(shown);
@@ -1425,6 +1425,34 @@ mod tests {
         assert_eq!(rest, masked[at..]);
         let refused = read(json!({"lines": "1", "offset_bytes": 4})).await.unwrap_err().to_string();
         assert!(refused.contains("offset_bytes pages the whole body"), "{refused}");
+
+        let rows = (1..=80).map(|i| format!("hit {i} {}", "面\"".repeat(i))).collect::<Vec<_>>();
+        let body = format!("hit outside\n# Here\n{}\n# Next\nhit outside", rows.join("\n"));
+        r.storage.upsert_session_document("t", "plan", &body, Some("plan")).await.unwrap();
+        let mut query = json!({"heading":"Here","grep":"hit"});
+        let mut end = 82;
+        loop {
+            let page = read(query).await.unwrap();
+            assert!(page.to_string().len() <= 8192);
+            let hits = page["matches"].as_array().unwrap();
+            assert!(!hits.is_empty());
+            for hit in hits.iter().rev() {
+                assert_eq!(hit["line"], end);
+                end -= 1;
+            }
+            if end == 2 { break; }
+            assert_eq!(page["left_out"], end - 2);
+            assert_eq!(page["next_lines"], format!("2-{end}"));
+            query = json!({"lines":page["next_lines"], "grep":"hit"});
+        }
+        let slug = "\"".repeat(5000);
+        r.storage.upsert_session_document("t", &slug, "found", None).await.unwrap();
+        for (pattern, count) in [("absent", 0), ("found", 1)] {
+            let page = read(json!({"slug":slug,"grep":pattern})).await.unwrap();
+            assert!(page.to_string().len() <= 8192);
+            assert_eq!(page["slug_cut"], true);
+            assert_eq!(page["matches"].as_array().unwrap().len(), count);
+        }
     }
 
     /// A page of long texts stays inside a reply, its markers with it; the row
