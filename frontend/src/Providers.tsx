@@ -20,7 +20,7 @@ import { useActivityStore, type PauseDetail, type SessionActivity } from "./stor
 import { inTurn } from "./lib/staging";
 import type { StagedResponseView } from "./lib/bindings";
 import { pruneCardDrafts, settleCardDraft } from "./stores/relayDrafts";
-import { useTrayStaging } from "./stores/trayStaging";
+import { offerStageRetry, useTrayStaging } from "./stores/trayStaging";
 import {
   busyBySlot,
   startsBySlot,
@@ -61,7 +61,10 @@ export function StageDeliverySync({ onResync }: { onResync?: () => void } = {}) 
   useEffect(() => {
     const active = checks.current;
     return () => {
-      for (const check of active) check.release();
+      for (const check of active) {
+        offerStageRetry(check.run);
+        check.release();
+      }
       active.clear();
     };
   }, []);
@@ -82,6 +85,7 @@ export function StageDeliverySync({ onResync }: { onResync?: () => void } = {}) 
       release: useTrayStaging.getState().beginCheck(sessionId),
       waiting: false,
       run: () => {
+        offerStageRetry(check.run);
         check.waiting = false;
         void inTurn(sessionId, reconcile).finally(() => {
           if (!check.waiting && active.delete(check)) check.release();
@@ -98,8 +102,10 @@ export function StageDeliverySync({ onResync }: { onResync?: () => void } = {}) 
         } catch {
           // A bare refetch could publish an empty slot while leaving the
           // delivered words editable. Retry this whole check, in order.
+          if (!active.has(check)) return;
           if (attempt === 3) {
             check.waiting = true;
+            offerStageRetry(check.run, sessionId);
             return;
           }
           await new Promise((done) => setTimeout(done, 100 * attempt));

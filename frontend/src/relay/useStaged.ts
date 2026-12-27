@@ -6,7 +6,7 @@ import type { StagedPick, StagedRead, StagedResponseView } from "../lib/bindings
 import { inTurn } from "../lib/staging";
 import { isLocked, useActivityStore } from "../stores/activity";
 import type { Card } from "./cards";
-import { useTrayStaging } from "../stores/trayStaging";
+import { useStageRetry, useTrayStaging } from "../stores/trayStaging";
 
 /** The same backend slots as the open card and composer, one per session.
  * Local tray picks and drafts are not evidence of a staged answer. Keep
@@ -49,6 +49,7 @@ export function useWorking(sessionId: string): boolean {
 export function useStaged(sessionId: string) {
   const queryClient = useQueryClient();
   const checking = useTrayStaging((s) => s.checking.has(sessionId));
+  const retryDelivery = useStageRetry(sessionId);
   const read = useTauriQuery<StagedResponseView | null>("get_staged_response", { sessionId });
   const key = ["get_staged_response", { sessionId }];
   // Read again before each change: the session's own page can have filled the
@@ -83,8 +84,8 @@ export function useStaged(sessionId: string) {
   return {
     staged: known ? read.data : null,
     known,
-    failed: !checking && read.isError && !read.isFetching,
-    retry: read.refetch,
+    failed: !!retryDelivery || (!checking && read.isError && !read.isFetching),
+    retry: retryDelivery ?? read.refetch,
     stage: (text: string, picks: StagedPick[]) =>
       inTurn(sessionId, async () => {
         // The session's own composer shows what is staged in its box, and its

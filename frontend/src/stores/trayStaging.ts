@@ -24,6 +24,8 @@ import { create } from "zustand";
 interface TrayStagingStore {
   /** Delivery/merge events awaiting a backend read outside the query cache. */
   checking: Map<string, number>;
+  /** A failed check retains its own event guards. Only its owner retries it. */
+  retries: Map<() => void, string>;
   beginCheck: (sessionId: string) => () => void;
   /** session_id -> choice_id -> picked option. */
   staged: Record<string, Record<string, string>>;
@@ -64,6 +66,7 @@ const without = (held: readonly string[] | undefined, ids: readonly string[]) =>
 
 export const useTrayStaging = create<TrayStagingStore>((set) => ({
   checking: new Map(),
+  retries: new Map(),
   beginCheck: (id) => {
     const change = (delta: number) => set((s) => {
       const checking = new Map(s.checking);
@@ -147,4 +150,22 @@ export function stagedFor(
   sessionId: string,
 ): Record<string, string> {
   return staged[sessionId] ?? NO_PICKS;
+}
+
+
+/** Keep independent checks even when several deliveries need a retry. */
+export function offerStageRetry(run: () => void, sessionId?: string) {
+  const retries = new Map(useTrayStaging.getState().retries);
+  if (sessionId) retries.set(run, sessionId);
+  else if (!retries.delete(run)) return;
+  useTrayStaging.setState({ retries });
+}
+
+export function useStageRetry(sessionId?: string) {
+  const waiting = useTrayStaging((s) => !!sessionId && [...s.retries.values()].includes(sessionId));
+  return waiting ? () => {
+    for (const [run, id] of useTrayStaging.getState().retries) {
+      if (id === sessionId) run();
+    }
+  } : undefined;
 }

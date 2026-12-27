@@ -4,6 +4,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { inTurn } from "./lib/staging";
+import { MemoryRouter } from "react-router-dom";
+import { MessageBox } from "./relay/MessageBox";
 import { Providers } from "./Providers";
 import { useSessionComposer } from "./hooks/useSessionComposer";
 import { ChatInput } from "./components/ChatInput";
@@ -214,6 +216,48 @@ describe("Providers — the slot-shaped runtime wire", () => {
     await waitFor(() => expect(reads).toBe(3));
     await waitFor(() => expect(page.getByRole("textbox")).toHaveValue(""));
     expect(localStorage.getItem(key)).toBeNull();
+    expect(mockInvoke).not.toHaveBeenCalledWith("broadcast_message", expect.anything());
+  });
+
+  it.each(["page", "station"])("reconciles on Check again at the %s without a resync", async (where) => {
+    const sessionId = "check-again";
+    const key = "bothq:draft:" + sessionId;
+    let offline = false;
+    let reads = 0;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd !== "get_staged_response") return [];
+      if (offline) {
+        if (++reads <= 3) throw new Error("offline");
+        return null;
+      }
+      return { id: "A", text: "already sent", picks: [] };
+    });
+    function Box() {
+      const { inputProps } = useSessionComposer(sessionId, []);
+      return <ChatInput {...inputProps} activity="idle" />;
+    }
+    const page = render(<Providers><MemoryRouter>
+      <section aria-label="page"><Box /></section>
+      <section aria-label="station"><MessageBox sessionId={sessionId} whose="Driver" label="Message" sendLabel="Send" placeholder="" effect={null} /></section>
+    </MemoryRouter></Providers>);
+    const box = page.getByLabelText("page").querySelector("textarea")!;
+    await waitFor(() => expect(box).toHaveValue("already sent"));
+    localStorage.setItem(key, "already sent");
+    offline = true;
+    await act(async () => {
+      emit("session:stage_delivered", { session_id: sessionId, choice_ids: [] });
+      await inTurn(sessionId, async () => {});
+    });
+    expect(reads).toBe(3);
+    expect(box).toHaveAttribute("readonly");
+    const buttons = page.getAllByRole("button", { name: "Check again" });
+    expect(buttons).toHaveLength(2);
+    fireEvent.click(buttons.find((b) => page.getByLabelText(where).contains(b))!);
+    await waitFor(() => expect(box).not.toHaveAttribute("readonly"));
+    expect(box).toHaveValue("");
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(reads).toBe(4);
+    expect(page.queryByRole("button", { name: "Check again" })).toBeNull();
     expect(mockInvoke).not.toHaveBeenCalledWith("broadcast_message", expect.anything());
   });
 

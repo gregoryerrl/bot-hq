@@ -14,7 +14,7 @@ import {
   type SessionActivity,
 } from "../stores/activity";
 import { CHAT_PAGE, useChatStore } from "../stores/chat";
-import { useTrayStaging } from "../stores/trayStaging";
+import { useStageRetry, useTrayStaging } from "../stores/trayStaging";
 import { uriListToPaths } from "../lib/filePaste";
 import { runningTool } from "../lib/runningTool";
 import {
@@ -402,6 +402,7 @@ export function ChatInput({
   // The same while its staged words are on their way into another box.
   // While a delivery is being reconciled a refetch may already show an
   // empty slot. Its old text must not be submitted again.
+  const retryDelivery = useStageRetry(sessionId);
   const checking = useTrayStaging((s) => !!sessionId && s.checking.has(sessionId));
   const moving = useTrayStaging((s) => !!sessionId && sessionId in s.moving) || checking;
   const boxReadOnly = staging || staged || moving;
@@ -990,7 +991,13 @@ export function ChatInput({
             ) : (
               <StillWorkingNotice busy={busy} label={busyLabel} hues={authorHues} />
             )}
-            {staged && (
+            {retryDelivery && (
+              <span role="alert">
+                Could not confirm delivery.{" "}
+                <button type="button" className="underline" onClick={retryDelivery}>Check again</button>
+              </span>
+            )}
+            {staged && !checking && (
               // Feedback #45: a staged message said where it stood only in a
               // tooltip; the user pressed Pause to be heard.
               <span className="text-primary" data-testid="staged-caption">

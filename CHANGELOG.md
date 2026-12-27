@@ -8,8 +8,9 @@ and in `docs/rebuild-archive/`.
 ## [Unreleased]
 
 **A delivered message stays protected if its confirmation fails.**
-Both interfaces retry the delivery check twice, then wait for the next
-resync. The composer blocks a second send while the check is unresolved.
+Both interfaces retry twice. If needed, **Check again** repeats the full
+delivery check, as does the next resync. The composer blocks a second
+send while the check is unresolved.
 A later edit or a message taken back stays yours.
 
 **Documents are easier to scan on Day and at a station.** Each row
