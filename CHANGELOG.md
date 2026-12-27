@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Compaction snapshots show unfinished approved commands.** The snapshot
+distinguishes a scheduled command, a live run and an unconfirmed result.
+A worker's Pause and halt each show their own time.
+
 **Current state after compaction.** Claude and Codex get a dated snapshot
 of their session and working copy alongside the handoff. Drivers also see
 the sessions they direct, pending watches, planner activity and recent

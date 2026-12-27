@@ -909,7 +909,10 @@ mechanical (feedback #54 / #63 / #67 / #74 / #81):
   yields a single notice. The host checks the ticket before reading and
   again before signing. The block names the phase, branch, HEAD and change
   count, open cards and gates for this participant, session findings and
-  document times. A controller also gets its directed sessions and halt
+  document times. Approved gates remain visible while scheduled or running.
+  A recorded start without a live runner or result is marked unconfirmed.
+  Pause and halt times are shown separately.
+  A controller also gets its directed sessions and halt
   excerpts, watches and pending ids, active native tasks and reviews,
   and its last ten action records with available reasons. The host
   rechecks its grant, masks values before shortening them and identifies

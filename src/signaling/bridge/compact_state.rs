@@ -100,9 +100,15 @@ impl SignalingBridge {
             git_status(repo).await
         };
         let reads = async {
-            let cards = sqlx::query_as::<_, (String, String, String)>(
-                "SELECT choice_id, kind, status FROM session_tray WHERE session_id = ? AND agent = ? \
-                 AND status IN ('pending','queued','auto_running') ORDER BY id DESC"
+            // Decision and execution are separate. An approved command can
+            // still be waiting for its window or for the result of a run.
+            let cards = sqlx::query_as::<_, (String, String, String, Option<String>, Option<String>)>(
+                "SELECT choice_id, kind, status, run_not_before, run_started_at FROM session_tray \
+                 WHERE session_id = ? AND agent = ? AND (status IN ('pending','queued') OR ( \
+                   result_row_id IS NULL AND run_refusal IS NULL AND exit_code IS NULL AND ran_ms IS NULL AND ( \
+                     status = 'auto_running' OR (status = 'answered' AND picked_option = 'Approve' \
+                     AND command_text IS NOT NULL)))) \
+                 ORDER BY id DESC"
             ).bind(session).bind(agent).fetch_all(storage.pool()).await;
             let findings = sqlx::query_as::<_, (String,String)>(
                 "SELECT finding_uid, severity FROM findings WHERE session_id = ? AND status = 'open' ORDER BY id DESC"
@@ -113,7 +119,30 @@ impl SignalingBridge {
             vec![
                 (
                     "gates and cards",
-                    list(cards, |(id, kind, status)| format!("{id} {kind} {status}")),
+                    list(
+                        cards.map(|mut rows| {
+                            rows.retain(|(id, _, status, scheduled, started)| {
+                                status != "answered"
+                                    || scheduled.is_some()
+                                    || started.is_some()
+                                    || self.is_gate_running(session, id)
+                            });
+                            rows
+                        }),
+                        |(id, kind, status, scheduled, started)| {
+                            if matches!(status.as_str(), "pending" | "queued") {
+                                return format!("{id} {kind} {status}");
+                            }
+                            if let Some(run) = self.gate_run_info(session, &id) {
+                                return format!("{id} running since {}", run.started_at);
+                            }
+                            if let (Some(at), None) = (scheduled, started) {
+                                return format!("{id} scheduled for {at}");
+                            }
+                            // A durable start alone can't establish liveness.
+                            format!("{id} result unconfirmed, check gate_status before retry")
+                        },
+                    ),
                 ),
                 (
                     "findings",
@@ -179,20 +208,28 @@ impl SignalingBridge {
         let live = self.session_activity.lock().await;
         list(sessions, |(id, paused, at, reason)| {
             let tracker = live.get(&id).and_then(std::sync::Weak::upgrade);
-            let status = if paused || tracker.as_ref().is_some_and(|t| t.is_paused()) {
-                "paused"
-            } else if at.is_some() {
-                "halted"
-            } else {
-                tracker
+            let mut state = id;
+            if let Some(since) = paused {
+                state.push_str(&format!(" paused since {since}"));
+            } else if let Some(tracker) = tracker.as_ref().filter(|t| t.is_paused()) {
+                state.push_str(" paused");
+                if let Some(since) = tracker.pause_reading()["paused_at"].as_str() {
+                    state.push_str(&format!(" since {since}"));
+                }
+            } else if at.is_none() {
+                let activity = tracker
                     .as_ref()
                     .map(|t| t.current().as_str())
-                    .unwrap_or("dormant")
-            };
-            match (at, reason) {
-                (Some(at), Some(reason)) => format!("{id} {status} since {at} {reason}"),
-                _ => format!("{id} {status}"),
+                    .unwrap_or("dormant");
+                state.push_str(&format!(" {activity}"));
             }
+            if let Some(at) = at {
+                state.push_str(&format!(
+                    " halted since {at} {}",
+                    reason.as_deref().unwrap_or_default()
+                ));
+            }
+            state
         })
     }
 

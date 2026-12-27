@@ -546,3 +546,58 @@ async fn driver_log_pages_the_audit_with_long_reasons_without_losing_ids() {
     assert!(ids.is_empty() && pages > 1);
     h.f.end().await;
 }
+
+async fn signed_state(h: &Held) -> String {
+    use crate::policy::hook_strict::{ask, StrictContext};
+    let data = tempfile::tempdir().unwrap();
+    let paths = crate::paths::Paths::for_data_dir(data.path().to_owned());
+    std::fs::create_dir_all(&paths.local_dir).unwrap();
+    let state = &h.f.state;
+    state.bridge.set_hook_signing_key(crate::policy::hook_trust::ensure_signing_key(data.path()).unwrap());
+    paths.write_signaling_addr(state.signaling_addr).unwrap();
+    let cx = StrictContext { session_id: Some("driver".into()), agent: Some("hands".into()),
+        ticket: Some(crate::signaling::hook_ticket_for("token-driver")) };
+    ask(data.path(), "/hooks/compact-state", &cx, std::time::Duration::from_secs(3)).await.unwrap().as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn compact_state_names_unfinished_approvals_and_distinguishes_live_runs() {
+    let h = Held::new().await;
+    let s = &h.f.state.storage;
+    for id in ["later", "live", "live-only", "unconfirmed", "refused", "finished", "another", "rejected"] {
+        let agent = if id == "another" { "eyes" } else { "hands" };
+        s.insert_tray_entry("driver", id, agent, QuestionKind::Approval, "not for the snapshot", None, None, None).await.unwrap();
+        sqlx::query("UPDATE session_tray SET status='answered', command_text='private command', \
+            picked_option=CASE WHEN choice_id='rejected' THEN 'Reject' ELSE 'Approve' END, \
+            run_not_before=CASE WHEN choice_id NOT IN ('live','live-only') THEN '2099-01-01T01:00:00Z' END, \
+            run_started_at=CASE WHEN choice_id IN ('live','unconfirmed','finished') THEN '2026-01-01T00:00:00Z' END, \
+            run_refusal=CASE WHEN choice_id='refused' THEN 'cancelled' END, \
+            exit_code=CASE WHEN choice_id='finished' THEN 0 END WHERE choice_id=?")
+            .bind(id).execute(s.pool()).await.unwrap();
+    }
+    let _early = h.f.state.bridge.note_gate_running("driver", "live-only", std::time::Duration::from_secs(10));
+    let _running = h.f.state.bridge.note_gate_running("driver", "live", std::time::Duration::from_secs(10));
+    let text = signed_state(&h).await;
+    for expected in ["later scheduled for 2099-01-01T01:00:00Z", "live running", "live-only running", "unconfirmed result unconfirmed"] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    for absent in ["refused","finished","another","rejected","private command","not for the snapshot"] {
+        assert!(!text.contains(absent), "{text}");
+    }
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn compact_state_dates_a_pause_and_a_halt_separately() {
+    let h = Held::new().await;
+    h.room("worker").await;
+    let s = &h.f.state.storage;
+    s.declare_session_halt("worker", "hands", "waiting for review").await.unwrap();
+    s.record_pause("worker", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    sqlx::query("UPDATE session_pauses SET paused_at = '2026-12-20T10:00:00Z' WHERE session_id='worker'").execute(s.pool()).await.unwrap();
+    let halt = s.session_halt_snapshot("worker").await.unwrap().unwrap();
+    let text = signed_state(&h).await;
+    assert!(text.contains("worker paused since 2026-12-20T10:00:00Z"), "{text}");
+    assert!(text.contains(&format!("halted since {} waiting for review",halt.at)), "{text}");
+    h.f.end().await;
+}

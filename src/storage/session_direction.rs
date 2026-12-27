@@ -175,7 +175,7 @@ impl Storage {
     /// Find candidates by controller instruction, then apply the hold
     /// predicate (including the user's words and card answers) before
     /// reading any halt. All checks see the same database snapshot.
-    pub(crate) async fn directed_at_compaction(&self, driver: &str) -> Result<Vec<(String, bool, Option<String>, Option<String>)>> {
+    pub(crate) async fn directed_at_compaction(&self, driver: &str) -> Result<Vec<(String, Option<String>, Option<String>, Option<String>)>> {
         let mut tx = self.pool.begin().await?;
         let candidates: Vec<String> = sqlx::query_scalar(&format!(
             "WITH led AS (SELECT id FROM sessions WHERE closed_at IS NULL AND archived = 0 \
@@ -190,7 +190,7 @@ impl Storage {
                 continue;
             }
             rows.push(sqlx::query_as(
-                "SELECT s.id, p.session_id IS NOT NULL, s.halt_declared_at, s.halt_reason \
+                "SELECT s.id, p.paused_at, s.halt_declared_at, s.halt_reason \
                  FROM sessions s LEFT JOIN session_pauses p ON p.session_id = s.id WHERE s.id = ?"
             ).bind(id).fetch_one(&mut *tx).await?);
         }
