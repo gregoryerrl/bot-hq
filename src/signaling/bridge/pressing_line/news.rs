@@ -22,22 +22,29 @@ struct Session {
 struct Window {
     turn: Turn,
     staged: Option<chrono::DateTime<chrono::Utc>>,
-    answer: Option<(i64, chrono::DateTime<chrono::Utc>)>,
+    answers: BTreeMap<i64, chrono::DateTime<chrono::Utc>>,
     // More than one watch can match an event. Retain the original watch
     // identities, never substitute a new subscription of the same name.
     pending: BTreeMap<i64, Vec<i64>>,
     seen: HashSet<i64>,
-    cards: HashSet<String>,
+    // Seeing a gate under review does not show it as answerable.
+    cards: HashSet<(String, bool)>, // (choice id, queued)
     marks: HashMap<String, i64>,
     readers: usize,
     revision: u64,
+}
+
+impl Window {
+    fn first_answer(&self) -> Option<(i64, chrono::DateTime<chrono::Utc>)> {
+        self.answers.first_key_value().map(|(&id, &at)| (id, at))
+    }
 }
 
 impl Session {
     fn enter(&mut self, turn: &Turn) -> &mut Window {
         if self.current.as_ref().is_none_or(|w| w.turn != *turn) {
             self.current = Some(Window {
-                turn: turn.clone(), staged: None, answer: None, pending: BTreeMap::new(), seen: HashSet::new(),
+                turn: turn.clone(), staged: None, answers: BTreeMap::new(), pending: BTreeMap::new(), seen: HashSet::new(),
                 cards: HashSet::new(), marks: HashMap::new(), readers: 0, revision: 0,
             });
         }
@@ -60,7 +67,7 @@ impl News {
 
     pub(super) fn waiting(&self, session: &str, slug: &str) -> bool {
         self.lock().get(session).and_then(|s| s.current.as_ref())
-            .is_some_and(|w| w.turn.slug == slug && (w.staged.is_some() || w.answer.is_some() || !w.pending.is_empty()))
+            .is_some_and(|w| w.turn.slug == slug && (w.staged.is_some() || !w.answers.is_empty() || !w.pending.is_empty()))
     }
 
     pub(super) fn end(&self, session: &str, slug: Option<&str>, epoch: Option<u64>) -> Option<String> {
@@ -103,11 +110,11 @@ impl Reading<'_> {
                 w.pending.remove(&id);
             }
             if let Some(id) = e["choice_id"].as_str() {
-                w.cards.insert(id.into());
+                w.cards.insert((id.into(), e["status"] == "queued"));
             }
         }
         for c in page["cards"].as_array().into_iter().flatten() {
-            if let Some(id) = c["choice_id"].as_str() { w.cards.insert(id.into()); }
+            if let Some(id) = c["choice_id"].as_str() { w.cards.insert((id.into(), c["status"] == "queued")); }
         }
         for (name, id) in page["marks"].as_object().into_iter().flatten() {
             if let Some(id) = id.as_i64() {
@@ -137,7 +144,7 @@ impl SignalingBridge {
             let mut all = self.lines.news.lock();
             let w = all.entry(session.into()).or_default().enter(&turn);
             if let Some(id) = answer {
-                w.answer.get_or_insert((id, now));
+                w.answers.entry(id).or_insert(now);
             } else {
                 w.staged.get_or_insert(now);
             }
@@ -158,19 +165,27 @@ impl SignalingBridge {
     pub(super) async fn claim_user_wait(
         &self, session: &str, slug: &str, runtime: u64, budget: usize, call: crate::agents::turn_status::HookCall<'_>,
     ) -> Option<String> {
-        let (turn, staged, answer) = {
+        let (turn, staged, mut answer) = {
             let all = self.lines.news.lock();
             let slot = all.get(session)?;
             let w = slot.current.as_ref()?;
             if slot.user_recent() || w.turn.slug != slug || w.turn.runtime != runtime ||
-                (w.staged.is_none() && w.answer.is_none()) { return None; }
-            (w.turn.clone(), w.staged, w.answer)
+                (w.staged.is_none() && w.answers.is_empty()) { return None; }
+            (w.turn.clone(), w.staged, w.first_answer())
         };
         let core = self.app_state.get()?.upgrade()?;
         let storage = &core.storage;
         if storage.controller_actor(session, slug).await.ok()?.participant_id != turn.participant { return None; }
-        let (what, since) = if let Some((id, at)) = answer {
-            if storage.wake_notice_delivered(turn.participant, id).await.ok()? { return None; }
+        // The ring can have dealt the row between posting and offering it.
+        // Retire each such id before looking at the next answer or stage.
+        while let Some((id, _)) = answer {
+            if !storage.wake_notice_delivered(turn.participant, id).await.ok()? { break; }
+            let mut all = self.lines.news.lock();
+            let w = all.get_mut(session)?.current.as_mut().filter(|w| w.turn == turn)?;
+            w.answers.remove(&id);
+            answer = w.first_answer();
+        }
+        let (what, since) = if let Some((_, at)) = answer {
             ("an answer", at)
         } else {
             (if core.staged_has_text(session).await? { "a message" } else { "an answer" }, staged?)
@@ -183,7 +198,7 @@ impl SignalingBridge {
         let mut all = self.lines.news.lock();
         let slot = all.get_mut(session)?;
         let w = slot.current.as_ref()?;
-        if slot.user_recent() || w.turn != turn || w.staged != staged || w.answer != answer || handle.activity.holds_wakes() { return None; }
+        if slot.user_recent() || w.turn != turn || w.staged != staged || w.first_answer() != answer || handle.activity.holds_wakes() { return None; }
         slot.last_user = Some(Instant::now());
         Some(line)
     }
@@ -245,6 +260,10 @@ impl SignalingBridge {
              FROM control_events WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id"
         ).bind(serde_json::to_string(&ids)?).fetch_all(storage.pool()).await?;
         let standing = Standing::read(&storage, None).await;
+        let card_key = |event: &ControlEvent| {
+            let id = event.ref_id.as_ref()?;
+            is_card(event).then(|| (id.clone(), standing.queued(id)))
+        };
         let mut later = HashSet::new();
         let mut ready = Vec::new();
         let now = chrono::Utc::now();
@@ -254,7 +273,7 @@ impl SignalingBridge {
             if !watches.iter().any(matches) || watches.iter().any(|w| matches(w) && marks.get(&w.request_id).is_some_and(|v| *v >= event.id)) {
                 continue;
             }
-            if is_card(&event) && event.ref_id.as_ref().is_some_and(|id| cards.contains(id)) { continue; }
+            if card_key(&event).is_some_and(|key| cards.contains(&key)) { continue; }
             match standing.due(&event, now) {
                 WakeDue::Gone => {}
                 WakeDue::Later => { later.insert(event.id); }
@@ -277,7 +296,7 @@ impl SignalingBridge {
         }
         if !line.is_empty() {
             w.seen.extend(ready.iter().map(|e| e.id));
-            w.cards.extend(ready.iter().filter(|e| is_card(e)).filter_map(|e| e.ref_id.clone()));
+            w.cards.extend(ready.iter().filter_map(card_key));
             slot.last = Some(Instant::now());
         }
         Ok(line)

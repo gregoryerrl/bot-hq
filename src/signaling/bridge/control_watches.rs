@@ -102,6 +102,10 @@ pub(super) fn card_stands(event: &ControlEvent, session: &str, status: &str) -> 
 }
 
 impl Standing {
+    pub(super) fn queued(&self, id: &str) -> bool {
+        self.cards.as_ref().and_then(|cards| cards.get(id)).is_some_and(|(_, _, status)| status == "queued")
+    }
+
     // Live arm and claim need only one row. A replay (None) reads the
     // two sets once for the entire scan, however many pages it crosses.
     pub(super) async fn read(storage: &Storage, event: Option<&ControlEvent>) -> Self {

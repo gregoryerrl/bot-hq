@@ -1604,6 +1604,7 @@ in that session while the pick is in the slot. The stored card and its
 answer hash stay unchanged. `inbox` gives only `answer_staged_since` for
 the earliest staged answer in the caller's session, without naming a card.
 Unchanged picks keep their times across edits to the rest of the stage.
+The hook skips delivered answers in order before checking for a stage.
 
 **Watch news during a turn.** A running Driver can receive a one-line
 summary with its next eligible tool call, at most once a minute. The same
@@ -1613,7 +1614,8 @@ an earlier row already holds the wake. The hook checks the current filters,
 cursors and what still stands. A pending urgent gate leads the preview
 even if its ordinary event already counted the card. An inbox or events
 read, acknowledgement or watch change in progress takes priority. Rows
-already shown this turn stay out of the summary. News is best effort and
+already shown this turn stay out of the summary. A gate becomes news again
+when review ends and the Driver can answer it. News is best effort and
 lives only in memory. It moves no cursor and leaves the wake after the turn
 unchanged.
 

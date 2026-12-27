@@ -607,3 +607,48 @@ async fn waiting_user_answer_after_a_take_back_can_still_reach_the_controller() 
     assert!(claim().await.is_empty());
     h.f.end().await;
 }
+
+#[tokio::test]
+async fn user_wait_moves_past_delivered_answers_to_newer_answers_and_stages() {
+    for another in [true, false] {
+        let (h, runtime) = watching(false, false).await;
+        let core = &h.f.state;
+        for n in 0..2 {
+            let id = core.storage.post_to_channel("s1", "user", None, "text", "choice recorded", None).await.unwrap().message_id();
+            core.bridge.offer_user_wait("s1", Some(id)).await;
+            if n == 0 || !another {
+                core.storage.commit_delivery(h.f.rows[0].id, &[(id, None)]).await.unwrap();
+            }
+        }
+        core.stage_user_response("s1", "Later message", vec![], None).await.unwrap();
+        let line = core.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current")).await;
+        let expected = if another { "an answer" } else { "a message" };
+        assert!(line.contains(&format!("{expected} waiting since")), "{expected}: {line}");
+        h.f.end().await;
+    }
+}
+
+#[tokio::test]
+async fn watch_news_after_a_queued_read_announces_the_answerable_gate() {
+    for whole in [false, true] {
+        let (h, runtime) = watching(false, true).await;
+        let core = &h.f.state;
+        core.storage.insert_tray_entry("worker", "promoted", "hands", crate::storage::QuestionKind::Approval,
+            "Proceed?", None, None, None).await.unwrap();
+        sqlx::query("UPDATE session_tray SET status = 'queued', urgent_reason = 'incident' WHERE choice_id = 'promoted'")
+            .execute(core.storage.pool()).await.unwrap();
+        news(&h, "gate_urgent", Some("promoted")).await;
+        let page = driver_rpc(core, json!({"action":"inbox","whole":whole})).await.unwrap();
+        assert_eq!(page["result"]["cards"][0]["status"], "queued");
+        let claim = || core.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current"));
+        news(&h, "gate_urgent", Some("promoted")).await;
+        assert!(claim().await.is_empty(), "still queued");
+        sqlx::query("UPDATE session_tray SET status = 'pending' WHERE choice_id = 'promoted'")
+            .execute(core.storage.pool()).await.unwrap();
+        news(&h, "decision_pending", Some("promoted")).await;
+        news(&h, "gate_urgent", Some("promoted")).await;
+        let line = claim().await;
+        assert!(line.contains("Proceed?") && !line.contains("queued"), "{line}");
+        h.f.end().await;
+    }
+}
