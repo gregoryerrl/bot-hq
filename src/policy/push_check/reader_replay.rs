@@ -75,6 +75,15 @@ fn decisions(command: &str, cwd: &Path) -> [&'static str; 6] {
 }
 
 #[test]
+fn env_launcher_adds_a_pin_only() {
+    for command in ["timeout 3 env -S 'python3 task.py'", "timeout 3 env python3 task.py"] {
+        assert_eq!(decisions(command, Path::new("/workspace")), ["pass"; 6]);
+        assert_eq!(crate::signaling::executed_scripts_split(command).0, ["task.py"]);
+    }
+    assert!(crate::signaling::executed_scripts_split("echo env python3 task.py").0.is_empty());
+}
+
+#[test]
 #[ignore = "requires a local JSONL input and a new output file"]
 fn replay_reader_decisions() {
     let input =

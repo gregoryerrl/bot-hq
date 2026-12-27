@@ -658,9 +658,11 @@ impl Cmd {
         // folder. The immediate wrapper starts after redirection.
         let parent = self.parent_folder();
         let child = parent.max(wrapper_folder(&self.prefix));
-        files.into_iter().map(move |file| match file {
-            ScriptFile::Operand(path) => (path, child),
-            ScriptFile::Redirect(path) => (path, parent),
+        files.into_iter().filter_map(move |file| match file {
+            ScriptFile::Operand(path) if child != Standing::Known || looks_like_file(&path) => Some((path, child)),
+            ScriptFile::Operand(_) => None,
+            // The redirect itself identifies a file, even without an extension.
+            ScriptFile::Redirect(path) => Some((path, parent)),
         })
     }
 }
@@ -779,6 +781,8 @@ fn simple_commands(command: &str, depth: usize) -> Vec<Cmd> {
 /// What one walk over a line and the scripts in it counts and collects.
 #[derive(Default)]
 struct Walk {
+    /// Extra interpreter candidates belong only to script selection.
+    pin_scripts: bool,
     /// The number the last `&&` chain got.
     last_chain: usize,
     /// Every file a redirection may write: one in front of its command, behind
@@ -859,6 +863,16 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
         let mut starts: Vec<usize> = Vec::new();
         if primary < words.len() {
             starts.push(primary);
+        }
+        if walk.pin_scripts {
+            // Another launcher may be primary. Find env's program after
+            // expanding any split words without adding a new gate decision.
+            if let Some(env) = command_sources::wrapper(words, primary, "env") {
+                let child = env + skips_to_command(&words[env..]);
+                if words.get(child).is_some_and(|w| SCRIPT_RUNNERS.contains(&basename(&w.text))) {
+                    starts.push(child);
+                }
+            }
         }
         // Every word, not only those after `primary`: a mis-read wrapper flag
         // must not hide the command word it swallowed (EYES 7cc26d55).
@@ -1381,11 +1395,18 @@ pub(crate) fn is_system_program(path: &str) -> bool {
 /// Interpreters whose first positional argument is a script FILE to run.
 const SCRIPT_RUNNERS: &[&str] = &["python", "python3", "node", "ruby", "perl", "php", "deno", "bun"];
 
+fn looks_like_file(word: &str) -> bool {
+    word.contains('/') || word.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
 /// The local script files `command` RUNS, as written (feedback #55): `bash
 /// X` / `sh X` (and the other shells), `python3 X` and the like, `source X` /
 /// `. X`, and a path executed directly (`./deploy.sh`, `/tmp/check.sh`,
 /// `~/bin/x`). Only a literal word that looks like a file — a slash or an
-/// extension — counts; `bash -c '…'`, `python3 -c`, `python3 -m mod`, a
+/// extension — counts as an operand. A redirect names a file by itself.
+/// `bash -c '…'`, `python3 -c`, `python3 -m mod`, a
 /// script piped in and a bare command name do not; one read with `<` does.
 /// Flags before the script are skipped (`bash -x X`, `bash -o pipefail X`;
 /// [`script_files`]). Each is hashed when the gate
@@ -1401,7 +1422,6 @@ const SCRIPT_RUNNERS: &[&str] = &["python", "python3", "node", "ruby", "perl", "
 /// root-level `run.sh` and miss an edit to `sub/run.sh`). A path named on both
 /// sides of such a `cd` stands in both lists: they are two files.
 pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>) {
-    let looks_like_file = |w: &str| w.contains('/') || w.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()));
     let mut out: Vec<String> = Vec::new();
     let mut after_cd: Vec<String> = Vec::new();
     let command = command.trim_start();
@@ -1416,15 +1436,14 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
         }
     };
     let mut standing = Standing::Known;
-    for (index, c) in simple_commands(command, 0).into_iter().enumerate() {
+    let mut walk = Walk { pin_scripts: true, ..Walk::default() };
+    for (index, c) in chained_commands(command, 0, &mut walk, &[]).into_iter().enumerate() {
         if c.tool == "cd" || c.tool == "pushd" {
             standing = standing.after_cd(index, leading);
             continue;
         }
         for (path, wrapper) in c.scripts() {
-            if looks_like_file(&path) || wrapper != Standing::Known {
-                note(standing.max(wrapper), &path);
-            }
+            note(standing.max(wrapper), &path);
         }
     }
     // Directly executed paths: a command word with a slash (`./x.sh`,
@@ -3009,6 +3028,14 @@ pub(crate) fn replaces_a_body(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_assignment_keeps_the_nested_split_visible() {
+        let command = r#"env -S 'A=1 env -S "gh pr ready 1"'"#;
+        assert!(is_outward(command));
+        assert!(crate::policy::tool_gate::match_keyword("Bash", command, &[]).is_some());
+        assert!(crate::policy::read_only_rules::command_denial(command).is_some());
+    }
 
     #[test]
     fn wrapper_input_belongs_to_the_shell_that_opens_it() {

@@ -3290,7 +3290,8 @@ three stays refused, and so does every form the check does not know.
   the nested program when checking what else could write a body file.
   The reader follows quoted commands, listed jobs and literal standard input
   to `parallel`, and simple literal split strings given to `env`. It inserts
-  the split words as arguments of the same invocation, keeping redirects
+  the split words as arguments of the same invocation, following assignments
+  to a nested `env` and keeping redirects
   with their shell. Two expansions are allowed before the reader treats
   another split as opaque. An unresolved split also makes relative files
   on the following command unsafe to resolve in the session folder. When input
@@ -3663,7 +3664,10 @@ Script selection uses the shell option reader that also locates inline
 commands. The interpreter tables distinguish separate option values,
 preloads, inline programs and standard input. The reader follows input
 redirects after parenthesized groups and brace groups to their possible
-consumers. It does not interpret script contents or attempt to resolve
+consumers. A redirect identifies a file even without a slash or extension.
+The pin check also follows an interpreter launched by `env` behind another
+launcher. This extra start is specific to selecting scripts.
+The reader does not interpret script contents or attempt to resolve
 every runtime option, module search path or shell file descriptor.
 
 **A command that reached its time limit gives what it had printed** (feedback

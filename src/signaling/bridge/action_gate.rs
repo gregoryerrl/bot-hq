@@ -5820,6 +5820,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn extensionless_input_is_a_script_file() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let input = repo.path().join("deploy");
+        std::fs::write(&input, "echo original").unwrap();
+        for command in ["env -C sub sh <deploy", "sh <deploy"] {
+            let (pins, missing) = bridge.script_pins("s1", command).await;
+            assert!(missing.is_empty() && pins.contains_key("deploy"), "{command}");
+            let json = serde_json::to_string(&pins).unwrap();
+            std::fs::write(&input, "echo changed").unwrap();
+            assert!(bridge.check_script_pins("s1", command, Some(&json)).await.is_err());
+            std::fs::write(&input, "echo original").unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn wrapper_input_pin_checks_the_parent_file_only() {
         let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
         let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;

@@ -53,7 +53,7 @@ pub(super) fn expand_env(seg: &mut std::borrow::Cow<'_, Segment>) -> Option<usiz
                 return uncertain;
             }
             if !text.starts_with('-') {
-                if basename(text) == "env" {
+                if super::is_assignment(text) || basename(text) == "env" {
                     continue;
                 }
                 return uncertain;
