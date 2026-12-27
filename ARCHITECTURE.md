@@ -1937,6 +1937,15 @@ detail), each read through the planner's `task_read` as the controller;
 are cut oldest first (messages, documents, decisions, then the tasks'
 `last_said` and the tasks) until the result fits; `cut: true` says so.
 
+**Read and acknowledge.** `inbox {ack: true}` returns `acknowledged: true`
+and moves exactly the returned `marks`. The host fits, masks and serializes
+the reply first. It checks the caller, filters and cursors again while
+holding the database writer, then advances all marks, removes completed
+one-shot watches and records the audit's `before` and `after` maps in one
+transaction. Re-arming follows the commit. If the reply is lost, read
+`events` from each old cursor to its new mark. This recovers retained events,
+not an earlier snapshot of a card. Without `ack` the read stays pure.
+
 **Whole cards in the inbox.** With `whole: true`, the result fits in 16 KiB.
 Events refer to cards by id. The cards appear once, urgent first and oldest
 first within each group. The host reserves room for the ordinary page’s

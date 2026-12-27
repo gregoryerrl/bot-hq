@@ -64,3 +64,96 @@ async fn whole_inbox_keeps_the_users_card_and_never_grants_an_answer() {
     assert!(h.rpc(answer).await.unwrap_err().to_string().contains("user's alone"));
     h.f.end().await;
 }
+
+async fn cursor(h: &Held, key: &str) -> i64 {
+    let s = &h.f.state.storage;
+    let actor = s.controller_actor("driver", "hands").await.unwrap();
+    s.control_watch(actor.participant_id, key).await.unwrap().unwrap().cursor
+}
+
+#[tokio::test]
+async fn inbox_ack_commits_only_the_page_and_keeps_the_old_cursor_for_recovery() {
+    let h = Held::new().await;
+    watch(&h, "read").await;
+    let before = cursor(&h, "read").await;
+    for n in 0..40 {
+        card(&h, &format!("c-{n}"), &"q".repeat(220)).await;
+    }
+    let ordinary = read(&h, json!({"action":"inbox"})).await;
+    assert!(ordinary["events_left_out"].as_u64().unwrap() > 0);
+    assert_eq!(cursor(&h, "read").await, before);
+    let reply = h.rpc(json!({"action":"inbox","ack":true,"whole":true})).await.unwrap();
+    let result = &reply["result"];
+    assert!(result.to_string().len() <= 16384);
+    assert_eq!(result["acknowledged"], true);
+    let after = result["marks"]["read"].as_i64().unwrap();
+    assert_eq!(cursor(&h, "read").await, after);
+    assert!(after > before);
+    let detail: String = sqlx::query_scalar("SELECT detail FROM application_control_audit WHERE id = ? AND outcome = 'ok'")
+        .bind(reply["audit_id"].as_i64().unwrap()).fetch_one(h.f.state.storage.pool()).await.unwrap();
+    let saved: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(saved["before"]["read"], before);
+    assert_eq!(saved["after"], result["marks"]);
+    let next = read(&h, json!({"action":"inbox"})).await;
+    assert_eq!(next["events"][0]["id"], after + 1);
+    assert_eq!(cursor(&h, "read").await, after);
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn inbox_ack_is_atomic_on_a_second_cursor_failure() {
+    let h = Held::new().await;
+    watch(&h, "one").await;
+    watch(&h, "two").await;
+    let old = cursor(&h, "one").await;
+    card(&h, "c", "ready?").await;
+    sqlx::query("CREATE TRIGGER stop_ack BEFORE UPDATE OF cursor ON control_watches WHEN NEW.request_id = 'two' BEGIN SELECT RAISE(ABORT, 'second cursor'); END")
+        .execute(h.f.state.storage.pool()).await.unwrap();
+    let failed = h.rpc(json!({"action":"inbox","ack":true})).await.unwrap_err().to_string();
+    assert!(failed.contains("second cursor"), "{failed}");
+    assert_eq!(cursor(&h, "one").await, old);
+    assert_eq!(cursor(&h, "two").await, old);
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn inbox_ack_refuses_mask_expansion_before_the_first_cursor_moves() {
+    let h = Held::new().await;
+    watch(&h, "page").await;
+    let s = &h.f.state.storage;
+    s.set_account_mark("", "org", "model", Some("a@b"), None, "limited").await.unwrap();
+    let old = cursor(&h, "page").await;
+    for n in 0..24 {
+        card(&h, &format!("mask-{n}"), &"a@b ".repeat(38)).await;
+    }
+    let why = h.rpc(json!({"action":"inbox","ack":true})).await.unwrap_err().to_string();
+    assert!(why.contains("masked inbox does not fit"), "{why}");
+    assert_eq!(cursor(&h, "page").await, old);
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn inbox_ack_removes_only_a_finished_condition() {
+    let h = Held::new().await;
+    let s = &h.f.state.storage;
+    let actor = s.controller_actor("driver","hands").await.unwrap();
+    let ahead = |minutes| (chrono::Utc::now() + chrono::Duration::minutes(minutes)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    for name in ["ends", "runs"] {
+        h.rpc(json!({"action":"watch","request_id":name,"condition":{"kind":"time","at":ahead(10)},
+            "deadline":ahead(15),"wake":false})).await.unwrap();
+    }
+    let w = s.control_watch(actor.participant_id,"ends").await.unwrap().unwrap();
+    let end = NewControlEvent {
+        session_id:crate::storage::condition_event_session("ends"),
+        kind:"condition_met".into(),
+        ref_id:Some(crate::storage::condition_event_ref(w.id,w.participant_id)),
+        source_session:Some("driver".into()), source_slug:Some("hands".into()), ..Default::default()
+    };
+    let id = s.end_condition_watch(w.id, "met", &end).await.unwrap().unwrap().id;
+    let page = read(&h, json!({"action":"inbox","ack":true})).await;
+    assert_eq!(page["marks"], json!({"ends":id}));
+    assert!(s.control_watch(actor.participant_id,"ends").await.unwrap().is_none());
+    assert!(s.control_watch(actor.participant_id,"runs").await.unwrap().is_some());
+    assert_eq!(read(&h, json!({"action":"inbox","ack":true})).await["marks"], json!({}));
+    h.f.end().await;
+}

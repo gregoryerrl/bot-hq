@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A Driver can acknowledge its inbox in the same call.** With `ack: true`
+the reply says how far each watch advanced. Events that did not fit stay
+pending. The audit keeps the old cursors in case the reply is lost.
+
 **A Driver can read small cards in its inbox.** With `whole: true` the
 inbox brings complete cards and their answer hashes in up to 16 KiB.
 Larger cards stay as summaries and say so. The ordinary inbox keeps its

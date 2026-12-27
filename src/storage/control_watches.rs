@@ -463,9 +463,14 @@ impl Storage {
     /// One-shot removal: a condition watch whose ending event the cursor
     /// covers is deleted (the journal row stays).
     pub async fn remove_acknowledged_condition_watch(&self, id: i64) -> Result<bool> {
+        let mut conn = self.pool.acquire().await?;
+        Self::remove_acknowledged_condition_on(&mut conn, id).await
+    }
+
+    pub(crate) async fn remove_acknowledged_condition_on(conn: &mut sqlx::SqliteConnection, id: i64) -> Result<bool> {
         Ok(sqlx::query("DELETE FROM control_watches WHERE id = ? AND ended_event IS NOT NULL AND cursor >= ended_event")
             .bind(id)
-            .execute(&self.pool)
+            .execute(conn)
             .await?
             .rows_affected()
             > 0)
@@ -482,9 +487,14 @@ impl Storage {
     }
 
     pub async fn control_watch_by_id(&self, id: i64) -> Result<Option<ControlWatch>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::control_watch_on(&mut conn, id).await
+    }
+
+    pub(crate) async fn control_watch_on(conn: &mut sqlx::SqliteConnection, id: i64) -> Result<Option<ControlWatch>> {
         let row: Option<WatchRow> = sqlx::query_as(&format!("SELECT {COLS} FROM control_watches WHERE id = ?"))
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(conn)
             .await?;
         row.map(ControlWatch::try_from).transpose()
     }
@@ -710,7 +720,13 @@ impl Storage {
     /// (eyes-2: ack must not lose an event that arrived after the page).
     /// Returns the watch as it stands.
     pub async fn ack_control_watch(&self, id: i64, up_to: i64, max_event_id: i64) -> Result<Option<ControlWatch>> {
-        sqlx::query(
+        let mut conn = self.pool.acquire().await?;
+        Self::ack_control_watch_on(&mut conn, id, up_to, max_event_id).await?;
+        Self::control_watch_on(&mut conn, id).await
+    }
+
+    pub(crate) async fn ack_control_watch_on(conn: &mut sqlx::SqliteConnection, id: i64, up_to: i64, max_event_id: i64) -> Result<bool> {
+        Ok(sqlx::query(
             "UPDATE control_watches SET cursor = MIN(MAX(cursor, ?), ?), \
              pending_kind = CASE WHEN pending_since IS NOT NULL AND pending_since <= MIN(MAX(cursor, ?), ?) THEN NULL ELSE pending_kind END, \
              pending_since = CASE WHEN pending_since IS NOT NULL AND pending_since <= MIN(MAX(cursor, ?), ?) THEN NULL ELSE pending_since END, \
@@ -724,9 +740,8 @@ impl Storage {
         .bind(max_event_id)
         .bind(now_utc())
         .bind(id)
-        .execute(&self.pool)
-        .await?;
-        self.control_watch_by_id(id).await
+        .execute(conn)
+        .await?.rows_affected() == 1)
     }
 
     /// The one-shot wake claim: succeeds once per pending event, so two

@@ -160,6 +160,8 @@ pub(crate) enum AppControlRequest {
         sessions: Option<Vec<String>>,
         #[serde(default)]
         whole: bool,
+        #[serde(default)]
+        ack: bool,
     },
     /// `brief`: at most 4096 bytes (`bridge::machine_state::brief`).
     MachineState {
@@ -399,7 +401,13 @@ impl SignalingBridge {
         };
         let review = matches!(&request, AppControlRequest::Native { request } if super::native_control::answers_a_review(request));
         // Boxed: a request's futures stay out of this frame.
-        let result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof)).await;
+        let acknowledging = matches!(request, AppControlRequest::Inbox { ack: true, .. });
+        let result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof, &before)).await;
+        // An acknowledging inbox masks and sizes the complete reply BEFORE
+        // committing. Do not withhold it on a second, post-commit mask read.
+        if acknowledging && result.is_ok() {
+            return result;
+        }
         // And again: a start in between may have read an address and named it.
         let after = super::account_mask::AccountMask::read(&storage).await;
         if let Some(of) = paged {
@@ -417,6 +425,7 @@ impl SignalingBridge {
         source_slug: &str,
         request: AppControlRequest,
         proof: Option<&McpTokenProof>,
+        before: &super::account_mask::AccountMask,
     ) -> Result<Value> {
         let actor = self
             .controller_authority(source_session, source_slug)
@@ -451,6 +460,7 @@ impl SignalingBridge {
                     .await?,
             ),
             // A watch and a note are the controller's own: the ticket names its own session.
+            AppControlRequest::Inbox { ack: true, .. } |
             AppControlRequest::Watch { .. } | AppControlRequest::Ack { .. } | AppControlRequest::Unwatch { .. } | AppControlRequest::Note { .. } => Some(
                 self.control_message_ticket(actor.clone(), proof, source_session.to_string()).await?,
             ),
@@ -483,6 +493,7 @@ impl SignalingBridge {
             .start_control_audit(&actor, target.as_deref(), operation)
             .await?;
         let _admission = match &request {
+            AppControlRequest::Inbox { ack: true, .. } |
             AppControlRequest::SettleDocument { .. } |
             AppControlRequest::Create {..} | AppControlRequest::Reopen {..} | AppControlRequest::Start {..} | AppControlRequest::Resume {..} | AppControlRequest::Hold {..} |
             AppControlRequest::Answer {..} | AppControlRequest::Send {..} | AppControlRequest::ChangeParticipant {..} | AppControlRequest::CancelParticipantChange {..} => {
@@ -493,6 +504,13 @@ impl SignalingBridge {
             }
             _ => None,
         };
+        if let AppControlRequest::Inbox { sessions, whole, ack: true } = &request {
+            let reply = Box::pin(self.ack_inbox(&storage, claim.as_ref().unwrap(), audit, sessions.as_deref(), *whole, before)).await;
+            if let Err(error) = &reply {
+                storage.finish_control_audit(audit, Some(&error.to_string())).await?;
+            }
+            return reply;
+        }
         let noting = matches!(request, AppControlRequest::Note { .. });
         let result = match request {
             AppControlRequest::Note { choice_id, pick, text } => {
@@ -914,7 +932,8 @@ impl SignalingBridge {
                 };
                 self.control_since(storage, actor, &session_id, from).await?
             }
-            Inbox { sessions, whole } => self.control_inbox(storage, actor, sessions.as_deref(), whole).await?,
+            Inbox { sessions, whole, ack: false } => self.control_inbox(storage, actor, sessions.as_deref(), whole).await?,
+            Inbox { ack: true, .. } => anyhow::bail!("acknowledging the inbox is a write operation"),
             Native { .. } => anyhow::bail!("native operations are routed by the facade"),
             Events { since_id, sessions, kinds, limit } => {
                 anyhow::ensure!(since_id >= 0, "since_id must be 0 or a journal id");
