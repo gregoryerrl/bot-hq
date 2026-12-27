@@ -870,8 +870,9 @@
 .relay .rl-sessline { margin: 0; font-size: 12px; color: var(--mute); }
 .relay .rl-sessbody { flex: 1; min-height: 0; display: flex; }
 .relay .rl-sesschat { flex: 3 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-/* It gives way first, down to a few lines, before an open card has to scroll. */
-.relay .rl-sesslog { flex: 1 1000 120px; min-height: 88px; display: flex; flex-direction: column; }
+/* It gives way first, before an open card has to scroll, but keeps enough to
+   read what led to the question; in a low window a few lines, for the card. */
+.relay .rl-sesslog { flex: 1 1000 120px; min-height: clamp(88px, 50vh - 210px, 260px); display: flex; flex-direction: column; }
 /* What stands under the chat never leaves the window: the open cards and the
    halt give way and scroll, the composer stays whole. */
 .relay .rl-sessfoot { flex: 0 1 auto; min-height: 0; padding: 0 12px 10px; display: flex; flex-direction: column; gap: 8px; }

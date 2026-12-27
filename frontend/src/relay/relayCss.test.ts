@@ -146,8 +146,13 @@ describe("relay.css", () => {
 
   it("lets a session page's chat give way before an open card scrolls, and scrolls for no margin", () => {
     // The chat shrinks first, to its least height; only then does what waits.
-    expect(all(".relay .rl-sesslog")).toMatch(/flex: 1 1000 120px; min-height: 88px/);
-    expect(all(".relay .rl-sessfoot > .rl-sesswaits")).toMatch(/flex: 0 1 auto/);
+    expect(all(".relay .rl-sesslog")).toMatch(/flex: 1 1000 120px; min-height: /);
+    expect(all(".relay .rl-sessfoot > .rl-sesswaits")).toMatch(/flex: 0 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden/);
+    // Enough of it to read what led to the question, in a window with room for
+    // both; in a low one the few lines it had.
+    const least = /min-height: clamp\((\d+)px, (\d+)vh - (\d+)px, (\d+)px\)/.exec(all(".relay .rl-sesslog"))!.slice(1).map(Number);
+    const at = (height: number) => Math.min(Math.max(least[0]!, (least[1]! * height) / 100 - least[2]!), least[3]!);
+    expect([600, 700, 850, 900, 1200].map(at)).toEqual([90, 140, 215, 240, 260]);
     expect(all(".relay .rl-sesscards")).not.toMatch(/margin-bottom/);
     expect(all(".relay .rl-sesscards:not(:last-child)")).toMatch(/margin-bottom/);
   });
