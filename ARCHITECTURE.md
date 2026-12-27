@@ -1862,8 +1862,8 @@ the loop two controllers can build by naming each other's sessions with
 
 **What still warrants a wake** (#284, #290). For waking watches, including
 ones that name their kinds, a `decision_pending` card must still be pending
-and at least five seconds old. A `gate_urgent` needs a pending card too
-and skips the delay. A `halt_declared`
+and at least five seconds old. A `gate_urgent` wakes immediately while
+queued for review or pending a decision. A `halt_declared`
 must still be the halt in the slot. A countdown, including one linked to a
 restart or held for a watch, qualifies only if it still stands two minutes
 past its deadline. A provider limit's halt qualifies immediately. A dead

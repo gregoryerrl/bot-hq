@@ -88,7 +88,9 @@ struct StandingHalt {
 /// A failed read leaves that kind unfiltered, independently of the other.
 #[derive(Default)]
 pub(super) struct Standing {
-    cards: Option<HashMap<String, (String, String)>>,
+    // Session, time asked, and whether the review still stands between
+    // the card and a decision. A forced urgent gate alerts at both stages.
+    cards: Option<HashMap<String, (String, String, bool)>>,
     halts: Option<HashMap<String, StandingHalt>>,
 }
 
@@ -99,14 +101,14 @@ impl Standing {
         let mut standing = Self::default();
         if event.is_none_or(|e| matches!(e.kind.as_str(), "decision_pending" | "gate_urgent")) {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "SELECT t.choice_id, t.session_id, t.asked_at FROM session_tray t JOIN sessions s ON s.id = t.session_id \
-                 WHERE t.status = 'pending' AND s.closed_at IS NULL",
+                "SELECT t.choice_id, t.session_id, t.asked_at, t.status = 'queued' FROM session_tray t JOIN sessions s ON s.id = t.session_id \
+                 WHERE t.status IN ('pending', 'queued') AND s.closed_at IS NULL",
             );
             if let Some(e) = event {
                 query.push(" AND t.choice_id = ").push_bind(e.ref_id.as_deref());
             }
-            let rows = query.build_query_as::<(String, String, String)>().fetch_all(storage.pool()).await;
-            standing.cards = rows.ok().map(|rows| rows.into_iter().map(|(id, session, at)| (id, (session, at))).collect());
+            let rows = query.build_query_as::<(String, String, String, bool)>().fetch_all(storage.pool()).await;
+            standing.cards = rows.ok().map(|rows| rows.into_iter().map(|(id, session, at, queued)| (id, (session, at, queued))).collect());
         }
         if event.is_none_or(|e| e.kind == "halt_declared") {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
@@ -127,8 +129,8 @@ impl Standing {
         match event.kind.as_str() {
             "decision_pending" | "gate_urgent" => {
                 let (Some(cards), Some(id)) = (&self.cards, &event.ref_id) else { return WakeDue::Now };
-                let Some((session, asked)) = cards.get(id) else { return WakeDue::Gone };
-                if session != &event.session_id {
+                let Some((session, asked, queued)) = cards.get(id) else { return WakeDue::Gone };
+                if session != &event.session_id || (*queued && event.kind != "gate_urgent") {
                     return WakeDue::Gone;
                 }
                 if event.kind == "decision_pending" && super::util::parse_tray_ts(asked).is_some_and(|at| now - at < chrono::Duration::seconds(5)) {
@@ -1316,7 +1318,7 @@ mod tests {
         let card = ControlEvent { ref_id: Some("q".into()), ..ev("t", "decision_pending") };
         let halt = ControlEvent { ref_id: Some("h".into()), ..ev("t", "halt_declared") };
         let mut look = Standing::default();
-        look.cards = Some(HashMap::from([("q".into(), ("t".into(), at.into()))]));
+        look.cards = Some(HashMap::from([("q".into(), ("t".into(), at.into(), false))]));
         assert_eq!(look.due(&ev("t", "decision_pending"), now), WakeDue::Now);
         let ms = chrono::Duration::milliseconds;
         assert_eq!(look.due(&halt, now), WakeDue::Now);
@@ -1497,7 +1499,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_urgent_card_wakes_immediately_but_only_while_pending() {
+    async fn a_queued_gate_wakes_only_for_its_urgent_event() {
+        let mut r = rig().await;
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        let w = r.bridge.control_watch_upsert(&r.storage, &actor, "urgent", None, None, true).await.unwrap();
+        park_decision(&r.storage, "t", "review").await;
+        sqlx::query("UPDATE session_tray SET status = 'queued', urgent_reason = 'incident' WHERE choice_id = 'review'")
+            .execute(r.storage.pool()).await.unwrap();
+        r.journal.record(&decision("t", "review")).await;
+        assert_eq!(r.storage.control_watch_by_id(w.id).await.unwrap().unwrap().pending_since, None);
+        r.journal.record(&SignalingEvent::GateUrgent {
+            session_id: "t".into(), choice_id: "review".into(), agent: "hands".into(),
+            reason: "incident".into(), command: "check".into(), under_review: true,
+        }).await;
+        let id = r.storage.control_watch_by_id(w.id).await.unwrap().unwrap().pending_since.unwrap();
+        assert_eq!(r.storage.control_event_by_id(id).await.unwrap().unwrap().kind, "gate_urgent");
+        assert_eq!(pump(&r.bridge, "c", &mut r.rx).await, [(r.hands, w.id, id)]);
+    }
+
+    #[tokio::test]
+    async fn an_urgent_card_wakes_immediately_but_only_while_open() {
         let mut r = rig().await;
         let actor = r.storage.controller_actor("c", "hands").await.unwrap();
         let w = r.bridge.control_watch_upsert(&r.storage, &actor, "urgent", None, None, true).await.unwrap();
