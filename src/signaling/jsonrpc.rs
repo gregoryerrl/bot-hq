@@ -2759,7 +2759,7 @@ mod tests {
             json!({"action":"ack","request_id":"watch","up_to":55}),
             json!({"action":"ack","marks":{"watch":55,"ci":60}}),
             json!({"action":"inbox"}),
-            json!({"action":"inbox","sessions":["target"]}),
+            json!({"action":"inbox","sessions":["target"],"whole":true}),
             json!({"action":"since","session_id":"target"}),
             json!({"action":"since","session_id":"native:pilot","since_id":55}),
             json!({"action":"since","session_id":"target","since_at":"2026-12-06T01:00:00Z"}),

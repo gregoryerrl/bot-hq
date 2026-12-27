@@ -1937,6 +1937,14 @@ detail), each read through the planner's `task_read` as the controller;
 are cut oldest first (messages, documents, decisions, then the tasks'
 `last_said` and the tasks) until the result fits; `cut: true` says so.
 
+**Whole cards in the inbox.** With `whole: true`, the result fits in 16 KiB.
+Events refer to cards by id. The cards appear once, urgent first and oldest
+first within each group. The host reserves room for the ordinary page’s
+summaries before expanding cards. A complete card uses the same snapshot,
+mask, explanation and hash as `choice`, with its body on one page. A card
+that cannot fit whole has `summary: true` and no answer hash. Read it with
+`choice`. The result gives `whole_count`, `summary_count` and `cards_left_out`.
+
 **`inbox`** (`signaling::bridge::control_inbox`). `app_control inbox
 {sessions?}` — the one read for a wake: nothing moved, at most 4096 bytes. One
 pass over the journal, from the caller's lowest watch cursor (a condition

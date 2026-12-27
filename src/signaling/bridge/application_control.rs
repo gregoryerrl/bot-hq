@@ -158,6 +158,8 @@ pub(crate) enum AppControlRequest {
     /// open, in one read of at most 4096 bytes (`bridge::control_inbox`).
     Inbox {
         sessions: Option<Vec<String>>,
+        #[serde(default)]
+        whole: bool,
     },
     /// `brief`: at most 4096 bytes (`bridge::machine_state::brief`).
     MachineState {
@@ -388,6 +390,7 @@ impl SignalingBridge {
         let before = super::account_mask::AccountMask::read(&storage).await?;
         // Whose pages are cut from a text masked whole.
         let paged = match request {
+            AppControlRequest::Inbox { whole: true, .. } => Some("inbox"),
             AppControlRequest::Choice { .. } => Some("card"),
             AppControlRequest::History { .. } => Some("history"),
             AppControlRequest::Document { .. } => Some("document"),
@@ -694,6 +697,31 @@ impl SignalingBridge {
         Ok(read)
     }
 
+    /// The hash is of the complete stored row. The body and explanation
+    /// must come from that same row, including when the inbox supplied it.
+    pub(super) async fn choice_page(
+        &self, storage: &Storage, actor: &ControlActor, row: &crate::storage::SessionTrayEntry,
+        mask: &super::account_mask::AccountMask, offset_bytes: usize, limit: usize,
+    ) -> Result<Value> {
+        use sha2::{Digest, Sha256};
+        let sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(row)?));
+        let mut shown = serde_json::to_value(row)?;
+        shown.as_object_mut().context("a card is an object")?.retain(|_, value| !value.is_null());
+        let body = mask.in_json(&shown.to_string());
+        anyhow::ensure!(
+            offset_bytes <= body.len() && body.is_char_boundary(offset_bytes),
+            "offset_bytes must be a UTF-8 boundary in this choice"
+        );
+        let end = crate::text::floor_char_boundary(&body, offset_bytes.saturating_add(limit).min(body.len()));
+        let mut reply = json!({"choice_id":row.choice_id,"session_id":row.session_id,"sha256":sha256,
+            "total_bytes":body.len(),"offset_bytes":offset_bytes,"body":&body[offset_bytes..end],"next_offset_bytes":(end<body.len()).then_some(end),
+            "explained": self.explain_tray_row(row).await});
+        if super::card_note::shown_to(actor, &row.session_id) {
+            reply["notes"] = json!(storage.card_notes_on(&row.choice_id).await?);
+        }
+        Ok(reply)
+    }
+
     async fn control_read(&self, storage: &Storage, request: AppControlRequest, actor: &ControlActor, proof: Option<&McpTokenProof>) -> Result<Value> {
         use AppControlRequest::*;
         let value = match request {
@@ -828,31 +856,8 @@ impl SignalingBridge {
                     .get_tray_entry(&choice_id)
                     .await?
                     .context("choice does not exist")?;
-                let body = serde_json::to_string(&row)?;
-                use sha2::{Digest, Sha256};
-                // Of the row as it is: what the answer claim recomputes.
-                let sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
-                // Shown without the fields that hold nothing.
-                let mut shown = serde_json::to_value(&row)?;
-                shown.as_object_mut().context("a card is an object")?.retain(|_, value| !value.is_null());
-                let body = super::account_mask::AccountMask::read(storage).await?.in_json(&shown.to_string());
-                anyhow::ensure!(
-                    offset_bytes <= body.len() && body.is_char_boundary(offset_bytes),
-                    "offset_bytes must be a UTF-8 boundary in this choice"
-                );
-                let end = crate::text::floor_char_boundary(
-                    &body,
-                    offset_bytes.saturating_add(5000).min(body.len()),
-                );
-                // Beside the row, never inside it.
-                let explained = self.explain_tray_row(&row).await;
-                let mut reply = json!({"choice_id":row.choice_id,"session_id":row.session_id,"sha256":sha256,
-                    "total_bytes":body.len(),"offset_bytes":offset_bytes,"body":&body[offset_bytes..end],"next_offset_bytes":(end<body.len()).then_some(end),
-                    "explained": explained});
-                if super::card_note::shown_to(actor, &row.session_id) {
-                    reply["notes"] = json!(storage.card_notes_on(&row.choice_id).await?);
-                }
-                reply
+                let mask = super::account_mask::AccountMask::read(storage).await?;
+                self.choice_page(storage, actor, &row, &mask, offset_bytes, 5000).await?
             }
             Document {
                 session_id,
@@ -909,7 +914,7 @@ impl SignalingBridge {
                 };
                 self.control_since(storage, actor, &session_id, from).await?
             }
-            Inbox { sessions } => self.control_inbox(storage, actor, sessions.as_deref()).await?,
+            Inbox { sessions, whole } => self.control_inbox(storage, actor, sessions.as_deref(), whole).await?,
             Native { .. } => anyhow::bail!("native operations are routed by the facade"),
             Events { since_id, sessions, kinds, limit } => {
                 anyhow::ensure!(since_id >= 0, "since_id must be 0 or a journal id");

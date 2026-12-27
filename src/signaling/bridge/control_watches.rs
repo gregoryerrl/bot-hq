@@ -1467,7 +1467,7 @@ mod tests {
         r.journal.start().await;
         assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty());
         assert_eq!(r.storage.control_watch_by_id(quiet.id).await.unwrap().unwrap().pending_since, Some(first));
-        let inbox = r.bridge.control_inbox(&r.storage, &actor, None).await.unwrap();
+        let inbox = r.bridge.control_inbox(&r.storage, &actor, None, false).await.unwrap();
         assert_eq!(inbox["events"][0]["wakes_at"], wake);
         assert_eq!(inbox["events"][0]["id"], first);
         // The timer was replaced. The original event cannot wake even when
@@ -1678,7 +1678,7 @@ mod tests {
         let said = |what: &str| rows.iter().filter(|m| m.content.contains(what)).count();
         assert_eq!(said("decision_resolved in t for hands, card users, answered by the user: \"yes\"."), 1, "{rows:#?}");
         assert_eq!(said("card theirs, answered by hands of d (delegated controller): \"yes\"."), 1);
-        let read = r.bridge.control_inbox(&r.storage, &holder, None).await.unwrap();
+        let read = r.bridge.control_inbox(&r.storage, &holder, None, false).await.unwrap();
         assert_eq!((&read["events"][0]["choice_id"], &read["events"][0]["answered_by"], &read["events"][0]["text"]), (&json!("users"), &json!("the user"), &json!("yes")));
 
         // The user's cancel of a run the holder approved: the holder hears it.
@@ -1689,7 +1689,7 @@ mod tests {
         r.storage.set_tray_run_refusal("own", cancel).await.unwrap();
         r.journal.record(&SignalingEvent::ChoiceResolved { choice_id: "own".into(), picked: cancel.into(), end: ChoiceEnd::Cancelled { halted_by: Some(owner.clone()) } }).await;
         assert_eq!(pump(&r.bridge, "c", &mut r.rx).await.len(), 1);
-        let read = r.bridge.control_inbox(&r.storage, &holder, None).await.unwrap();
+        let read = r.bridge.control_inbox(&r.storage, &holder, None, false).await.unwrap();
         assert_eq!((&read["events"][1]["choice_id"], &read["events"][1]["text"]), (&json!("own"), &json!(cancel)), "{read}");
         // It names the user as who cancelled, not the approver as who answered.
         assert_eq!((&read["events"][1]["cancelled_by"], &read["events"][1]["answered_by"]), (&json!("the user"), &json!(null)), "{read}");

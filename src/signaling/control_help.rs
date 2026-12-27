@@ -36,7 +36,7 @@ events {since_id?, sessions?, kinds?, limit?} — page journal forward. Continue
 watch {request_id, sessions?, kinds?, wake?} — subscribe, get cursor and pending state. A condition uses condition, deadline and optional every_secs instead of filters. +watch +conditions
 watches — list your subscriptions, cursors and pending events.
 unwatch {request_id} — remove one subscription and report whether it existed.
-inbox {sessions?} — read pending events, open cards, counts and safe marks in 4 KiB. +inbox
+inbox {sessions?, whole?} — read events, cards, counts and safe marks in 4 KiB. whole includes complete choices that fit in 16 KiB. +inbox
 ack {marks} or {request_id, up_to} — acknowledge through journal ids and return watch states. +ack
 since {session_id, since_id? or since_at?} — one bounded summary of changes. +since
 native {request} — planner reads and actions by operation and project. +native +tasks +commits +reviews +projects +terminal
@@ -90,6 +90,7 @@ pub(super) fn help(topic: Option<&str>) -> anyhow::Result<Value> {
             "history" => "query selects source (channel, said without tools, or human_words), before_id, limit (1–10), message_id, record_id and offset_bytes.",
             "document" => "heading selects a section, lines a 1-based range and grep matching lines. Leave offset_bytes out for a part.",
             "delivery" | "send" => "deliver: next_tool also offers one line of at most 600 characters to a running participant in a session you direct, once a minute per target. User input and all stops come first. Ordinary delivery stays queued. On Codex the step must return.",
+            "inbox" => "With whole:true, cards includes current choices once each, urgent then oldest. Events link by choice_id. A complete card has the unpaged choice body and sha256 for answer. For summary:true read choice first. See whole_count, summary_count and cards_left_out.",
             "watch" => "For event watches wake defaults to false. For conditions see help {topic: conditions}.",
             "restart" => "Use request_id for retries of the same installation request. max_wait_secs bounds the wait for quiet, 60–7200 seconds.",
             _ => "",

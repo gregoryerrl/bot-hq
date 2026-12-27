@@ -248,6 +248,7 @@ check.
 | `src/core/card_note_tests.rs` | a controller's note through the real tool call: where the user reads it, and that no table or read of the asking session holds it | — |
 | `src/core/pressing_line_tests.rs` | Controller sends during a turn, hook claims, stops and receipts | — |
 | `src/core/settlement_tests.rs` | A Driver taking an item off the user's list through the authenticated tool, attribution, stale writes and return | — |
+| `src/core/inbox_tests.rs` | Whole cards, ordering, limits and answer authority through the controller tool | — |
 | `src/core/hold_tests.rs` | a controller's hold through the real tool call: whose session, what it never replaces, what releases it | — |
 | `src/core/deliver_tests.rs` | a message delivered now through the real tool call: what it starts and resumes, what it never releases, what changes during the start | — |
 | `src/core/gate_native_tests.rs` | native Claude/Codex MCP clients over a disposable turn fixture, IGNORED (each spends a turn): a direct gated command past sixty seconds, and its cancellation on Pause; the HTTP drop check, run always; the gate fixtures `direct_command_tests.rs` uses (unix only) | — |

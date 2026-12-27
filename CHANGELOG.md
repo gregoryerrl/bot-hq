@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A Driver can read small cards in its inbox.** With `whole: true` the
+inbox brings complete cards and their answer hashes in up to 16 KiB.
+Larger cards stay as summaries and say so. The ordinary inbox keeps its
+4 KiB limit.
+
 **The Driver can read the whole action list.** Claude Code cut the long
 `app_control` description before the inbox and restart instructions. The
 short index now names every action. Ask for `help` to list topics or

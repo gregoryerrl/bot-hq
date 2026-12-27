@@ -186,6 +186,7 @@ fn bodies(reply: &mut Value) -> Vec<&mut Value> {
     for (field, value) in reply.get_mut("result").and_then(Value::as_object_mut).into_iter().flatten() {
         match field.as_str() {
             "body" => found.push(value),
+            "cards" => found.extend(value.as_array_mut().into_iter().flatten().filter_map(|card| card.get_mut("body"))),
             "events" | "markers" => found.extend(value.as_array_mut().into_iter().flatten().filter_map(|event| event.get_mut("detail"))),
             "records" => found.extend(value.as_array_mut().into_iter().flatten().filter_map(|record| record.get_mut("body"))),
             "matches" => found.extend(value.as_array_mut().into_iter().flatten().filter_map(|line| line.get_mut("text"))),

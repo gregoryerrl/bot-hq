@@ -872,7 +872,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     "query":{"type":"object","description":"For history: source (channel, said, human_words), record_id, message_id, before_id, offset_bytes, limit (1–10). Put the history limit here, not at top level."}
                 }
             });
-                let extra=serde_json::json!({"topic":{"type":"string"}, "heading":{"type":"string"}, "lines":{"type":"string"}, "grep":{"type":"string"}, "commit":{"type":"string"}, "branch":{"type":"string"}, "review":{"type":"string"},
+                let extra=serde_json::json!({"whole":{"type":"boolean"}, "topic":{"type":"string"}, "heading":{"type":"string"}, "lines":{"type":"string"}, "grep":{"type":"string"}, "commit":{"type":"string"}, "branch":{"type":"string"}, "review":{"type":"string"},
                     "restart_id":{"type":"string"}, "before_step":{"type":"integer","minimum":0},
                     "dry_run":{"type":"boolean"}, "alarm":{"type":"boolean"}, "max_wait_secs":{"type":"integer","minimum":60,"maximum":7200},
                     "also_wake":{"type":"array","maxItems":8,"items":{"type":"string"}},
