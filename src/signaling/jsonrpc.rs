@@ -1771,6 +1771,12 @@ async fn call_tool(
                     ));
                 }
                 Some(crate::storage::DOC_KIND_USER_ACTION) => {
+                    if crate::signaling::bridge::is_archive_slug(&slug) {
+                        return Err(JsonRpcError::new(
+                            JsonRpcError::INVALID_PARAMS,
+                            "user_action requires a custom document with its own tab. An archive has no tab.",
+                        ));
+                    }
                     if phase.is_some() || crate::storage::phase_doc_slug(&slug).is_some()
                         || crate::storage::reviewer_codoc_phase(&slug).is_some() {
                         return Err(JsonRpcError::new(
@@ -7376,6 +7382,25 @@ mod tests {
         s.upsert_session_document("s1", &long, "legacy", None).await.unwrap();
         let read = tool(&bridge, caller(), "session_doc_read", json!({"slug":long})).await.unwrap();
         assert_eq!(parsed(&read)["body"], "legacy");
+    }
+
+    #[tokio::test]
+    async fn action_mark_refuses_archive_names_before_creating_or_changing_a_row() {
+        let (bridge, s) = two_role_session().await;
+        s.upsert_session_document("s1", "draft@1", "saved", None).await.unwrap();
+        for slug in ["draft@1", "draft@2"] {
+            for mode in ["append", "replace"] {
+                let args = json!({"slug":slug, "kind":"user_action", "mode":mode, "body":"hidden"});
+                let error = tool(&bridge, caller(), "session_doc_write", args).await.unwrap_err();
+                assert_eq!(error.code, JsonRpcError::INVALID_PARAMS);
+                assert!(error.message.contains("archive"));
+            }
+        }
+        let saved = s.session_document_by_slug("s1", "draft@1").await.unwrap().unwrap();
+        assert_eq!(saved.body, "saved");
+        assert!(saved.kind.is_none());
+        assert!(doc_body(&s, "draft@2").await.is_none());
+        assert!(s.session_document_archive_slots("s1", "draft@1").await.unwrap().is_empty());
     }
 
     #[tokio::test]

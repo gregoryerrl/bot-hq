@@ -4259,7 +4259,7 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   `doc_changed`. A Pause stops remaining writes and the error includes
   the per-input receipts for the batch. A FOR YOU mark must reach the
   same row, session, slug and writer as the preceding body write.
-  `user_action` rejects phase names and reviewer aliases before routing. An
+  `user_action` rejects archive names, phase names and reviewer aliases before routing. An
   existing phase tag also blocks the write, including an append that would
   inherit the tag inside its transaction.
   If an open custom tab disappears during editing, DocumentPane keeps
