@@ -87,6 +87,13 @@ export function useStaged(sessionId: string) {
           queryClient.setQueryData(key, now);
           throw new Error("it was delivered already");
         }
+        // The message this hook's page shows, which the user pressed on, can be
+        // delivered and another staged before this change has its turn.
+        const shown = read.data;
+        if (choiceId === null && (shown?.text !== now.text || (shown.id ?? null) !== (now.id ?? null))) {
+          queryClient.setQueryData(key, now);
+          throw new Error("what is staged has changed");
+        }
         const left = choiceId === null ? { ...now, text: "" } : { ...now, picks: now.picks.filter((p) => p.choice_id !== choiceId) };
         const empty = !left.text.trim() && left.picks.length === 0;
         const { move, moved } = useTrayStaging.getState();

@@ -54,6 +54,26 @@ it("takes a message back while an answer is staged, and keeps the answer", async
   expect(slots["s-1"]).toEqual({ text: "", picks: [pick] });
 });
 
+it.each([
+  ["the same words", "Stop that."],
+  ["other words", "Go on."],
+])("leaves %s that were staged after the message the user saw", async (_, text) => {
+  slots["s-1"] = { id: "r-1", text: "Stop that.", picks: [] };
+  const { box } = await two();
+  const adopt = vi.fn(() => true);
+  const pressed = box.current.takeBack;
+  // The first is delivered and a second staged before the change has its turn.
+  slots["s-1"] = { id: "r-2", text, picks: [] };
+  await act(() => expect(pressed(null, adopt)).rejects.toThrow("what is staged has changed"));
+  expect(slots["s-1"]).toEqual({ id: "r-2", text, picks: [] });
+  expect(adopt).not.toHaveBeenCalled();
+  expect(useTrayStaging.getState().moving).toEqual({});
+  // Shown now, it can be taken back.
+  await waitFor(() => expect(box.current.staged?.id).toBe("r-2"));
+  await act(() => expect(box.current.takeBack(null, adopt)).resolves.toBe(text));
+  expect(slots["s-1"]).toBeNull();
+});
+
 it("goes on after a change that was refused, and waits for no other session", async () => {
   slots["s-1"] = { text: "Stop that.", picks: [] };
   const { box, card } = await two();
