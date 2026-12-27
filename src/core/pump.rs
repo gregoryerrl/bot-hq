@@ -2297,8 +2297,9 @@ pub async fn pump_agent(
                 }
                 // The CLI's own line wins over a candidate from the agent's
                 // prose earlier in the turn (#198, EYES `097c050a`): only it
-                // can name a reset bot-hq resumes at, or mark the account.
-                if !limit_from_notice && !refused {
+                // can name a reset bot-hq resumes at, or mark the account. A
+                // server's failure is none, whatever its words: it is retried.
+                if !limit_from_notice && !refused && class != Some(ApiErrorClass::Server) {
                     if let Some(line) = detect_cli_limit_notice(&text)
                         .or_else(|| detect_provider_limit(&text))
                         .or_else(|| (class == Some(ApiErrorClass::RateLimit)).then(|| line_with_a_reset(&text)).flatten())
@@ -8769,11 +8770,23 @@ mod tests {
     /// retried, with no mark and no event.
     #[tokio::test(flavor = "current_thread")]
     async fn a_named_network_failure_is_retried_as_before() {
-        let text = "API Error: Unable to connect to API (ENOTFOUND)";
-        let left = after_turns(|_| {}, vec![AgentEvent::api_error(ApiErrorClass::Server, None, text.into()), turn_complete(true)]).await;
-        assert!(left.rows.iter().any(|r| r.contains("retrying in")), "{:?}", left.rows);
-        assert_eq!(left.summons, 1);
-        assert_eq!((left.halt, left.marks, left.told), (None, vec![], vec![]));
+        // The second speaks of a limit, and its class says that it is none.
+        for text in ["API Error: Unable to connect to API (ENOTFOUND)", "You've hit your weekly limit · resets 8pm (Asia/Manila): connection reset"] {
+            assert_eq!(detect_cli_limit_notice(text).is_some(), text.starts_with("You"), "{text}");
+            let left = after_turns(|_| {}, vec![AgentEvent::api_error(ApiErrorClass::Server, None, text.into()), turn_complete(true)]).await;
+            assert!(left.rows.iter().any(|r| r.contains("retrying in")), "{:?}", left.rows);
+            assert_eq!(left.summons, 1, "{text}");
+            assert_eq!((left.halt, left.marks, left.told), (None, vec![], vec![]), "{text}");
+        }
+    }
+
+    /// A class bot-hq does not know says nothing: the words count, as for a
+    /// line without one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_limit_under_a_class_of_a_later_version_is_still_a_limit() {
+        let text = "You've hit your weekly limit · resets 8pm (Asia/Manila)";
+        let left = after_turns(|_| {}, vec![AgentEvent::api_error(ApiErrorClass::Other, None, text.into()), turn_complete(true)]).await;
+        assert_eq!((left.marks.len(), left.told.len()), (1, 1), "{:?}", left.rows);
     }
 
     /// Any model's clean turn on the account ends its refusal, for Codex as

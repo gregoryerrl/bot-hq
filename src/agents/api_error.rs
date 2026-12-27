@@ -55,8 +55,9 @@ pub fn refusal_line(text: &str) -> String {
 }
 
 fn line_without(text: &str, home: Option<&str>) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let line = crate::policy::secret_scan::redact(&line);
+    // Secrets first: the scanner reads the text's own line ends.
+    let masked = crate::policy::secret_scan::redact(text);
+    let line = masked.split_whitespace().collect::<Vec<_>>().join(" ");
     let line = without_addresses(&crate::core::telemetry::redact_home(&line, home));
     let cut = floor_char_boundary(&line, LINE_MAX);
     if cut == line.len() {
@@ -134,6 +135,9 @@ mod tests {
         assert_eq!(line_without(r"see C:\Users\someone\.claude-2", Some(r"C:\Users\someone")), r"see ~\.claude-2");
         let key = format!("sk-ant-api03-{}", "a1B2".repeat(20));
         assert!(!shown(&format!("invalid key {key}")).contains("a1B2a1B2"));
+        // The scanner finds the end of a cut-short key by its lines.
+        let header = format!("-----BEGIN RSA {}-----", "PRIVATE KEY");
+        assert_eq!(shown(&format!("bad key:\n{header}\nMIIEfake+/line==\nMIIEfake2\nask the user")), "bad key: [redacted: a PEM private key block] ask the user");
         // Masked before it is cut: no half of an address is left at the end.
         let long = format!("{} someone@example.com and more words behind it", "x".repeat(190));
         let line = shown(&long);
