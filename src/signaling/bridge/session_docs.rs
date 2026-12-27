@@ -699,6 +699,15 @@ impl SignalingBridge {
         self.session_doc_write_as(session_id, "", slug, body, phase, append).await.map(|(id, _)| id)
     }
 
+    /// Names reach tabs and journal identifiers. Refuse an unsafe one
+    /// instead of storing it under a different name.
+    pub(crate) fn check_agent_doc_name(name: &str) -> Result<()> {
+        anyhow::ensure!(name.chars().nth(64).is_none(), "a document name is at most 64 characters");
+        anyhow::ensure!(crate::policy::secret_scan::find_redactable(name).is_empty(),
+            "the document name contains text that would be masked. Choose another name.");
+        Ok(())
+    }
+
     /// [`Self::session_doc_write`] as `writer` (a participant's slug): the row
     /// is stamped with the writer, the writer's view of the doc is marked
     /// current, and a REPLACE of a doc that someone else — a peer or the user
@@ -750,6 +759,10 @@ impl SignalingBridge {
         append: bool,
         mark: ActionMark,
     ) -> Result<(i64, Option<String>, bool)> {
+        Self::check_agent_doc_name(slug)?;
+        if let Some(key) = phase {
+            Self::check_agent_doc_name(key)?;
+        }
         let retire = matches!(mark, ActionMark::Retire);
         let require_custom = matches!(mark, ActionMark::Add);
         // **F10: what an AGENT writes is redacted, before anything else sees it**
@@ -1316,6 +1329,7 @@ impl SignalingBridge {
         let body = crate::policy::secret_scan::redact(body);
         let body: &str = &body;
         let slug = format!("{phase}-eyes");
+        Self::check_agent_doc_name(&slug)?;
         let author = self.participant_display_name(session_id, author_slug).await;
         let heading = match &author {
             Some(name) => format!("### Review findings — {name}"),

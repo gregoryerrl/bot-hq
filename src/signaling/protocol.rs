@@ -720,7 +720,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                 "properties": {
                     "slug": {
                         "type": "string",
-                        "description": "Identifier for UNTAGGED scratch docs (many allowed per session). For phase-tagged writes the doc is keyed by `phase`, so slug is only a human label — use the phase name (e.g. 'plan')."
+                        "description": "Name for untagged docs, up to 64 characters. Names that need masking are refused. With a phase, use its name (e.g. 'plan')."
                     },
                     "body": {
                         "type": "string",

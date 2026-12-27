@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Agents get a warning before an unsafe document name is saved.** Names longer than 64 characters or containing text that would be masked are refused. Older documents remain readable.
+
 **More room for answers in Relay.** A session title takes at most two lines. Hover to read it in full. Cards on the session’s page keep the author and omit the repeated title.
 
 **A session keeps the name of the model it started with.** If a saved model changes during startup, a later provider refusal still names the row that supplied the configuration.

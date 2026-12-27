@@ -1727,6 +1727,9 @@ async fn call_tool(
         }
         "session_doc_write" => {
             let slug = arg_required_str(&args, "slug")?;
+            // Reject before routing or a diagnostic can quote the name.
+            SignalingBridge::check_agent_doc_name(&slug)
+                .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, e.to_string()))?;
             // `body` inline, or `content_path`: a body that already exists on
             // disk (feedback #71 / #77) — a test log the reviewer should be
             // able to read, a generated table. Exactly one of the two.
@@ -7341,6 +7344,38 @@ mod tests {
         assert!(err.message.contains("untagged doc"), "{}", err.message);
         let err = write(json!({"slug": "d", "body": "x", "kind": "reviewed"})).await.unwrap_err();
         assert!(err.message.contains("the one kind is 'user_action'"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn session_doc_write_refuses_long_or_maskable_names_without_echoing_them() {
+        let (bridge, s) = two_role_session().await;
+        let long = "界".repeat(65);
+        let secret = crate::policy::secret_scan::CANARY_ASSIGNMENT;
+        for (name, reason) in [(long.as_str(), "64 characters"), (secret, "mask")] {
+            for args in [
+                json!({"slug":name,"body":"one","kind":"user_action"}),
+                json!({"slug":name,"body":"two","mode":"append"}),
+                json!({"slug":name,"body":"three","phase":"plan"}),
+            ] {
+                for who in [caller(), eyes_caller()] {
+                    let e = tool(&bridge, who, "session_doc_write", args.clone()).await.unwrap_err();
+                    assert_eq!(e.code, JsonRpcError::INVALID_PARAMS);
+                    assert!(e.message.contains(reason) && !e.message.contains(name));
+                    assert!(!e.message.contains(crate::policy::secret_scan::CANARY_VALUE));
+                }
+            }
+            assert!(bridge.session_doc_write_as("s1", "hands", name, "x", None, false).await.is_err());
+            assert!(doc_body(&s, name).await.is_none());
+        }
+        for name in ["plan", "plan-eyes"] {
+            assert!(doc_body(&s, name).await.is_none());
+        }
+        let exact = "界".repeat(64);
+        tool(&bridge, caller(), "session_doc_write", json!({"slug":exact,"body":"fits"})).await.unwrap();
+        assert_eq!(doc_body(&s, &exact).await.as_deref(), Some("fits"));
+        s.upsert_session_document("s1", &long, "legacy", None).await.unwrap();
+        let read = tool(&bridge, caller(), "session_doc_read", json!({"slug":long})).await.unwrap();
+        assert_eq!(parsed(&read)["body"], "legacy");
     }
 
     #[tokio::test]
