@@ -3524,7 +3524,9 @@ metadata, no option needed) is refused — field names, variables, object keys,
 strings and comments spelled the same are not.
 It refuses `;`, `&&`, redirection, `$(…)`, unquoted glob/brace expansion, other wrappers
 (`outward_body::single_read_command`) and write verbs (`write_word`), because
-one list both gates the executor and limits the reviewer. It also refuses a
+one list both gates the executor and limits the reviewer. Both the verb and
+SQL checks continue past arguments containing only punctuation and spaces.
+It also refuses a
 database client (`database_client`: `psql`, `mysql`, `sqlite3`…, whose own
 command language can write where `write_word` cannot see; SQL goes through
 `prod_read`) and takes a `bq query` only as one plain SELECT or WITH, with no

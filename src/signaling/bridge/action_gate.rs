@@ -12229,6 +12229,8 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
             ("psql -h pg-staging-replica-x -c 'select 1'", "database client (`psql`)"),
             ("bq query --use_legacy_sql=false 'SELECT 1; DELETE FROM ds.t WHERE true'", "`;`"),
             ("bq load ds.t gs://b/x.csv", "`load`"),
+            ("gcloud logging read ' + + ' delete item", "`delete`"),
+            ("bq query ' + + ' 'EXPORT DATA'", "`export`"),
         ] {
             let err = bridge
                 .read_gate("s1".into(), "eyes".into(), command.into(), None)

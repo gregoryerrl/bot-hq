@@ -2583,6 +2583,13 @@ const SQL_WRITES: &[&str] = &[
     "copy", "call", "vacuum", "reindex", "cluster", "refresh",
 ];
 
+/// No identifier in this argument says nothing about the next one.
+fn first_identifier(text: &str) -> Option<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .find(|t| !t.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
 /// The first write word in `command`'s first command, if any: a plain
 /// argument word holding one of [`WRITE_VERBS`] (`gcloud run jobs delete x`,
 /// `bq rm t`), or an argument that is a SQL statement starting with a write
@@ -2597,10 +2604,7 @@ pub(crate) fn write_word(command: &str) -> Option<String> {
     for word in first.words.iter().filter(|w| !w.op && !w.text.starts_with('-')) {
         let text = word.text.trim();
         if text.chars().any(char::is_whitespace) {
-            let lead = text
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .find(|t| !t.is_empty())
-                .map(|t| t.to_ascii_lowercase())?;
+            let Some(lead) = first_identifier(text) else { continue };
             if SQL_WRITES.contains(&lead.as_str()) {
                 return Some(lead);
             }
@@ -2640,10 +2644,7 @@ fn bq_query_write(cmd: &Cmd) -> Option<String> {
         if word.starts_with('-') || !word.chars().any(char::is_whitespace) {
             continue;
         }
-        let lead = word
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .find(|t| !t.is_empty())
-            .map(|t| t.to_ascii_lowercase())?;
+        let Some(lead) = first_identifier(word) else { continue };
         if lead != "select" && lead != "with" {
             return Some(lead);
         }
@@ -4144,6 +4145,9 @@ mod tests {
 
     #[test]
     fn write_words_are_found_in_verbs_and_sql_but_not_in_filters() {
+        assert_eq!(write_word("bq query ' + + ' 'SELECT 1'"), None);
+        assert_eq!(write_word("bq query ' + + ' 'EXPORT DATA'").as_deref(), Some("export"));
+        assert_eq!(write_word("gcloud logging read ' + + ' 'UPDATE t'").as_deref(), Some("update"));
         for (command, word) in [
             ("gcloud run jobs delete export", "delete"),
             ("gcloud run deploy web --image x", "deploy"),
