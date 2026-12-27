@@ -96,6 +96,7 @@ mod refused_accounts;
 mod review_reads;
 pub use review_reads::TurnEnd;
 mod session_docs;
+pub(crate) mod refused_body;
 pub(crate) use cl_facade::cl_index_page;
 pub(crate) use session_docs::{
     add_doc_glimpse, doc_outline, doc_part, is_archive_slug, DocPart, DocRoom, DOC_LIST_NOTE, DOC_REPLY_BUDGET_BYTES,
@@ -691,6 +692,8 @@ pub struct SignalingBridge {
     /// session_id → optional project slug. Sessions register themselves at
     /// spawn time so policy-aware MCP tools can look up the right policy.
     session_projects: Mutex<HashMap<String, Option<String>>>,
+    /// Latest refused replacement per session and writer (#288).
+    refused_bodies: std::sync::Mutex<HashMap<(String, String), refused_body::Slot>>,
     /// Which version of a session doc each participant has seen WHOLE —
     /// `(session, participant, slug)` → the doc's `updated_at` as of that read
     /// or write, with how many leading lines of a too-long doc were read in
@@ -1090,6 +1093,7 @@ impl SignalingBridge {
             released_halts: std::sync::Mutex::new(HashMap::new()),
             relay_min_gap_secs: std::sync::atomic::AtomicU64::new(peer_relay::RELAY_MIN_GAP.as_secs()),
             session_projects: Mutex::new(HashMap::new()),
+            refused_bodies: Default::default(),
             doc_seen: Mutex::new(HashMap::new()),
             cl_write_log: std::sync::Mutex::new(HashMap::new()),
             digest_cursor: std::sync::Mutex::new(HashMap::new()),
@@ -2125,6 +2129,7 @@ impl SignalingBridge {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|k, _| !k.starts_with(&format!("{session_id}:")));
+        self.refused_bodies.lock().unwrap().retain(|(sid, _), _| sid != session_id);
         // What each participant had seen of the session's docs (feedback #102)
         // dies with the session, from memory and, under the same lock, from
         // the store.
@@ -3851,6 +3856,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(format!("{s}:hands"), "tok".into());
+            b.keep_body(
+                (s.into(), "hands".into()),
+                refused_body::Destination::Library { project: "example".into(), file: "notes.md".into() },
+                refused_body::Source::Text("draft".into()), None,
+            ).unwrap();
             b.doc_seen.lock().await.insert(
                 (s.into(), "hands".into(), "plan".into()),
                 session_docs::DocSeen { version: "v".into(), covered_to: usize::MAX },
@@ -3960,6 +3970,9 @@ mod tests {
         check!("running_gates", b.running_gates.lock().unwrap(), |m, s| {
             m.keys().any(|(k, _)| k == s)
         });
+        check!("refused_bodies", b.refused_bodies.lock().unwrap(), |m, s| {
+            m.keys().any(|(k, _)| k == s)
+        });
         check!("doc_seen", b.doc_seen.lock().await, |m, s| {
             m.keys().any(|(k, _, _)| k == s)
         });
@@ -3982,7 +3995,8 @@ mod tests {
         // 20 with `work_hold_locks` (the session meeting's hold, 2026-11-01),
         // 22 with `awaiting_marks` (feedback #263) and `review_reads` (#157),
         // both 2026-12-25, 23 with `failing` (2026-12-27).
-        assert_eq!(report.len(), 23, "a map was dropped from this test's sweep");
+        // 24 with refused_bodies (#288).
+        assert_eq!(report.len(), 24, "a map was dropped from this test's sweep");
         let undrained: Vec<&str> = report
             .iter()
             .filter(|(_, doomed, _)| *doomed)

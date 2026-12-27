@@ -488,21 +488,23 @@ impl Storage {
         .is_some())
     }
 
-    /// Record that `slug` was promoted to the Context Library as `to`
-    /// (`<project>/<file path>`; 0095, feedback #73). Set by
-    /// `cl_write_file(session_doc:)` after its write; the close recap lists the
-    /// custom documents still unpromoted.
-    pub async fn mark_session_document_promoted(&self, session_id: &str, slug: &str, to: &str) -> Result<()> {
+    /// Mark only the version copied. A retry can arrive long after the
+    /// original read, even after a delete and recreation under the same slug.
+    pub async fn mark_session_document_promoted(&self, doc: &SessionDocument, to: &str) -> Result<()> {
         sqlx::query(
-            "UPDATE session_documents SET promoted_to = ?, promoted_at = ? WHERE session_id = ? AND slug = ?",
+            "UPDATE session_documents SET promoted_to = ?, promoted_at = ? \
+             WHERE session_id = ? AND slug = ? AND id = ? AND updated_at = ? AND body = ?",
         )
         .bind(to)
         .bind(now_utc())
-        .bind(session_id)
-        .bind(slug)
+        .bind(&doc.session_id)
+        .bind(&doc.slug)
+        .bind(doc.id)
+        .bind(&doc.updated_at)
+        .bind(&doc.body)
         .execute(&self.pool)
         .await
-        .with_context(|| format!("marking session doc {session_id}/{slug} promoted to {to}"))?;
+        .context("marking a session document promoted")?;
         Ok(())
     }
 

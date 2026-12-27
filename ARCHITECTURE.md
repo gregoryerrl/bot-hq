@@ -4340,6 +4340,15 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   check the row again inside the transaction that archives and writes it.
   An edit recomputes the match on conflict for up to three attempts. A
   replacement stops on conflict so the writer can read the changed text.
+  On a stale or racing replacement, `session_doc_write` gives the writer a
+  short `retry` name. So does `cl_write_file` when a replacement trips the
+  shrink or dropped-lines guard. The bridge keeps only the latest refused
+  body across both tools per session and participant, in memory, outside
+  search and the event journal. A restart, session teardown or one hour
+  clears it. A retry claims it once for the same destination and runs the
+  normal checks again. Another such refusal retains the original deadline.
+  A copied session document is marked promoted only if the row, timestamp
+  and body still match the version copied.
   `session_doc_write` can take its
   body from a file (`content_path`, 256 KiB); `cl_write_file(session_doc:)`
   copies a doc to the Context Library byte for byte. Every write stamps

@@ -4,6 +4,7 @@
 //! standing up hyper.
 
 use crate::policy::{ViolationKind, ViolationOutcome};
+use crate::signaling::bridge::refused_body::{Destination, RefusedReplace, Source};
 use crate::signaling::bridge::{ApprovalContext, SignalingBridge};
 use crate::signaling::protocol::*;
 use crate::signaling::response::{internal_err_no_prefix, render_atoms, result_json};
@@ -691,6 +692,52 @@ async fn refuse_gated_tool(
 /// What a reviewer is told when its own co-doc write withdrew its vote.
 const VOTE_WITHDRAWN_NOTE: &str = "your own phase vote was withdrawn by this write: review notes \
      changed after you voted. Cast it again with advance_phase if it still stands";
+
+/// A retry supplies only the input bytes. Routing, guards, masking and
+/// confirmation flags still come from this call and the current caller.
+struct Replacement<'a> {
+    writer: (String, String),
+    destination: Destination,
+    retry: Option<&'a str>,
+}
+
+impl<'a> Replacement<'a> {
+    fn new(caller: &CallerIdentity, destination: Destination, args: &'a Value) -> Result<Self, JsonRpcError> {
+        let retry = match args.get("retry") {
+            None => None,
+            Some(Value::String(name)) if !["body", "content", "content_path", "session_doc"].iter().any(|k| args.get(k).is_some())
+                && args.get("mode").is_none_or(|m| m == "replace") => Some(name.as_str()),
+            _ => return Err(JsonRpcError::new(JsonRpcError::INVALID_PARAMS,
+                "retry requires replace mode and no other body source")),
+        };
+        Ok(Self { writer: (caller.session_id.clone(), caller.agent.clone()), destination, retry })
+    }
+
+    fn claim(&self, bridge: &SignalingBridge, name: &str) -> Result<Source, JsonRpcError> {
+        bridge.claim_body(&self.writer, &self.destination, name).ok_or_else(|| {
+            JsonRpcError::new(JsonRpcError::INVALID_PARAMS, "No such unused retry for this writer and destination.")
+        })
+    }
+
+    fn error(self, bridge: &Arc<SignalingBridge>, source: Source, error: anyhow::Error, code: i32) -> JsonRpcError {
+        // Preserve the original diagnostics. Only the ordinary document
+        // write reports the full cause chain.
+        let mut message = if code == JsonRpcError::INVALID_PARAMS {
+            format!("{error:#}")
+        } else {
+            error.to_string()
+        };
+        if error.is::<RefusedReplace>() {
+            if let Some(name) = bridge.keep_body(self.writer, self.destination, source, self.retry) {
+                message.push_str(&format!(
+                    " To reuse the same text for this replacement, pass retry: \"{name}\" as the only body source. \
+                     Only your latest refused text is kept, for up to one hour from the first refusal. Use or restart clears it."
+                ));
+            }
+        }
+        JsonRpcError::new(code, message)
+    }
+}
 
 /// Where a session-doc write or edit lands for one caller.
 enum DocTarget {
@@ -1730,30 +1777,6 @@ async fn call_tool(
             // Reject before routing or a diagnostic can quote the name.
             SignalingBridge::check_agent_doc_name(&slug, &caller.agent)
                 .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, e.to_string()))?;
-            // `body` inline, or `content_path`: a body that already exists on
-            // disk (feedback #71 / #77) — a test log the reviewer should be
-            // able to read, a generated table. Exactly one of the two.
-            let body = match (
-                args.get("body").and_then(Value::as_str),
-                args.get("content_path").and_then(Value::as_str),
-            ) {
-                (Some(_), Some(_)) => {
-                    return Err(JsonRpcError::new(
-                        JsonRpcError::INVALID_PARAMS,
-                        "pass either `body` or `content_path`, not both",
-                    ))
-                }
-                (None, None) => {
-                    return Err(JsonRpcError::new(
-                        JsonRpcError::INVALID_PARAMS,
-                        format!("missing `body` (or `content_path` to read the body from a file){}", arrived(&args)),
-                    ))
-                }
-                (Some(b), None) => b.to_string(),
-                (None, Some(path)) => read_content_path(path, DOC_CONTENT_PATH_MAX_BYTES, DOC_CONTENT_PATH_ADVICE)
-                    .await
-                    .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, e))?,
-            };
             let phase = parse_optional_phase(&args)?;
             // Feedback #89 (the user's first slice): `kind: "user_action"` marks
             // a doc the user must act on under their own name. Untagged only —
@@ -1823,7 +1846,6 @@ async fn call_tool(
             // F10: the bridge redacts the body before it is stored; the reply
             // says so, so an agent reading its doc back is not surprised by a
             // marker where it wrote a secret.
-            let redacted = crate::policy::secret_scan::find_redactable(&body).len();
             refuse_a_peers_handoff_doc(bridge, caller, &slug, phase.as_deref()).await?;
             let target = session_doc_target(caller, &slug, phase.as_deref())?;
             if retire {
@@ -1833,12 +1855,40 @@ async fn call_tool(
                     .await
                     .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}")))?;
             }
+            let replacement = Replacement::new(caller, Destination::Doc {
+                slug: slug.clone(), phase: phase.clone(), reviewer_copy: matches!(target, DocTarget::Codoc(_)),
+            }, &args)?;
+            let source = match (
+                replacement.retry,
+                args.get("body").and_then(Value::as_str),
+                args.get("content_path").and_then(Value::as_str),
+            ) {
+                (Some(name), _, _) => replacement.claim(bridge, name)?,
+                (None, Some(_), Some(_)) => {
+                    return Err(JsonRpcError::new(
+                        JsonRpcError::INVALID_PARAMS,
+                        "pass either `body` or `content_path`, not both",
+                    ))
+                }
+                (None, None, None) => {
+                    return Err(JsonRpcError::new(
+                        JsonRpcError::INVALID_PARAMS,
+                        format!("missing `body` (or `content_path` to read the body from a file){}", arrived(&args)),
+                    ))
+                }
+                (None, Some(b), None) => Source::Text(b.to_string()),
+                (None, None, Some(path)) => Source::Text(read_content_path(path, DOC_CONTENT_PATH_MAX_BYTES, DOC_CONTENT_PATH_ADVICE)
+                    .await
+                    .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, e))?),
+            };
+            let body = source.text();
+            let redacted = crate::policy::secret_scan::find_redactable(body).len();
             match target {
                 DocTarget::Codoc(p) => {
                     let written = bridge
-                        .session_doc_write_eyes(&caller.session_id, &p, &body, &caller.agent, append)
+                        .session_doc_write_eyes(&caller.session_id, &p, body, &caller.agent, append)
                         .await
-                        .map_err(internal_err_no_prefix)?;
+                        .map_err(|e| replacement.error(bridge, source, e, JsonRpcError::INTERNAL_ERROR))?;
                     let note = written.vote_withdrawn.then_some(VOTE_WITHDRAWN_NOTE);
                     Ok(ToolCallResult::text(doc_write_reply(written.id, &written.slug, written.previous.as_deref(), redacted, note)))
                 }
@@ -1848,14 +1898,14 @@ async fn call_tool(
                     // the caller last saw it whole is refused with who and when.
                     let (session, writer, phase) = (&caller.session_id, &caller.agent, phase.as_deref());
                     let written = if retire {
-                        bridge.session_doc_write_and_retire(session, writer, &slug, &body, phase, append).await
+                        bridge.session_doc_write_and_retire(session, writer, &slug, body, phase, append).await
                     } else if user_action {
-                        bridge.session_doc_write_for_user(session, writer, &slug, &body, append).await
+                        bridge.session_doc_write_for_user(session, writer, &slug, body, append).await
                     } else {
-                        bridge.session_doc_write_as(session, writer, &slug, &body, phase, append).await.map(|(id, previous)| (id, previous, false))
+                        bridge.session_doc_write_as(session, writer, &slug, body, phase, append).await.map(|(id, previous)| (id, previous, false))
                     };
                     let (id, previous, retired) =
-                        written.map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}")))?;
+                        written.map_err(|e| replacement.error(bridge, source, e, JsonRpcError::INVALID_PARAMS))?;
                     let mut note = retired.then(|| RETIRED_NOTE.to_string());
                     if user_action {
                         bridge.mark_written_as_action(session, &slug, writer, id).await.map_err(internal_err_no_prefix)?;
@@ -2259,36 +2309,31 @@ async fn call_tool(
         "cl_write_file" => {
             let project = arg_required_str(&args, "project")?;
             let file_path = arg_required_str(&args, "file_path")?;
-            // `content` inline; or `content_path`: a body the agent built on
-            // disk (feedback #30 — a 610-line file re-emitted seven times to
-            // change a few lines each); or `session_doc`: one of THIS session's
-            // documents, copied byte for byte (feedback #78 — promoting two
-            // docs at a close meant re-typing 20k characters of TeX by hand,
-            // and nothing could check the copy). Exactly one of the three.
+            let replacement = Replacement::new(caller, Destination::Library {
+                project: project.clone(), file: file_path.clone(),
+            }, &args)?;
             let sources = (
+                replacement.retry,
                 args.get("content").and_then(Value::as_str),
                 args.get("content_path").and_then(Value::as_str),
                 args.get("session_doc").and_then(Value::as_str),
             );
-            // The session doc a `session_doc:` copy came from, marked promoted
-            // once the write lands (0095, feedback #73).
-            let mut promoted_doc: Option<String> = None;
-            let content = match sources {
-                (Some(c), None, None) => c.to_string(),
-                (None, Some(p), None) => {
+            let source = match sources {
+                (Some(name), _, _, _) => replacement.claim(bridge, name)?,
+                (None, Some(c), None, None) => Source::Text(c.to_string()),
+                (None, None, Some(p), None) => {
                     match read_content_path(p, CONTENT_PATH_MAX_BYTES, CL_CONTENT_PATH_ADVICE).await {
-                        Ok(c) => c,
+                        Ok(c) => Source::Text(c),
                         Err(e) => return Ok(ToolCallResult::error(e)),
                     }
                 }
-                (None, None, Some(slug)) => {
-                    promoted_doc = Some(slug.to_string());
+                (None, None, None, Some(slug)) => {
                     match bridge
                         .session_doc_read(&caller.session_id, slug)
                         .await
                         .map_err(internal_err_no_prefix)?
                     {
-                        Some(doc) => doc.body,
+                        Some(doc) => Source::Promotion(Box::new(doc)),
                         None => {
                             return Ok(ToolCallResult::error(format!(
                                 "session_doc `{slug}` is not a document of this session — \
@@ -2297,7 +2342,7 @@ async fn call_tool(
                         }
                     }
                 }
-                (None, None, None) => {
+                (None, None, None, None) => {
                     return Ok(ToolCallResult::error(
                         "missing `content` (or `content_path` to read the body from a file, or \
                          `session_doc` to copy one of this session's documents)"
@@ -2331,21 +2376,24 @@ async fn call_tool(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let promoted_to = format!("{project}/{file_path}");
-            let msg = bridge
+            let result = bridge
                 .cl_write_file_with(
                     caller.session_id.clone(),
                     caller.agent.clone(),
                     project,
                     file_path,
-                    content,
+                    source.text().to_owned(),
                     append,
                     confirm_shrink,
                     confirm_overwrite,
                 )
-                .await
-                .map_err(internal_err_no_prefix)?;
-            if let Some(slug) = promoted_doc {
-                bridge.mark_session_doc_promoted(&caller.session_id, &slug, &promoted_to).await;
+                .await;
+            let msg = match result {
+                Ok(msg) => msg,
+                Err(e) => return Err(replacement.error(bridge, source, e, JsonRpcError::INTERNAL_ERROR)),
+            };
+            if let Source::Promotion(doc) = source {
+                bridge.mark_session_doc_promoted(&doc, &promoted_to).await;
             }
             Ok(ToolCallResult::text(msg))
         }
@@ -4235,9 +4283,9 @@ mod tests {
         }
         storage.upsert_session_document("s1", "restart-game", "A command for the user", None).await.unwrap();
         storage.set_session_document_kind("s1", "restart-game", Some(crate::storage::DOC_KIND_USER_ACTION)).await.unwrap();
-        storage.mark_session_document_promoted("s1", "promoted-notes", "bot-hq/notes.md").await.unwrap();
+        storage.mark_session_document_promoted(&storage.session_document_by_slug("s1", "promoted-notes").await.unwrap().unwrap(), "bot-hq/notes.md").await.unwrap();
         // Promoted, then changed: its library copy is out of date (EYES).
-        storage.mark_session_document_promoted("s1", "stale-copy", "bot-hq/stale.md").await.unwrap();
+        storage.mark_session_document_promoted(&storage.session_document_by_slug("s1", "stale-copy").await.unwrap().unwrap(), "bot-hq/stale.md").await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         storage.upsert_session_document("s1", "stale-copy", "copied, then changed again", None).await.unwrap();
         let mut sub = bridge.subscribe();
@@ -5289,20 +5337,24 @@ mod tests {
             .cl_write_file("s-b".into(), "hands".into(), "bot-hq".into(), "eod.md".into(), "- theirs\n".into(), true, false)
             .await
             .unwrap();
-        let replace = |confirm: Option<bool>, id: i64| {
-            let mut args = json!({"project": "bot-hq", "file_path": "eod.md", "content": "- mine, redrafted\n"});
-            if let Some(c) = confirm {
-                args["confirm_overwrite"] = json!(c);
-            }
-            req("tools/call", json!({"name": "cl_write_file", "arguments": args}), id)
-        };
+        let args = json!({"project": "bot-hq", "file_path": "eod.md", "content": "- mine, redrafted\n"});
+        let replace = req("tools/call", json!({"name": "cl_write_file", "arguments": args}), 1);
         // A bridge refusal comes back as a JSON-RPC error carrying its text.
-        let Err(refusal) = dispatch(replace(None, 1), &caller(), &bridge).await else {
+        let Err(refusal) = dispatch(replace, &caller(), &bridge).await else {
             panic!("the replace guard refuses a drop the caller did not confirm");
         };
         assert!(refusal.message.contains("\"- theirs\" — hands, s-b"), "got: {refusal:?}");
 
-        let res = dispatch(replace(Some(true), 2), &caller(), &bridge).await.unwrap().unwrap();
+        let name = retry_name(&refusal.message);
+        let mut retry = json!({"project":"bot-hq","file_path":"eod.md","retry":name});
+        let mut revoked = caller();
+        revoked.capabilities = eyes_caller().capabilities;
+        let denied = tool(&bridge, revoked, "cl_write_file", retry.clone()).await.unwrap();
+        assert!(denied.contains("write_context_library"), "{denied:?}");
+        let again = tool(&bridge, caller(), "cl_write_file", retry.clone()).await.unwrap_err();
+        assert_eq!(retry_name(&again.message), name);
+        retry["confirm_overwrite"] = json!(true);
+        let res = dispatch(req("tools/call", json!({"name":"cl_write_file","arguments":retry}), 2), &caller(), &bridge).await.unwrap().unwrap();
         let v = serde_json::to_value(&res).unwrap();
         let text = v["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("replaced"), "got: {text}");
@@ -7063,6 +7115,94 @@ mod tests {
         write(eyes_caller(), "handoff-after-compact").await.expect("not a handoff doc");
     }
 
+    fn retry_name(message: &str) -> &str {
+        message.split_once("retry: \"").unwrap_or_else(|| panic!("{message}")).1.split('"').next().unwrap()
+    }
+
+    #[tokio::test]
+    async fn refused_body_retry_requires_the_same_writer_destination_and_whole_read() {
+        let (bridge, storage) = two_role_session().await;
+        bridge.session_doc_save_custom("s1", "draft", "original").await.unwrap();
+        let write = |who, args| tool(&bridge, who, "session_doc_write", args);
+        let refuse = |body: &str| write(caller(), json!({"slug":"draft","body":body}));
+        let old = refuse("superseded").await.unwrap_err();
+        let err = refuse(crate::policy::secret_scan::CANARY_ASSIGNMENT).await.unwrap_err();
+        let name = retry_name(&err.message);
+        let retry = json!({"slug":"draft","retry":name});
+        let mut other = caller();
+        other.session_id = "other".into();
+        for (who, args) in [
+            (other, retry.clone()), (eyes_caller(), retry.clone()),
+            (caller(), json!({"slug":"other","retry":name})),
+            (caller(), json!({"slug":"draft","retry":name,"body":"another"})),
+            (caller(), json!({"slug":"draft","retry":name,"mode":"append"})),
+            (caller(), json!({"slug":"draft","retry":retry_name(&old.message)})),
+        ] {
+            write(who, args).await.unwrap_err();
+        }
+        let blind = write(caller(), retry.clone()).await.unwrap_err();
+        assert_eq!(retry_name(&blind.message), name);
+        assert_eq!(doc_body(&storage, "draft").await.unwrap(), "original");
+        tool(&bridge, caller(), "session_doc_read", json!({"slug":"draft"})).await.unwrap();
+        let (one, two) = tokio::join!(write(caller(), retry.clone()), write(caller(), retry.clone()));
+        assert_ne!(one.is_ok(), two.is_ok(), "{one:?} {two:?}");
+        assert_eq!(doc_body(&storage, "draft").await.unwrap(), crate::policy::secret_scan::CANARY_REDACTED);
+        write(caller(), retry).await.unwrap_err();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_body_retry_covers_a_race_after_the_read() {
+        let (bridge, storage) = two_role_session().await;
+        let write = |args| tool(&bridge, caller(), "session_doc_write", args);
+        write(json!({"slug":"draft","body":"before"})).await.unwrap();
+        let other = storage.clone();
+        bridge.at("before guarded document write", move || {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(
+                    other.write_session_document("s1", "draft", "intervening", None, Some("another"))
+                ).unwrap();
+            });
+        });
+        let err = write(json!({"slug":"draft","body":"after"})).await.unwrap_err();
+        let retry = json!({"slug":"draft","retry":retry_name(&err.message)});
+        write(retry.clone()).await.unwrap_err();
+        assert_eq!(doc_body(&storage, "draft").await.unwrap(), "intervening");
+        tool(&bridge, caller(), "session_doc_read", json!({"slug":"draft"})).await.unwrap();
+        write(retry).await.unwrap();
+        assert_eq!(doc_body(&storage, "draft").await.unwrap(), "after");
+    }
+
+    #[tokio::test]
+    async fn refused_body_retry_promotes_only_the_source_version_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cl = tmp.path().join("library/projects/bot-hq");
+        std::fs::create_dir_all(&cl).unwrap();
+        let bridge = SignalingBridge::new_with(None, Some(tmp.path().to_owned()));
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        storage.upsert_project("bot-hq", "bot-hq", None, None, None).await.unwrap();
+        storage.create_session("s1", "t", None).await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        for slug in ["fresh", "changed"] {
+            std::fs::write(cl.join(slug), "old text that is much longer").unwrap();
+            bridge.session_doc_save_custom("s1", slug, "copy").await.unwrap();
+            let write = |args| tool(&bridge, caller(), "cl_write_file", args);
+            let err = write(json!({"project":"bot-hq","file_path":slug,"session_doc":slug})).await.unwrap_err();
+            let name = retry_name(&err.message);
+            let mut retry = json!({"project":"bot-hq","file_path":slug,"retry":name});
+            assert!(write(retry.clone()).await.unwrap_err().message.contains("confirm_shrink"));
+            if slug == "changed" {
+                bridge.session_doc_save_custom("s1", slug, "latest").await.unwrap();
+            }
+            retry["confirm_shrink"] = json!(true);
+            retry["confirm_overwrite"] = json!(true);
+            write(retry.clone()).await.unwrap();
+            assert_eq!(std::fs::read_to_string(cl.join(slug)).unwrap(), "copy");
+            let doc = storage.session_document_by_slug("s1", slug).await.unwrap().unwrap();
+            assert_eq!(doc.promoted_to.is_some(), slug == "fresh");
+            write(retry).await.unwrap_err();
+        }
+    }
+
     /// Feedback #102: a replace of a doc someone ELSE changed since the caller
     /// last saw it whole is refused — naming who and when — and a whole read
     /// (session_doc_read with no part, a search reply carrying the body, or
@@ -7097,7 +7237,7 @@ mod tests {
         let err = write(caller(), "1. ship it?\n2. defer?\n3. close?\n4. push?", "replace").await.unwrap_err();
         assert_eq!(err.code, JsonRpcError::INVALID_PARAMS);
         assert!(err.message.contains("`decisions-needed` was changed by the user at "), "{}", err.message);
-        assert!(err.message.contains("text was not kept") && err.message.contains("content_path"), "what became of the refused text: {}", err.message);
+        assert!(err.message.contains("retry: \""), "what became of the refused text: {}", err.message);
         assert!(err.message.contains("after the version you last saw whole") && err.message.contains("Nothing was changed"), "{}", err.message);
         let live = storage.session_document_by_slug("s1", "decisions-needed").await.unwrap().unwrap();
         assert!(live.body.contains("yes") && live.last_writer.as_deref() == Some("user"), "{live:?}");

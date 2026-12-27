@@ -764,7 +764,7 @@ impl SignalingBridge {
             if !writer.is_empty() {
                 if let Some(current) = &current {
                     if let Some(refusal) = self.replace_refusal(session_id, writer, key, current).await {
-                        anyhow::bail!("{refusal}");
+                        anyhow::bail!(super::refused_body::RefusedReplace(refusal));
                     }
                 }
             }
@@ -773,7 +773,9 @@ impl SignalingBridge {
             let Some((written, previous, retired)) = storage.replace_document_if_current(
                 session_id, key, current.as_ref(), body, phase, writer, retire.then_some(USER_WRITER), Some(cap),
             ).await? else {
-                anyhow::bail!("Document `{key}` changed during the replace. Read it again. Nothing was changed.");
+                anyhow::bail!(super::refused_body::RefusedReplace(format!(
+                    "Document `{key}` changed during the replace. Read it again. Nothing was changed."
+                )));
             };
             if !writer.is_empty() {
                 self.note_doc_seen_whole(session_id, writer, &written).await;
@@ -1006,8 +1008,7 @@ impl SignalingBridge {
         Some(format!(
             "{what}. Nothing was changed. Read it whole first (session_doc_read with no lines, grep or \
              heading; a too-long doc is read whole in line ranges from 1 to its end), then write again — \
-             or change only your part with session_doc_edit, or add to it with mode: \"append\". This call's \
-             text was not kept: save it to a file now, and the next call takes it with content_path.",
+             or change only your part with session_doc_edit, or add to it with mode: \"append\".",
         ))
     }
 
@@ -1119,10 +1120,10 @@ impl SignalingBridge {
 
     /// Record that `slug` was promoted to the Context Library as `to` (0095,
     /// feedback #73). Best-effort: the CL write already landed.
-    pub async fn mark_session_doc_promoted(&self, session_id: &str, slug: &str, to: &str) {
+    pub async fn mark_session_doc_promoted(&self, doc: &crate::storage::SessionDocument, to: &str) {
         let Some(storage) = self.storage.lock().await.clone() else { return };
-        if let Err(e) = storage.mark_session_document_promoted(session_id, slug, to).await {
-            tracing::warn!(?e, session_id, slug, "marking a session doc promoted");
+        if let Err(e) = storage.mark_session_document_promoted(doc, to).await {
+            tracing::warn!(?e, session_id = doc.session_id, slug = doc.slug, "marking a session doc promoted");
         }
     }
 
@@ -1310,7 +1311,12 @@ impl SignalingBridge {
                 session_id, &slug, current.as_ref(), &composed, Some(phase), author_slug, None,
                 (!append).then_some(MAX_DOC_ARCHIVES),
             ).await? else {
-                anyhow::ensure!(append && attempts < 3, "Review document `{slug}` changed during the write. Read it again. Nothing was changed.");
+                if !append {
+                    anyhow::bail!(super::refused_body::RefusedReplace(format!(
+                        "Review document `{slug}` changed during the write. Read it again. Nothing was changed."
+                    )));
+                }
+                anyhow::ensure!(attempts < 3, "Review document `{slug}` changed during the write. Read it again. Nothing was changed.");
                 continue;
             };
             if mark_seen {

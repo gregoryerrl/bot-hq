@@ -724,11 +724,15 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     },
                     "body": {
                         "type": "string",
-                        "description": "The document body, free-form markdown / text. Give either this or content_path."
+                        "description": "Markdown or text. Give exactly one of body, content_path or retry."
+                    },
+                    "retry": {
+                        "type": "string",
+                        "description": "Name from a refused replace of this target. Reuses only the text, for up to one hour."
                     },
                     "content_path": {
                         "type": "string",
-                        "description": "Absolute path of a UTF-8 file on this machine whose text is the body (at most 256 KiB, checked before it is read). Use it for a body that already exists on disk instead of re-emitting it — the output of a run a reviewer should be able to check (`evidence-suite` from a test log), a generated table. Give either this or body."
+                        "description": "Absolute path of a UTF-8 file (at most 256 KiB), e.g. a test log or generated table."
                     },
                     "phase": {
                         "type": "string",
@@ -1034,7 +1038,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
         },
         ToolDescriptor {
             name: "cl_write_file",
-            description: gated_by("cl_write_file", "Write a project-scoped Context Library file. Default mode replaces the ENTIRE file; mode:\"append\" adds content to the end instead (no read-modify-write needed). For a small correction inside an existing file use `cl_edit_file` instead — it changes the passage in place without re-emitting the file, and an append that contradicts an earlier line leaves the stale claim standing above its correction. The body is `content` inline; or `content_path`: an absolute path on this machine whose UTF-8 text becomes the body — build a large or mechanically produced body on disk (a script, a `sed` over a copy) and hand over the path instead of re-typing it; or `session_doc`: the slug of one of this session's documents, copied byte for byte — the way to promote a session doc. Direct write: missing subfolders are created within an existing project CL root (if the root is missing, create/register its folder in Context Library first), the write is atomic, the index rescans automatically (registering a missing project without replacing its metadata), and every write is snapshotted into the library's local git history as its own commit, named for your session — the reply names the snapshot's short sha (record THAT as your rollback point, never `git log -1 -- <path>`) and which lines changed, says `no new snapshot` when the content was already there, and says `NO SNAPSHOT TAKEN` loudly when versioning failed. Replacing a file with empty or >50%-smaller content is refused unless confirm_shrink:true (accidental-truncation guard — pass it when a prune is intentional). A replace that would drop lines ANOTHER writer added since your session last wrote the whole file is refused with those lines listed, unless confirm_overwrite:true (a co-written file — read it right before you replace it, or change only your part with cl_edit_file). Also lifts the session's close-out learnings gate. bot-hq-owned _globals system files (custom-instructions.md, custom-general-rules.md, anything under _globals/agents/) are refused; so is a file the library marks agent-invisible; bodies over 1 MiB are refused. If indexing fails after saving, the error says written but NOT indexed and retains the saved bytes and snapshot status: retry cl_rescan, not the write/append. Only successful indexing lifts the close-out learnings gate. A successful write also pushes the library to its private remote, detached and fail-open."),
+            description: gated_by("cl_write_file", "Write a project-scoped Context Library file. Default mode replaces the ENTIRE file; mode:\"append\" adds content to the end instead (no read-modify-write needed). For a small correction inside an existing file use `cl_edit_file` instead — it changes the passage in place without re-emitting the file, and an append that contradicts an earlier line leaves the stale claim standing above its correction. Give `content` inline, `content_path` for a UTF-8 file, `session_doc` to copy a session document, or `retry` for a refused replacement. Direct write: missing subfolders are created within an existing project CL root (if the root is missing, create/register its folder in Context Library first), the write is atomic, the index rescans automatically (registering a missing project without replacing its metadata), and every write is snapshotted into the library's local git history as its own commit, named for your session — the reply names the snapshot's short sha (record THAT as your rollback point, never `git log -1 -- <path>`) and which lines changed, says `no new snapshot` when the content was already there, and says `NO SNAPSHOT TAKEN` loudly when versioning failed. Replacing a file with empty or >50%-smaller content is refused unless confirm_shrink:true (accidental-truncation guard — pass it when a prune is intentional). A replace that would drop lines ANOTHER writer added since your session last wrote the whole file is refused with those lines listed, unless confirm_overwrite:true (a co-written file — read it right before you replace it, or change only your part with cl_edit_file). Also lifts the session's close-out learnings gate. bot-hq-owned _globals system files (custom-instructions.md, custom-general-rules.md, anything under _globals/agents/) are refused; so is a file the library marks agent-invisible; bodies over 1 MiB are refused. If indexing fails after saving, the error says written but NOT indexed and retains the saved bytes and snapshot status: retry cl_rescan, not the write/append. Only successful indexing lifts the close-out learnings gate. A successful write also pushes the library to its private remote, detached and fail-open."),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1048,15 +1052,19 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     },
                     "content": {
                         "type": "string",
-                        "description": "The body to write. mode \"replace\": the full new file. mode \"append\": just the addition — it lands at the end of the existing file after a blank line. Give exactly one of content, content_path and session_doc."
+                        "description": "Full replacement or text to append after a blank line. Give exactly one of content, content_path, session_doc or retry."
+                    },
+                    "retry": {
+                        "type": "string",
+                        "description": "Name from a refused replace of this target. Reuses only the text, for up to one hour."
                     },
                     "content_path": {
                         "type": "string",
-                        "description": "Absolute path of a UTF-8 file on this machine whose text is the body (at most 1 MiB, checked before it is read). Use it for a body you built on disk instead of re-emitting it. Give exactly one of content, content_path and session_doc."
+                        "description": "Absolute path of a UTF-8 file (at most 1 MiB)."
                     },
                     "session_doc": {
                         "type": "string",
-                        "description": "Slug of one of THIS session's documents (session_doc_search lists them): its body becomes the file's body, byte for byte. This is how a session doc is promoted to the CL — a reviewer's handoff, an approved draft — without re-typing it. Give exactly one of content, content_path and session_doc."
+                        "description": "Slug of a document of this session to promote byte for byte."
                     },
                     "mode": {
                         "type": "string",

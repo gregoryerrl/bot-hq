@@ -594,7 +594,8 @@ impl SignalingBridge {
             // An edit that deletes more than half the file is the same accident
             // shape as a partial replace, and takes the same flag to confirm.
             if !confirm_shrink && matches!(done, Done::Replaced | Done::Edited { .. }) {
-                assert_not_suspicious_shrink(&target, &fp, &final_content)?;
+                assert_not_suspicious_shrink(&target, &fp, &final_content)
+                    .map_err(|e| super::refused_body::RefusedReplace(e.to_string()))?;
             }
             // Both advisories compare against the pre-write body; neither ever
             // blocks the write.
@@ -641,7 +642,7 @@ impl SignalingBridge {
                     &final_content,
                 );
                 if !dropped.is_empty() {
-                    anyhow::bail!("{}", replace_guard_refusal(&fp, &dropped));
+                    anyhow::bail!(super::refused_body::RefusedReplace(replace_guard_refusal(&fp, &dropped)));
                 }
             }
             atomic_write(&target, &final_content)?;
