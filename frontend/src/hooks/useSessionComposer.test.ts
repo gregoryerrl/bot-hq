@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { StageDeliverySync } from "../Providers";
 import { ChatInput } from "../components/ChatInput";
 import { useSessionComposer } from "./useSessionComposer";
 import type { StagedRead, StagedResponseView } from "../lib/bindings";
@@ -401,6 +402,7 @@ describe("useSessionComposer", () => {
             createElement(
               QueryClientProvider,
               { client },
+              createElement(StageDeliverySync, { key: "d" }),
               page && createElement("section", { key: "p", "aria-label": "page" }, createElement(Page)),
               station &&
                 createElement(
@@ -428,6 +430,15 @@ describe("useSessionComposer", () => {
           stage: (where: string) =>
             fireEvent.click(within(view.getByRole("region", { name: where })).getByRole("button", { name: /^Stage/ })),
           staged: () => waitFor(() => expect(shows("page")).toEqual(["later", true])),
+          /** The turn ends: the slot goes, whole, and the window hears of it. */
+          deliver: async (choice_ids: string[]) => {
+            slot = null;
+            named += 1;
+            const heard = mockListen.mock.calls.filter(([event]) => event === "session:stage_delivered");
+            expect(heard).toHaveLength(1);
+            act(() => heard[0]![1]({ event: "session:stage_delivered", id: 0, payload: { session_id: "s-one", choice_ids } }));
+            await settled();
+          },
         };
       };
 
@@ -470,6 +481,39 @@ describe("useSessionComposer", () => {
         expect(slot).toBeNull();
         expect(at.shows("page")).toEqual(["later", false]);
         expect(localStorage.getItem(draft)).toBe("later");
+      });
+
+      it.each([
+        ["open", true],
+        ["opened after the delivery", false],
+      ])("keeps the words when the answers beside them are delivered later: the page is %s", async (_, page) => {
+        slot = { text: "later", picks: [pick("c-1", "No")] };
+        tray("c-1");
+        const at = open({ page, station: true });
+        if (page) await at.staged();
+        await at.takeBack();
+        at.show({ page, station: false });
+        await settled();
+        expect(slot).toEqual({ text: "", picks: [pick("c-1", "No")] });
+        expect(localStorage.getItem(draft)).toBe("later");
+        if (page) expect(at.shows("page")).toEqual(["later", true]);
+        await at.deliver(["c-1"]);
+        expect(localStorage.getItem(draft)).toBe("later");
+        expect(store().staged).toEqual({});
+        at.show({ page: true, station: false });
+        await settled();
+        expect(at.shows("page")).toEqual(["later", false]);
+      });
+
+      it("clears the page's box and draft at the delivery of a message with its answers", async () => {
+        slot = { text: "later", picks: [pick("c-1", "No")] };
+        tray("c-1");
+        const at = open();
+        await at.staged();
+        localStorage.setItem(draft, "later");
+        await at.deliver(["c-1"]);
+        expect(localStorage.getItem(draft)).toBeNull();
+        expect(at.shows("page")).toEqual(["", false]);
       });
 
       it("makes them the page's draft where neither stands any more, before one that is there", async () => {

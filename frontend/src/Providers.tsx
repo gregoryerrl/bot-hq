@@ -64,7 +64,10 @@ export function StageDeliverySync() {
     const key = ["get_staged_response", { sessionId }];
     // The cache can still be empty when the ring took the stage immediately.
     // Check the press's result in turn, even if its reply came after this event.
-    const empty = client.getQueryData(key) === null;
+    const known = client.getQueryData<StagedResponseView | null>(key);
+    const empty = known === null;
+    // Answers alone took no words along: a draft beside them was not sent.
+    const answersOnly = !!known && !known.text.trim();
     void inTurn(sessionId, async () => {
       const slot = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
       await client.cancelQueries({ queryKey: key });
@@ -75,7 +78,7 @@ export function StageDeliverySync() {
       if (!slot && ours) markBox(sessionId, false);
       // ChatInput itself drops the draft key once the press succeeds.
       const current = draft();
-      const clearBox = !slot && (!empty || !!ours) && before === returned() && attachments === files()
+      const clearBox = !slot && !answersOnly && (!empty || !!ours) && before === returned() && attachments === files()
         && (words === current || (!!ours && current === null));
       if (clearBox) {
         localStorage.removeItem(draftKeyFor(sessionId));

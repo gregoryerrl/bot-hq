@@ -118,7 +118,8 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
   const [movedTick, setMovedTick] = useState(0);
   const shown = useRef<{ sessionId: string; id: string | null } | null>(null);
   useEffect(() => {
-    if (stagedResp) shown.current = { sessionId, id: stagedResp.id ?? null };
+    // Answers left without a message put no words into the box.
+    if (stagedResp?.text.trim()) shown.current = { sessionId, id: stagedResp.id ?? null };
   }, [sessionId, stagedResp]);
   const gone = useTrayStaging((s) => s.gone[sessionId]);
   useEffect(() => {

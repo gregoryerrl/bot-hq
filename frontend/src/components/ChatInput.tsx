@@ -414,7 +414,8 @@ export function ChatInput({
   }, [deliveredTick]);
   // Rehydrate the box from the backend's staged content (a reload while
   // staged). Only while staged — the box is readOnly then, so this can never
-  // fight the user's typing.
+  // fight the user's typing. Only with words: answers staged without a message
+  // leave what stands here, which was not sent (R166-F1).
   //
   // This effect is CORRECT and is not what refilled the box after a delivery:
   // its deps are `[staged, stagedText]`, and during the post-delivery window
@@ -423,7 +424,7 @@ export function ChatInput({
   // the delivered message was genuinely re-staged behind it; see the re-stage
   // effect in `SessionView`.
   useEffect(() => {
-    if (staged && stagedText != null && stagedText !== value) {
+    if (staged && stagedText?.trim() && stagedText !== value) {
       setValue(stagedText);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
