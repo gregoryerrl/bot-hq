@@ -756,6 +756,8 @@
 .relay .rl-atclose ul { max-height: 40vh; overflow-x: hidden; overflow-y: auto; list-style: none; margin: 2px 0 0; padding: 0 0 0 12px; color: var(--text); }
 .relay .rl-atclose li { overflow-wrap: anywhere; }
 .relay .rl-meter { margin: 4px 0; color: var(--text); }
+.relay .rl-meter .rl-reading { display: block; background: none; }
+.relay .rl-reading > span { margin-left: 0; font-weight: 700; }
 .relay .rl-newsession { margin-left: 10px; }
 
 /* Day and the journal. */

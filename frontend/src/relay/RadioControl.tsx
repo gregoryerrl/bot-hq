@@ -8,7 +8,8 @@ import { useTauriQuery } from "../hooks/useInvoke";
 import { HALT_REFRESH_MS } from "../hooks/useSessionHalts";
 import type { ContextReadingView, SessionDocumentView, SessionTrayView } from "../lib/bindings";
 import { authorLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
-import { useContextStore } from "../stores/context";
+import { useResized } from "../hooks/useResized";
+import { useContextStore, type AgentContext } from "../stores/context";
 import { OnlyYouOf } from "./CardRow";
 import { rowToTop } from "./inView";
 import { newestHaltFirst } from "./model";
@@ -93,6 +94,17 @@ export function RadioLog({ station }: { station: Station }) {
   );
 }
 
+function Reading({ reading, name, recorded }: { reading: AgentContext; name: string; recorded?: string }) {
+  const at = recorded ?? reading.receivedAt;
+  return (
+    <span className="rl-skin rl-reading">
+      <ContextMeter context={reading} name={name} />
+      {reading.compactsAt ? " of the way to its compaction" : " of its context window"}
+      {at && <small>{recorded ? "Recorded " : "Received "}<When at={at} /></small>}
+    </span>
+  );
+}
+
 /** The live meter starts empty at each start of bot-hq and fills when a turn
  *  ends. Until then: the last reading on record, with its time, or why there
  *  is none. */
@@ -111,13 +123,11 @@ function StoredReading({ sessionId, slug, name }: { sessionId: string; slug: str
     );
   }
   return (
-    <>
-      <ContextMeter context={{ usedTokens: last.used_tokens, contextWindow: last.reported_window, compactsAt: last.compacts_at }} name={name} />
-      <span>
-        {" at the end of its last turn, "}
-        <When at={last.created_at} />
-      </span>
-    </>
+    <Reading
+      reading={{ usedTokens: last.used_tokens, contextWindow: last.reported_window, compactsAt: last.compacts_at }}
+      name={name}
+      recorded={last.created_at}
+    />
   );
 }
 
@@ -239,13 +249,15 @@ export function RadioControl({ station, above }: { station: Station; above: stri
   const drivers = participants.filter((p) => station.slugs.includes(p.slug));
   const handoffs = (docs.data ?? []).filter((d) => station.slugs.some((s) => d.slug === `handoff-${s}`));
 
+  // A new reading can move Pause and the controls of every session below.
+  const meter = useRef<HTMLElement>(null);
+  const [height, setHeight] = useState(0);
+  useResized(meter, () => setHeight(meter.current?.offsetHeight ?? 0));
+  const position = `${above} ${height}`;
+
   return (
     <div className="rl-rscroll">
-      {/* Keyed: a Close confirmation opened on one station must not carry
-          over to the next station's session. */}
-      <SessionControls key={sessionId} sessionId={sessionId} noun="Driver session" title={station.title} beside={above} />
-      <SessionsUnder place={station} own={sessionId} above={above} />
-      <section className="rl-record" aria-label="Context">
+      <section className="rl-record" aria-label="Context" ref={meter}>
         <h3>Context</h3>
         {drivers.length === 0 && <p className="rl-empty">Reading its roster…</p>}
         {drivers.map((p) => {
@@ -255,7 +267,7 @@ export function RadioControl({ station, above }: { station: Station; above: stri
             <p key={p.slug} className="rl-meter">
               {name}
               {reading ? (
-                <ContextMeter context={reading} name={name} />
+                <Reading reading={reading} name={name} />
               ) : (
                 <StoredReading sessionId={sessionId} slug={p.slug} name={name} />
               )}
@@ -263,6 +275,10 @@ export function RadioControl({ station, above }: { station: Station; above: stri
           );
         })}
       </section>
+      {/* Keyed: a Close confirmation opened on one station must not carry
+          over to the next station's session. */}
+      <SessionControls key={sessionId} sessionId={sessionId} noun="Driver session" title={station.title} beside={position} />
+      <SessionsUnder place={station} own={sessionId} above={position} />
       <section className="rl-record" aria-label="Handoff">
         <h3>Handoff</h3>
         {docs.isError && (

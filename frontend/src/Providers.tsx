@@ -376,6 +376,7 @@ function GlobalEventSync() {
         usedTokens: p.used_tokens,
         contextWindow: p.context_window,
         compactsAt: p.compacts_at,
+        receivedAt: new Date().toISOString(),
       });
     },
     [setContext],

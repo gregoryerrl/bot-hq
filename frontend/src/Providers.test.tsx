@@ -117,7 +117,7 @@ describe("Providers — the slot-shaped runtime wire", () => {
     emit("session:agent_context", { ...reading, agent: "hands", compacts_at: 367_000 });
     emit("session:agent_context", { ...reading, agent: "eyes", compacts_at: null });
     const { hands, eyes } = useContextStore.getState().bySession.s1;
-    expect(hands).toEqual({ usedTokens: 300_000, contextWindow: 1_000_000, compactsAt: 367_000 });
+    expect(hands).toEqual({ usedTokens: 300_000, contextWindow: 1_000_000, compactsAt: 367_000, receivedAt: expect.any(String) });
     expect(eyes?.compactsAt).toBeNull();
   });
 

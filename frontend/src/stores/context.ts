@@ -14,7 +14,13 @@ import { create } from "zustand";
  *  `compactsAt`: the tokens at which the context is compacted, when the
  *  backend reckons one. A 1M model may be compacted at 367K, so "37%" of its
  *  window was a context about to be summarised. */
-export type AgentContext = { usedTokens: number; contextWindow: number; compactsAt?: number | null };
+export type AgentContext = {
+  usedTokens: number;
+  contextWindow: number;
+  compactsAt?: number | null;
+  /** When this window received the event. The event has no measurement time. */
+  receivedAt?: string;
+};
 
 /** Participant slug → context occupancy. The slug is an internal key and is
  *  never rendered (rc3 D10) — see `lib/participants.ts` for what is. */

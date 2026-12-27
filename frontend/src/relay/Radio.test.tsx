@@ -7,6 +7,7 @@ import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
 import type { WatchView } from "../lib/bindings";
 import { formatShort } from "../lib/time";
+import { useContextStore } from "../stores/context";
 import { useActivityStore } from "../stores/activity";
 import { CriticalStrip } from "./CriticalStrip";
 import { watchSentence } from "./RadioWatches";
@@ -166,6 +167,7 @@ beforeEach(() => {
   useRadio.setState(useRadio.getInitialState());
   localStorage.clear();
   handlers.clear();
+  useContextStore.setState(useContextStore.getInitialState());
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {}, startedBySession: {} });
   const last = { ...msg(1, "driver", "text", "watching the queue"), created_at: new Date(Date.now() - 20 * 60_000).toISOString() };
   controllers = [{ session_id: "s-drv", slugs: ["driver"], last: [last] }];
@@ -2800,6 +2802,26 @@ describe("the radio's Log and Control", () => {
     expect(within(ctx).queryByText(/EYES/)).not.toBeInTheDocument();
   });
 
+  it("leads Control with context, names its denominator and dates a live event on receipt", async () => {
+    renderRelay();
+    fireEvent.click(await radio().findByRole("tab", { name: "Control" }));
+    const ctx = await radio().findByRole("region", { name: "Context" });
+    const sessions = radio().getByRole("region", { name: "Sessions here" });
+    expect(ctx.compareDocumentPosition(sessions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const before = Date.now();
+    act(() => fire("session:agent_context", {
+      session_id: "s-drv", agent: "driver", used_tokens: 95, context_window: 200, compacts_at: 100,
+    }));
+    expect(ctx).toHaveTextContent("95% of the way to its compaction");
+    expect(ctx).toHaveTextContent(/received/i);
+    expect(ctx.querySelector(".rl-skin .text-error")).toHaveTextContent("95%");
+    const at = Date.parse(ctx.querySelector("time")!.dateTime);
+    expect(at).toBeGreaterThanOrEqual(before);
+    expect(at).toBeLessThanOrEqual(Date.now());
+    fireEvent.click(radio().getByRole("tab", { name: "Chat" }));
+    expect(radio().queryByText("95%")).toBeNull();
+  });
+
   it("shows the last context reading on record while no turn has ended since bot-hq started", async () => {
     const reading = (used: number | null, verdict: string, created_at: string) => ({
       model: "m", used_tokens: used, reported_window: 1_000_000, verdict, created_at,
@@ -2809,7 +2831,7 @@ describe("the radio's Log and Control", () => {
     await radio().findByRole("region", { name: "Driver of alpha" });
     fireEvent.click(radio().getByRole("tab", { name: "Control" }));
     const ctx = await radio().findByRole("region", { name: "Context" });
-    await waitFor(() => expect(ctx).toHaveTextContent(/42% at the end of its last turn, Dec 21/));
+    await waitFor(() => expect(ctx).toHaveTextContent(/42% of its context window.*Dec 21/));
     cleanup();
 
     // The same measure as the live meter where the compaction point is known.
@@ -2818,7 +2840,7 @@ describe("the radio's Log and Control", () => {
     await radio().findByRole("region", { name: "Driver of alpha" });
     fireEvent.click(radio().getByRole("tab", { name: "Control" }));
     const near = await radio().findByRole("region", { name: "Context" });
-    await waitFor(() => expect(near).toHaveTextContent(/89% at the end of its last turn, Dec 21/));
+    await waitFor(() => expect(near).toHaveTextContent(/89% of the way to its compaction.*Dec 21/));
     cleanup();
 
     readings = [reading(null, "no_usage", "2026-12-21T09:00:00Z")];

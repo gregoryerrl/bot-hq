@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Control starts with the Driver’s context reading.** The percentage
+says how close the context is to compaction or, when that limit is
+unknown, how much of the window is used. Saved readings show the time
+recorded. Live readings show when the window received them.
+
 **Click a station’s card count to open its only card or see the list.**
 Each row shows the asking session, age and any “only you” mark. If an
 open card leaves, the station and Queue show its recorded outcome when
