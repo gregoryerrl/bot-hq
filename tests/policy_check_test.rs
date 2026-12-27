@@ -99,7 +99,9 @@ async fn pressing_lines_share_the_reminder_output_only_on_participant_calls() {
                     assert_eq!(body["runtime"], 17);
                     assert_eq!(body["session_id"], "worker");
                     assert_eq!(body["agent"], "hands");
-                    hits.fetch_add(1, Ordering::SeqCst);
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 { assert_eq!(body["claude_tool"], "tool"); }
+                    else { assert_eq!(body["codex_turn"], "turn"); }
                     "pressing line"
                 };
                 Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(reply.as_bytes()))))
@@ -110,13 +112,14 @@ async fn pressing_lines_share_the_reminder_output_only_on_participant_calls() {
     });
     let run = |sub: &str, payload: &str| hook_on_with_env(data.path(), sub, &["--session", "worker"], "/bin/bash", payload,
         &[("BOT_HQ_AGENT", "hands"), ("BOT_HQ_RUNTIME_ID", "17")]);
-    let call = r#"{"tool_name":"Read","tool_input":{}}"#;
+    let call = r#"{"tool_name":"Read","tool_input":{},"turn_id":"turn","tool_use_id":"tool"}"#;
     assert_eq!(run("handoff-due", call).1, "", "no Claude hint");
     std::fs::write(dir.join("worker/hands.line"), "").unwrap();
-    assert_eq!(run("codex-gate", r#"{"tool_name":"apply_patch","tool_input":{}}"#).0, 2);
+    assert_eq!(run("codex-gate", r#"{"tool_name":"apply_patch","tool_input":{},"turn_id":"turn"}"#).0, 2);
     for sub in ["handoff-due", "codex-gate"] {
         let previous = count.load(Ordering::SeqCst);
-        assert_eq!(run(sub, r#"{"tool_name":"Read","agent_id":"helper"}"#).1, "");
+        assert_eq!(run(sub, r#"{"tool_name":"Read","agent_id":"helper","turn_id":"turn","tool_use_id":"tool"}"#).1, "");
+        assert_eq!(run(sub, r#"{"tool_name":"Read"}"#).1, "");
         assert_eq!(count.load(Ordering::SeqCst), previous);
         for due in [false, true] {
             let path = handoff::due_path(&dir, "worker", "hands").unwrap();

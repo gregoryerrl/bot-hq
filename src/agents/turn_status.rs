@@ -21,6 +21,17 @@ pub(crate) struct TurnPage {
     idle: Arc<Mutex<Weak<AtomicU8>>>,
     #[serde(skip)]
     probe: Arc<OnceLock<tokio::sync::mpsc::WeakSender<Uuid>>>,
+    // Shared with the sending handle, never serialized to the provider.
+    #[serde(skip)]
+    codex_turn: Arc<OnceLock<String>>,
+    #[serde(skip)]
+    claude_calls: Arc<Mutex<std::collections::VecDeque<String>>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum HookCall<'a> {
+    Codex(&'a str),
+    Claude(&'a str),
 }
 
 impl TurnPage {
@@ -30,6 +41,8 @@ impl TurnPage {
             epoch,
             idle: Default::default(),
             probe: Default::default(),
+            codex_turn: Default::default(),
+            claude_calls: Default::default(),
         }
     }
 
@@ -41,6 +54,14 @@ impl TurnPage {
     /// The ring turn this page was dealt in.
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    pub(crate) fn matches_hook(&self, epoch: u64, call: HookCall<'_>) -> bool {
+        self.epoch == epoch && match call {
+            HookCall::Codex(turn) => self.codex_turn.get().is_some_and(|id| !turn.is_empty() && id == turn),
+            HookCall::Claude(tool) => self.claude_calls.lock().unwrap_or_else(|e| e.into_inner())
+                .iter().any(|id| !tool.is_empty() && id == tool),
+        }
     }
 
     pub(crate) fn set_probe(&self, tx: &tokio::sync::mpsc::Sender<Uuid>) {
@@ -149,8 +170,11 @@ impl RuntimeTurns {
         self.revision
     }
 
-    pub(crate) fn accepted(&mut self) {
+    pub(crate) fn accepted(&mut self, started: Option<&str>) {
         self.accepted = true;
+        if let (Some(page), Some(id)) = (&self.page, started) {
+            let _ = page.codex_turn.set(id.to_owned());
+        }
     }
 
     pub(crate) fn retire(&mut self) {
@@ -201,7 +225,22 @@ impl RuntimeTurns {
                 }
                 self.active();
             }
-            Some("assistant") => self.active(),
+            Some("assistant") => {
+                self.active();
+                // Only an echoed page owns the tool ids. If the hook beats
+                // the stream it leaves the offer for another call.
+                if self.accepted && !self.retired && value["parent_tool_use_id"].is_null() {
+                    if let (Some(page), Some(blocks)) = (&self.page, value["message"]["content"].as_array()) {
+                        let mut calls = page.claude_calls.lock().unwrap_or_else(|e| e.into_inner());
+                        for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
+                            if let Some(id) = block["id"].as_str() {
+                                if calls.len() == 64 { calls.pop_front(); }
+                                calls.push_back(id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         None
@@ -218,6 +257,30 @@ impl Drop for RuntimeTurns {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pressing_line_matches_only_the_page_that_observed_the_call() {
+        let mut turns = RuntimeTurns::default();
+        let old = TurnPage::new(12);
+        let new = TurnPage::new(13);
+        let tool = |id: &str| json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id}]}});
+        turns.input(Some(old.clone()), true);
+        turns.claude_event(&tool("old"));
+        turns.input(Some(new.clone()), false);
+        turns.claude_event(&tool("before-echo"));
+        turns.claude_event(&json!({"type":"user","isReplay":true,"uuid":new.id}));
+        turns.claude_event(&tool("new"));
+        assert!(old.matches_hook(12, HookCall::Claude("old")));
+        assert!(!old.matches_hook(13, HookCall::Claude("old")));
+        assert!(!new.matches_hook(13, HookCall::Claude("old")));
+        assert!(!new.matches_hook(13, HookCall::Claude("before-echo")));
+        assert!(new.matches_hook(13, HookCall::Claude("new")));
+        assert!(!new.matches_hook(13, HookCall::Codex("new")));
+        let steered = TurnPage::new(14);
+        turns.input(Some(steered.clone()), false);
+        turns.accepted(None);
+        assert!(!steered.matches_hook(14, HookCall::Codex("old")));
+    }
 
     #[tokio::test]
     async fn claude_input_replay_and_idle_cross_the_stdio_pumps_in_order() {

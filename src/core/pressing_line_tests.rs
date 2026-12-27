@@ -1,6 +1,7 @@
 //! The optional early copy of a Driver's send, through the normal RPC.
 use super::hold_tests::Held;
 use super::*;
+use crate::agents::turn_status::{HookCall, RuntimeTurns};
 use serde_json::{json, Value};
 
 fn press(session: &str, request: &str, text: &str) -> Value {
@@ -54,9 +55,22 @@ async fn pressing_lines_share_a_minute_across_competing_sends() {
 }
 
 async fn working() -> (Held, u64) {
+    working_with(false).await
+}
+
+async fn working_with(claude: bool) -> (Held, u64) {
     let mut h = Held::new().await;
     h.rpc(json!({"action":"send","session_id":"s1","request_id":"begin","text":"Work here."})).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), h.f.seats[0].input.recv()).await.unwrap().unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(5), h.f.seats[0].input.recv()).await.unwrap().unwrap();
+    let mut turns = RuntimeTurns::default();
+    let uuid = json!(msg.page);
+    turns.input(msg.page, false);
+    if claude {
+        turns.claude_event(&json!({"type":"user","isReplay":true,"uuid":uuid}));
+        turns.claude_event(&json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"current"}]}}));
+    } else {
+        turns.accepted(Some("current"));
+    }
     let runtime = h.f.state.sessions.lock().await["s1"].participants[0].handle.hook_runtime.load(Ordering::Acquire);
     (h, runtime)
 }
@@ -79,9 +93,12 @@ async fn pressing_line_is_carried_once_and_marked_for_both_readers_without_a_dea
         let bridge = &h.f.state.bridge;
         let status = receipt(&h, id).await;
         assert_eq!(status["next_tool"]["state"], "offered", "{status}");
-        assert!(bridge.claim_lines("s1", "eyes", runtime, 9000).await.is_empty());
-        assert!(bridge.claim_lines("s1", "hands", runtime, 2).await.is_empty());
-        let claims = futures::future::join_all((0..n).map(|_| bridge.claim_lines("s1", "hands", runtime, 9000))).await;
+        assert!(bridge.claim_lines("s1", "eyes", runtime, 9000, HookCall::Codex("current")).await.is_empty());
+        assert!(bridge.claim_lines("s1", "hands", runtime, 2, HookCall::Codex("current")).await.is_empty());
+        let claims = futures::future::join_all(
+            (0..n).map(|_| bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current"))),
+        )
+        .await;
         let lines: Vec<_> = claims.iter().filter(|s| !s.is_empty()).collect();
         assert_eq!(lines.len(), 1, "{claims:?}");
         assert!(lines[0].starts_with("[bot-hq] Pressing line from hands of driver, sent "));
@@ -160,7 +177,10 @@ async fn pressing_line_checks_each_stop_again_at_the_claim() {
             "ended" => assert!(activity.clear_busy_for_epoch("hands", activity.busy_epoch("hands"))),
             _ => unreachable!(),
         }
-        assert!(core.bridge.claim_lines("s1", "hands", runtime, 9000).await.is_empty(), "{stop}");
+        assert!(
+            core.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current")).await.is_empty(),
+            "{stop}"
+        );
         assert!(!core.bridge.line_waiting("s1", "hands"), "{stop}");
         if stop != "revoked" {
             assert_eq!(receipt(&h, id).await["next_tool"]["state"], "queued_only", "{stop}");
@@ -171,29 +191,39 @@ async fn pressing_line_checks_each_stop_again_at_the_claim() {
 
 #[tokio::test]
 async fn pressing_line_hook_needs_authentication_and_the_offered_child() {
-    let (h, runtime) = working().await;
+    for claude in [false, true] {
+        check_hook(claude).await;
+    }
+}
+
+async fn check_hook(claude: bool) {
+    let (h, runtime) = working_with(claude).await;
     let bridge = &h.f.state.bridge;
     bridge.set_hook_token("fixture-only");
     let client = reqwest::Client::new();
     let url = format!("http://{}/hooks", h.f.state.signaling_addr);
-    let ask = |endpoint: &str, label: u64| {
+    let key = if claude { "claude_tool" } else { "codex_turn" };
+    let ask = |endpoint: &str, label: u64, turn: &str| {
         client
             .post(format!("{url}/{endpoint}"))
-            .body(json!({"session_id":"s1","agent":"hands","runtime":label,"budget":9000}).to_string())
+            .body(json!({"session_id":"s1","agent":"hands","runtime":label,"budget":9000,(key):turn}).to_string())
     };
     let auth = |req: reqwest::RequestBuilder| req.header(crate::signaling::HOOK_TOKEN_HEADER, "fixture-only");
     let id = offered(&h).await;
     let hint = crate::agents::handoff::line_hint(bridge.data_dir().unwrap(), "s1", "hands").unwrap();
     assert_eq!(std::fs::metadata(&hint).unwrap().len(), 0);
-    let waiting = auth(ask("posture", runtime)).send().await.unwrap().text().await.unwrap();
+    let waiting = auth(ask("posture", runtime, "current")).send().await.unwrap().text().await.unwrap();
     assert_eq!(serde_json::from_str::<Value>(&waiting).unwrap()["line_waiting"], true);
-    assert_eq!(ask("next-tool", runtime).send().await.unwrap().status().as_u16(), 401);
-    assert!(auth(ask("next-tool", runtime - 1)).send().await.unwrap().text().await.unwrap().is_empty());
+    assert_eq!(ask("next-tool", runtime, "current").send().await.unwrap().status().as_u16(), 401);
+    for (child, turn) in [(runtime - 1, "current"), (runtime, "previous"), (runtime, "")] {
+        let got = auth(ask("next-tool", child, turn)).send().await.unwrap().text().await.unwrap();
+        assert!(got.is_empty(), "stale child or turn {turn} claimed the line: {got}");
+    }
     assert_eq!(receipt(&h, id).await["next_tool"]["state"], "offered");
-    let text = auth(ask("next-tool", runtime)).send().await.unwrap().text().await.unwrap();
+    let text = auth(ask("next-tool", runtime, "current")).send().await.unwrap().text().await.unwrap();
     assert!(text.contains("Wait for my change."), "{text}");
     assert!(!hint.exists());
-    assert!(auth(ask("next-tool", runtime)).send().await.unwrap().text().await.unwrap().is_empty());
+    assert!(auth(ask("next-tool", runtime, "current")).send().await.unwrap().text().await.unwrap().is_empty());
     h.f.end().await;
 }
 
@@ -205,8 +235,10 @@ async fn pressing_lines_wait_together_and_leave_restart_receipts_alone() {
     core.bridge.age_line_for_test("s1").await;
     let second = h.rpc(press("s1", "second", "Then continue.")).await.unwrap();
     assert_eq!(second["result"]["rides"], true, "{second}");
-    let claims =
-        futures::future::join_all((0..11).map(|_| core.bridge.claim_lines("s1", "hands", runtime, 9000))).await;
+    let claims = futures::future::join_all(
+        (0..11).map(|_| core.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current"))),
+    )
+    .await;
     let lines: Vec<_> = claims.iter().filter(|c| !c.is_empty()).collect();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0].matches("Pressing line from").count(), 2);
@@ -228,6 +260,6 @@ async fn pressing_line_only_rides_for_the_called_holder() {
     let (h, runtime) = working().await;
     let result = h.rpc(press("s1", "other", "@eyes check this")).await.unwrap();
     assert_eq!(result["result"]["rides"], false, "{result}");
-    assert!(h.f.state.bridge.claim_lines("s1", "hands", runtime, 9000).await.is_empty());
+    assert!(h.f.state.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current")).await.is_empty());
     h.f.end().await;
 }

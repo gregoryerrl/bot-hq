@@ -211,7 +211,14 @@ impl SignalingBridge {
 
     /// A stale process must leave a replacement's offers alone. Parallel
     /// hooks can read the same candidates, but only one takes each offer.
-    pub(crate) async fn claim_lines(&self, session: &str, slug: &str, runtime: u64, budget: usize) -> String {
+    pub(crate) async fn claim_lines(
+        &self,
+        session: &str,
+        slug: &str,
+        runtime: u64,
+        budget: usize,
+        call: crate::agents::turn_status::HookCall<'_>,
+    ) -> String {
         let pending: Vec<_> = {
             let book = self.lines.by_session.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rows) = book.get(session) else { return String::new() };
@@ -227,8 +234,17 @@ impl SignalingBridge {
             return String::new();
         }
         let Some(storage) = self.storage_handle().await else { return String::new() };
+        let Some(core) = self.app_state.get().and_then(Weak::upgrade) else { return String::new() };
+        let input = {
+            let sessions = core.sessions.lock().await;
+            let Some(agent) = sessions.get(session).and_then(|h| h.by_slug(slug)) else { return String::new() };
+            agent.handle.input().clone()
+        };
         let mut checked = Vec::new();
         for (id, offer) in pending {
+            if !input.matches_hook(offer.turn.epoch, call) {
+                continue;
+            }
             let allowed = self.line_allowed(&storage, session, &offer.turn, &offer.sender, &offer.proof).await;
             checked.push((id, allowed));
         }

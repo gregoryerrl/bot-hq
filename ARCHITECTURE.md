@@ -1442,6 +1442,10 @@ hold, approval and meeting again when the hook asks. A permitted claim takes
 the waiting lines in order, within the context budget. An empty hint beside
 Claude's handoff reminder avoids a request on most calls. Codex learns that
 a line waits from its posture reply and asks only after the gate passes.
+The child label identifies a process, never a grant. The host also matches
+the Codex turn id or Claude tool-use id to the current dealt page. If a hook
+beats Claude's tool event or the page was steered into an existing Codex
+turn, the identity may be unavailable and the early copy stays unclaimed.
 
 `message_status.next_tool` reports `offered`, `queued_only` with a reason,
 or `carried` with the recipient and UTC time. Every reader's batch marks a

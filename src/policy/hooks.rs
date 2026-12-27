@@ -400,12 +400,12 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
             // Read stdin once, and only if a count or an offer needs it.
             let caller = std::cell::OnceCell::new();
             let unposted = unposted_claim_text(&data_dir, sid, &agent,
-                || caller.get_or_init(hook_helper).unwrap_or(false));
+                || caller.get_or_init(hook_input).as_ref().is_some_and(|v| v["agent_id"].is_string()));
             let mut parts: Vec<String> = due.into_iter().chain(unposted).collect();
             if let Some(session) = sid.filter(|s| crate::agents::handoff::line_hint(&data_dir, s, &agent).is_some_and(|p| p.exists())) {
-                if *caller.get_or_init(hook_helper) == Some(false) {
+                if let Some(tool) = caller.get_or_init(hook_input).as_ref().and_then(|v| main_call_id(v, "tool_use_id")) {
                     if let Ok(rt) = hook_runtime() {
-                        rt.block_on(append_pressing_lines(&data_dir, session, &agent, &mut parts));
+                        rt.block_on(append_pressing_lines(&data_dir, session, &agent, HookCall::Claude(tool), &mut parts));
                     }
                 }
             }
@@ -1203,24 +1203,22 @@ fn unposted_claim_text(
     handoff::claim_unposted(&path).map(handoff::unposted_text)
 }
 
+use crate::agents::turn_status::HookCall;
+
 /// Unknown input cannot take a line. The unposted count keeps its old fallback.
-fn helper_in_payload(buf: &str) -> Option<bool> {
-    let v: serde_json::Value = serde_json::from_str(buf).ok()?;
-    match v.as_object()?.get("agent_id") {
-        Some(serde_json::Value::String(_)) => Some(true),
-        None | Some(serde_json::Value::Null) => Some(false),
-        _ => None,
-    }
+fn main_call_id<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    if !v["agent_id"].is_null() { return None; }
+    v[key].as_str().filter(|s| !s.is_empty() && s.len() <= 512)
 }
 
-fn hook_helper() -> Option<bool> {
+fn hook_input() -> Option<serde_json::Value> {
     use std::io::{IsTerminal, Read};
     let mut stdin = std::io::stdin();
     let mut buf = String::new();
     if stdin.is_terminal() || stdin.read_to_string(&mut buf).is_err() {
         return None;
     }
-    helper_in_payload(&buf)
+    serde_json::from_str(&buf).ok()
 }
 
 fn print_tool_context(parts: Vec<String>) {
@@ -1231,7 +1229,7 @@ fn print_tool_context(parts: Vec<String>) {
 
 /// This optional read decides nothing about the tool. A missed line stays
 /// in the channel, and the existing reminders keep their place and budget.
-async fn append_pressing_lines(data: &Path, session: &str, agent: &str, parts: &mut Vec<String>) {
+async fn append_pressing_lines(data: &Path, session: &str, agent: &str, call: HookCall<'_>, parts: &mut Vec<String>) {
     let Some(runtime) = std::env::var(crate::agents::spawn::HOOK_RUNTIME_ENV).ok()
         .and_then(|id| id.parse::<u64>().ok()).filter(|id| *id != 0) else { return };
     let Some(addr) = crate::paths::read_signaling_addr(data)
@@ -1241,7 +1239,11 @@ async fn append_pressing_lines(data: &Path, session: &str, agent: &str, parts: &
     if budget == 0 { return; }
     let Ok(client) = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(1)).build() else { return };
-    let body = serde_json::json!({"session_id":session, "agent":agent, "runtime":runtime, "budget":budget});
+    let mut body = serde_json::json!({"session_id":session, "agent":agent, "runtime":runtime, "budget":budget});
+    match call {
+        HookCall::Codex(turn) => body["codex_turn"] = turn.into(),
+        HookCall::Claude(tool) => body["claude_tool"] = tool.into(),
+    }
     let Ok(reply) = with_hook_token(client.post(format!("http://{addr}/hooks/next-tool")), data)
         .header("content-type", "application/json").body(body.to_string()).send().await else { return };
     if !reply.status().is_success() || !reply.content_length().is_some_and(|n| n <= budget as u64) { return; }
@@ -2422,8 +2424,12 @@ fn run_codex_gate_phased(
         // only: a refusal is the whole message.
         phases.enter("handoff-reminder");
         let mut parts: Vec<_> = handoff_due_text(data_dir, sid, agent).into_iter().collect();
-        if line_waiting && helper_in_payload(&buf) == Some(false) {
-            rt.block_on(append_pressing_lines(data_dir, session_id, agent, &mut parts));
+        if line_waiting {
+            if let Ok(v) = serde_json::from_str(&buf) {
+                if let Some(turn) = main_call_id(&v, "turn_id") {
+                    rt.block_on(append_pressing_lines(data_dir, session_id, agent, HookCall::Codex(turn), &mut parts));
+                }
+            }
         }
         print_tool_context(parts);
     }

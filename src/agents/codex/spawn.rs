@@ -877,7 +877,7 @@ impl Driver {
                             queued_epoch = queued_epoch.max(page_epoch);
                             match self.start_queued(&mut queued, &mut handoff).await {
                                 Ok(turn_id) => {
-                                    turns.accepted();
+                                    turns.accepted(Some(&turn_id));
                                     started = false;
                                     active_turn = Some(turn_id);
                                     active_epoch = queued_epoch.take();
@@ -896,7 +896,9 @@ impl Driver {
                         }
                         Some(turn_id) => match self.steer(turn_id, &text).await {
                             Ok(()) => {
-                                turns.accepted();
+                                // A steer can span two ring epochs. Its shared
+                                // provider id cannot identify the caller's page.
+                                turns.accepted(None);
                                 active_epoch = active_epoch.max(page_epoch);
                             }
                             // The server REFUSED the steer (the turn was ending):
@@ -1120,7 +1122,7 @@ impl Driver {
                                 }
                                 match self.start_queued(&mut queued, &mut handoff).await {
                                     Ok(turn_id) => {
-                                        turns.accepted();
+                                        turns.accepted(Some(&turn_id));
                                         started = false;
                                         active_turn = Some(turn_id);
                                         // A swallowed ending's turn goes on in

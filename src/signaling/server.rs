@@ -580,7 +580,15 @@ async fn handle_posture(body: Incoming, bridge: Arc<SignalingBridge>, claim: boo
             return text_response(StatusCode::BAD_REQUEST, "missing runtime");
         };
         let budget = v["budget"].as_u64().unwrap_or(0).min(9000) as usize;
-        let context = bridge.claim_lines(&session_id, &agent, runtime, budget).await;
+        use crate::agents::turn_status::HookCall;
+        let codex = field("codex_turn");
+        let claude = field("claude_tool");
+        let call = match (codex.as_deref(), claude.as_deref()) {
+            (Some(id), None) => HookCall::Codex(id),
+            (None, Some(id)) => HookCall::Claude(id),
+            _ => return text_response(StatusCode::OK, ""),
+        };
+        let context = bridge.claim_lines(&session_id, &agent, runtime, budget, call).await;
         return text_response(StatusCode::OK, &context);
     }
     // #216 A3: while the session is paused the Codex hook refuses every tool.

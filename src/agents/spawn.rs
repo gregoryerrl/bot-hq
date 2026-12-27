@@ -1317,6 +1317,11 @@ impl ParticipantInput {
         false
     }
 
+    pub(crate) fn matches_hook(&self, epoch: u64, call: super::turn_status::HookCall<'_>) -> bool {
+        self.latest.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+            .is_some_and(|page| page.matches_hook(epoch, call))
+    }
+
     #[cfg(test)]
     pub(crate) fn confirmed_idle(&self, epoch: u64) -> bool {
         self.latest
