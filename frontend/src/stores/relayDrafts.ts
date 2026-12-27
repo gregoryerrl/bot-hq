@@ -13,7 +13,7 @@ export const cardDraft = (c: Question & { command_text?: string | null }) =>
   cardPrefix(c.choice_id) + JSON.stringify([c.session_id, c.asked_at, c.kind, c.options, c.command_text]);
 export const stationDraft = (id: string) => "station:" + id;
 
-type Draft = { text: string };
+type Draft = { text: string; restoredBy?: Lock };
 type Lock = { label: string; settled: boolean };
 export const useRelayDrafts = create<{ drafts: Map<string, Draft>; locks: Map<string, Lock> }>(() => ({
   drafts: new Map(),
@@ -21,9 +21,9 @@ export const useRelayDrafts = create<{ drafts: Map<string, Draft>; locks: Map<st
 }));
 const state = useRelayDrafts.getState;
 
-function write(key: string, text: string) {
+function write(key: string, text: string, restoredBy?: Lock) {
   const drafts = new Map(state().drafts);
-  if (text) drafts.set(key, { text });
+  if (text) drafts.set(key, { text, restoredBy });
   else drafts.delete(key);
   useRelayDrafts.setState({ drafts });
 }
@@ -60,7 +60,8 @@ export function useRelayDraft(key: string, lockKey = key) {
     },
     restore: (words: string) => {
       const { locks, drafts } = state();
-      if (!locks.get(lockKey)?.settled) write(key, [words, drafts.get(key)?.text].filter(Boolean).join("\n\n"));
+      const active = locks.get(lockKey);
+      if (active && !active.settled) write(key, [words, drafts.get(key)?.text].filter(Boolean).join("\n\n"), active);
     },
   };
 }
@@ -80,10 +81,24 @@ export function settleCardDraft(id: string) {
  * read says nothing about a draft. Never prune text typed during this read. */
 export async function pruneCardDrafts() {
   const candidates = [...state().drafts].filter(([key]) => key.startsWith(CARD));
-  if (!candidates.length) return;
+  // A take-back can have a lock but no text. Its result can land on either
+  // side of the tray read. Identify that restore without touching a later edit.
+  const active = [...state().locks].filter(([key]) => key.startsWith(CARD));
+  if (!candidates.length && !active.length) return;
   try {
     const tray = await invoke<SessionTrayView[]>("list_pending_tray", {});
     const open = new Set(tray.map(cardDraft));
+    const choices = new Set(tray.map((c) => cardPrefix(c.choice_id)));
+    for (const [key, lock] of active) {
+      if (choices.has(key)) continue;
+      const { locks, drafts } = state();
+      if (locks.get(key) === lock) {
+        useRelayDrafts.setState({ locks: new Map(locks).set(key, { ...lock, settled: true }) });
+      }
+      for (const [id, draft] of drafts) {
+        if (draft.restoredBy === lock) write(id, "");
+      }
+    }
     for (const [key, before] of candidates) {
       if (!open.has(key) && state().drafts.get(key) === before) write(key, "");
     }

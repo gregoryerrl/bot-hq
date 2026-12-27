@@ -1,5 +1,5 @@
-import { useRelayDrafts } from "../stores/relayDrafts";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useRelayDrafts, useCardDraft, pruneCardDrafts } from "../stores/relayDrafts";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -371,6 +371,54 @@ describe("a question", () => {
     await waitFor(() => expect(screen.getByLabelText("Your own answer")).toHaveValue("first answer"));
     expect(screen.getByText(/Drafts are lost on restart/)).toBeInTheDocument();
     expect(calls("send_user_response")).toHaveLength(0);
+  });
+
+  it.each([true, false])("does not restore an empty draft after a missed settlement (read first %s)", async (readFirst) => {
+    const { result } = renderHook(() => useCardDraft(card()));
+    act(() => expect(result.current.begin("take back")).toBe(true));
+    expect(useRelayDrafts.getState().drafts.size).toBe(0);
+    let finish = () => {};
+    mockInvoke.mockImplementation(async () => new Promise<never[]>((done) => (finish = () => done([]))));
+    const check = pruneCardDrafts();
+    const restore = () => act(() => {
+      result.current.restore("withdrawn");
+      result.current.end();
+    });
+    if (!readFirst) restore();
+    await act(async () => { finish(); await check; });
+    if (readFirst) restore();
+    expect(result.current.text).toBe("");
+  });
+
+  it("keeps a confirmed answer while refreshing in the background", async () => {
+    pending = [card()];
+    slot = { text: "", picks: [{ choice_id: "c-1", picked: "Yes" }] };
+    renderQueue();
+    await screen.findByRole("button", { name: "Open · 1 (1 staged)" });
+    let release = () => {};
+    const original = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd, args) => cmd === "get_staged_response"
+      ? new Promise((done) => (release = () => done(slot))) : original(cmd, args));
+    act(() => { void queryClient.invalidateQueries({ queryKey: ["get_staged_response"] }); });
+    await act(async () => { await new Promise((done) => setTimeout(done, 30)); });
+    expect(screen.getByRole("button", { name: "Open · 1 (1 staged)" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Take it back" })).toBeEnabled();
+    await act(async () => release());
+  });
+
+  it("holds answers immediately but only shows Checking for a slow first read", async () => {
+    pending = [card()];
+    const original = mockInvoke.getMockImplementation()!;
+    let release = () => {};
+    mockInvoke.mockImplementation((cmd, args) => cmd === "get_staged_response"
+      ? new Promise<null>((done) => (release = () => done(null))) : original(cmd, args));
+    renderQueue();
+    const yes = await screen.findByRole("button", { name: /Yes/ });
+    expect(yes).toBeDisabled();
+    expect(screen.queryByText(/^Checking/)).toBeNull();
+    expect(await screen.findByText("Checking…")).toBeInTheDocument();
+    await act(async () => release());
+    await waitFor(() => expect(yes).toBeEnabled());
   });
 
   it("counts only backend picks on matching open cards and hides an uncertain subtotal", async () => {

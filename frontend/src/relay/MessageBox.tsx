@@ -10,6 +10,16 @@ import { expandComposerTokens } from "../lib/tokenExpand";
 import { relaySessionPath } from "./shellSetting";
 import { useStaged, useWorking } from "./useStaged";
 
+/** Reserve the same space before and after the half-second delay. */
+export function CheckingStage({ initial = "\u00a0" }: { initial?: string }) {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSlow(true), 500);
+    return () => window.clearTimeout(timer);
+  }, []);
+  return <span className="rl-checking">{slow ? "Checking…" : initial}</span>;
+}
+
 /** How tall the message field grows before it scrolls. */
 const FIELD_MAX_PX = 180;
 
@@ -193,7 +203,11 @@ export function MessageBox({
           className="rl-solid rl-onewide"
           disabled={busy || !text.trim() || held}
         >
-          <span>{working ? (busy ? "Staging…" : "Stage") : busy ? "Sending…" : sendLabel}</span>
+          {!known && !failed && !busy ? (
+            <CheckingStage initial={working ? "Stage" : sendLabel} />
+          ) : (
+            <span>{working ? (busy ? "Staging…" : "Stage") : busy ? "Sending…" : sendLabel}</span>
+          )}
           {/* As wide as its longest word, so a turn's end moves nothing. */}
           <span aria-hidden="true">{sendLabel}</span>
         </button>

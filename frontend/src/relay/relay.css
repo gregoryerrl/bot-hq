@@ -455,6 +455,7 @@
 /* The option's words, with the code in them, are one item of the row. */
 .relay .rl-opt > span { min-width: 0; overflow-wrap: anywhere; }
 .relay .rl-opt:hover:enabled { background: var(--selected); border-color: var(--accent-line); }
+.relay .rl-checking { display: inline-block; min-width: 9ch; white-space: nowrap; }
 .relay .rl-claim { font-size: 12.5px; color: var(--driver); margin: 0; }
 .relay .rl-stale { display: grid; gap: 10px; padding: 12px; border-radius: 9px; background: var(--bad-dim); }
 /* Its padding is the room of the outline its links have while they wait. */
@@ -569,7 +570,7 @@
 .relay .rl-outbox small.rl-boxline { min-height: 3em; line-height: 1.5; }
 .relay .rl-boxline .rl-claim { font-size: inherit; }
 .relay .rl-onewide { display: inline-grid; justify-items: center; }
-.relay .rl-onewide > span { grid-area: 1 / 1; }
+.relay .rl-onewide > span { min-width: 9ch; grid-area: 1 / 1; }
 .relay .rl-onewide > span[aria-hidden] { visibility: hidden; }
 /* What waits in a session's one slot for its turn to end. */
 .relay .rl-staged { display: grid; justify-items: start; gap: 6px; margin-bottom: 9px; padding: 9px 12px; border-radius: 9px; border: 1px dashed var(--line2); font-size: 13px; }

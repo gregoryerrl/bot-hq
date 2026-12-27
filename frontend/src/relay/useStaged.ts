@@ -22,7 +22,7 @@ export function useStagedCards(cards: readonly Card[]) {
   });
   const picks = new Map<string, Set<string>>();
   slots.forEach((slot, i) => {
-    if (checking.has(ids[i]) || !slot.isSuccess || slot.fetchStatus !== "idle") return;
+    if (checking.has(ids[i]) || !slot.isSuccess) return;
     if (slot.data !== null && !Array.isArray(slot.data?.picks)) return;
     picks.set(ids[i], new Set(slot.data?.picks.map((p) => p.choice_id)));
   });
@@ -77,7 +77,9 @@ export function useStaged(sessionId: string) {
   };
   // Each card and the message box has a hook of its own, over the one slot: two
   // changes asked for at the same moment go one after the other.
-  const known = !checking && read.isSuccess && read.fetchStatus === "idle";
+  // A background refresh leaves the confirmed value usable. A delivery
+  // event or failed read invalidates that evidence.
+  const known = !checking && read.isSuccess;
   return {
     staged: known ? read.data : null,
     known,

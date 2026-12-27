@@ -21,7 +21,10 @@ the Driver. Expanding it makes Done wait for the mouse to move again.
 and Standing show which answers will be delivered when the turn ends.
 The Queue includes a staged count when every relevant session has
 answered. Drafts do not count. If the check fails, Relay holds sends
-and offers **Check again**. You can take back an empty option too.
+and offers **Check again**. Routine background reads keep the previous
+answer visible. Only a slow first check shows “Checking…”. A late
+take-back cannot restore the draft of a settled card. You can take back
+an empty option too.
 
 **Relay distinguishes a turn from a tool waiting for a result.** A
 timed halt stays visible while the session waits for a tool. When a

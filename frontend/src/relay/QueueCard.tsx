@@ -24,7 +24,7 @@ import {
 } from "./cards";
 import { InlineCode } from "./InlineCode";
 import { inView } from "./inView";
-import { StagedNote } from "./MessageBox";
+import { CheckingStage, StagedNote } from "./MessageBox";
 import { once } from "./once";
 import { ONLY_YOU_REFUSED, ONLY_YOU_WHERE, useOnlyYou } from "./onlyYou";
 import { relaySessionPath } from "./shellSetting";
@@ -370,7 +370,7 @@ export function QueueCard({
                     Could not check staged answers.{" "}
                     <button type="button" className="rl-soft" onClick={() => void retry()}>Check again</button>
                   </>
-                ) : "Checking staged answers…"}
+                ) : <CheckingStage />}
               </p>
             ) : mine ? (
               <StagedNote
