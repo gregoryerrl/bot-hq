@@ -463,6 +463,7 @@ pub enum SignalingEvent {
         agent: String,
         used_tokens: u64,
         context_window: u64,
+        compacts_at: Option<u64>,
     },
     /// Runtime replacement/removal invalidates only this agent's live meter.
     ParticipantChanged { session_id: String, agent: String, context_reset: bool },
@@ -3153,6 +3154,7 @@ impl SignalingBridge {
         agent: &str,
         used_tokens: u64,
         context_window: u64,
+        compacts_at: Option<u64>,
     ) {
         if context_window == 0 {
             return;
@@ -3162,6 +3164,7 @@ impl SignalingBridge {
             agent: agent.to_string(),
             used_tokens,
             context_window,
+            compacts_at,
         });
     }
 

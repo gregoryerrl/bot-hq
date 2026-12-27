@@ -57,6 +57,8 @@ pub enum SystemEvent {
         /// when a subscription participant is billing an API key instead.
         #[serde(default, rename = "apiKeySource")]
         api_key_source: Option<String>,
+        #[serde(default)]
+        claude_code_version: Option<String>,
     },
     /// claude-code's list of this process's RUNNING background tasks
     /// (background agents, background shells), sent whenever the set changes:

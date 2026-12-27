@@ -222,6 +222,9 @@ pub struct AgentContextEvent {
     pub agent: String,
     pub used_tokens: u64,
     pub context_window: u64,
+    /// The tokens at which the context is compacted, which may be far below
+    /// the window; `None` when bot-hq reckons no such point.
+    pub compacts_at: Option<u64>,
 }
 
 impl AgentContextEvent {

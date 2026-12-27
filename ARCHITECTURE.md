@@ -812,10 +812,23 @@ mechanical (feedback #54 / #63 / #67 / #74 / #81):
 
 - **A warning before.** At each turn end the pump compares the participant's
   context reading with two thresholds timed from the point claude-code
-  compacts (window − 33,000: `core/pump.rs` `compaction_point`,
-  `context_row_thresholds`): the first row 6 % of the window before it (at
-  least 25,000 tokens), a last call 2 % before it (at least 15,000) — 907,000
-  and 947,000 on a 1M window, 142,000 and 152,000 on 200k. One channel row per
+  compacts (`core/pump.rs` `compaction_point_in`, `context_row_thresholds`):
+  the first row 6 % of the model's window before it (at least 25,000 tokens),
+  a last call 2 % before it (at least 15,000). The point is 33,000 tokens
+  under the window claude-code compacts in, and since CLI 2.1.334 that is
+  400,000 by default for a current model with a native 1M window
+  (`agents/compact_window.rs`): it compacts at 367,000, and the rows come at
+  307,000 and 347,000. The spawn passes that default by name
+  (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`), so it holds for a resumed conversation
+  too. A window the row's own CLI settings name stands and is reckoned with.
+  Every other row gets no variable and is reckoned with its whole window
+  (another provider, a model with a smaller window, an id that cannot be
+  placed): 142,000 and 152,000 on 200k. Codex has its own point. The rows and
+  the reminder below say how many of the tokens before the compaction are
+  used, and the window's meter measures the same (`compacts_at` on the context
+  event). An automatic compaction more than a tenth away from the reckoned
+  point leaves one warning per participant and pump in the app log, with both
+  numbers and the CLI's version. One channel row per
   threshold (`context_threshold_notice`), ending with the state of the
   participant's handoff doc. The latch re-arms on a compaction, or once a
   reading falls under half the first threshold, so every fill of the window is

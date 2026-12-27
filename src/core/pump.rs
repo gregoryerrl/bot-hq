@@ -118,6 +118,10 @@ pub struct PumpConfig {
     /// shows what the CLI said (rc3 P7); this only lets the disagreement be
     /// said out loud once (0079's companion).
     pub configured_context_window: Option<u64>,
+    /// The window this participant's conversations are compacted in, when it
+    /// is not the model's whole one (`agents::compact_window`). `None` for
+    /// Codex, whose reports already carry its own room.
+    pub auto_compact_window: Option<u64>,
     /// Whether this participant bills a Claude subscription — a model row with
     /// no gateway token and no base URL (`core::session::bills_a_subscription`).
     /// Only such a participant's limit notice marks an ACCOUNT (0091); a
@@ -267,6 +271,7 @@ impl PumpConfig {
             liveness: None,
             sequencer_tx: None,
             configured_context_window: None,
+            auto_compact_window: None,
             bills_subscription: false,
             runtime: crate::agents::runtime::Runtime::ClaudeCode,
             account_dir: None,
@@ -515,13 +520,20 @@ pub fn window_mismatch_notice(
     ))
 }
 
-/// Tokens claude-code keeps free below a participant's window: it compacts at
-/// `window − min(max output, 20,000) − 13,000` (claude 2.1.291 `QK` / `E2`,
+/// Tokens claude-code keeps free below the window it compacts in: it compacts
+/// at `window − min(max output, 20,000) − 13,000` (claude 2.1.291 `QK` / `E2`,
 /// read in the source by EYES in s-079dec53), and the agents here run with a
 /// max output of at least 20,000 (the user's `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
 /// is 32,000). Observed in 41 compaction rows: 966,368–976,620 tokens of a 1M
 /// window, 167,018–170,870 of a 200k one. A smaller max output moves the real
 /// point LATER, so the rows below then come a little early, never late.
+///
+/// **That window is not always the model's.** Since 2.1.334 a current model
+/// with a native 1M window is compacted in one of 400,000 by default, so at
+/// about 367,000 tokens (its documentation, and some 880 compactions here).
+/// For 25 days the rows were timed from 967,000 and none came before a
+/// compaction. `agents::compact_window` says which window a row's
+/// conversations are compacted in, and [`compaction_point_in`] reckons with it.
 pub const COMPACT_RESERVE_TOKENS: u64 = 33_000;
 
 /// The first context row comes this many percent of the window before the
@@ -546,18 +558,41 @@ pub fn compaction_point(window: u64) -> u64 {
     window.saturating_sub(COMPACT_RESERVE_TOKENS)
 }
 
-/// The context rows' thresholds for a window, in tokens used, lowest first:
-/// the first row, then the last call. Timed from the compaction point, not the
-/// window: at 85 % and 95 % of the window, the rows this replaced never fired
-/// on a 200k window (it compacts at 83.5 %), and on a 1M one the 95 % row
-/// missed 8 of 13 executor fills because one turn ran from under 95 % past
-/// the compaction at 96.7 % (s-079dec53).
+/// Where a participant's context is compacted when its model has `window` and
+/// its conversations are compacted in `auto_compact` (`None`: in the whole
+/// window). The CLI caps that window at the model's.
+pub fn compaction_point_in(window: u64, auto_compact: Option<u64>) -> u64 {
+    compaction_point(auto_compact.map_or(window, |w| w.min(window)))
+}
+
+/// The point the window's meter measures up to. `None` where there is none to
+/// tell: a window under the reserve, and Codex, which is drawn as before.
+pub fn meter_point(runtime: crate::agents::runtime::Runtime, window: u64, auto_compact: Option<u64>) -> Option<u64> {
+    (runtime == crate::agents::runtime::Runtime::ClaudeCode)
+        .then(|| compaction_point_in(window, auto_compact))
+        .filter(|at| *at > 0)
+}
+
+/// Whether a compaction at `pre_tokens` came more than a tenth away from the
+/// point `at` bot-hq reckoned with: the CLI's own point has moved.
+fn compaction_drifted(at: u64, pre_tokens: u64) -> bool {
+    at.abs_diff(pre_tokens).saturating_mul(10) > at
+}
+
+/// The context rows' thresholds for a model's `window` that is compacted `at`,
+/// in tokens used, lowest first: the first row, then the last call. Timed from
+/// the compaction point, not the window: at 85 % and 95 % of the window, the
+/// rows this replaced never fired on a 200k window (it compacts at 83.5 %),
+/// and on a 1M one the 95 % row missed 8 of 13 executor fills because one turn
+/// ran from under 95 % past the compaction at 96.7 % (s-079dec53). The
+/// distances stay shares of the MODEL's window: a turn grows by what the model
+/// can take in, however early its context is compacted.
 ///
-/// 1M → 907,000 and 947,000; 200k → 142,000 and 152,000. A window too small
-/// for both gets the last call alone (when the first row would land under half
-/// the compaction point), and one too small for even that gets none.
-pub fn context_row_thresholds(window: u64) -> Vec<u64> {
-    let at = compaction_point(window);
+/// 1M compacted at 367,000 → 307,000 and 347,000; 1M at 967,000 → 907,000 and
+/// 947,000; 200k → 142,000 and 152,000. A window too small for both gets the
+/// last call alone (when the first row would land under half the compaction
+/// point), and one too small for even that gets none.
+pub fn context_row_thresholds(window: u64, at: u64) -> Vec<u64> {
     let before = |percent: u64, floor: u64| at.saturating_sub((window / 100 * percent).max(floor));
     let last = before(LAST_ROW_PERCENT, LAST_ROW_FLOOR_TOKENS);
     if last == 0 {
@@ -595,9 +630,13 @@ pub fn context_row_thresholds(window: u64) -> Vec<u64> {
 /// ("write your handoff now") addressed to no one derails whoever is
 /// mid-turn. One line, because the row is charged to the very context it is
 /// warning about. The caller appends [`handoff_state_clause`].
+///
+/// The figures are the ones that count, tokens up to the compaction: "36 %" of
+/// a 1M window was a context about to be compacted.
 pub fn context_threshold_notice(
     slug: &str,
     report: &crate::agents::spawn::ContextReport,
+    auto_compact: Option<u64>,
     announced: &mut u64,
 ) -> Option<String> {
     let usage = report.usable()?;
@@ -606,7 +645,8 @@ pub fn context_threshold_notice(
         return None;
     }
     let used = usage.used_tokens;
-    let thresholds = context_row_thresholds(window);
+    let at = compaction_point_in(window, auto_compact);
+    let thresholds = context_row_thresholds(window, at);
     let first = *thresholds.first()?;
     if used < first / 2 {
         *announced = 0;
@@ -616,17 +656,23 @@ pub fn context_threshold_notice(
         return None;
     }
     *announced = crossed;
-    let pct = used.saturating_mul(100) / window;
-    let where_ = match compaction_point(window).saturating_sub(used) {
-        0 => "at the point where it is compacted".to_string(),
-        left => format!("about {} tokens before it is compacted", group_thousands(left)),
-    };
     Some(format!(
-        "⚠ {slug}'s context is at {pct} % ({used} of {window} tokens) as of its last turn, \
-         {where_}. This row repeats after each compaction.",
-        used = group_thousands(used),
-        window = group_thousands(window),
+        "⚠ {slug}'s context is {}, as of its last turn. This row repeats after each compaction.",
+        fill_words(used, at),
     ))
+}
+
+/// How full a context of `used` tokens is that is compacted `at`: the words
+/// the context rows and the mid-turn reminder share.
+pub(crate) fn fill_words(used: u64, at: u64) -> String {
+    let (used_words, at_words) = (group_thousands(used), group_thousands(at));
+    match at.saturating_sub(used) {
+        0 => format!("at {used_words} tokens, at the point where it is compacted ({at_words})"),
+        left => format!(
+            "at {used_words} of {at_words} tokens before it is compacted (about {} left)",
+            group_thousands(left)
+        ),
+    }
 }
 
 /// The state of `slug`'s handoff doc (`agents::handoff`), as the sentence a
@@ -1406,6 +1452,10 @@ pub async fn pump_agent(
     // the doc is written. A compaction, or a reading under half the first
     // threshold, starts a new fill.
     let mut last_window: Option<u64> = None;
+    // Which claude-code answers, and whether this pump already logged that it
+    // compacted away from the point reckoned with (once is enough).
+    let mut cli_version: Option<String> = None;
+    let mut drift_logged = false;
     let mut due_marked: Vec<u64> = Vec::new();
     // What bot-hq's post-compaction hook reported since the last compaction row
     // (`AgentEvent::HandoffInjected`): it precedes the boundary on the stream,
@@ -1583,6 +1633,10 @@ pub async fn pump_agent(
             }
             continue;
         }
+        if let AgentEvent::CliVersion(version) = event {
+            cli_version = Some(version);
+            continue;
+        }
         if let AgentEvent::CommandTree(tree) = event {
             if let Some(activity) = &cfg.activity {
                 activity.set_background(&cfg.slug, Some(BackgroundWork::Codex(tree)));
@@ -1704,7 +1758,8 @@ pub async fn pump_agent(
                 }
             }
             if let Some(window) = last_window {
-                let thresholds = context_row_thresholds(window);
+                let at = compaction_point_in(window, cfg.auto_compact_window);
+                let thresholds = context_row_thresholds(window, at);
                 if let Some(first) = thresholds.first() {
                     if used_tokens < first / 2 {
                         due_marked.clear();
@@ -1720,10 +1775,10 @@ pub async fn pump_agent(
                     let text = crate::agents::handoff::due_text(
                         &cfg.slug,
                         used_tokens,
-                        window,
+                        at,
                         &crate::storage::now_utc(),
                     );
-                    tracing::info!(agent = %cfg.slug, used_tokens, window, threshold = highest, "mid-turn context threshold crossed; handoff reminder due");
+                    tracing::info!(agent = %cfg.slug, used_tokens, window, compacts_at = at, threshold = highest, "mid-turn context threshold crossed; handoff reminder due");
                     storage.write_handoff_due(&cfg.session_id, &cfg.slug, &text);
                 }
             }
@@ -1747,6 +1802,28 @@ pub async fn pump_agent(
                 user_words_injected.take(),
             );
             tracing::info!(agent = %cfg.slug, ?trigger, ?pre_tokens, ?post_tokens, "context compacted");
+            // The CLI's point is its own to move, and it did once without a
+            // word here (see `COMPACT_RESERVE_TOKENS`).
+            if let (false, crate::agents::runtime::Runtime::ClaudeCode, Some("auto"), Some(compacted_at), Some(window)) = (
+                drift_logged,
+                cfg.runtime,
+                trigger.as_deref(),
+                pre_tokens,
+                last_window.or(cfg.auto_compact_window).or(cfg.configured_context_window),
+            ) {
+                let reckoned = compaction_point_in(window, cfg.auto_compact_window);
+                if compaction_drifted(reckoned, compacted_at) {
+                    drift_logged = true;
+                    warn!(
+                        session = %cfg.session_id,
+                        agent = %cfg.slug,
+                        reckoned,
+                        compacted_at,
+                        cli = cli_version.as_deref().unwrap_or("unknown"),
+                        "claude-code compacted away from the point bot-hq reckons with; its context rows are mistimed"
+                    );
+                }
+            }
             if crate::core::post_system_notice(
                 &storage,
                 cfg.bridge.as_deref(),
@@ -2054,6 +2131,7 @@ pub async fn pump_agent(
             | AgentEvent::EndedTurnEpoch(_)
             | AgentEvent::EffortObserved { .. }
             | AgentEvent::BackgroundTasks { .. }
+            | AgentEvent::CliVersion(_)
             | AgentEvent::CommandTree(_)
             | AgentEvent::AssistantUsage { .. }
             | AgentEvent::Unposted { .. }
@@ -2415,6 +2493,7 @@ pub async fn pump_agent(
                         &cfg.slug,
                         c.used_tokens,
                         c.context_window,
+                        meter_point(cfg.runtime, c.context_window, cfg.auto_compact_window),
                     );
                 }
                 // …and record EVERY report, usable or not (rc3 P7). The meter
@@ -2479,6 +2558,7 @@ pub async fn pump_agent(
                 if let Some(mut notice) = context_threshold_notice(
                     &cfg.slug,
                     &context,
+                    cfg.auto_compact_window,
                     &mut context_band_notified,
                 ) {
                     notice.push_str(&handoff_state_clause(
@@ -3466,6 +3546,7 @@ mod tests {
             liveness: None,
             sequencer_tx: None,
             configured_context_window: None,
+            auto_compact_window: None,
             bills_subscription: false,
             runtime: crate::agents::runtime::Runtime::ClaudeCode,
             account_dir: None,
@@ -5575,16 +5656,27 @@ mod tests {
         assert_eq!(compaction_point(1_000_000), 967_000);
         assert_eq!(compaction_point(200_000), 167_000);
         assert_eq!(compaction_point(20_000), 0, "a window under the reserve has no point");
-        assert_eq!(context_row_thresholds(1_000_000), vec![907_000, 947_000], "6 % and 2 % of 1M before 967k");
-        assert_eq!(context_row_thresholds(200_000), vec![142_000, 152_000], "the 25k and 15k floors on 200k");
+        let whole = |window: u64| context_row_thresholds(window, compaction_point(window));
+        assert_eq!(whole(1_000_000), vec![907_000, 947_000], "6 % and 2 % of 1M before 967k");
+        assert_eq!(whole(200_000), vec![142_000, 152_000], "the 25k and 15k floors on 200k");
         // A small window: the first row would land under half the compaction
         // point, so only the last call is kept.
-        assert_eq!(context_row_thresholds(64_000), vec![16_000]);
+        assert_eq!(whole(64_000), vec![16_000]);
         // Too small for even that: no row at all, rather than one past the point.
-        assert!(context_row_thresholds(48_000).is_empty());
-        assert!(context_row_thresholds(0).is_empty());
+        assert!(whole(48_000).is_empty());
+        assert!(whole(0).is_empty());
+        // A 1M model that is compacted in a window of its own: the same
+        // distances, before THAT point.
+        let within = |auto: u64| context_row_thresholds(1_000_000, compaction_point_in(1_000_000, Some(auto)));
+        assert_eq!(compaction_point_in(1_000_000, Some(400_000)), 367_000);
+        assert_eq!(within(400_000), vec![307_000, 347_000]);
+        assert_eq!(within(600_000), vec![507_000, 547_000], "the row's own window");
+        assert_eq!(within(100_000), vec![47_000], "the first row would land under half of 67,000");
+        // The CLI caps it at the model's window.
+        assert_eq!(compaction_point_in(200_000, Some(400_000)), 167_000);
+        assert_eq!(compaction_point_in(200_000, None), 167_000);
         for window in [64_000u64, 128_000, 200_000, 400_000, 1_000_000, 2_000_000] {
-            let rows = context_row_thresholds(window);
+            let rows = whole(window);
             assert!(rows.windows(2).all(|w| w[0] < w[1]), "{window}: lowest first: {rows:?}");
             assert!(
                 rows.iter().all(|t| *t > 0 && *t < compaction_point(window)),
@@ -5602,14 +5694,18 @@ mod tests {
     /// report field-wise exactly as a caller could).
     #[test]
     fn context_threshold_notice_fires_once_per_threshold_per_fill_and_re_arms_after_a_compaction() {
+        // A participant whose context is compacted in its model's whole window.
+        fn context_threshold_notice(slug: &str, report: &ContextReport, announced: &mut u64) -> Option<String> {
+            super::context_threshold_notice(slug, report, None, announced)
+        }
         let mut announced = 0u64;
         assert!(context_threshold_notice("hands", &reading(906_999, 1_000_000), &mut announced).is_none());
         assert_eq!(announced, 0);
         let n = context_threshold_notice("hands", &reading(907_412, 1_000_000), &mut announced)
             .expect("907,412 crosses the first row");
         for needle in [
-            "⚠ hands's context is at 90 % (907,412 of 1,000,000 tokens) as of its last turn,",
-            "about 59,588 tokens before it is compacted.",
+            "⚠ hands's context is at 907,412 of 967,000 tokens before it is compacted (about 59,588 left),",
+            "as of its last turn.",
             "This row repeats after each compaction.",
         ] {
             assert!(n.contains(needle), "notice lacks {needle:?}: {n}");
@@ -5626,12 +5722,12 @@ mod tests {
         // The last call speaks once.
         let n = context_threshold_notice("hands", &reading(950_000, 1_000_000), &mut announced)
             .expect("950,000 crosses the last call");
-        assert!(n.contains("95 %") && n.contains("about 17,000 tokens before"), "got: {n}");
+        assert!(n.contains("950,000 of 967,000") && n.contains("about 17,000 left"), "got: {n}");
         assert_eq!(announced, 947_000);
         // Past the point itself: said as such, never "about 0 tokens".
         let mut past = 907_000u64;
         let n = context_threshold_notice("hands", &reading(970_000, 1_000_000), &mut past).unwrap();
-        assert!(n.contains("at the point where it is compacted."), "got: {n}");
+        assert!(n.contains("970,000 tokens, at the point where it is compacted (967,000)"), "got: {n}");
         // Hovering under the first row does not re-arm (EYES D2): only a
         // reading under half the first threshold does.
         assert!(context_threshold_notice("hands", &reading(700_000, 1_000_000), &mut announced).is_none());
@@ -5643,10 +5739,10 @@ mod tests {
         assert_eq!(announced, 0, "a reading under half the first threshold re-arms");
         let n = context_threshold_notice("hands", &reading(920_000, 1_000_000), &mut announced)
             .expect("the second fill's first row");
-        assert!(n.contains("92 %"), "got: {n}");
+        assert!(n.contains("920,000 of 967,000"), "got: {n}");
         let n = context_threshold_notice("hands", &reading(960_000, 1_000_000), &mut announced)
             .expect("the second fill's last call");
-        assert!(n.contains("96 %"), "got: {n}");
+        assert!(n.contains("960,000 of 967,000"), "got: {n}");
         // A fresh latch that lands straight past both announces the last call only.
         let mut fresh = 0u64;
         let n = context_threshold_notice("eyes", &reading(955_000, 1_000_000), &mut fresh).unwrap();
@@ -5658,7 +5754,7 @@ mod tests {
         let mut small = 0u64;
         assert!(context_threshold_notice("hands", &reading(141_999, 200_000), &mut small).is_none());
         let n = context_threshold_notice("hands", &reading(142_000, 200_000), &mut small).unwrap();
-        assert!(n.contains("71 %") && n.contains("about 25,000 tokens before"), "got: {n}");
+        assert!(n.contains("142,000 of 167,000") && n.contains("about 25,000 left"), "got: {n}");
         // A small window whose only row sits under 70 %: hovering between the
         // row and 70 % must not re-fire it every turn (EYES D2).
         let mut tiny = 0u64;
@@ -5708,7 +5804,7 @@ mod tests {
             .map(|m| m.content)
             .collect();
         assert_eq!(notices.len(), 1, "one row for the first threshold, none before or after: {notices:?}");
-        assert!(notices[0].contains("hands's context is at 91 %"), "got: {}", notices[0]);
+        assert!(notices[0].contains("hands's context is at 910,000 of 967,000 tokens"), "got: {}", notices[0]);
         assert!(
             notices[0].ends_with("It has no handoff doc (`handoff-hands`)."),
             "the row ends with the handoff doc's state: {}",
@@ -5806,7 +5902,7 @@ mod tests {
         settle().await;
         let text = std::fs::read_to_string(&due).expect("the due file was written");
         assert!(text.starts_with(crate::agents::handoff::DUE_MARKER), "{text}");
-        assert!(text.contains("910,000 of 1,000,000 tokens") && text.contains("`handoff-hands`"), "{text}");
+        assert!(text.contains("910,000 of 967,000 tokens") && text.contains("`handoff-hands`"), "{text}");
         // The same threshold again: not rewritten (the mtime-free check: content unchanged after a doc write removed it).
         storage.upsert_session_document("s1", "handoff-hands", "standing orders", None).await.unwrap();
         assert!(!due.exists(), "writing the handoff doc removes the reminder");
@@ -5830,6 +5926,90 @@ mod tests {
         assert!(due.exists(), "the next fill's crossing writes it again");
         drop(ev_tx);
         task.await.unwrap();
+    }
+
+    /// A 1M model compacted in a window of 400,000 tokens: the row and the
+    /// mid-turn reminder come before 367,000, where the CLI compacts. Timed
+    /// from the whole window they came after 907,000, so never.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_1m_context_is_announced_before_the_point_its_own_window_compacts_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, state) = setup().await;
+        let storage = storage.with_handoff_dir(dir.path().to_path_buf());
+        let due = crate::agents::handoff::due_path(dir.path(), "s1", "hands").unwrap();
+        let (mut cfg, _ring_rx) = cfg_with_ring("hands");
+        cfg.auto_compact_window = Some(400_000);
+        let bridge = SignalingBridge::new();
+        let mut events = bridge.subscribe();
+        cfg.bridge = Some(Arc::clone(&bridge));
+        let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
+        ev_tx.send(turn_at(306_999)).await.unwrap();
+        ev_tx.send(AgentEvent::AssistantUsage { used_tokens: 306_999 }).await.unwrap();
+        ev_tx.send(turn_at(306_999)).await.unwrap();
+        ev_tx.send(AgentEvent::AssistantUsage { used_tokens: 310_000 }).await.unwrap();
+        ev_tx.send(turn_at(312_000)).await.unwrap();
+        drop(ev_tx);
+        task.await.unwrap();
+
+        let text = std::fs::read_to_string(&due).expect("the mid-turn reminder");
+        assert!(text.contains("at 310,000 of 367,000 tokens before it is compacted (about 57,000 left)"), "{text}");
+        let rows = system_rows(&storage, "context is at").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("at 312,000 of 367,000 tokens before it is compacted (about 55,000 left)"), "{rows:?}");
+        // The window's meter gets the same point; Codex reports none.
+        let mut points = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let crate::signaling::SignalingEvent::AgentContext { context_window, compacts_at, .. } = event {
+                points.push((context_window, compacts_at));
+            }
+        }
+        assert_eq!(points, vec![(1_000_000, Some(367_000)); 3]);
+        assert_eq!(meter_point(crate::agents::runtime::Runtime::Codex, 1_000_000, None), None);
+        assert_eq!(meter_point(crate::agents::runtime::Runtime::ClaudeCode, 20_000, None), None);
+    }
+
+    /// A compaction far from the point reckoned with is one line in the app
+    /// log per pump: both numbers and the CLI's version. Not for one that came
+    /// about there, one the user asked for, or Codex's.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_compaction_away_from_the_reckoned_point_is_logged_once() {
+        use crate::agents::runtime::Runtime;
+        for (runtime, trigger, at, lines) in [
+            (Runtime::ClaudeCode, "auto", 370_716u64, 0usize),
+            (Runtime::ClaudeCode, "auto", 403_700, 0),
+            (Runtime::ClaudeCode, "auto", 403_701, 1),
+            (Runtime::ClaudeCode, "auto", 967_000, 1),
+            (Runtime::ClaudeCode, "auto", 167_000, 1),
+            (Runtime::ClaudeCode, "manual", 967_000, 0),
+            (Runtime::Codex, "auto", 967_000, 0),
+        ] {
+            let (storage, state) = setup().await;
+            let (mut cfg, _ring_rx) = cfg_with_ring("hands");
+            cfg.runtime = runtime;
+            // No turn has reported a window yet, and the row's number is inert
+            // for a Claude id.
+            cfg.configured_context_window = Some(200_000);
+            cfg.auto_compact_window = Some(400_000);
+            let (log, _guard) = crate::meeting::diag::tests::capture();
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
+            ev_tx.send(AgentEvent::CliVersion("2.1.354".into())).await.unwrap();
+            for _ in 0..2 {
+                let compacted = AgentEvent::Compacted { trigger: Some(trigger.into()), pre_tokens: Some(at), post_tokens: None };
+                ev_tx.send(compacted).await.unwrap();
+            }
+            drop(ev_tx);
+            task.await.unwrap();
+            let text = log.text();
+            let told: Vec<&str> = text.lines().filter(|l| l.contains("away from the point")).collect();
+            assert_eq!(told.len(), lines, "{runtime:?} {trigger} {at}: {told:?}");
+            if let Some(line) = told.first() {
+                for part in ["WARN", "reckoned=367000", &format!("compacted_at={at}"), "2.1.354"] {
+                    assert!(line.contains(part), "lacks {part}: {line}");
+                }
+            }
+        }
     }
 
     /// Feedback #244, the wire: characters that arrived as thinking are counted

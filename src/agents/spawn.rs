@@ -608,6 +608,9 @@ pub enum AgentEvent {
     /// background work (claude-code's interrupt cancels the process's
     /// background agents with the turn).
     BackgroundTasks { running: usize },
+    /// Which claude-code runs this participant (`claude_code_version` of its
+    /// `init`). Not speech and no turn: the pump names it in a log line.
+    CliVersion(String),
     /// Codex: where to look for commands that run outside a turn. Codex
     /// reports no count of them, so the driver hands out its app-server's
     /// process tree once, at its start. Not speech and not a turn.
@@ -2301,6 +2304,13 @@ fn apply_participant_knob_settings(settings: &mut serde_json::Map<String, Value>
     if let Some(limit) = managed_output_limit(&cfg.config) {
         env.entry("CLAUDE_CODE_MAX_OUTPUT_TOKENS").or_insert(Value::String(limit));
     }
+    // The CLI's own default by name, so the pump knows it and a conversation
+    // resumed past it compacts there too. Here and not in the process
+    // environment, which a user's settings file overrides.
+    use super::compact_window::{AutoCompactWindow, AUTO_COMPACT_WINDOW_ENV, DEFAULT_AUTO_COMPACT_WINDOW};
+    if AutoCompactWindow::of(&cfg.config) == AutoCompactWindow::Default {
+        env.insert(AUTO_COMPACT_WINDOW_ENV.into(), Value::String(DEFAULT_AUTO_COMPACT_WINDOW.to_string()));
+    }
 }
 
 /// Whether to set `CLAUDE_CODE_SILENT_TURN_REMINDER` on a spawned agent, and to
@@ -3592,6 +3602,41 @@ mod tests {
                 !env.iter().any(|(k, _)| k == "CLAUDE_CODE_MAX_CONTEXT_TOKENS"),
                 "{window:?}: {env:?}"
             );
+        }
+    }
+
+    /// The window a conversation is compacted in, on both postures: passed by
+    /// name where the CLI's own default is 400,000 tokens, and not at all for
+    /// another provider, a model with a smaller window or a row that names its
+    /// own.
+    #[test]
+    fn the_auto_compact_window_is_passed_only_where_it_is_the_clis_own_default() {
+        const NAME: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+        for mut c in [cfg(), eyes_cfg()] {
+            let passed = |c: &SpawnConfig| settings_arg_of(c).expect("--settings")["env"][NAME].clone();
+            c.config.model_name = "claude-opus-5-6".into();
+            c.config.context_window = Some(1_000_000);
+            assert_eq!(passed(&c), "400000", "{}", c.agent_name);
+
+            c.config.cli_settings = Some(r#"{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"600000"}}"#.into());
+            assert_eq!(passed(&c), "600000", "the row's own stands");
+            c.config.cli_settings = Some(r#"{"autoCompactWindow":600000}"#.into());
+            assert!(passed(&c).is_null(), "the variable would win over the row's key");
+            c.config.cli_settings = None;
+
+            for inert in [None, Some(200_000)] {
+                c.config.context_window = inert;
+                assert_eq!(passed(&c), "400000", "a row's window is inert for a Claude id");
+            }
+            c.config.context_window = Some(1_000_000);
+            c.config.model_name = "claude-haiku-4-5".into();
+            assert!(passed(&c).is_null(), "a model with a smaller window");
+            c.config.model_name = "claude-opus-5-6".into();
+            c.config.base_url = Some("https://gateway.example".into());
+            assert!(passed(&c).is_null(), "a gateway's model compacts near its whole window");
+            c.config.base_url = None;
+            c.config.model_name = "vendor/model".into();
+            assert!(passed(&c).is_null(), "an id the CLI cannot place");
         }
     }
 

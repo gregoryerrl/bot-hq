@@ -205,6 +205,7 @@ impl CandidateDraft {
             self_nudges: capabilities.grants(crate::agents::Capability::EditFiles),
             edits_files: capabilities.grants(crate::agents::Capability::EditFiles),
             configured_context_window: config.context_window.and_then(|v| u64::try_from(v).ok()),
+            auto_compact_window: crate::agents::compact_window::AutoCompactWindow::of(&config).tokens(),
             bills_subscription: bills_a_subscription(&config),
             runtime: config.runtime(),
             account_dir: Some(account_dir),

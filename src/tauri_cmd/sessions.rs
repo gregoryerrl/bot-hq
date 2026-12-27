@@ -690,11 +690,35 @@ pub async fn list_participant_context_readings(
     session_id: String,
     slug: String,
 ) -> Result<Vec<ContextReadingView>, AppError> {
+    context_reading_views(&storage, &session_id, &slug).await
+}
+
+/// Testable body of [`list_participant_context_readings`].
+pub(crate) async fn context_reading_views(
+    storage: &Storage,
+    session_id: &str,
+    slug: &str,
+) -> Result<Vec<ContextReadingView>, AppError> {
+    let db = |e: anyhow::Error| AppError::DbError(e.to_string());
     let rows = storage
-        .context_readings_for_participant(&session_id, &slug, CONTEXT_HISTORY_LIMIT)
+        .context_readings_for_participant(session_id, slug, CONTEXT_HISTORY_LIMIT)
         .await
-        .map_err(|e| AppError::DbError(e.to_string()))?;
-    Ok(rows.into_iter().map(ContextReadingView::from).collect())
+        .map_err(db)?;
+    let roster = storage.participants_for_session(session_id).await.map_err(db)?;
+    let config = match roster.iter().find(|p| p.slug == slug) {
+        Some(p) => Some(crate::core::session::resolve_participant_config(storage, p).await),
+        None => None,
+    };
+    let compacts_at = |window: Option<i64>| {
+        let (config, window) = (config.as_ref()?, u64::try_from(window?).ok()?);
+        let auto = crate::agents::compact_window::AutoCompactWindow::of(config).tokens();
+        let at = crate::core::pump::meter_point(config.runtime(), window, auto)?;
+        i64::try_from(at).ok()
+    };
+    Ok(rows
+        .into_iter()
+        .map(|r| ContextReadingView { compacts_at: compacts_at(r.reported_window), ..r.into() })
+        .collect())
 }
 
 /// One recorded reading, as the UI reads it. A view type rather than the
@@ -708,6 +732,9 @@ pub struct ContextReadingView {
     /// The window EXACTLY as the provider reported it — `null` when it
     /// reported none, which is the case in which no meter was ever possible.
     pub reported_window: Option<i64>,
+    /// Where a context in that window is compacted, by the participant's model
+    /// row as it is NOW: a reckoning for the meter, no part of the record.
+    pub compacts_at: Option<i64>,
     /// `usable` | `no_window` | `no_usage` | `implausible_window`.
     pub verdict: String,
     pub created_at: String,
@@ -719,6 +746,7 @@ impl From<crate::storage::ContextReading> for ContextReadingView {
             model: r.model,
             used_tokens: r.used_tokens,
             reported_window: r.reported_window,
+            compacts_at: None,
             verdict: r.verdict,
             created_at: r.created_at,
         }
@@ -1914,6 +1942,41 @@ mod tests {
             unreadable.unavailable.as_deref().unwrap().contains("gone.txt"),
             "a read failure must name the file it could not read"
         );
+    }
+
+    /// A stored reading carries the point a context of its window is compacted
+    /// at, by the participant's model row. One that reported no window carries
+    /// none, nor does one whose participant is not in the roster or on Codex.
+    #[tokio::test]
+    async fn a_stored_reading_says_where_its_context_is_compacted() {
+        use crate::agents::spawn::{ContextReport, ContextVerdict};
+        let storage = Storage::memory().await.unwrap();
+        storage.create_session("s1", "t", None).await.unwrap();
+        for (id, model, runtime) in [("a", "claude-opus-5-6", "claude_code"), ("b", "vendor/model", "claude_code"), ("c", "gpt", "codex")] {
+            sqlx::query("INSERT INTO models (id, display_name, provider, model_name, runtime) VALUES (?, ?, 'p', ?, ?)")
+                .bind(id)
+                .bind(id)
+                .bind(model)
+                .bind(runtime)
+                .execute(storage.pool())
+                .await
+                .unwrap();
+        }
+        let role_id = storage.role_by_slug("eyes").await.unwrap().unwrap().id;
+        let draft = |id: &str| crate::storage::ParticipantDraft { role_id, model_id: Some(id.into()), ..Default::default() };
+        storage.seed_session_roster("s1", &[draft("a"), draft("b"), draft("c")]).await.unwrap();
+        let usable = ContextReport {
+            model: Some("m".into()),
+            used_tokens: Some(300_000),
+            reported_window: Some(1_000_000),
+            verdict: ContextVerdict::Usable,
+        };
+        for (slug, at) in [("eyes", Some(367_000)), ("eyes-2", Some(967_000)), ("eyes-3", None), ("gone", None)] {
+            storage.record_context_reading("s1", slug, &usable).await.unwrap();
+            storage.record_context_reading("s1", slug, &ContextReport::none(ContextVerdict::NoWindow)).await.unwrap();
+            let views = context_reading_views(&storage, "s1", slug).await.unwrap();
+            assert_eq!(views.iter().map(|v| v.compacts_at).collect::<Vec<_>>(), [at, None], "{slug}");
+        }
     }
 
     /// The read side of the rc3 contract, on real rows.

@@ -210,12 +210,14 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
             agent,
             used_tokens,
             context_window,
+            compacts_at,
         } => {
             let payload = AgentContextEvent {
                 session_id,
                 agent,
                 used_tokens,
                 context_window,
+                compacts_at,
             };
             emit_event(
                 AgentContextEvent::EVENT_NAME,

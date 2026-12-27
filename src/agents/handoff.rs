@@ -378,24 +378,18 @@ pub(crate) fn line_hint(data_dir: &Path, session: &str, slug: &str) -> Option<Pa
 /// Opens every due reminder, so a reader can tell it from any other context.
 pub const DUE_MARKER: &str = "[bot-hq] Your context is";
 
-/// The reminder's text for a reading of `used` of `window` tokens taken at
-/// `at` (RFC3339-Z): one paragraph, the figures, the doc's name, what to do.
-pub fn due_text(participant: &str, used: u64, window: u64, at: &str) -> String {
+/// The reminder's text for a reading of `used` tokens in a context that is
+/// compacted at `point`, taken at `at` (RFC3339-Z): one paragraph, the
+/// figures, the doc's name, what to do.
+pub fn due_text(participant: &str, used: u64, point: u64, at: &str) -> String {
     let slug = doc_slug(participant);
-    let pct = used.saturating_mul(100).checked_div(window).unwrap_or(0);
-    let point = crate::core::pump::compaction_point(window);
-    let left = match point.saturating_sub(used) {
-        0 => "at the point where it is compacted".to_string(),
-        n => format!("about {} tokens before it is compacted", crate::core::pump::group_thousands(n)),
-    };
+    let fill = crate::core::pump::fill_words(used, point);
     format!(
-        "{DUE_MARKER} at {pct} % ({} of {} tokens) as of {at}, mid-turn — {left}. Rewrite your \
+        "{DUE_MARKER} {fill}, as of {at}, mid-turn. Rewrite your \
          handoff doc `{slug}` NOW with session_doc_write (no phase): the user's standing \
          instructions verbatim, what is done and verified, what is in flight and the next step, \
          parked questions and gates by id. Then continue. This line repeats on every tool call \
-         until that doc is written; after the compaction it is what you get back.",
-        crate::core::pump::group_thousands(used),
-        crate::core::pump::group_thousands(window),
+         until that doc is written; after the compaction it is what you get back."
     )
 }
 
@@ -688,8 +682,8 @@ mod tests {
     /// due path follows the rendered file's safety rules.
     #[test]
     fn the_due_reminder_is_context_only_and_names_the_doc() {
-        let text = super::due_text("hands", 910_000, 1_000_000, "2026-10-13T01:02:03.000Z");
-        assert!(text.starts_with("[bot-hq] Your context is at 91 % (910,000 of 1,000,000 tokens) as of 2026-10-13T01:02:03.000Z, mid-turn — about 57,000 tokens before it is compacted."), "{text}");
+        let text = super::due_text("hands", 310_000, 367_000, "2026-10-13T01:02:03.000Z");
+        assert!(text.starts_with("[bot-hq] Your context is at 310,000 of 367,000 tokens before it is compacted (about 57,000 left), as of 2026-10-13T01:02:03.000Z, mid-turn. Rewrite"), "{text}");
         assert!(text.contains("Rewrite your handoff doc `handoff-hands` NOW with session_doc_write (no phase)"), "{text}");
         assert!(text.contains("repeats on every tool call until that doc is written"), "{text}");
         let out = super::due_hook_output(&text);
@@ -701,10 +695,11 @@ mod tests {
         assert_eq!(super::due_path(dir, "s-1", "hands"), Some(std::path::PathBuf::from("/h/s-1/hands.due")));
         assert_eq!(super::due_path(dir, "../s-1", "hands"), None);
         assert_eq!(super::due_path(dir, "s-1", "an agent"), None);
-        // At the compaction point the wording changes, and a zero window never divides.
-        assert!(super::due_text("eyes", 980_000, 1_000_000, "t").contains("at the point where it is compacted"));
-        assert!(!super::due_text("eyes", 900_000, 1_000_000, "t").contains("claude-code"), "names no runtime");
-        assert!(super::due_text("eyes", 5, 0, "t").starts_with("[bot-hq] Your context is at 0 %"));
+        // At the compaction point the wording changes, never "about 0 left".
+        assert!(super::due_text("eyes", 370_000, 367_000, "t")
+            .starts_with("[bot-hq] Your context is at 370,000 tokens, at the point where it is compacted (367,000), as of t"));
+        assert!(!super::due_text("eyes", 300_000, 367_000, "t").contains("claude-code"), "names no runtime");
+        assert!(super::due_text("eyes", 5, 0, "t").starts_with(super::DUE_MARKER));
     }
 
     use super::*;

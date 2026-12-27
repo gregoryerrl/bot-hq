@@ -2847,6 +2847,11 @@ used_tokens: number | null;
  */
 reported_window: number | null; 
 /**
+ * Where a context in that window is compacted, by the participant's model
+ * row as it is NOW: a reckoning for the meter, no part of the record.
+ */
+compacts_at: number | null; 
+/**
  * `usable` | `no_window` | `no_usage` | `implausible_window`.
  */
 verdict: string; created_at: string }

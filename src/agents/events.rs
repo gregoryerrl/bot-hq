@@ -212,12 +212,14 @@ pub fn translate(
             SystemEvent::Init {
                 session_id,
                 api_key_source,
+                claude_code_version,
                 ..
             } => {
-                vec![AgentEvent::Init {
+                let init = AgentEvent::Init {
                     session_id,
                     api_key_source,
-                }]
+                };
+                std::iter::once(init).chain(claude_code_version.map(AgentEvent::CliVersion)).collect()
             }
             SystemEvent::BackgroundTasksChanged { tasks } => {
                 vec![AgentEvent::BackgroundTasks { running: tasks.len() }]
@@ -845,6 +847,11 @@ mod tests {
         assert!(matches!(
             translate(ev, &mut carry).as_slice(),
             [AgentEvent::Init { session_id: Some(_), api_key_source: None }]
+        ));
+        let ev = parse(r#"{"type":"system","subtype":"init","session_id":"cc-3","claude_code_version":"2.1.354"}"#);
+        assert!(matches!(
+            translate(ev, &mut carry).as_slice(),
+            [AgentEvent::Init { .. }, AgentEvent::CliVersion(v)] if v == "2.1.354"
         ));
     }
 

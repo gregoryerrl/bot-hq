@@ -6,6 +6,7 @@
 pub mod account_setup;
 pub mod capability;
 pub mod codex;
+pub mod compact_window;
 pub mod capability_prompt;
 pub mod events;
 pub mod effort;

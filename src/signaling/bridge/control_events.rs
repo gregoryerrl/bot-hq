@@ -1205,7 +1205,7 @@ mod tests {
         journal.record(&SignalingEvent::SessionClosed { session_id: "t".into() }).await;
         for quiet in [
             SignalingEvent::ConfigurationChanged,
-            SignalingEvent::AgentContext { session_id: "t".into(), agent: "hands".into(), used_tokens: 1, context_window: 2 },
+            SignalingEvent::AgentContext { session_id: "t".into(), agent: "hands".into(), used_tokens: 1, context_window: 2, compacts_at: None },
             SignalingEvent::SessionAttention { session_id: "t".into(), state: None },
             SignalingEvent::StageDelivered { session_id: "t".into(), id: "first".into(), choice_ids: vec![] },
             SignalingEvent::StageMerged { session_id: "t".into() },
