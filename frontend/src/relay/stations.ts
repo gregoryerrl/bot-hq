@@ -23,7 +23,7 @@ import { haltStanding, haltWords, openCards, waitingCount, wakingWords, type Doc
 import { formatShort, parseUtcMs } from "../lib/time";
 import type { TurnStarts } from "../stores/activity";
 import type { Card } from "./cards";
-import { beforeTurns, workItems, type Member, type Move, type WorkItem } from "./model";
+import { beforeTurns, newestHaltFirst, workItems, type Member, type Move, type WorkItem } from "./model";
 import { plainLine } from "../lib/plainLine";
 
 export type Counts = Record<Move, number>;
@@ -114,7 +114,8 @@ const directs = (m: Member, driverOf: DriverOf) => driverOf[m.kind === "task" ? 
  * What stands under a station: the sessions and planner tasks its Driver was
  * the last to instruct, whatever their project; and its project's that no open
  * Driver instructed. Folded into items again from those members alone, so an
- * item two Drivers have a part in stands under both, with each one's own part.
+ * item two Drivers have a part in stands under both, with each one's own part;
+ * the newest halt first.
  */
 export function stationItems(
   station: Pick<Station, "sessionId" | "project">,
@@ -125,7 +126,7 @@ export function stationItems(
     const driver = directs(m, driverOf);
     return driver ? driver === station.sessionId : typeof m.project === "string" && m.project === station.project;
   };
-  return workItems(items.flatMap((i) => i.members).filter(stands));
+  return workItems(items.flatMap((i) => i.members).filter(stands)).sort(newestHaltFirst);
 }
 
 /** The sessions a place answers for: itself, and those under it. */
@@ -279,7 +280,7 @@ export function noDriver(
     .flatMap((i) => i.members)
     .filter((m) => !directs(m, driverOf) && !(typeof m.project === "string" && covered.has(m.project)));
   if (left.length === 0) return null;
-  const own = workItems(left);
+  const own = workItems(left).sort(newestHaltFirst);
   const yours = stationYours({ sessionId: NO_DRIVER, needs: undefined, cards, docs, items: own });
   // Its sessions and its tasks are said apart: a Driver of another project can
   // direct the one or the other, and some of a project's tasks but not all.

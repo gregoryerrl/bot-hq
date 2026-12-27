@@ -18,6 +18,7 @@ import { plainLine } from "../lib/plainLine";
 import { haltStanding, openCards, standingWords, stoppedWord, usersMove } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
 import type { TurnStarts } from "../stores/activity";
+import { span } from "./silence";
 
 /** Whose move an item is. */
 export type Move = "yours" | "watching" | "parked";
@@ -64,6 +65,39 @@ export function beforeTurns(at: string, turn: TurnStarts): boolean {
   return starts.length > 0 && starts.every((start) => parseUtcMs(at) < start);
 }
 
+/** A halt with no card beside it, in the parts a row at a station draws. */
+export interface HaltTold {
+  /** How the session stands still, in words. */
+  how: string;
+  /** Its reason; at rest what was said last, and when. */
+  tells: string;
+  saidAt: string | null;
+  /** When it was declared, where that is known. */
+  at?: string;
+}
+
+const ago = (at: string, now: number) => `${span(Math.max(0, now - parseUtcMs(at)))} ago`;
+
+/** A halt's words with its age in them, "halted 3m ago · its Driver's move": the
+ *  one way Agents and a station say it. At rest is no halt anybody declared. */
+export const haltedAgo = (how: string, at: string | undefined, now: number): string =>
+  at ? how.replace(/^halted/, `$& ${ago(at, now)}`) : how;
+
+/** Why a row at a station stands where it does, a halt with its age. */
+export function rowWords(row: Pick<WorkItem, "reason" | "halt">, now: number): string {
+  if (!row.halt) return row.reason;
+  const { how, tells, saidAt, at } = row.halt;
+  const said = [saidAt && ago(saidAt, now), tells].filter(Boolean).join(" · ");
+  return [haltedAgo(how, at, now), said].filter(Boolean).join(" — ");
+}
+
+/** The order of rows at a station: by move, what holds an open card first, then
+ *  the newest halt, then what has no halt or none with a time, as it stood. */
+export function newestHaltFirst(a: Pick<WorkItem, "move" | "halt" | "cards">, b: typeof a): number {
+  const at = (row: typeof a) => (row.cards > 0 ? Number.MAX_SAFE_INTEGER : row.halt?.at ? parseUtcMs(row.halt.at) : 0);
+  return MOVE_RANK[a.move] - MOVE_RANK[b.move] || at(b) - at(a);
+}
+
 /** One session or task on the Desk. */
 export type Member =
   | {
@@ -85,6 +119,8 @@ export type Member =
       since?: string | null;
       /** Where its reason is its latest line ({@link Spoken}). */
       spoken?: Spoken;
+      /** Where its reason is its halt. */
+      halt?: HaltTold;
     }
   | {
       kind: "task";
@@ -114,6 +150,7 @@ export interface WorkItem {
   since?: string | null;
   /** The same member's. */
   spoken?: Spoken;
+  halt?: HaltTold;
 }
 
 /** A session's move: what waits on the user (`lib/standing.ts`: a card
@@ -145,14 +182,23 @@ export function sessionMember(
   // is needed (the tile shows its question).
   const tells = cards > 0 ? "" : atRest ? said.text : plainLine((needs?.halt ?? needs?.held)?.reason ?? "");
   const told = (before: string) => [before, tells].filter(Boolean).join(" — ");
+  const halt = (how: string) => (cards > 0 ? undefined : { how, tells, saidAt: atRest ? said.at : null, at: times.halted });
   if (usersMove(needs, false)) {
     // "your move" is what the tile's mark says already.
     const plain = words === yourMoveWords(null, stoppedWord(atRest)) && !!tells;
     const reason = told(!plain ? words : atRest ? stoppedWord(true) : "");
-    return { ...base, cards, stopped, move: "yours", reason, since: cards > 0 ? times.asked : times.halted };
+    return {
+      ...base,
+      cards,
+      stopped,
+      move: "yours",
+      reason,
+      since: cards > 0 ? times.asked : times.halted,
+      halt: halt(plain ? stoppedWord(atRest) : words),
+    };
   }
   if (paused) return { ...base, cards, stopped: "paused", move: "parked", reason: paused };
-  if (halted) return { ...base, cards, stopped, move: "parked", reason: told(words), since: times.halted };
+  if (halted) return { ...base, cards, stopped, move: "parked", reason: told(words), since: times.halted, halt: halt(words) };
   const known = turn && Object.keys(turn).length > 0 && said.at && s.last_author !== "user";
   const spoken = !known ? null : beforeTurns(said.at!, turn) ? "before" : "now";
   return { ...base, cards, stopped, move: "watching", reason: said.text, since: said.at, spoken };
@@ -257,6 +303,8 @@ const sinceOf = (m: Member) => (m.kind === "session" ? (m.since ?? null) : null)
 
 const spokenOf = (m: Member) => (m.kind === "session" ? m.spoken : undefined);
 
+const haltOf = (m: Member) => (m.kind === "session" ? m.halt : undefined);
+
 const memberKey = (m: Member) => (m.kind === "session" ? `s:${m.id}` : `t:${m.project}:${m.number}`);
 
 /**
@@ -283,6 +331,7 @@ export function workItems(members: Member[]): WorkItem[] {
         cards: m.kind === "session" ? m.cards : 0,
         since: sinceOf(m),
         spoken: spokenOf(m),
+        halt: haltOf(m),
       });
       continue;
     }
@@ -294,6 +343,7 @@ export function workItems(members: Member[]): WorkItem[] {
       item.title = m.title;
       item.since = sinceOf(m);
       item.spoken = spokenOf(m);
+      item.halt = haltOf(m);
     }
   }
   return [...byKey.values()]

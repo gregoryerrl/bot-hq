@@ -2376,6 +2376,35 @@ describe("the radio's Log and Control", () => {
     expect((await line()).classList.contains("rl-live")).toBe(live);
   });
 
+  it.each([
+    ["Parked", { held: false, session_id: "s-drv", slug: "driver", cannot_be_woken: null }, " · its Driver's move"],
+    ["Your move", null, ""],
+  ])("says how old each halt is, the newest first, in Standing and in Control: %s", async (region, driver, whose) => {
+    cardless = true;
+    created = [session("s-new", "review the reader", "reading")];
+    projectOfNew = Promise.resolve({ project: "alpha", provenance: "explicit" });
+    const halt = (session_id: string, reason: string, minutes: number) => ({
+      session_id,
+      declared_by: "hands",
+      reason,
+      declared_at: new Date(Date.now() - minutes * 60_000).toISOString(),
+      wake_at: null,
+      at_rest: false,
+      driver,
+    });
+    // The older halt is that of the session listed first.
+    halts = [halt("s-1", "The parser is built.", 42), halt("s-new", "The reader is read.", 3)];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    const rows = (within_: HTMLElement) => [...within_.querySelectorAll(".rl-rcard > span")].map((s) => s.textContent);
+    const told = [`halted 3m ago${whose} — The reader is read.`, `halted 42m ago${whose} — The parser is built.`];
+    fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+    const parked = await radio().findByRole("region", { name: region });
+    await waitFor(() => expect(rows(parked)).toEqual(told));
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    expect(rows(await radio().findByRole("region", { name: "Sessions here" }))).toEqual(told);
+  });
+
   it("controls the sessions that stand under no Driver too", async () => {
     pending = [tray("s-b", "choice", "Which colour?")];
     renderRelay();

@@ -11,6 +11,7 @@ import { authorLabel, participantRuntime, useParticipantLabels } from "../lib/pa
 import { useContextStore } from "../stores/context";
 import { OnlyYouOf } from "./CardRow";
 import { rowToTop } from "./inView";
+import { newestHaltFirst } from "./model";
 import { once } from "./once";
 import { newestPart, RelayMarkdown } from "./RelayMarkdown";
 import { SessionControls } from "./SessionControls";
@@ -150,7 +151,7 @@ function SessionsUnder({ place, own, above }: { place: Pick<Station, "items" | "
   useLayoutEffect(() => rowToTop(list.current?.querySelector('.rl-opens[aria-expanded="true"]')), [openId]);
   const gates = useTauriQuery<SessionTrayView[]>("list_scheduled_gates", {}, { refetchInterval: HALT_REFRESH_MS });
   const gatesOf = (id: string) => (gates.data ?? []).filter((g) => g.session_id === id);
-  const sessions = place.items.flatMap((i) => i.members).filter((m) => m.kind === "session");
+  const sessions = place.items.flatMap((i) => i.members).filter((m) => m.kind === "session").sort(newestHaltFirst);
   // Standing counts work items, and several sessions can share one.
   const items = place.items.filter((i) => i.members.some((m) => m.kind === "session")).length;
   const tasks = place.items.flatMap((i) => i.members).filter((m) => m.kind === "task").length;

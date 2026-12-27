@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { NeedsYou } from "../lib/attention";
 import type { HaltDriver, TaskView } from "../lib/bindings";
-import { filterItems, onDesk, parseRef, sessionMember, taskGroups, taskMember, waitsForUser, workItems, type Member } from "./model";
+import { filterItems, newestHaltFirst, onDesk, parseRef, rowWords, sessionMember, taskGroups, taskMember, waitsForUser, workItems, type Member } from "./model";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const none: NeedsYou = { questions: 0, approvals: 0, urgent: 0, halt: null, held: null, wakesAt: null };
@@ -107,6 +107,49 @@ describe("a session's move", () => {
     const his = { last_message: "Tray answer 1234 — Q: Which?\nPicked: A", last_author: "user", last_message_at: "2026-12-21T11:00:00Z" };
     expect(of(his).reason).toBe("at rest · its Driver's move — nothing said since it was last written to");
     expect(of(his, none)).toMatchObject({ move: "watching", reason: "nothing said since it was last written to", since: his.last_message_at });
+  });
+
+  it("tells a row at a station how old a halt is, which a tile says at its top", () => {
+    const at = "2026-12-21T11:57:00Z";
+    const last = { last_message: "All green.", last_author: "hands", last_message_at: "2026-12-21T11:50:00Z" };
+    const row = (needs: NeedsYou, paused: string | null = null, halted: string | undefined = at) => {
+      const m = sessionMember(sess("s-1", "t", last), "p", needs, paused, NOW, { halted });
+      expect(rowWords(workItems([m])[0], NOW)).toBe(rowWords(m as never, NOW));
+      return rowWords(m as never, NOW);
+    };
+    expect(row(halted(drv))).toBe("halted 3m ago · its Driver's move — r");
+    expect(row(halted(null))).toBe("halted 3m ago — r");
+    expect(row({ ...none, halt: { reason: "", declaredBy: "hands", driver: null } })).toBe("halted 3m ago — your move");
+    expect(row(halted({ ...drv, cannot_be_woken: "paused" }))).toBe("halted 3m ago — its Driver cannot be woken: paused — r");
+    expect(row({ ...none, wakesAt: "2026-12-21T12:30:00Z" })).toMatch(/^halted 3m ago, wakes by itself at \d\d:\d\d$/);
+    // Its reason can begin with the word too: that one is no state.
+    expect(row({ ...none, halt: { reason: "halted the build", declaredBy: "hands", driver: null } })).toBe("halted 3m ago — halted the build");
+    // Nobody declared it: the line that is told has the age, as in Agents.
+    const rest: NeedsYou = { ...none, halt: { reason: "A full lap.", declaredBy: "system", driver: drv, atRest: true } };
+    expect(row(rest)).toBe("at rest · its Driver's move — 10m ago · All green.");
+    expect(row(held)).toBe("held at rest by its Driver — r");
+    // Beside a card, under a Pause and with no time on record it stays as it was.
+    expect(row({ ...halted(drv), questions: 1 })).toBe("1 question · halted");
+    expect(row(halted(drv), "paused by you since 09:00")).toBe("paused by you since 09:00");
+    expect(rowWords(sessionMember(sess("s-1", "t"), "p", halted(drv), null, NOW) as never, NOW)).toBe("halted · its Driver's move — r");
+  });
+
+  it("stands the newest halt first at a station, under what holds a card, and leaves the rest as it stood", () => {
+    const of = (id: string, needs: NeedsYou | undefined, halted?: string) => sessionMember(sess(id, id), "p", needs, null, NOW, { halted });
+    const rows = [
+      of("old", halted(drv), "2026-12-21T09:00:00Z"),
+      of("untimed", halted(drv)),
+      of("new", halted(drv), "2026-12-21T11:00:00Z"),
+      of("works", undefined),
+      of("mine", halted(null), "2026-12-21T10:00:00Z"),
+      of("asks", { ...none, questions: 1 }),
+      of("works too", undefined),
+    ];
+    const order = ["asks", "mine", "works", "works too", "new", "old", "untimed"];
+    expect([...rows].sort(newestHaltFirst as never).map((m) => m.title)).toEqual(order);
+    expect(workItems(rows).sort(newestHaltFirst).map((i) => i.title)).toEqual(order);
+    // The Desk keeps its own order.
+    expect(workItems(rows).map((i) => i.title)).toEqual(["mine", "asks", "works", "works too", "old", "untimed", "new"]);
   });
 
   it("is yours again, with the reason, while its Driver cannot be woken", () => {

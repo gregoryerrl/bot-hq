@@ -17,7 +17,7 @@ import type { CriticalStep } from "./critical";
 import { StationDocs } from "./ForYouDocs";
 import { paneTo, useRowStays } from "./inView";
 import { MessageBox } from "./MessageBox";
-import { MOVE_LABEL, refLabel, sessionNumbers, type Member, type Move } from "./model";
+import { MOVE_LABEL, newestHaltFirst, refLabel, rowWords, sessionNumbers, type Member, type Move } from "./model";
 import { Icon, Sprite } from "./Pixels";
 import { once } from "./once";
 import { CardAfter, QueueCard } from "./QueueCard";
@@ -608,7 +608,8 @@ function Moves({
   const halted = place.items
     .flatMap((i) => i.members)
     .filter((who) => who.kind === "session")
-    .filter((who) => (open?.answering && who.id === open.id) || place.yours.members.includes(who));
+    .filter((who) => (open?.answering && who.id === open.id) || place.yours.members.includes(who))
+    .sort(newestHaltFirst);
   // What else belongs to an item on the user's move and has no other row; and
   // the session being read, when it has put up a card.
   const beside = place.items
@@ -637,7 +638,7 @@ function Moves({
         <button type="button" className="rl-rcard rl-opens" aria-expanded={isOpen} onClick={toggle(who.id, isOpen)}>
           {over}
           {who.title}
-          {!isOpen && <span className="rl-clamp4">{who.reason}</span>}
+          {!isOpen && <span className="rl-clamp4">{rowWords(who, now)}</span>}
         </button>
         {isOpen && detail(who, box)}
       </Fragment>
