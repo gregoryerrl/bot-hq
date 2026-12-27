@@ -29,6 +29,16 @@ pub struct AccountMark {
     pub marked_at: String,
 }
 
+/// The condition, in SQL, under which the row `m` of `models` bills the sign-in
+/// of its folder: no key and no address of its own, also not in its CLI
+/// settings (`core::session::bills_a_subscription`, for a row not spawned yet).
+pub(crate) fn bills_its_folder(m: &str) -> String {
+    format!(
+        "nullif({m}.auth_token, '') IS NULL AND nullif({m}.base_url, '') IS NULL AND nullif(trim( \
+         CASE WHEN json_valid({m}.cli_settings) THEN json_extract({m}.cli_settings, '$.env.ANTHROPIC_BASE_URL') END), '') IS NULL"
+    )
+}
+
 impl Storage {
     pub async fn list_account_marks(&self) -> Result<Vec<AccountMark>> {
         let rows = sqlx::query_as::<_, AccountMark>(

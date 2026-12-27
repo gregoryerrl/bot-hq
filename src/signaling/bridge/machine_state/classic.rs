@@ -120,16 +120,17 @@ pub(super) async fn sessions(
 }
 
 async fn people(db: &Storage, id: &str) -> Result<Vec<Person>, sqlx::Error> {
-    sqlx::query_as(
+    let own_sign_in = crate::storage::bills_its_folder("m");
+    sqlx::query_as(&format!(
         "SELECT p.slug,coalesce(p.model_id,r.default_model_id) AS model_id,m.model_name AS wire_model,m.display_name AS display_model,
          p.runtime,p.account_dir_at_spawn AS folder,p.claude_session_id AS thread,m.context_window AS configured,
          CASE WHEN m.id IS NULL OR m.runtime<>p.runtime THEN NULL WHEN m.runtime='codex' THEN 'codex'
-              WHEN nullif(m.base_url,'') IS NULL AND nullif(m.auth_token,'') IS NULL THEN 'subscription' ELSE 'gateway' END AS saved_billing,
+              WHEN {own_sign_in} THEN 'subscription' ELSE 'gateway' END AS saved_billing,
          c.reported_window AS reported,c.model AS report_model,c.created_at AS report_at,c.verdict,count(*) OVER () AS total
          FROM session_participants p LEFT JOIN roles r ON r.id=p.role_id LEFT JOIN models m ON m.id=coalesce(p.model_id,r.default_model_id)
          LEFT JOIN context_readings c ON c.id=(SELECT id FROM context_readings WHERE session_id=p.session_id AND participant_slug=p.slug
             AND created_at>=p.joined_at ORDER BY id DESC LIMIT 1)
-         WHERE p.session_id=? AND p.enabled<>0 AND p.left_at IS NULL ORDER BY p.turn_position,p.id LIMIT 8")
+         WHERE p.session_id=? AND p.enabled<>0 AND p.left_at IS NULL ORDER BY p.turn_position,p.id LIMIT 8"))
         .bind(id).fetch_all(db.pool()).await
 }
 

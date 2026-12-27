@@ -7,7 +7,7 @@
 use super::SignalingBridge;
 use crate::agents::runtime::Runtime;
 use crate::core::provider_limits::{refused_account, ProviderAccount};
-use crate::storage::{ParticipantChangeRequest, Storage};
+use crate::storage::{AccountMark, ParticipantChangeRequest, Storage};
 use anyhow::Result;
 use serde_json::{json, Value};
 
@@ -44,13 +44,30 @@ impl SignalingBridge {
         answer
     }
 
+    /// The refusal that stands for a folder, by who was last read as signed in
+    /// there (a Codex home is not read).
+    async fn refusal_of(&self, storage: &Storage, dir: &str) -> Result<Option<AccountMark>> {
+        let seen = self.machine_auth.last_seen((!dir.is_empty()).then_some(dir));
+        storage.account_refusal(dir, seen.as_ref().map(|(org, at)| (org.as_str(), *at))).await
+    }
+
+    /// The marks as the window shows them: every limit, and of the refusals
+    /// those that stand.
+    pub(crate) async fn standing_account_marks(&self, storage: &Storage) -> Result<Vec<AccountMark>> {
+        let mut standing = Vec::new();
+        for mark in storage.list_account_marks().await? {
+            if !mark.model_name.is_empty() || self.refusal_of(storage, &mark.config_dir).await?.as_ref() == Some(&mark) {
+                standing.push(mark);
+            }
+        }
+        Ok(standing)
+    }
+
     async fn refusal_warning(&self, storage: &Storage, picked: Picked<'_>) -> Result<Option<String>> {
         let mut refused = Vec::new();
         for (runtime, dir) in accounts_of(storage, picked).await? {
             let Some(runtime) = Runtime::parse(&runtime) else { continue };
-            let seen = self.machine_auth.last_seen((!dir.is_empty()).then_some(dir.as_str())).filter(|_| runtime == Runtime::ClaudeCode);
-            let signed_in = seen.as_ref().map(|(org, at)| (org.as_str(), *at));
-            if let Some(mark) = storage.account_refusal(&dir, signed_in).await? {
+            if let Some(mark) = self.refusal_of(storage, &dir).await? {
                 refused.push(refused_account(&ProviderAccount::new(runtime, &dir), &mark));
             }
         }
@@ -63,8 +80,7 @@ impl SignalingBridge {
 /// Each account once, as (connector, folder). A row with its own key or URL
 /// uses no account folder (`core::session::bills_a_subscription`).
 async fn accounts_of(storage: &Storage, picked: Picked<'_>) -> Result<Vec<(String, String)>> {
-    let own_sign_in = "nullif(m.auth_token, '') IS NULL AND nullif(m.base_url, '') IS NULL AND nullif(trim( \
-        CASE WHEN json_valid(m.cli_settings) THEN json_extract(m.cli_settings, '$.env.ANTHROPIC_BASE_URL') END), '') IS NULL";
+    let own_sign_in = crate::storage::bills_its_folder("m");
     let (sql, id) = match picked {
         Picked::Default => return Ok(vec![(Runtime::ClaudeCode.as_str().to_string(), String::new())]),
         Picked::Row(id) => (format!("SELECT m.runtime, coalesce(m.claude_config_dir, '') FROM models m WHERE m.id = ? AND {own_sign_in}"), id),
@@ -131,6 +147,28 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         bridge.machine_auth.seen_for_tests(Some("/srv/one"), "org-2");
         assert_eq!(said(Picked::Row("refused")).await, json!({"status": "started"}));
+    }
+
+    /// The window's marks leave out a refusal of another sign-in, as the
+    /// warning does; a limit stays, which names its own.
+    #[tokio::test]
+    async fn the_windows_marks_hold_only_the_refusals_that_stand() {
+        let (bridge, s) = bench().await;
+        s.set_account_mark("/srv/one", "org-1", "model", None, None, "a limit").await.unwrap();
+        let shown = || async {
+            let marks = bridge.standing_account_marks(&s).await.unwrap();
+            let mut all: Vec<_> = marks.into_iter().map(|m| (m.org_id, m.limited_text)).collect();
+            all.sort();
+            all
+        };
+        let mark = |org: &str, text: &str| (org.to_string(), text.to_string());
+        assert_eq!(shown().await, [mark("org-1", "Your plan has ended"), mark("org-1", "a limit")]);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        bridge.machine_auth.seen_for_tests(Some("/srv/one"), "org-2");
+        assert_eq!(shown().await, [mark("org-1", "a limit")]);
+        // The one signed in there now is refused as well.
+        s.set_account_mark("/srv/one", "org-2", "", None, None, "Unpaid").await.unwrap();
+        assert_eq!(shown().await, [mark("org-1", "a limit"), mark("org-2", "Unpaid")]);
     }
 
     /// A session's participants: the folder each was started in counts, not

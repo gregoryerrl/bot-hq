@@ -362,14 +362,16 @@ pub async fn delete_model(
 
 /// Every account's usage-limit mark (0091), for the Models list and the New
 /// Session dialog. Advisory: the UI says "limited until …" on the rows that
-/// bill that account and nothing more — never which other account to use.
+/// bill that account and nothing more — never which other account to use. A
+/// refusal of a sign-in that its folder no longer holds is not among them.
 #[tauri::command]
 #[specta::specta]
 pub async fn list_account_marks(
     storage: tauri::State<'_, Arc<Storage>>,
+    bridge: tauri::State<'_, Arc<crate::signaling::SignalingBridge>>,
 ) -> Result<Vec<crate::storage::AccountMark>, AppError> {
-    storage
-        .list_account_marks()
+    bridge
+        .standing_account_marks(&storage)
         .await
         .map_err(|e| AppError::DbError(e.to_string()))
 }

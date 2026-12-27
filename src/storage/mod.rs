@@ -84,6 +84,7 @@ mod time;
 mod tray;
 mod user_words;
 
+pub(crate) use account_marks::bills_its_folder;
 pub use account_marks::AccountMark;
 pub use sessions::HaltSnapshot;
 pub use codex_hook_trust::CodexHookTrustRow;

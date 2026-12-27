@@ -57,18 +57,19 @@ pub(super) struct SlotRow {
 }
 
 pub(super) async fn slots(db: &Storage) -> Result<Vec<SlotRow>, sqlx::Error> {
-    let rows=sqlx::query_as::<_,(String,Option<String>,bool,i64)>(
+    let own_sign_in = crate::storage::bills_its_folder("m");
+    let rows=sqlx::query_as::<_,(String,Option<String>,bool,i64)>(&format!(
         "WITH raw(runtime,dir,in_use_only) AS (
-           SELECT runtime,claude_config_dir,0 FROM models WHERE runtime<>'claude_code' OR (nullif(auth_token,'') IS NULL AND nullif(base_url,'') IS NULL)
+           SELECT m.runtime,m.claude_config_dir,0 FROM models m WHERE m.runtime<>'claude_code' OR ({own_sign_in})
            UNION ALL SELECT p.runtime,p.account_dir_at_spawn,1 FROM session_participants p JOIN sessions s ON s.id=p.session_id
            LEFT JOIN roles r ON r.id=p.role_id LEFT JOIN models m ON m.id=coalesce(p.model_id,r.default_model_id)
            WHERE p.enabled<>0 AND p.left_at IS NULL AND s.closed_at IS NULL AND s.archived=0 AND p.account_dir_at_spawn IS NOT NULL
            AND (p.runtime='codex' OR (p.runtime='claude_code' AND
                 (p.account_org_at_spawn IS NOT NULL OR p.account_email_at_spawn IS NOT NULL OR
-                 (m.runtime=p.runtime AND nullif(m.auth_token,'') IS NULL AND nullif(m.base_url,'') IS NULL))))),
+                 (m.runtime=p.runtime AND {own_sign_in}))))),
          normalized AS (SELECT runtime,nullif(dir,'') AS folder,in_use_only FROM raw),
          slots AS (SELECT runtime,folder,min(in_use_only) AS only_in_use FROM normalized GROUP BY runtime,folder)
-         SELECT runtime,folder,only_in_use,count(*) OVER () FROM slots ORDER BY only_in_use,runtime,folder LIMIT 16")
+         SELECT runtime,folder,only_in_use,count(*) OVER () FROM slots ORDER BY only_in_use,runtime,folder LIMIT 16"))
         .fetch_all(db.pool()).await?;
     let checked = Utc::now();
     Ok(rows
@@ -151,6 +152,11 @@ mod tests {
             }
         }
         db.set_account_mark("/fixture/fine", "private-org", "model", None, None, "a limit").await.unwrap();
+        // A row whose CLI settings name an address bills no folder.
+        sqlx::query("INSERT INTO models(id,display_name,model_name,claude_config_dir,cli_settings) VALUES('own','own','model','/fixture/own',?)")
+            .bind(r#"{"env":{"ANTHROPIC_BASE_URL":"http://gateway.example"}}"#).execute(db.pool()).await.unwrap();
+        let folders: Vec<_> = slots(&db).await.unwrap().into_iter().filter_map(|s| s.slot.selection).collect();
+        assert_eq!(folders, ["/fixture/claude", "/fixture/fine", "/fixture/codex"]);
         let read = project(&db, slots(&db).await, &Records::new(), &BTreeMap::new()).await;
         let row = |folder: &str| read.value["items"].as_array().unwrap().iter().find(|r| r["folder"] == folder).unwrap().clone();
         for folder in ["/fixture/claude", "/fixture/codex"] {

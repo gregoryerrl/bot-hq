@@ -1346,10 +1346,12 @@ async fn mark_account_refused(storage: &Storage, cfg: &PumpConfig, line: &str) {
     }
 }
 
-/// Whether the provider's refusal of the participant's account stands.
-async fn account_refused(storage: &Storage, cfg: &PumpConfig) -> bool {
+/// Whether the provider's refusal of the participant's account stands. Who is
+/// signed in there was read when the participant was `started`, and says
+/// nothing of a refusal since.
+async fn account_refused(storage: &Storage, cfg: &PumpConfig, started: chrono::DateTime<chrono::Utc>) -> bool {
     let Some(dir) = cfg.account_dir.as_deref().filter(|_| cfg.bills_subscription) else { return false };
-    let signed_in = cfg.account_org.as_deref().map(|org| (org, chrono::Utc::now()));
+    let signed_in = cfg.account_org.as_deref().map(|org| (org, started));
     storage.account_refusal(dir, signed_in).await.is_ok_and(|mark| mark.is_some())
 }
 
@@ -2912,7 +2914,7 @@ pub async fn pump_agent(
                     let before_us = cleared_mark.is_some_and(|marked| marked < pump_started);
                     // Not while the account is refused again since: it is said
                     // after a later turn, by the pump that told of that one.
-                    if (limit_told || before_us) && !account_refused(&storage, &cfg).await {
+                    if (limit_told || before_us) && !account_refused(&storage, &cfg, pump_started).await {
                         limit_told = false;
                         if let Some(bridge) = &cfg.bridge {
                             bridge.notify_provider_limit(&cfg.session_id, &cfg.slug, &cfg.provider_account(), "works again".into());
@@ -8928,6 +8930,20 @@ mod tests {
             assert_eq!(told.len(), says, "turn {turn}: {told:?}");
             assert!(told.iter().all(|line| line.ends_with(": works again")), "{told:?}");
         }
+        // Another account signed in there since is the one refused now: what
+        // this participant read at its start does not say otherwise.
+        for event in [refusal_event(), turn_complete(true)] {
+            ev_tx.send(event).await.unwrap();
+        }
+        handled(&ev_tx).await;
+        assert_eq!(limits_told(&mut told).len(), 1);
+        storage.set_account_mark("", "org-2", "", None, None, REFUSED).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        cell.store(5, std::sync::atomic::Ordering::Release);
+        ev_tx.send(AgentEvent::Text("back".into())).await.unwrap();
+        ev_tx.send(turn_complete(false)).await.unwrap();
+        handled(&ev_tx).await;
+        assert_eq!(limits_told(&mut told), Vec::<String>::new());
         drop(ev_tx);
         task.await.unwrap();
     }

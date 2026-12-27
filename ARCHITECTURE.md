@@ -242,7 +242,10 @@ line}` for it in both forms (`at` is its last refused turn), a controller's
 one `warning` (`bridge::refused_accounts`), and the row at a participant's
 start names the folder. A refusal of another organisation is left out only
 when the folder was seen signed in elsewhere after it
-(`Storage::account_refusal`); no process is started to find out. `init`'s
+(`Storage::account_refusal`, also for the window's marks,
+`standing_account_marks`); no process is started to find out. What a row's own
+key or address takes from its folder is one condition
+(`core::session::bills_a_subscription`; in SQL `storage::bills_its_folder`). `init`'s
 `apiKeySource` is read on every spawn: a
 subscription participant reporting anything but `none` (the measured
 subscription value; `/login managed key` is the Console key) gets one notice,
