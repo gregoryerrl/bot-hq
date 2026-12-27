@@ -320,6 +320,7 @@ git-hook subprocesses park approvals (`/hooks/pre-push`, `/hooks/tool-gate`).
 | `src/signaling/server.rs` | hyper server: bind/route (3 shapes), `CallerIdentity` from the URL (or the per-agent secret in `x-bot-hq-mcp-token` — the Codex form; the path decides when both are present), mcp-config render, hook routes (`/hooks/pre-push` — `pre_push_reply`, shared with the signed `/hooks/pre-push-signed` —, `/hooks/tool-gate`, `/hooks/posture` — the Codex gate's "may this caller edit?") | L |
 | `src/signaling/jsonrpc.rs` | `dispatch` (initialize/ping/tools/list/tools/call) + `call_tool` (one flat match over 41 tools), capability gate, refusal rows, `PARITY_HOLD` (empty) | XL |
 | `src/signaling/protocol.rs` | wire types + the 40 `ToolDescriptor`s; `gated_by()` derives the gate sentence from `required_for` | L |
+| `src/signaling/control_help.rs` | `app_control` short action index, static `help` topics and field hints. Tests cover the original reference, every action and nested schema field and the size limits. | S |
 | `src/signaling/response.rs` | shared HTTP/JSON-RPC response builders; `render_atoms` (`cl_retrieve`'s text, cut to its budget) | S |
 | `src/signaling/tool_args.rs` | shared string-arg helpers | S |
 | `src/signaling/parity.rs` | TEST-ONLY oracle: pre-rc3 name gate vs the capability gate, every (tool, agent) pair | L |

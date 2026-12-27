@@ -887,18 +887,26 @@ async fn call_tool(
     }
     match name {
         "app_control" => {
-            let action = args.get("action").and_then(Value::as_str).map(|a| format!(" {a}")).unwrap_or_default();
+            let action = args.get("action").and_then(Value::as_str).unwrap_or_default().to_owned();
             let request = match serde_json::from_value(args) {
                 Ok(request) => request,
                 // One line that names the field, as a tool's answer: as a
                 // protocol error a client wraps it in a stack trace.
-                Err(e) => match missing_field(&e.to_string()) {
-                    Some(field) => return Ok(ToolCallResult::error(format!("app_control{action} needs {field}; nothing was done"))),
-                    None => return Err(JsonRpcError::new(JsonRpcError::INVALID_PARAMS, e.to_string())),
-                },
+                Err(e) => {
+                    let hint = super::control_help::hint(&action);
+                    let error = e.to_string();
+                    if let Some(field) = missing_field(&error) {
+                        let suffix = if action.is_empty() { String::new() } else { format!(" {action}") };
+                        return Ok(ToolCallResult::error(format!("app_control{suffix} needs {field}; nothing was done. {hint}")));
+                    }
+                    return Err(JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{error}. {hint}")));
+                }
             };
             match bridge.app_control(&caller.session_id, &caller.agent, request, caller.token_proof.as_ref()).await {
                 Ok(value) => Ok(ToolCallResult::text(value.to_string())),
+                // These two also parse fields inside the operation's own payload.
+                Err(error) if matches!(action.as_str(), "native" | "admin") =>
+                    Ok(ToolCallResult::error(format!("{error:#}. {}", super::control_help::hint(&action)))),
                 Err(error) => Ok(ToolCallResult::error(format!("{error:#}"))),
             }
         }
@@ -2714,6 +2722,7 @@ mod tests {
         }
 
         let samples = [
+            json!({"action":"help","topic":"watch"}),
             json!({"action":"machine_state"}),
             json!({"action":"machine_state","brief":true}),
             json!({"action":"admin","request":{"operation":"models"}}),
@@ -6421,10 +6430,30 @@ mod tests {
         let mut driver = caller();
         driver.capabilities = ResolvedCapabilities::Known(CapabilitySet::from_slugs(&["control_bot_hq"]));
         let said = tool(&bridge, driver.clone(), "app_control", json!({"action": "tray"})).await.unwrap();
-        assert_eq!(said, "app_control tray needs session_id; nothing was done");
+        assert_eq!(said, "app_control tray needs session_id; nothing was done. See help {topic: \"tray\"}.");
         let said = tool(&bridge, driver.clone(), "app_control", json!({"session_id": "s1"})).await.unwrap();
-        assert_eq!(said, "app_control needs action; nothing was done");
+        assert_eq!(said, "app_control needs action; nothing was done. See help.");
+        let err = tool(&bridge, driver.clone(), "app_control", json!({"action":"tray","session_id":"s1","typo":1})).await.unwrap_err();
+        assert!(err.message.contains("unknown field") && err.message.contains("help {topic: \"tray\"}"), "{err:?}");
         assert!(tool(&bridge, driver, "app_control", json!({"action": "no_such_action"})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn app_control_help_needs_the_grant_but_no_session_or_audit() {
+        use crate::agents::{CapabilitySet, ResolvedCapabilities};
+        let bridge = SignalingBridge::new();
+        let mut driver = caller();
+        let help = json!({"action":"help"});
+        assert!(tool(&bridge, caller(), "app_control", help.clone()).await.unwrap().contains("refused"));
+        driver.capabilities = ResolvedCapabilities::Known(CapabilitySet::from_slugs(&["control_bot_hq"]));
+        let index = tool(&bridge, driver.clone(), "app_control", help).await.unwrap();
+        assert!(index.len() <= 6144 && !index.contains("audit_id"), "{index}");
+        let topics = parsed(&index)["result"]["text"].as_str().unwrap().to_owned();
+        for name in ["answer", "inbox", "event_kinds", "conditions", "reviews", "native", "delivery", "admin"] {
+            assert!(topics.lines().any(|l| l.starts_with(&format!("{name} "))), "{name}: {topics}");
+            let reply = tool(&bridge, driver.clone(), "app_control", json!({"action":"help","topic":name})).await.unwrap();
+            assert!(reply.len() <= 6144 && parsed(&reply)["result"]["topic"] == name, "{reply}");
+        }
     }
 
     /// Without a query a library over a page answers its key files, the

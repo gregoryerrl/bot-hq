@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**The Driver can read the whole action list.** Claude Code cut the long
+`app_control` description before the inbox and restart instructions. The
+short index now names every action. Ask for `help` to list topics or
+`help {topic: "conditions"}` to read one. Field errors point to help.
+
 **A Driver can take a settled document off your list.** It can do this in
 its own session or one it directs, for the version it read. The document
 stays in its session. For seven days, open **Taken off** on Day, at the

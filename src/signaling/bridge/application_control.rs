@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum AppControlRequest {
+    Help { topic: Option<String> },
     Admin { request: super::application_admin::AdminRequest },
     ChangeParticipant { session_id: String, request_id: String, revision: i64, request: crate::storage::ParticipantChangeRequest },
     CancelParticipantChange { session_id: String, request_id: String },
@@ -174,6 +175,7 @@ pub(crate) enum AppControlRequest {
 impl AppControlRequest {
     fn identity(&self) -> (&'static str, Option<&str>) {
         match self {
+            Self::Help { .. } => ("help", None),
             Self::Admin { request } => { let (op, target, _) = request.identity(); (op, target) },
             Self::ChangeParticipant { session_id, .. } => ("change_participant", Some(session_id)),
             Self::CancelParticipantChange { session_id, .. } => ("cancel_participant_change", Some(session_id)),
@@ -375,6 +377,11 @@ impl SignalingBridge {
         request: AppControlRequest,
         proof: Option<&McpTokenProof>,
     ) -> Result<Value> {
+        // The tool grant was checked in call_tool. Static help never reads
+        // or acts on a session and needs neither an address list nor an audit.
+        if let AppControlRequest::Help { topic } = &request {
+            return crate::signaling::control_help::help(topic.as_deref());
+        }
         // Read first: while it can't be read, nothing is begun whose answer
         // could not be shown.
         let storage = self.storage_handle().await.context("storage is unavailable")?;
@@ -690,6 +697,7 @@ impl SignalingBridge {
     async fn control_read(&self, storage: &Storage, request: AppControlRequest, actor: &ControlActor, proof: Option<&McpTokenProof>) -> Result<Value> {
         use AppControlRequest::*;
         let value = match request {
+            Help { .. } => anyhow::bail!("help is served before session reads"),
             MachineState { brief } => {
                 let result = if brief {
                     self.machine_state_brief(storage, &actor.session_id).await?

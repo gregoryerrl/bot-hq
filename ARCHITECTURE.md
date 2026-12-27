@@ -1395,7 +1395,14 @@ remain in an operating-system call across overlapping requests. Platforms withou
 `unsupported` for these records; Windows also reports load average as
 unsupported. The other sources can still answer.
 
-`app_control` requires the explicit `control_bot_hq` grant in BOTH the participant's
+`app_control` fits its action index in 8,000 characters including the
+capability prefix. Each `+name` leads to `help {topic: "name"}`. Without a
+topic, help lists the actions and subjects. Each reply fits in 6 KiB.
+The static reference passes the ordinary tool capability check, reads no
+session state and creates no audit entry. Missing or unknown fields point
+to help. The descriptor tests cap every tool at 16,000 characters.
+
+An operation on the application requires the explicit `control_bot_hq` grant in BOTH the participant's
 invite snapshot and its current role. It is not granted to default/example roles.
 Unchecking or archiving the role revokes new calls, as do removal, session closure
 and human Pause. Each accepted operation has a durable source/target/outcome audit
