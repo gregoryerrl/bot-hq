@@ -563,6 +563,10 @@ fn skips_to_command(words: &[Word]) -> usize {
     own.get(i).copied().unwrap_or(words.len())
 }
 
+// Includes BSD env's -P search path. The split-string reader and the
+// primary command cursor must skip the same values.
+const ENV_VALUE_OPTIONS: &str = "uCSaP";
+
 /// Whether a wrapper option consumes another word and whether it changes
 /// the child's directory. Stop at the first letter that takes a value:
 /// later letters are data, even when they resemble another option.
@@ -578,7 +582,7 @@ fn wrapper_option(tool: &str, option: &str) -> (bool, bool) {
         };
         return (value && !long.contains('='), key == "chdir");
     }
-    let (values, directory) = if tool == "env" { ("uCSa", 'C') } else { ("ugpCDhrtUT", 'D') };
+    let (values, directory) = if tool == "env" { (ENV_VALUE_OPTIONS, 'C') } else { ("ugpCDhrtUT", 'D') };
     for (index, letter) in option.char_indices().skip(1) {
         if values.contains(letter) {
             return (index + 1 == option.len(), letter == directory);
@@ -2972,6 +2976,18 @@ pub(crate) fn replaces_a_body(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bsd_env_search_path_precedes_the_split_string() {
+        for prefix in ["env -P /usr/bin", "env -iP /usr/bin", "env -P/bin", "env -P/Scripts"] {
+            let command = format!("{prefix} -S 'gh pr ready 1'");
+            assert!(is_outward(&command), "{command}");
+            assert!(crate::policy::tool_gate::match_keyword("Bash", &command, &[]).is_some(), "{command}");
+            assert!(crate::policy::read_only_rules::command_denial(&command).is_some(), "{command}");
+            assert_eq!(executed_scripts_split(&format!("{prefix} python3 task.py")).0, ["task.py"]);
+            assert!(!is_outward(&format!("{prefix} -S 'echo ready'")));
+        }
+    }
 
     #[test]
     fn parallel_replacements_can_supply_shell_programs() {

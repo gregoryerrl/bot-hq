@@ -37,16 +37,15 @@ pub(super) fn env_split(args: &[Word], prefix: &mut Vec<String>) -> ShellScript 
         let option = at;
         at += 1;
         let text = arg.text.as_str();
-        if matches!(text, "-u" | "-C" | "--unset" | "--chdir" | "-a" | "--argv0") {
-            at += 1;
-            continue;
-        }
         if text == "--" || !text.starts_with('-') {
             break;
         }
+        let short = (!text.starts_with("--"))
+            .then(|| text.chars().find(|&c| super::ENV_VALUE_OPTIONS.contains(c)))
+            .flatten();
         let value = if let Some(value) = text.strip_prefix("--split-string=") {
             value
-        } else if text == "--split-string" || (!text.starts_with("--") && text.contains('S')) {
+        } else if text == "--split-string" || short == Some('S') {
             match text.split_once('S') {
                 Some((_, tail)) if !tail.is_empty() => tail,
                 _ => {
@@ -58,6 +57,7 @@ pub(super) fn env_split(args: &[Word], prefix: &mut Vec<String>) -> ShellScript 
                 }
             }
         } else {
+            at += usize::from(super::wrapper_option("env", text).0);
             continue;
         };
         if value.trim().is_empty()
