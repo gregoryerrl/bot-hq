@@ -40,7 +40,7 @@ export function TakenOff({ rows, above, openDoc }: {
   const aim = useAim([above, expanded, put.isError, ...rows.map((r) => r.audit_id)].join(" "), { afterClick: true });
   if (!rows.length && !put.isError) return null;
   return (
-    <div className="max-h-48 shrink-0 overflow-y-auto px-3 py-1 text-sm [overflow-wrap:anywhere]">
+    <div className="max-h-48 min-w-0 shrink-0 overflow-y-auto overflow-x-hidden px-3 py-1 font-body-md text-body-md [overflow-wrap:anywhere]">
       {aim.hint}
       {put.isError && <p role="alert">Could not put it back. {errorMessage(put.error)}</p>}
       {rows.length > 0 && (
