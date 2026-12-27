@@ -3024,11 +3024,12 @@ mod tests {
         // A filtered page: only s1's rows, scanned past target's.
         let page = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"events","since_id":0,"sessions":["s1"],"limit":10})).await.unwrap());
         assert_eq!(page["result"]["events"].as_array().unwrap().len(), 1);
-        assert_eq!(page["result"]["next_since_id"], last, "the cursor is the last id scanned");
-        // Every scanned row filtered out: the page is empty but still advances.
+        assert_eq!(page["result"]["next_since_id"], last, "the cursor is the last id gone over");
+        assert_eq!(page["result"]["more"], false);
+        // Every row filtered out: the page is empty but still advances.
         let page = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"events","since_id":0,"kinds":["decision_pending"],"limit":2})).await.unwrap());
         assert_eq!(page["result"]["events"].as_array().unwrap().len(), 0);
-        assert_eq!(page["result"]["next_since_id"], rows[1]["id"], "two rows scanned, none returned");
+        assert_eq!((page["result"]["scanned"].as_u64(), &page["result"]["next_since_id"]), (Some(4), &json!(last)), "all gone over, none returned");
         // Beyond the end: nothing scanned, the cursor stays.
         let page = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"events","since_id":last,"limit":10})).await.unwrap());
         assert_eq!(page["result"]["events"].as_array().unwrap().len(), 0);

@@ -1602,14 +1602,17 @@ start. `Meters` keeps the newest per account and window in memory and stores
 them in the `provider_meters` setting: at a crossing or a changed reset at
 once, else at most once a minute) — and nothing for configuration, context meters,
 attention toggles or staging plumbing (`signaling::bridge::control_events`). The
-read is forward by id with `sessions`/`kinds` filters applied to the returned
-rows only: `next_since_id` is the last id SCANNED so a filtered page still
-progresses, `truncated` says rows between the cursor and the oldest retained row
+read is forward by id: a page holds up to `limit` rows that pass the
+`sessions`/`kinds` filters and are the reader's to see, however far apart they
+are. It ends there, before a row that would not fit the reply (44,000 bytes of
+rows and markers), after 20,000 rows or at the journal's end;
+`next_since_id` is the last id gone over, so a page without a match still
+progresses, `more` says whether rows remain behind it, `truncated` says rows between the cursor and the oldest retained row
 were swept (7 days / 50,000 rows), a halt's `detail` is its first 200 bytes
 (`detail_bytes` gives its length; the row keeps the whole redacted reason up to
 16 KiB, `halt_detail`, and Day and Records show the same 200:
 `ControlEvent::detail_shown`), `markers` lists the journal's own
-`journal_restart`/`journal_gap` rows among the scanned ones whatever the filters
+`journal_restart`/`journal_gap` rows among those gone over whatever the filters
 (a filtered page must not consume the only loss evidence), and it moves no
 cursor and delivers nothing. A runtime a restart's stop ends is journaled as
 `health` `dead:restart`, not `dead` (the restart barrier parks the deals before

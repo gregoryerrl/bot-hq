@@ -17,6 +17,8 @@ pub const CONTROL_EVENT_RETENTION_DAYS: i64 = 7;
 pub const CONTROL_EVENT_MAX_ROWS: i64 = 50_000;
 /// The most a page returns or scans.
 pub const CONTROL_EVENT_PAGE_MAX: usize = 100;
+/// The most rows one page goes over in search of its matches.
+pub const CONTROL_EVENT_SCAN_MAX: usize = 20_000;
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, PartialEq)]
 pub struct ControlEvent {
@@ -76,9 +78,9 @@ pub struct NewControlEvent {
 }
 
 /// One forward page: the rows that passed the filters among the `scanned`
-/// rows after `since_id`; `next_since_id` is the LAST ID SCANNED (so a page
-/// whose rows were all filtered out still progresses), or `since_id` when
-/// nothing was scanned; `truncated` says rows between `since_id` and the
+/// rows gone over after `since_id`; `next_since_id` is the LAST ID GONE OVER
+/// (so a page without a match still progresses), or `since_id` when there was
+/// none; `more` says rows after it remain; `truncated` says rows between `since_id` and the
 /// oldest retained row were swept; `markers` are the journal's own
 /// `journal_restart` / `journal_gap` rows among the scanned ones, listed
 /// WHATEVER the filters (eyes-2 `5c-1`: a filtered page must not consume the
@@ -89,9 +91,14 @@ pub struct ControlEventPage {
     pub events: Vec<ControlEvent>,
     pub scanned: usize,
     pub next_since_id: i64,
+    pub more: bool,
     pub truncated: bool,
     pub markers: Vec<ControlEvent>,
 }
+
+/// What a row takes in the reader's reply, in bytes; `None`: not the reader's
+/// to see, so it takes no place on the page either.
+pub type EventCost<'a> = &'a (dyn Fn(&ControlEvent) -> Option<usize> + Send + Sync);
 
 /// The journal's own rows use this in place of a session.
 pub const JOURNAL_SESSION: &str = "*";
@@ -254,9 +261,8 @@ impl Storage {
         Ok(Told::Written(written))
     }
 
-    /// The forward page described on [`ControlEventPage`]. `sessions` / `kinds`
-    /// filter the returned rows, never what is scanned; `limit` is clamped to
-    /// 1..=[`CONTROL_EVENT_PAGE_MAX`].
+    /// The forward page described on [`ControlEventPage`]: up to `limit` rows
+    /// that pass `sessions` and `kinds`, for a reader of everything.
     pub async fn control_events_page(
         &self,
         since_id: i64,
@@ -264,28 +270,79 @@ impl Storage {
         kinds: Option<&[String]>,
         limit: usize,
     ) -> Result<ControlEventPage> {
+        self.control_events_page_for(since_id, sessions, kinds, limit, usize::MAX, &|_| Some(0)).await
+    }
+
+    /// The same for a reply with `room` bytes for its rows, each at its
+    /// `cost`. The page ends at the `limit`-th match (1 to
+    /// [`CONTROL_EVENT_PAGE_MAX`]), before the row that no longer fits, after
+    /// [`CONTROL_EVENT_SCAN_MAX`] rows or at the journal's end. Every row it
+    /// went over is on it or passed no filter; the next one is `more`.
+    pub async fn control_events_page_for(
+        &self,
+        since_id: i64,
+        sessions: Option<&[String]>,
+        kinds: Option<&[String]>,
+        limit: usize,
+        room: usize,
+        cost: EventCost<'_>,
+    ) -> Result<ControlEventPage> {
+        const CHUNK: usize = 1_000;
         let limit = limit.clamp(1, CONTROL_EVENT_PAGE_MAX);
-        let scanned_rows: Vec<ControlEvent> = sqlx::query_as(
-            "SELECT id, at, session_id, kind, agent, ref_id, detail, source_session, source_slug \
-             FROM control_events WHERE id > ? ORDER BY id ASC LIMIT ?",
-        )
-        .bind(since_id)
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await?;
-        let oldest: Option<i64> = sqlx::query_scalar("SELECT MIN(id) FROM control_events")
-            .fetch_one(&self.pool)
+        let mut page = ControlEventPage { events: Vec::new(), scanned: 0, next_since_id: since_id, more: false, truncated: false, markers: Vec::new() };
+        let mut used = 0usize;
+        // One view of the journal for all the chunks.
+        let mut tx = self.pool.begin().await?;
+        // A page that needs no search reads its own rows only.
+        let mut chunk = limit;
+        'journal: while page.scanned < CONTROL_EVENT_SCAN_MAX {
+            let asked = chunk.min(CONTROL_EVENT_SCAN_MAX - page.scanned);
+            let rows: Vec<ControlEvent> = sqlx::query_as(
+                "SELECT id, at, session_id, kind, agent, ref_id, detail, source_session, source_slug \
+                 FROM control_events WHERE id > ? ORDER BY id ASC LIMIT ?",
+            )
+            .bind(page.next_since_id)
+            .bind(asked as i64)
+            .fetch_all(&mut *tx)
             .await?;
-        let truncated = oldest.is_some_and(|oldest| since_id.saturating_add(1) < oldest);
-        let scanned = scanned_rows.len();
-        let next_since_id = scanned_rows.last().map_or(since_id, |r| r.id);
-        let markers = scanned_rows.iter().filter(|r| r.session_id == JOURNAL_SESSION).cloned().collect();
-        let events = scanned_rows
-            .into_iter()
-            .filter(|r| sessions.is_none_or(|s| s.iter().any(|id| *id == r.session_id)))
-            .filter(|r| kinds.is_none_or(|k| k.iter().any(|kind| *kind == r.kind)))
-            .collect();
-        Ok(ControlEventPage { events, scanned, next_since_id, truncated, markers })
+            let end = rows.len() < asked;
+            for row in rows {
+                let marker = row.session_id == JOURNAL_SESSION;
+                let matched = sessions.is_none_or(|s| s.contains(&row.session_id)) && kinds.is_none_or(|k| k.contains(&row.kind));
+                let shown = if marker || matched { cost(&row) } else { None };
+                if let Some(bytes) = shown {
+                    let bytes = bytes.saturating_mul(usize::from(marker) + usize::from(matched));
+                    // The first one is taken whatever it costs: a page always gets further.
+                    let first = page.events.is_empty() && page.markers.is_empty();
+                    if !first && used.saturating_add(bytes) > room {
+                        break 'journal;
+                    }
+                    used = used.saturating_add(bytes);
+                }
+                page.scanned += 1;
+                page.next_since_id = row.id;
+                if shown.is_none() {
+                    continue;
+                }
+                if marker {
+                    page.markers.push(row.clone());
+                }
+                if matched {
+                    page.events.push(row);
+                    if page.events.len() == limit {
+                        break 'journal;
+                    }
+                }
+            }
+            if end {
+                break;
+            }
+            chunk = CHUNK;
+        }
+        page.more = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM control_events WHERE id > ?)").bind(page.next_since_id).fetch_one(&mut *tx).await?;
+        let oldest: Option<i64> = sqlx::query_scalar("SELECT MIN(id) FROM control_events").fetch_one(&mut *tx).await?;
+        page.truncated = oldest.is_some_and(|oldest| since_id.saturating_add(1) < oldest);
+        Ok(page)
     }
 
     /// The newest rows first: at most `limit` rows after `mark`, below
@@ -489,9 +546,9 @@ mod tests {
         NewControlEvent { session_id: session.into(), kind: kind.into(), ..Default::default() }
     }
 
-    /// The page contract: forward by id, filters apply to what is returned
-    /// and never to what is scanned, the cursor is the last id scanned, a
-    /// cursor older than retention reads as truncated.
+    /// The page contract: forward by id, the limit counts what passes the
+    /// filters, the cursor is the last id gone over, a cursor older than
+    /// retention reads as truncated.
     #[tokio::test]
     async fn the_page_scans_forward_and_names_its_cursor_and_gaps() {
         let s = Storage::memory().await.unwrap();
@@ -511,8 +568,11 @@ mod tests {
         assert_eq!(page.events.iter().map(|e| e.session_id.as_str()).collect::<Vec<_>>(), ["b", "b"]);
         assert_eq!((page.scanned, page.next_since_id), (5, ids[4]));
         let page = s.control_events_page(0, None, Some(&["decision_pending".to_string()]), 1).await.unwrap();
-        assert!(page.events.is_empty(), "the one scanned row is a message");
-        assert_eq!(page.next_since_id, ids[0], "an empty page still progresses");
+        assert_eq!(page.events.iter().map(|e| e.id).collect::<Vec<_>>(), [ids[1]], "the message before it takes no place");
+        assert_eq!((page.scanned, page.next_since_id, page.more), (2, ids[1], true), "and is gone over");
+        let page = s.control_events_page(ids[1], None, Some(&["decision_pending".to_string()]), 1).await.unwrap();
+        assert!(page.events.is_empty());
+        assert_eq!((page.next_since_id, page.more), (ids[4], false), "a page without a match still progresses");
         // Past the end: nothing scanned, the cursor stays put.
         let page = s.control_events_page(ids[4], None, None, 10).await.unwrap();
         assert_eq!((page.scanned, page.next_since_id), (0, ids[4]));
@@ -538,6 +598,80 @@ mod tests {
         assert_eq!(page.markers.iter().map(|m| m.id).collect::<Vec<_>>(), [marker], "{page:?}");
         assert_eq!(s.control_events_page(0, None, None, 100).await.unwrap().markers.len(), 1);
         assert!(s.control_events_page(marker, None, None, 100).await.unwrap().markers.is_empty(), "a marker before the cursor is not re-listed");
+    }
+
+    /// Rare matches far apart come on one page, each once; the search is
+    /// bounded and goes on from where it stopped; a marker comes with the rows
+    /// gone over, not with those behind the page's end.
+    #[tokio::test]
+    async fn a_filtered_page_goes_on_until_it_is_full() {
+        let s = Storage::memory().await.unwrap();
+        let mut rare = Vec::new();
+        for n in 0..303 {
+            let session = if n % 101 == 50 { "b" } else { "a" };
+            let id = s.insert_control_event(&ev(session, "message")).await.unwrap();
+            if session == "b" {
+                rare.push(id);
+            }
+        }
+        let only_b = ["b".to_string()];
+        let ids = |page: &ControlEventPage| page.events.iter().map(|e| e.id).collect::<Vec<_>>();
+        let page = s.control_events_page(0, Some(&only_b), None, 100).await.unwrap();
+        assert_eq!((ids(&page), page.scanned, page.more), (rare.clone(), 303, false));
+        let (mut at, mut walked) = (0, Vec::new());
+        for _ in 0..3 {
+            let page = s.control_events_page(at, Some(&only_b), None, 1).await.unwrap();
+            assert_eq!((page.events.len(), page.next_since_id, page.more), (1, page.events[0].id, true));
+            at = page.next_since_id;
+            walked.extend(ids(&page));
+        }
+        assert_eq!(walked, rare);
+        assert!(s.control_events_page(at, Some(&only_b), None, 1).await.unwrap().events.is_empty());
+
+        // Two matches with a marker between them, and one behind the second.
+        let first = s.insert_control_event(&ev("c", "message")).await.unwrap();
+        let between = s.insert_control_event(&ev(JOURNAL_SESSION, "journal_gap")).await.unwrap();
+        let second = s.insert_control_event(&ev("c", "message")).await.unwrap();
+        let behind = s.insert_control_event(&ev(JOURNAL_SESSION, "journal_gap")).await.unwrap();
+        let only_c = ["c".to_string()];
+        let page = s.control_events_page(0, Some(&only_c), None, 2).await.unwrap();
+        assert_eq!((ids(&page), page.markers.iter().map(|m| m.id).collect::<Vec<_>>()), (vec![first, second], vec![between]));
+        let page = s.control_events_page(page.next_since_id, Some(&only_c), None, 2).await.unwrap();
+        assert_eq!((page.events.len(), page.markers[0].id, page.next_since_id), (0, behind, behind));
+
+        // Twenty thousand rows without a match, and one more.
+        sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20001) INSERT INTO control_events (at, session_id, kind) SELECT '2026-12-27T00:00:00.000Z', 'a', 'message' FROM n")
+            .execute(s.pool())
+            .await
+            .unwrap();
+        let page = s.control_events_page(behind, Some(&only_b), None, 1).await.unwrap();
+        assert_eq!((page.events.len(), page.scanned, page.next_since_id, page.more), (0, CONTROL_EVENT_SCAN_MAX, behind + 20_000, true));
+        let page = s.control_events_page(page.next_since_id, Some(&only_b), None, 1).await.unwrap();
+        assert_eq!((page.scanned, page.more), (1, false));
+    }
+
+    /// What does not fit the reader's reply is behind the cursor, a marker
+    /// that is a match too counts twice, a row that is not the reader's takes
+    /// no place, and one row is taken whatever it costs.
+    #[tokio::test]
+    async fn a_page_ends_before_the_row_that_does_not_fit() {
+        let s = Storage::memory().await.unwrap();
+        let mut ids = Vec::new();
+        for session in ["a", "hidden", "a", JOURNAL_SESSION, "a"] {
+            ids.push(s.insert_control_event(&ev(session, "message")).await.unwrap());
+        }
+        let ten: EventCost<'_> = &|e| (e.session_id != "hidden").then_some(10);
+        let read = |since: i64, limit: usize, room: usize| {
+            let s = &s;
+            async move {
+                let page = s.control_events_page_for(since, None, None, limit, room, ten).await.unwrap();
+                (page.events.iter().map(|e| e.id).collect::<Vec<_>>(), page.markers.len(), page.scanned, page.next_since_id)
+            }
+        };
+        assert_eq!(read(0, 10, 39).await, (vec![ids[0], ids[2]], 0, 3, ids[2]), "the marker would take 20");
+        assert_eq!(read(0, 10, 40).await, (vec![ids[0], ids[2], ids[3]], 1, 4, ids[3]));
+        assert_eq!(read(ids[2], 10, 5).await, (vec![ids[3]], 1, 1, ids[3]), "more than the room, and still taken");
+        assert_eq!(read(ids[0], 1, 100).await, (vec![ids[2]], 0, 2, ids[2]), "the hidden row took no place");
     }
 
     /// The sweep by age and by count, the newest-row read, and the last

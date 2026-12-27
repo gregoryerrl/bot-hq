@@ -254,6 +254,32 @@ pub(crate) fn condition_row_visible(event: &crate::storage::ControlEvent, actor:
             && event.source_session.as_deref() == Some(actor.session_id.as_str()))
 }
 
+/// How many bytes the rows and markers of an `events` page may take, of the
+/// 48,000 a control reply has.
+const EVENTS_ROOM_BYTES: usize = 44_000;
+
+/// A journal row as `events` shows it, and what it takes in the reply, masked
+/// or not, whichever is more. A halt's words are cut (`halt` reads them), and
+/// so is a text that would take half the page by itself.
+fn event_shown(e: &crate::storage::ControlEvent, mask: &super::account_mask::AccountMask) -> (Value, usize) {
+    let shown_with = |detail: Option<&str>| {
+        let mut shown = json!(e);
+        if let (Some(whole), Some(cut)) = (&e.detail, detail.filter(|cut| Some(cut.len()) != e.detail.as_ref().map(String::len))) {
+            shown["detail"] = json!(cut);
+            shown["detail_bytes"] = json!(whole.len());
+        }
+        let bytes = shown.to_string().len();
+        let mut masked = shown.clone();
+        mask.value(&mut masked);
+        (shown, bytes.max(masked.to_string().len()))
+    };
+    let (shown, bytes) = shown_with(e.detail_shown());
+    if bytes <= EVENTS_ROOM_BYTES / 2 {
+        return (shown, bytes);
+    }
+    shown_with(e.detail.as_deref().map(|d| &d[..crate::text::floor_char_boundary(d, crate::storage::EVENT_DETAIL_BYTES)]))
+}
+
 /// Audit rows as `actor` reads them: a condition watch's reads and
 /// diagnostics are its owner's alone — another controller sees that the row
 /// exists, not its detail (B3.1) — and so is a note on a card from the
@@ -832,25 +858,16 @@ impl SignalingBridge {
             Native { .. } => anyhow::bail!("native operations are routed by the facade"),
             Events { since_id, sessions, kinds, limit } => {
                 anyhow::ensure!(since_id >= 0, "since_id must be 0 or a journal id");
-                let mut page = storage
-                    .control_events_page(since_id, sessions.as_deref(), kinds.as_deref(), limit.unwrap_or(50))
-                    .await?;
+                let mask = super::account_mask::AccountMask::read(storage).await?;
                 // A condition's end is its owner's alone (B3.1).
-                page.events.retain(|e| condition_row_visible(e, actor));
-                let events: Vec<Value> = page
-                    .events
-                    .iter()
-                    .map(|e| {
-                        let mut shown = json!(e);
-                        if let (Some(whole), Some(cut)) = (&e.detail, e.detail_shown().filter(|cut| Some(cut.len()) != e.detail.as_ref().map(String::len))) {
-                            shown["detail"] = json!(cut);
-                            shown["detail_bytes"] = json!(whole.len());
-                        }
-                        shown
-                    })
-                    .collect();
-                json!({"events": events, "scanned": page.scanned, "next_since_id": page.next_since_id, "truncated": page.truncated, "markers": page.markers,
-                    "note": "A read: no cursor moved, nothing delivered. next_since_id is the last journal id scanned, so a filtered page still progresses; truncated means rows between since_id and the oldest retained row were swept; markers lists the journal_restart / journal_gap rows among the scanned ones whatever the filters — events before a restart marker, or counted by a gap row, may be missing, and the pending decisions / standing halts re-listed after a restart repeat earlier rows: (kind, session_id, ref_id) identifies a decision or a halt."})
+                let cost = |e: &crate::storage::ControlEvent| condition_row_visible(e, actor).then(|| event_shown(e, &mask).1);
+                let page = storage
+                    .control_events_page_for(since_id, sessions.as_deref(), kinds.as_deref(), limit.unwrap_or(50), EVENTS_ROOM_BYTES, &cost)
+                    .await?;
+                let events: Vec<Value> = page.events.iter().map(|e| event_shown(e, &mask).0).collect();
+                let markers: Vec<Value> = page.markers.iter().map(|e| event_shown(e, &mask).0).collect();
+                json!({"events": events, "scanned": page.scanned, "next_since_id": page.next_since_id, "more": page.more, "truncated": page.truncated, "markers": markers,
+                    "note": "A read: no cursor moved, nothing delivered. The page holds up to limit rows that pass the filters; next_since_id is the last journal id gone over to find them (at most 20000 in a call), so a page without a match still progresses, and more says that rows after it remain. truncated means rows between since_id and the oldest retained row were swept; markers lists the journal_restart / journal_gap rows among those gone over whatever the filters — events before a restart marker, or counted by a gap row, may be missing, and the pending decisions / standing halts re-listed after a restart repeat earlier rows: (kind, session_id, ref_id) identifies a decision or a halt."})
             }
         };
         anyhow::ensure!(
@@ -1142,7 +1159,7 @@ impl SignalingBridge {
 
 #[cfg(test)]
 mod tests {
-    use super::decision_explained;
+    use super::*;
 
     /// EYES `36985429`: every way the actor record can be missing or bad
     /// keeps the decider unknown; only a NULL actor read back from an
@@ -1174,5 +1191,67 @@ mod tests {
             let d = decision_explained(status, None, None, Ok(Some(None)));
             assert!(d["decided_by"].is_null(), "{status}: no answer, no decider: {d}");
         }
+    }
+
+    async fn asked(r: &super::super::control_conditions::tests::Rig, request: Value) -> Result<Value> {
+        let request: AppControlRequest = serde_json::from_value(request).unwrap();
+        r.bridge.app_control("c", "hands", request, r.proof.as_ref()).await.map(|reply| reply["result"].clone())
+    }
+
+    /// Another controller's condition is not in the reply, and it takes no
+    /// place on a page of one.
+    #[tokio::test]
+    async fn an_events_page_is_full_of_rows_its_reader_may_see() {
+        use crate::storage::{condition_event_ref, condition_event_session, NewControlEvent};
+        let r = super::super::control_conditions::tests::rig().await;
+        let theirs = NewControlEvent {
+            session_id: condition_event_session("secret-plan"),
+            kind: "condition_met".into(),
+            ref_id: Some(condition_event_ref(7, 70)),
+            detail: Some("their file is there".into()),
+            source_session: Some("d".into()),
+            source_slug: Some("hands".into()),
+            ..Default::default()
+        };
+        r.storage.insert_control_event(&theirs).await.unwrap();
+        let mine = r.storage.insert_control_event(&NewControlEvent { session_id: "t".into(), kind: "message".into(), ..Default::default() }).await.unwrap();
+        let page = asked(&r, json!({"action": "events", "since_id": 0, "limit": 1})).await.unwrap();
+        assert_eq!((page["events"].as_array().unwrap().len(), &page["events"][0]["id"], &page["scanned"], &page["more"]), (1, &json!(mine), &json!(2), &json!(false)));
+        assert!(!page.to_string().contains("secret-plan") && !page.to_string().contains("their file"), "{page}");
+    }
+
+    /// A page of long texts stays inside a reply, its markers with it; the row
+    /// left out opens the next page, and one far too long is cut.
+    #[tokio::test]
+    async fn an_events_page_stays_inside_the_reply() {
+        use crate::storage::{NewControlEvent, JOURNAL_SESSION};
+        let r = super::super::control_conditions::tests::rig().await;
+        let row = |session: &str, detail: String| NewControlEvent { session_id: session.into(), kind: "message".into(), detail: Some(detail), ..Default::default() };
+        let mut ids = Vec::new();
+        for n in 0..100 {
+            let session = if n % 10 == 9 { JOURNAL_SESSION } else { "t" };
+            ids.push(r.storage.insert_control_event(&row(session, "\"é\u{1}\n ".repeat(140))).await.unwrap());
+        }
+        let long = r.storage.insert_control_event(&row("t", "\u{1}".repeat(60_000))).await.unwrap();
+        ids.push(long);
+        ids.push(r.storage.insert_control_event(&row("t", "after".into())).await.unwrap());
+        let (mut at, mut walked, mut markers) = (0, Vec::new(), 0);
+        loop {
+            let page = asked(&r, json!({"action": "events", "since_id": at, "limit": 100})).await.unwrap();
+            assert!(page.to_string().len() < 47_500, "{} bytes", page.to_string().len());
+            let shown = page["events"].as_array().unwrap();
+            assert!(!shown.is_empty(), "every call gets further");
+            if let Some(cut) = shown.iter().find(|e| e["id"] == json!(long)) {
+                assert_eq!((cut["detail"].as_str().unwrap().len(), &cut["detail_bytes"]), (200, &json!(60_000)));
+            }
+            walked.extend(shown.iter().map(|e| e["id"].as_i64().unwrap()));
+            markers += page["markers"].as_array().unwrap().len();
+            assert_eq!(page["next_since_id"], json!(walked.last().unwrap()));
+            at = walked[walked.len() - 1];
+            if page["more"] == json!(false) {
+                break;
+            }
+        }
+        assert_eq!((walked, markers), (ids, 10));
     }
 }
