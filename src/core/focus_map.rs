@@ -24,40 +24,53 @@ struct Scope<'a> {
 }
 
 fn scopes(body: &str) -> Vec<Scope<'_>> {
+    // Only ASCII indentation and list markers precede a fence. Tabs
+    // advance to the next multiple of four, including after a marker.
+    let columns = |s: &str| s.bytes().fold(0usize, |n, b| n + if b == b'\t' { 4 - n % 4 } else { 1 });
     let mut scopes = Vec::new();
     let mut current: Option<Scope<'_>> = None;
-    let mut fence: Option<&str> = None;
+    let mut fence: Option<(&str, usize)> = None;
     for (i, raw) in body.split_inclusive('\n').enumerate() {
         let line = raw.trim_end_matches(['\r', '\n']);
-        let left = line.trim_start_matches(' ');
-        let heading = |title| Heading { line: i + 1, title };
-        if let Some(open) = fence {
+        let left = line.trim_start_matches([' ', '\t']);
+        let indent = columns(&line[..line.len() - left.len()]);
+        // Leaving a list item ends its code block. Process this line again
+        // at the document margin, including a heading immediately after it.
+        if fence.is_some_and(|(_, item)| indent < item) && !left.trim().is_empty() {
+            fence = None;
+        }
+        let margin = if indent <= 3 { left } else { "" };
+        let parts = margin.split_once([' ', '\t']);
+        let (code, item) = match parts {
+            Some((m, rest)) if matches!(m, "-" | "+" | "*") || m.strip_suffix(['.', ')'])
+                .is_some_and(|n| (1..=9).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())) => {
+                let content = rest.trim_start_matches([' ', '\t']);
+                (content, columns(&line[..line.len() - content.len()]))
+            }
+            _ => (margin, 0),
+        };
+        if let Some((open, base)) = fence {
             // A shorter run, a different mark or trailing code cannot close it.
-            if left.len() + 3 >= line.len()
+            if indent <= base + 3
                 && left.starts_with(open)
                 && left.trim_end().bytes().all(|b| b == open.as_bytes()[0])
             {
                 fence = None;
             }
-        } else if left.len() + 3 >= line.len()
-            && (left.starts_with("```") || left.starts_with("~~~"))
-        {
-            let mark = left.as_bytes()[0];
-            let n = left.bytes().take_while(|b| *b == mark).count();
-            if mark != b'`' || !left[n..].contains('`') {
-                fence = Some(&left[..n]);
+        } else if code.starts_with("```") || code.starts_with("~~~") {
+            let mark = code.as_bytes()[0];
+            let n = code.bytes().take_while(|b| *b == mark).count();
+            if mark != b'`' || !code[n..].contains('`') {
+                fence = Some((&code[..n], item));
             }
-        } else if line.starts_with("# ") || line.starts_with("## ") {
-            scopes.extend(current.take());
-            if let Some(title) = line.strip_prefix("## ") {
-                current = Some(Scope {
-                    heading: heading(title.trim()),
-                    bytes: 0,
-                    children: Vec::new(),
-                });
+        } else if let Some((level, title)) = parts {
+            let heading = Heading { line: i + 1, title: title.trim() };
+            if matches!(level, "#" | "##") {
+                scopes.extend(current.take());
+                current = (level == "##").then(|| Scope { heading, bytes: 0, children: Vec::new() });
+            } else if let ("###", Some(scope)) = (level, &mut current) {
+                scope.children.push(heading);
             }
-        } else if let (Some(scope), Some(title)) = (&mut current, line.strip_prefix("### ")) {
-            scope.children.push(heading(title.trim()));
         }
         if let Some(scope) = &mut current {
             scope.bytes += raw.len();
@@ -150,4 +163,34 @@ pub(super) fn excerpts(body: &str) -> String {
         focus_map(body),
         &body[tail..]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_scopes_follow_list_fences_and_heading_indentation() {
+        let cases = [
+            ("## A\n- ```rust\n  ## fake\n  ```\n## B\n", [31, 5], 5, None),
+            ("## A\n* ~~~\n\n  ### fake\n  ~~~\n## B\n", [29, 5], 6, None),
+            ("## A\n1. ```\n   ## fake\n   ```\n## B\n", [30, 5], 5, None),
+            ("## A\n10) ~~~\n    ## fake\n    ~~~\n## B\n", [33, 5], 5, None),
+            ("## A\n- ```\n  ## fake\n\n  ### fake\n## B\n", [33, 5], 6, None),
+            ("## A\n```\n## fake\n```\n## B\n", [21, 5], 5, None),
+            ("  ## A\n   ###\tchild\n    ## fake\n##\tB\n", [32, 5], 4, Some((2, "child"))),
+            ("## A\ntext\n #\tNext\n## B\n", [10, 5], 4, None),
+            ("## A\n1.\t```\n   ## B\n", [12, 8], 3, None),
+        ];
+        let mut failures = Vec::new();
+        for (body, [first, last], next, child) in cases {
+            let parsed = scopes(body);
+            let rows: Vec<_> = parsed.iter().map(|s| (s.heading.title, s.heading.line, s.bytes)).collect();
+            let children: Vec<_> = parsed.iter().flat_map(|s| &s.children).map(|h| (h.line, h.title)).collect();
+            if rows != [("A", 1, first), ("B", next, last)] || children != child.into_iter().collect::<Vec<_>>() {
+                failures.push((body, rows, children));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
 }
