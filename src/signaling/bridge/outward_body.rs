@@ -1568,11 +1568,18 @@ fn extract_with_cause(command: &str) -> Result<OutwardBodies, ExtractionError> {
     let mut written: Vec<(String, Option<&str>)> = walk.written.into_iter().map(|file| (file, None)).collect();
     for Cmd { tool, args, words, .. } in &commands {
         if matches!(tool.as_str(), "gh" | "curl") {
-            if args.len() < words.len() {
-                // A longer reading cannot undo a refusal of the shorter one.
-                extract_one(tool, args, &mut OutwardBodies::default())?;
+            // Compare argument words on both sides. Redirections occupy
+            // tokens in args but never in words. Preserve file checks too:
+            // the short reading can name a file refused only at open time.
+            let mut short = OutwardBodies::default();
+            if own_positions(args).len() < words.len() {
+                extract_one(tool, args, &mut short)?;
             }
+            let first = out.files.len();
             extract_one(tool, words, &mut out)?;
+            if !out.files[first..].starts_with(&short.files) {
+                return Err(("ambiguous body file", "the command has conflicting body file readings. Write the file path unambiguously.".into()));
+            }
             continue;
         }
         if SHELLS.contains(&tool.as_str())
@@ -2866,6 +2873,19 @@ pub(crate) fn replaces_a_body(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirects_do_not_hide_a_short_publication_reading() {
+        for lead in [">log ", "2>log >out ", ""] {
+            let line = format!("gh {lead}issue comment 5 --body-file sh");
+            // The original interpretation supplied an empty path. The
+            // regular-file check would refuse it even if a file named sh
+            // exists. Do not silently switch to publishing that file.
+            assert!(extract(&line).is_err(), "{line}");
+            let clear = format!("gh {lead}issue comment 5 -R sh --body-file note.md");
+            assert_eq!(ok(&clear).files, ["note.md"]);
+        }
+    }
 
     #[test]
     fn a_script_argument_is_not_a_job_runner() {
