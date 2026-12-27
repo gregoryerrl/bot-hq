@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A session keeps the name of the model it started with.** If a saved model changes during startup, a later provider refusal still names the row that supplied the configuration.
+
 **Drivers can explain configuration changes.** `app_control admin` accepts an optional `why` for changes. The Driver’s log records the operation, outcome and reason without copying configuration values.
 
 **Driver log times are easier to scan.** New entries use a short UTC date and time such as `Dec 27, 15:09 UTC`. Earlier lines stay as written.

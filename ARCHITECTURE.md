@@ -185,14 +185,18 @@ posts one channel notice when they disagree by more than 20 %. The
 `agent_configs` fallback tier has no such column, so it borrows `cli_settings`
 from the registry row spawning the same `model_name` when one exists. The model is
 resolved **per participant**, in this order
-(`core/session.rs::resolve_participant_config` → `resolve_spawn_config`):
+(`core/session.rs::resolve_participant_spawn` → `resolve_spawn_with_row`):
 
 1. `session_participants.model_id` — the create dialog's pick for that
    participant;
 2. else the participant's ROLE default (`roles.model_id`), re-read at spawn so a
    roster seeded before the role had a default still gets the current one;
 3. else the `agent_configs` row for that agent name;
-4. else a built-in default, with a warning naming the participant.
+4. else the registry default, then the built-in default.
+
+For a participant or role pick, the same read supplies the configuration,
+row ID and display name for reporting a provider refusal. Fallbacks carry
+no selected row.
 
 Whichever id wins is looked up in the saved-model `models` registry for the
 provider, base URL and token (its `context_window` is copied into the spawn

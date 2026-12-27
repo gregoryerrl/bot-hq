@@ -818,8 +818,8 @@ async fn spawn_session_handle(
         // on" — without it every create path with no dialog (the since-retired
         // Maintain-CL button, a plugin-created session) resolved straight to `agent_configs`,
         // whose only editor was the Agents tab, retired by D8.
-        let cfg = resolve_participant_config(&storage, p).await;
-        model_rows.push(model_row_of(&storage, p).await);
+        let (cfg, model_row) = resolve_participant_spawn(&storage, p).await;
+        model_rows.push(model_row);
         configured_windows.push(cfg.context_window.and_then(|w| u64::try_from(w).ok()));
         auto_compact_windows.push(crate::agents::compact_window::AutoCompactWindow::of(&cfg).tokens());
         windows_until_reported.push(crate::agents::compact_window::window_until_reported(&cfg));
@@ -3401,17 +3401,6 @@ async fn role_default_model(
     }
 }
 
-/// The id and the name of the saved model row a participant is spawned on, by
-/// the order of [`resolve_participant_config`]; `None` on the per-agent row
-/// behind it.
-async fn model_row_of(storage: &Storage, p: &crate::storage::Participant) -> Option<(String, String)> {
-    let id = match &p.model_id {
-        Some(own) => own.clone(),
-        None => role_default_model(storage, p).await?,
-    };
-    storage.get_model(&id).await.ok()?.map(|m| (m.id, m.display_name))
-}
-
 /// Start the turn ring for a session and hand its control channel to the bridge.
 ///
 /// **Creating the channel and registering it are one operation on purpose.** The
@@ -3835,6 +3824,14 @@ pub(crate) async fn resolve_participant_config(
     storage: &Storage,
     p: &crate::storage::Participant,
 ) -> AgentConfig {
+    resolve_participant_spawn(storage, p).await.0
+}
+
+/// The configuration and the name used to report a provider refusal must
+/// come from one row. A model or its role can change between reads.
+async fn resolve_participant_spawn(
+    storage: &Storage, p: &crate::storage::Participant,
+) -> (AgentConfig, Option<(String, String)>) {
     let role_model = role_default_model(storage, p).await;
     if p.model_id.as_deref().filter(|m| !m.is_empty()).is_none() && role_model.is_none() {
         // Visible rather than silent, because it is the one branch where the
@@ -3854,7 +3851,7 @@ pub(crate) async fn resolve_participant_config(
     // whose `model_id` is NULL (a roster seeded before the role had a default,
     // or one the user cleared) still resolves the role's current default rather
     // than falling straight through to the per-agent row.
-    resolve_spawn_config(
+    resolve_spawn_with_row(
         storage,
         &p.slug,
         p.model_id.as_deref().or(role_model.as_deref()),
@@ -3867,9 +3864,15 @@ pub(crate) async fn resolve_spawn_config(
     agent_name: &str,
     model_id: Option<&str>,
 ) -> AgentConfig {
+    resolve_spawn_with_row(storage, agent_name, model_id).await.0
+}
+
+async fn resolve_spawn_with_row(
+    storage: &Storage, agent_name: &str, model_id: Option<&str>,
+) -> (AgentConfig, Option<(String, String)>) {
     if let Some(id) = model_id.filter(|s| !s.is_empty()) {
         if let Ok(Some(m)) = storage.get_model(id).await {
-            return frozen_model_config(agent_name, &m);
+            return (frozen_model_config(agent_name, &m), Some((m.id, m.display_name)));
         }
         tracing::warn!(
             agent = agent_name,
@@ -3890,7 +3893,7 @@ pub(crate) async fn resolve_spawn_config(
                 cfg.cli_settings = m.cli_settings;
             }
         }
-        return cfg;
+        return (cfg, None);
     }
     // The registry before the compiled constant (Batch 5): a fresh install
     // whose user skipped Settings → Models still spawns on the seeded
@@ -3900,7 +3903,7 @@ pub(crate) async fn resolve_spawn_config(
     // haiku — silently making the weakest model every fresh agent's spawn).
     // Only an EMPTY registry falls to the constant.
     if let Ok(Some(m)) = storage.default_spawn_model().await {
-        return AgentConfig {
+        return (AgentConfig {
             agent_name: agent_name.to_string(),
             provider: m.provider,
             model_name: m.model_name,
@@ -3911,9 +3914,9 @@ pub(crate) async fn resolve_spawn_config(
             cli_settings: m.cli_settings,
             claude_config_dir: m.claude_config_dir,
             runtime: m.runtime,
-        };
+        }, None);
     }
-    default_agent_config(agent_name)
+    (default_agent_config(agent_name), None)
 }
 
 /// Build from the selected row value, not a later registry read. Live changes
@@ -4753,6 +4756,24 @@ mod tests {
         assert_eq!(resolved.auth_token.as_deref(), Some("tok-from-the-agent-row"));
     }
 
+    // A different label on every SELECT, the same one in both columns
+    // within a SELECT. Two lookups disagree without racing another task.
+    #[tokio::test]
+    async fn spawn_names_the_same_model_row_it_configures() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("s1", "t", None).await.unwrap();
+        s.ensure_session_roster("s1", crate::storage::MAX_SESSION_PARTICIPANTS).await.unwrap();
+        let mut participant = s.participants_for_session("s1").await.unwrap().remove(0);
+        sqlx::query("CREATE TEMP VIEW models AS WITH stamp(v) AS MATERIALIZED (SELECT hex(randomblob(16))) \
+            SELECT id, v AS display_name, provider, v AS model_name, base_url, auth_token, created_at, updated_at, \
+            context_window, cli_settings, claude_config_dir, runtime, favorite FROM main.models CROSS JOIN stamp")
+            .execute(s.pool()).await.unwrap();
+        let id: String = sqlx::query_scalar("SELECT id FROM models LIMIT 1").fetch_one(s.pool()).await.unwrap();
+        participant.model_id = Some(id.clone());
+        let (config, named) = resolve_participant_spawn(&s, &participant).await;
+        assert_eq!(named, Some((id, config.model_name)));
+    }
+
     /// **D8's middle step.** The Roles tab owns "which model does this role run
     /// on", so a create path with no dialog must resolve the ROLE's default —
     /// not fall straight through to the per-agent row.
@@ -4792,7 +4813,7 @@ mod tests {
         // version of this test called `role_default_model` and
         // `resolve_spawn_config` separately, and dropping the role step from the
         // chain that joins them left the entire suite green.
-        let cfg = resolve_participant_config(&s, eyes).await;
+        let (cfg, role_row) = resolve_participant_spawn(&s, eyes).await;
         assert_eq!(
             cfg.model_name, "claude-from-the-role",
             "the role's default model never reached the spawn chain"
@@ -4815,21 +4836,21 @@ mod tests {
         .unwrap();
         let mut picked_row = eyes.clone();
         picked_row.model_id = Some("m-picked".into());
-        let picked = resolve_participant_config(&s, &picked_row).await;
+        let (picked, chosen) = resolve_participant_spawn(&s, &picked_row).await;
         assert_eq!(
             picked.model_name, "claude-picked",
             "the participant's own model must outrank the role's default"
         );
         // The row that is named is the one the spawn runs on.
-        assert_eq!(model_row_of(&s, &picked_row).await, Some(("m-picked".into(), "Picked".into())));
-        let of_role = model_row_of(&s, eyes).await.expect("the role's row").0;
+        assert_eq!(chosen, Some(("m-picked".into(), "Picked".into())));
+        let of_role = role_row.expect("the role's row").0;
         assert_eq!(s.get_model(&of_role).await.unwrap().unwrap().model_name, "claude-from-the-role");
 
         // A participant pointing at no role has no role default to read.
         let mut roleless = eyes.clone();
         roleless.role_id = None;
         assert!(role_default_model(&s, &roleless).await.is_none());
-        assert_eq!(model_row_of(&s, &roleless).await, None);
+        assert_eq!(resolve_participant_spawn(&s, &roleless).await.1, None);
     }
 
     /// **The dialogless create paths land on one participant (rc3 D13).**
