@@ -452,6 +452,7 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
         commands,
         data_dir: cfg.data_dir.clone(),
         session_id: cfg.session_id.clone(),
+        hook_ticket: cfg.hook_ticket.clone(),
     };
     let event_tx_for_lifecycle = event_tx.clone();
     let agent_name = cfg.agent_name.clone();
@@ -761,6 +762,7 @@ struct Driver {
     /// back after a compaction.
     data_dir: std::path::PathBuf,
     session_id: String,
+    hook_ticket: Option<String>,
 }
 
 impl Driver {
@@ -1036,19 +1038,18 @@ impl Driver {
                     let compacted = translated.iter().any(|ev| matches!(ev, AgentEvent::Compacted { .. }));
                     let mut reinjected = Vec::new();
                     if compacted {
-                        if let Some((text, has_doc, words)) = self.compaction_text() {
-                            match self.inject(&text).await {
-                                Ok(()) => {
-                                    reinjected.push(AgentEvent::HandoffInjected { has_doc });
-                                    if let Some(count) = words {
-                                        reinjected.push(AgentEvent::UserWordsInjected { count });
-                                    }
+                        let (text, has_doc, words) = self.compaction_text().await;
+                        match self.inject(&text).await {
+                            Ok(()) => {
+                                reinjected.push(AgentEvent::HandoffInjected { has_doc });
+                                if let Some(count) = words {
+                                    reinjected.push(AgentEvent::UserWordsInjected { count });
                                 }
-                                Err(e) => {
-                                    warn!(agent = %self.agent_name, %e, "thread/inject_items failed; the handoff rides the next page");
-                                    reinjected.push(AgentEvent::HandoffHeld { has_doc, words });
-                                    handoff = Some(text);
-                                }
+                            }
+                            Err(e) => {
+                                warn!(agent = %self.agent_name, %e, "thread/inject_items failed; the handoff rides the next page");
+                                reinjected.push(AgentEvent::HandoffHeld { has_doc, words });
+                                handoff = Some(text);
                             }
                         }
                     }
@@ -1178,18 +1179,21 @@ impl Driver {
     /// The text put back after a compaction: the participant's rendered
     /// handoff file (`policy-check compact-handoff`'s text, age-stamped now)
     /// and the user's words since it was written (`compact-user-words`'s);
-    /// `None` when there is nothing rendered for this participant. Returns
+    /// a separate, fresh state block even without a rendered file. Returns
     /// the text, whether a real doc was in it, and how many user messages.
-    fn compaction_text(&self) -> Option<(String, bool, Option<usize>)> {
+    async fn compaction_text(&self) -> (String, bool, Option<usize>) {
         let sid = Some(self.session_id.as_str());
         let handoff = crate::policy::hooks::compact_handoff_text(&self.data_dir, sid, &self.agent_name, chrono::Utc::now());
-        let has_doc = handoff.as_ref().is_some_and(|text| !text.contains(crate::agents::handoff::NO_DOC_MARKER));
+        let has_doc = handoff.as_deref().and_then(crate::agents::handoff::injected_doc).unwrap_or(false);
         let words = crate::policy::hooks::compact_user_words_text(&self.data_dir, sid, &self.agent_name);
         let count = words.as_ref().and_then(|w| crate::agents::handoff::injected_user_words(w));
         let gates = crate::policy::hooks::compact_gate_results_text(&self.data_dir, sid, &self.agent_name);
-        let text = [handoff, words, gates].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
-        if text.is_empty() { return None; }
-        Some((text, has_doc, count))
+        let cx = crate::policy::hook_strict::StrictContext {
+            session_id: Some(self.session_id.clone()), agent: Some(self.agent_name.clone()), ticket: self.hook_ticket.clone(),
+        };
+        let state = crate::policy::hooks::compact_state_text(&self.data_dir, &cx).await;
+        let text = [handoff, Some(state), words, gates].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+        (text, has_doc, count)
     }
 
     /// Append one user message to the thread's model-visible history.
@@ -1662,6 +1666,10 @@ mod tests {
     }
 
     fn harness_with_timeout(timeout: std::time::Duration) -> Harness {
+        harness_with_ticket(timeout, None)
+    }
+
+    fn harness_with_ticket(timeout: std::time::Duration, hook_ticket: Option<String>) -> Harness {
         use tokio::io::AsyncBufReadExt as _;
         #[allow(unused_imports)]
         use tokio::io::AsyncWriteExt as _;
@@ -1691,6 +1699,7 @@ mod tests {
             }),
             data_dir: DATA_DIR.with(|d| d.borrow().clone()).unwrap_or_else(|| std::path::PathBuf::from("/nonexistent-data-dir")),
             session_id: "s-test".into(),
+            hook_ticket,
         };
         tokio::spawn(driver.run(incoming, event_tx, input_rx, control_rx));
         Harness { fake: Fake { lines: tokio::io::BufReader::new(s_read).lines(), writer: s_write }, events, input, control, effort }
@@ -1772,6 +1781,44 @@ mod tests {
         static BASELINE_UNKNOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
+    #[tokio::test]
+    async fn compact_state_injects_a_signed_read_even_without_a_handoff() {
+        let data = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::for_data_dir(data.path().to_owned());
+        std::fs::create_dir_all(&paths.local_dir).unwrap();
+        let bridge = crate::signaling::SignalingBridge::new();
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        storage.create_session("s-test", "example", None).await.unwrap();
+        storage.ensure_session_roster("s-test", 2).await.unwrap();
+        storage.upsert_session_document("s-test", "notes@home", "not shown", None).await.unwrap();
+        storage.upsert_session_document("s-test", "notes@1", "older", None).await.unwrap();
+        bridge.set_storage(storage).await;
+        bridge.set_hook_signing_key(crate::policy::hook_trust::ensure_signing_key(data.path()).unwrap());
+        bridge.register_mcp_token("s-test", "eyes", "test-runtime");
+        let server = crate::signaling::start_signaling_server(bridge.clone()).await.unwrap();
+        paths.write_signaling_addr(server.local_addr).unwrap();
+        DATA_DIR.with(|d| *d.borrow_mut() = Some(data.path().to_owned()));
+        let mut h = harness_with_ticket(std::time::Duration::from_millis(400), Some(crate::signaling::hook_ticket_for("test-runtime")));
+        DATA_DIR.with(|d| *d.borrow_mut() = None);
+        h.fake.write(json!({"method":"thread/compacted","params":{"threadId":"thr","turnId":"t0"}})).await;
+        let inject = tokio::time::timeout(std::time::Duration::from_secs(4), h.fake.read()).await.unwrap();
+        let text = inject["params"]["items"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("notes@home") && !text.contains("notes@1") && !text.contains("not shown"), "{text}");
+        h.fake.answer(&inject, json!({})).await;
+        assert!(matches!(next_event(&mut h).await, AgentEvent::HandoffInjected { has_doc: false }));
+    }
+
+    #[tokio::test]
+    async fn compact_state_without_a_mirror_still_reports_no_doc() {
+        let mut h = harness();
+        h.fake.write(json!({"method":"thread/compacted","params":{"threadId":"thr","turnId":"t0"}})).await;
+        let inject = tokio::time::timeout(std::time::Duration::from_secs(2), h.fake.read()).await.unwrap();
+        let text = inject["params"]["items"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("[bot-hq] Current state") && text.len() <= 2500, "{text}");
+        h.fake.answer(&inject, json!({})).await;
+        assert!(matches!(next_event(&mut h).await, AgentEvent::HandoffInjected { has_doc: false }));
+    }
+
     /// A compaction puts the rendered handoff file (and the user's words)
     /// back through `thread/inject_items`, then reports what it put back;
     /// when the injection is refused, the text rides the next page instead.
@@ -1798,6 +1845,7 @@ mod tests {
         assert_eq!(req["params"]["threadId"], "thr");
         let text = req["params"]["items"][0]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("HANDOFF BODY HERE"), "{text}");
+        assert!(text.contains("[bot-hq] Current state") && text.contains("unavailable"), "{text}");
         assert!(text.contains("UNREAD_GATE_RESULT_SURVIVES_COMPACTION"), "{text}");
         assert_eq!(req["params"]["items"][0]["role"], "user");
         h.fake.answer(&req, json!({})).await;

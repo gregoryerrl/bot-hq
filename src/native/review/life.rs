@@ -89,7 +89,7 @@ pub struct Reviews {
     pub tell: Option<Tell>,
 }
 
-const OPEN: &str = "state IN ('queued','preparing','dispatching','running','stopping')";
+pub(crate) const OPEN: &str = "state IN ('queued','preparing','dispatching','running','stopping')";
 
 /// How long a stop is waited for before it is said to be unconfirmed (the review stays open).
 const STOP_GRACE_SECS: i64 = 60;

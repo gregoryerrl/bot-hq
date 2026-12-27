@@ -573,6 +573,17 @@ impl Native {
         board::projects(&self.db).await
     }
 
+    /// Only ids and recorded state. No task files, terminals or provider calls.
+    pub(crate) async fn active_at_compaction(&self) -> anyhow::Result<Vec<String>> {
+        sqlx::query_scalar(&format!(
+            "SELECT project || ' review ' || id || ' ' || state FROM reviews WHERE {} \
+             UNION ALL SELECT t.project || ' task ' || t.id || ' run ' || r.id || ' ' || r.sight \
+             FROM tasks t JOIN runs r ON r.task_id = t.id WHERE r.ended_at IS NULL \
+             AND t.archived_at IS NULL AND r.sight IN ('working','idle','waiting')",
+             crate::native::review::life::OPEN
+        )).fetch_all(self.db.pool()).await.map_err(Into::into)
+    }
+
     /// A project's tasks as they stand: see [`board::board`]. `None`: the
     /// project is not enabled.
     pub async fn board(&self, project: &str) -> anyhow::Result<Option<Board>> {

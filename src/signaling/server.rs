@@ -214,7 +214,7 @@ async fn handle_request(
     // The push approval of a hook on the strict path (C2b-2d) goes the same
     // way: the ticket in place of `hook-token`, the user's decision on the
     // same card, the answer signed.
-    if path == hook_answers::FINDINGS_ENDPOINT || path == hook_answers::POLICY_ENDPOINT || path == hook_answers::PRE_PUSH_ENDPOINT {
+    if path == hook_answers::COMPACT_STATE_ENDPOINT || path == hook_answers::FINDINGS_ENDPOINT || path == hook_answers::POLICY_ENDPOINT || path == hook_answers::PRE_PUSH_ENDPOINT {
         let ticket = req
             .headers()
             .get(hook_answers::HOOK_TICKET_HEADER)

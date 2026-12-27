@@ -42,6 +42,7 @@ pub const HOOK_TICKET_HEADER: &str = "x-bot-hq-hook-ticket";
 /// scrub and the `SessionStart` unset step keep it for the git hooks.
 pub const HOOK_TICKET_ENV: &str = "BOT_HQ_HOOK_TICKET";
 /// The two read-only endpoints the strict path asks.
+pub const COMPACT_STATE_ENDPOINT: &str = "/hooks/compact-state";
 pub const FINDINGS_ENDPOINT: &str = "/hooks/findings";
 pub const POLICY_ENDPOINT: &str = "/hooks/policy";
 /// The strict path's push approval: the same user decision as

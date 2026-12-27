@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Current state after compaction.** Claude and Codex get a dated snapshot
+of their session and working copy alongside the handoff. Drivers also see
+the sessions they direct, pending watches, planner activity and recent
+actions. The snapshot has its own space and leaves the handoff intact.
+
 **Shorter compaction summaries.** The Claude hook asks for at most 12,000
 characters with a handoff or 20,000 without one, including the closing
 section. These are instructions to the model, not a hard cutoff.

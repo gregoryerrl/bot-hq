@@ -873,6 +873,19 @@ mechanical (feedback #54 / #63 / #67 / #74 / #81):
   replaced by a preview, hence the budget. The stream's `hook_response` for
   that hook is recognised by the file's opening marker, so the compaction row
   says "put back" only when it was.
+- **Current state at compaction.** Claude runs `policy-check compact-state`
+  separately after `compact-handoff`. Codex injects the same signed read
+  behind the handoff, even if there is no file. It has its own 2,500-byte
+  budget. Both clients ask the host over loopback with the runtime's
+  ticket, without proxies or redirects. An unavailable host or a timeout
+  yields a single notice. The host checks the ticket before reading and
+  again before signing. The block names the phase, branch, HEAD and change
+  count, open cards and gates for this participant, session findings and
+  document times. A controller also gets its directed sessions and halt
+  excerpts, watches and pending ids, active native tasks and reviews,
+  and its last ten action records with available reasons. The host
+  rechecks its grant, masks values before shortening them and identifies
+  omissions. No cursor moves and no delivery is claimed by the read.
 - **Unread gate results survive a newer handoff** (feedback #112, migration
   0106). A gate's `resolution_row_id` links its latest recorded answer/output;
   a later scheduled run replaces the earlier approval receipt. After a successful
@@ -891,7 +904,7 @@ mechanical (feedback #54 / #63 / #67 / #74 / #81):
   Legacy results whose delivery telemetry was already purged may be replayed
   conservatively. Direct `gate_status` reads do not count as channel delivery.
 - **The user's own words put back verbatim.** A summarizer paraphrases, so what
-  the user said since the doc was last written comes back as written: a second
+  the user said since the doc was last written comes back as written: a separate
   command in the same `SessionStart:compact` group, `bot-hq policy-check
   compact-user-words`, prints `<data_dir>/.local/handoffs/<session>/user-words.log`
   filtered to the entries after the participant's doc time (read off its

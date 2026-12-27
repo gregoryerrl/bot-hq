@@ -15,7 +15,7 @@ use super::*;
 use crate::policy::hook_trust::{sign_answer, ticket_digest, SignedAnswer};
 use serde_json::json;
 
-pub use crate::policy::hook_trust::{FINDINGS_ENDPOINT, HOOK_TICKET_ENV, HOOK_TICKET_HEADER, POLICY_ENDPOINT, PRE_PUSH_ENDPOINT};
+pub use crate::policy::hook_trust::{COMPACT_STATE_ENDPOINT, FINDINGS_ENDPOINT, HOOK_TICKET_ENV, HOOK_TICKET_HEADER, POLICY_ENDPOINT, PRE_PUSH_ENDPOINT};
 
 /// The ticket for a participant whose MCP secret is `mcp_token`.
 pub fn hook_ticket_for(mcp_token: &str) -> String {
@@ -86,6 +86,12 @@ impl SignalingBridge {
             .clone()
             .ok_or_else(|| HookRefusal::Unavailable("the app has no signing key".into()))?;
         let payload = match endpoint {
+            COMPACT_STATE_ENDPOINT => {
+                let read = self.compact_state(&ask.session_id, &ask.agent);
+                let state = tokio::time::timeout(std::time::Duration::from_millis(1500), read).await
+                    .ok().and_then(Result::ok).ok_or_else(|| HookRefusal::Unavailable("state unavailable".into()))?;
+                json!(state).to_string()
+            }
             FINDINGS_ENDPOINT => {
                 let storage = self
                     .storage_handle()
@@ -350,7 +356,8 @@ mod tests {
                 .expect("the request never reached its hold");
         };
         let mut cases: Vec<(&str, Option<&str>)> = vec![];
-        for endpoint in [FINDINGS_ENDPOINT, POLICY_ENDPOINT] {
+        bridge.storage_handle().await.unwrap().ensure_session_roster(S, 2).await.unwrap();
+        for endpoint in [FINDINGS_ENDPOINT, POLICY_ENDPOINT, COMPACT_STATE_ENDPOINT] {
             cases.extend([(endpoint, Some("replace")), (endpoint, Some("revoke")), (endpoint, None)]);
         }
         for (i, (endpoint, retire)) in cases.into_iter().enumerate() {

@@ -172,6 +172,32 @@ impl Storage {
         Self::session_drivers_open_on(&mut *self.pool.acquire().await?).await
     }
 
+    /// Find candidates by controller instruction, then apply the hold
+    /// predicate (including the user's words and card answers) before
+    /// reading any halt. All checks see the same database snapshot.
+    pub(crate) async fn directed_at_compaction(&self, driver: &str) -> Result<Vec<(String, bool, Option<String>, Option<String>)>> {
+        let mut tx = self.pool.begin().await?;
+        let candidates: Vec<String> = sqlx::query_scalar(&format!(
+            "WITH led AS (SELECT id FROM sessions WHERE closed_at IS NULL AND archived = 0 \
+                 AND id NOT IN (SELECT p.session_id FROM {})) \
+             SELECT DISTINCT target FROM ({}) WHERE session = ? ORDER BY target",
+            super::application_control::CONTROLLER_PARTICIPANTS,
+            controller_instructions("IN (SELECT id FROM led)"),
+        )).bind(driver).fetch_all(&mut *tx).await?;
+        let mut rows = Vec::new();
+        for id in candidates {
+            if !matches!(Self::session_directed_by_on(&mut tx, &id).await?, DirectedBy::Controller(owner) if owner == driver) {
+                continue;
+            }
+            rows.push(sqlx::query_as(
+                "SELECT s.id, p.session_id IS NOT NULL, s.halt_declared_at, s.halt_reason \
+                 FROM sessions s LEFT JOIN session_pauses p ON p.session_id = s.id WHERE s.id = ?"
+            ).bind(id).fetch_one(&mut *tx).await?);
+        }
+        tx.commit().await?;
+        Ok(rows)
+    }
+
     /// The same on a caller's connection, inside its transaction.
     pub(crate) async fn session_drivers_open_on(conn: &mut sqlx::SqliteConnection) -> Result<Vec<DrivenSession>> {
         sqlx::query_as(&format!(

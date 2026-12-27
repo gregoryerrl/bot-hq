@@ -214,7 +214,7 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
     let Some(sub) = args.first() else {
         return Err(anyhow!(
             "usage: bot-hq policy-check \
-             {{commit-msg|pre-commit|post-commit|pre-push|tool-gate|shell-lint|read-only-gate|codex-gate|prompt-gate|handoff-due|compact-handoff|compact-user-words|compact-gate-results|pre-compact}} \
+             {{commit-msg|pre-commit|post-commit|pre-push|tool-gate|shell-lint|read-only-gate|codex-gate|prompt-gate|handoff-due|compact-handoff|compact-state|compact-user-words|compact-gate-results|pre-compact}} \
              --data-dir <P> [--project <Q>] [--session <S>] [--msg-file <F>]"
         ));
     };
@@ -418,7 +418,16 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
             }
             Ok(0)
         }
-        // The second `SessionStart:compact` command: the user's own words since
+        "compact-state" => {
+            let cx = StrictContext::from_env(sid);
+            let text = match hook_runtime() {
+                Ok(rt) => rt.block_on(compact_state_text(&data_dir, &cx)),
+                Err(_) => state_unavailable(),
+            };
+            print!("{text}");
+            Ok(0)
+        }
+        // Another `SessionStart:compact` command: the user's own words since
         // the participant's handoff doc was last written, verbatim. Its own
         // hook output because claude-code caps each one on its own.
         "compact-user-words" => {
@@ -1249,6 +1258,20 @@ async fn append_pressing_lines(data: &Path, session: &str, agent: &str, call: Ho
     if !reply.status().is_success() || !reply.content_length().is_some_and(|n| n <= budget as u64) { return; }
     if let Ok(text) = reply.text().await {
         if !text.is_empty() && text.len() <= budget { parts.push(text); }
+    }
+}
+
+fn state_unavailable() -> String {
+    format!("[bot-hq] Current state unavailable at {}. Read the session directly.", crate::storage::now_utc())
+}
+
+/// Signed loopback only. A failed read never blocks compaction or
+/// substitutes a diagnostic containing host data for the state block.
+pub(crate) async fn compact_state_text(data: &Path, cx: &StrictContext) -> String {
+    let answer = hook_strict::ask(data, crate::policy::hook_trust::COMPACT_STATE_ENDPOINT, cx, std::time::Duration::from_secs(2)).await;
+    match answer {
+        Ok(serde_json::Value::String(s)) if s.starts_with("[bot-hq] Current state") && s.len() <= 2500 => s,
+        _ => state_unavailable(),
     }
 }
 

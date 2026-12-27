@@ -433,6 +433,58 @@ async fn driver_log_records_a_failed_participant_change_insert_after_validation(
 }
 
 #[tokio::test]
+async fn compact_state_signed_snapshot_respects_scope_budget_and_current_ticket() {
+    use crate::policy::hook_strict::{ask, StrictContext};
+    let h = Held::new().await;
+    let data = tempfile::tempdir().unwrap();
+    let paths = crate::paths::Paths::for_data_dir(data.path().to_owned());
+    std::fs::create_dir_all(&paths.local_dir).unwrap();
+    let state = &h.f.state;
+    state.bridge.set_hook_signing_key(crate::policy::hook_trust::ensure_signing_key(data.path()).unwrap());
+    paths.write_signaling_addr(state.signaling_addr).unwrap();
+    let cx = StrictContext { session_id: Some("driver".into()), agent: Some("hands".into()),
+        ticket: Some(crate::signaling::hook_ticket_for("token-driver")) };
+    let read = || ask(data.path(), "/hooks/compact-state", &cx, std::time::Duration::from_secs(3));
+    let s = &state.storage;
+    s.note_account_address("hidden@example.com").await.unwrap();
+    h.room("room").await;
+    s.declare_session_halt("room","hands","review hidden@example.com").await.unwrap();
+    s.create_session("unrelated","elsewhere",None).await.unwrap();
+    s.declare_session_halt("unrelated","hands","unrelated text").await.unwrap();
+    s.upsert_session_document("driver", "notes", "private content", None).await.unwrap();
+    watch(&h,"worker-news").await;
+    card(&h, "open-card", "Proceed?").await;
+    let mark = cursor(&h,"worker-news").await;
+    h.rpc(json!({"action":"send","session_id":"room","request_id":"log","text":"Read","why":"review complete"})).await.unwrap();
+    s.insert_tray_entry("driver", "local-card", "hands", QuestionKind::Choice, "secret question", None, None, None).await.unwrap();
+    s.insert_finding("driver", "local-finding", "eyes", crate::storage::FindingSeverity::Advisory, "private finding", None).await.unwrap();
+    let snapshot = read().await.unwrap();
+    let text = snapshot.as_str().unwrap();
+    for expected in ["[bot-hq] Current state", "phase", "notes", "room", "review", "worker-news", "review complete", "local-card", "local-finding", "unavailable"] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    for hidden in ["hidden@example.com", "unrelated", "private content", "secret question", "private finding"] { assert!(!text.contains(hidden), "{text}"); }
+    assert_eq!(cursor(&h,"worker-news").await, mark);
+    s.declare_session_halt("room", "hands", "new halt after takeover").await.unwrap();
+    s.record_user_words("room", 1, "take over").await.unwrap();
+    let after = read().await.unwrap();
+    assert!(!after.as_str().unwrap().contains("new halt after takeover"), "{after}");
+    for i in 0..100 {
+        s.upsert_session_document("driver", &format!("{i}-{}", "界".repeat(60)), "body", None).await.unwrap();
+    }
+    let full = read().await.unwrap();
+    let text = full.as_str().unwrap();
+    assert!(text.len() <= 2500 && text.contains("omitted") && text.contains("worker-news"), "{text}");
+    sqlx::query("UPDATE session_participants SET capabilities = '[]' WHERE session_id = 'driver'").execute(s.pool()).await.unwrap();
+    let ordinary = read().await.unwrap();
+    let text = ordinary.as_str().unwrap();
+    assert!(text.contains("phase") && !text.contains("worker-news") && !text.contains("review complete") && !text.contains("room"), "{text}");
+    state.bridge.register_mcp_token("driver", "hands", "replacement");
+    assert!(read().await.is_err());
+    h.f.end().await;
+}
+
+#[tokio::test]
 async fn driver_log_omits_a_start_refused_by_stored_pause() {
     let h = Held::new().await;
     h.room("paused").await;

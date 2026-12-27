@@ -234,6 +234,10 @@ async fn typed(term: &crate::core::terminal::SessionTerminal, read: &Read, bytes
     Ok(screen(term, None))
 }
 
+pub(super) fn change_audit_names() -> impl Iterator<Item = &'static str> {
+    OPERATIONS.iter().filter_map(|(_, name, kind, _)| (*kind == Kind::Change).then_some(*name))
+}
+
 /// The audit row's name for a request that names no operation there is.
 const UNKNOWN: &str = "native_unknown";
 
@@ -1517,6 +1521,8 @@ mod chain {
         w.ask(json!({"operation":"task_mark","project":"pilot","task":task,"status":"agreed"})).await.unwrap();
         let started=w.ask(json!({"operation":"task_start","project":"pilot","task":task,"model":"opus","effort":"low"})).await.unwrap();
         assert_eq!(started["answer"]["code"],"started");
+        let snapshot = w.bridge.compact_state("s1", "hands").await.unwrap();
+        assert!(snapshot.contains(&format!("pilot task {task} run ")) && !snapshot.contains("private native"), "{snapshot}");
         // The planner's own id is what a call's row names, of a new task too.
         let under=|task:i64| ("pilot".to_string(),task,"s1".to_string());
         assert_eq!(task_drivers(&w.storage).await.unwrap(),[under(task)]);
