@@ -19,8 +19,9 @@ keep their order.
 **Relay keeps drafts while the window is open.** Each station message
 and each version of a card has its own draft in memory. Drafts disappear
 on restart. The session page’s message stays separate. A failed send
-keeps the text. A pending send stays locked even
-if you leave and come back. Taking back a message puts it before any
+keeps the text. An added warning leaves your draft in place. A pending
+answer stays locked across updates, even for an empty option or if you
+leave and come back. Taking back a message puts it before any
 station draft. When a card is settled, its draft goes too.
 
 **Relay keeps the radio tuned while you browse.** Opening a project,

@@ -28,7 +28,7 @@ import { StagedNote } from "./MessageBox";
 import { once } from "./once";
 import { ONLY_YOU_REFUSED, ONLY_YOU_WHERE, useOnlyYou } from "./onlyYou";
 import { relaySessionPath } from "./shellSetting";
-import { cardDraft, settleCardDraft, useRelayDraft } from "../stores/relayDrafts";
+import { settleCardDraft, useCardDraft } from "../stores/relayDrafts";
 import { useAim } from "./useAim";
 import { useStaged, useWorking } from "./useStaged";
 import { When } from "./When";
@@ -82,7 +82,7 @@ export function QueueCard({
   const locked = gate && approveLocked(card);
   const review = gate ? reviewWords(card) : null;
 
-  const draft = useRelayDraft(cardDraft(card));
+  const draft = useCardDraft(card);
   const { busy, text } = draft;
   const [error, setError] = useState<string | null>(null);
   const [discarding, setDiscarding] = useState(false);
@@ -115,6 +115,7 @@ export function QueueCard({
       again,
       refused,
       card.user_only_reason,
+      card.prompt,
       review,
       ...(card.notes ?? []).map((n) => `${n.at}${n.outdated}`),
     ].join(" "),
@@ -303,10 +304,10 @@ export function QueueCard({
               : gate && " It counts as not approved, so what it asks for does not run."}
           </p>
           <div className="rl-acts">
-            <button type="button" className="rl-solid" disabled={!!busy} onClick={byOwner(once(() => void discard()))}>
+            <button type="button" className="rl-solid" disabled={busy} onClick={byOwner(once(() => void discard()))}>
               {busy ? "Discarding…" : "Discard it"}
             </button>
-            <button type="button" className="rl-soft" disabled={!!busy} onClick={() => setDiscarding(false)}>
+            <button type="button" className="rl-soft" disabled={busy} onClick={() => setDiscarding(false)}>
               Keep it
             </button>
           </div>
@@ -322,10 +323,10 @@ export function QueueCard({
           </pre>
           <ViewFiles command={stale.command} onViewFile={onViewFile} />
           <div className="rl-acts">
-            <button type="button" className="rl-solid" disabled={!!busy} onClick={byOwner(once(() => void resolve(stale.picked, true)))}>
+            <button type="button" className="rl-solid" disabled={busy} onClick={byOwner(once(() => void resolve(stale.picked, true)))}>
               {stale.picked === "Approve" ? "Approve it as it stands" : "Send it as it stands"}
             </button>
-            <button type="button" className="rl-soft" disabled={!!busy} onClick={() => setStale(null)}>
+            <button type="button" className="rl-soft" disabled={busy} onClick={() => setStale(null)}>
               Not now
             </button>
           </div>
@@ -336,15 +337,15 @@ export function QueueCard({
             <button
               type="button"
               className="rl-solid"
-              disabled={!!busy || locked}
+              disabled={busy || locked}
               title={locked ? "Waiting for the reviewer's read" : undefined}
               onClick={byOwner(once(() => void resolve("Approve")))}
             >
-              {busy === "Approve" ? (close ? "Closing…" : "Approving…") : close ? "Close the session" : "Approve"}
+              {draft.label === "Approve" ? (close ? "Closing…" : "Approving…") : close ? "Close the session" : "Approve"}
               {cap(0, "A")}
             </button>
-            <button type="button" className="rl-soft" disabled={!!busy} onClick={byOwner(once(() => void resolve(rejectPick(text))))}>
-              {busy?.startsWith("Reject") ? (close ? "Keeping open…" : "Rejecting…") : close ? "Keep open" : "Reject"}
+            <button type="button" className="rl-soft" disabled={busy} onClick={byOwner(once(() => void resolve(rejectPick(text))))}>
+              {draft.label?.startsWith("Reject") ? (close ? "Keeping open…" : "Rejecting…") : close ? "Keep open" : "Reject"}
               {cap(1, "X")}
             </button>
           </div>
@@ -352,7 +353,7 @@ export function QueueCard({
             className="rl-input"
             value={text}
             onChange={(e) => draft.edit(e.target.value)}
-            disabled={!!busy}
+            disabled={busy}
             aria-label={close ? "Next instruction" : "Rejection reason"}
             placeholder={close ? "next instruction, sent with Keep open (optional)" : "why? sent with Reject (optional)"}
           />
@@ -364,7 +365,7 @@ export function QueueCard({
               <StagedNote
                 staged={{ text: "", picks: [mine] }}
                 working={working}
-                busy={!!busy}
+                busy={busy}
                 own
                 onTakeBack={once(() => void undoStage())}
               />
@@ -390,11 +391,11 @@ export function QueueCard({
                   key={option}
                   type="button"
                   className="rl-opt"
-                  disabled={!!busy || held}
+                  disabled={busy || held}
                   onClick={byOwner(once(() => void (gate ? resolve(option) : pick(option))))}
                 >
                   {i < 9 && cap(i, i + 1)}
-                  <span>{busy === option ? (working ? "Staging…" : "Sending…") : <InlineCode text={option} />}</span>
+                  <span>{draft.label === option ? (working ? "Staging…" : "Sending…") : <InlineCode text={option} />}</span>
                 </button>
               ))}
             </div>
@@ -408,14 +409,14 @@ export function QueueCard({
                 rows={2}
                 value={text}
                 onChange={(e) => draft.edit(e.target.value)}
-                readOnly={!!busy}
+                readOnly={busy}
                 aria-label="Your own answer"
                 placeholder={card.options.length > 0 ? "or answer in your own words" : "answer in your own words"}
               />
               <button
                 type="button"
                 className="rl-soft"
-                disabled={!!busy || held || !text.trim()}
+                disabled={busy || held || !text.trim()}
                 onClick={byOwner(once(() => void pick(text.trim())))}
               >
                 {working ? "Stage answer" : "Send answer"}
@@ -445,7 +446,7 @@ export function QueueCard({
         {!discarding && (
           <button
             type="button"
-            disabled={!!busy || !!mine}
+            disabled={busy || !!mine}
             title={mine ?"Take the staged answer back first" : undefined}
             onClick={() => setDiscarding(true)}
           >

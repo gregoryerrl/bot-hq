@@ -364,7 +364,7 @@ describe("a question", () => {
     };
     await replace({ session_id: "other" });
     await waitFor(() => expect(screen.getByLabelText("Your own answer")).toHaveValue(""));
-    await replace({ prompt: "A revised question?" });
+    await replace({ prompt: "A revised question?", options: ["First", "Second"] });
     await within(screen.getByRole("region", { name: /Question from/ })).findByText("A revised question?");
     expect(screen.getByLabelText("Your own answer")).toHaveValue("");
     await replace({});
@@ -570,6 +570,46 @@ describe("the selection", () => {
     await screen.findByRole("button", { name: /Urgent approval/ });
     expect(screen.getByLabelText("Rejection reason")).toHaveValue("not yet");
     expect(screen.queryByText("prod is down")).toBeNull();
+  });
+
+  it("keeps a rejection draft through a warning and locks the choice through a revision", async () => {
+    let finish = () => {};
+    resolveReply = () => new Promise((resolve) => (finish = () => resolve({ kind: "resolved" })));
+    pending = [gate()];
+    renderQueue();
+    fireEvent.change(await screen.findByLabelText("Rejection reason"), { target: { value: "needs work" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Approve/ }));
+    const update = async (extra: Partial<Card>) => {
+      pending = [gate(extra)];
+      await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
+    };
+    await update({ prompt: gate().prompt + "\n\n⚠ Check again" });
+    await screen.findAllByText(/Check again/);
+    expect(screen.getByLabelText("Rejection reason")).toHaveValue("needs work");
+    expect(screen.getByRole("button", { name: /^Approving/ })).toBeDisabled();
+    await update({ asked_at: "2026-12-21T11:00:00Z" });
+    await waitFor(() => expect(screen.getByLabelText("Rejection reason")).toHaveValue(""));
+    const reject = screen.getByRole("button", { name: /^Reject/ });
+    expect(reject).toBeDisabled();
+    fireEvent.click(reject);
+    expect(calls("resolve_choice")).toHaveLength(1);
+    await act(async () => finish());
+  });
+
+  it("locks an empty option until its send completes", async () => {
+    let finish = () => {};
+    const original = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd, args) => cmd === "send_user_response"
+      ? new Promise<void>((resolve) => (finish = resolve)) : original(cmd, args));
+    pending = [card({ options: ["", "second"] })];
+    renderQueue();
+    const question = await screen.findByRole("region", { name: /Question from/ });
+    fireEvent.click(question.querySelector(".rl-opt")!);
+    const second = within(question).getByRole("button", { name: /second/ });
+    expect(second).toBeDisabled();
+    fireEvent.click(second);
+    expect(calls("send_user_response")).toHaveLength(1);
+    await act(async () => finish());
   });
 
   it("leaves a newer selection alone when an earlier answer settles", async () => {

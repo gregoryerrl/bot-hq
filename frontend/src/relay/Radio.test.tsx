@@ -926,7 +926,7 @@ describe("the Driver radio", () => {
 
   it("prunes only unchanged card drafts on a successful resync", async () => {
     render(<Providers><div /></Providers>);
-    const row = (text: string) => ({ text, busy: null, settled: false });
+    const row = (text: string) => ({ text });
     const current = cardDraft(tray("s-drv", "choice", "Which slice next?"));
     const before = new Map([["card:old", row("obsolete")], ["card:edited", row("before")], [current, row("pending")]]);
     useRelayDrafts.setState({ drafts: before });

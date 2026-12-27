@@ -6,71 +6,86 @@ import type { SessionTrayView } from "../lib/bindings";
 // own composer has a separate lifecycle, even for the same staged message.
 const CARD = "card:";
 const cardPrefix = (id: string) => CARD + JSON.stringify(id) + ":";
-// The tray has no revision number. A repark can change asked_at and a
-// pending prompt can be amended in place. Notes and review status, on the
-// other hand, do not change the question the user was answering.
-type Question = Pick<SessionTrayView, "session_id" | "choice_id" | "id" | "asked_at" | "kind" | "prompt" | "options">;
+// A repark can change asked_at. The host can append a warning to a pending
+// prompt without revising the choice, so the prompt is not part of the key.
+type Question = Pick<SessionTrayView, "session_id" | "choice_id" | "asked_at" | "kind" | "options">;
 export const cardDraft = (c: Question & { command_text?: string | null }) =>
-  cardPrefix(c.choice_id) + JSON.stringify([c.session_id, c.id, c.asked_at, c.kind, c.prompt, c.options, c.command_text]);
+  cardPrefix(c.choice_id) + JSON.stringify([c.session_id, c.asked_at, c.kind, c.options, c.command_text]);
 export const stationDraft = (id: string) => "station:" + id;
 
-const empty = { text: "", busy: null as string | null, settled: false };
-type Draft = typeof empty;
-export const useRelayDrafts = create<{ drafts: Map<string, Draft> }>(() => ({ drafts: new Map() }));
-const read = (key: string) => useRelayDrafts.getState().drafts.get(key) ?? empty;
+type Draft = { text: string };
+type Lock = { label: string; settled: boolean };
+export const useRelayDrafts = create<{ drafts: Map<string, Draft>; locks: Map<string, Lock> }>(() => ({
+  drafts: new Map(),
+  locks: new Map(),
+}));
+const state = useRelayDrafts.getState;
 
-function write(key: string, change: Partial<Draft>) {
-  const drafts = new Map(useRelayDrafts.getState().drafts);
-  const next = { ...read(key), ...change };
-  if (next.busy || next.text) drafts.set(key, next);
+function write(key: string, text: string) {
+  const drafts = new Map(state().drafts);
+  if (text) drafts.set(key, { text });
   else drafts.delete(key);
   useRelayDrafts.setState({ drafts });
 }
 
-export function useRelayDraft(key: string) {
-  const current = useRelayDrafts((s) => s.drafts.get(key) ?? empty);
+// A choice stays locked across revisions, including one shown elsewhere.
+export function useCardDraft(card: SessionTrayView) {
+  return useRelayDraft(cardDraft(card), cardPrefix(card.choice_id));
+}
+
+export function useRelayDraft(key: string, lockKey = key) {
+  const current = useRelayDrafts((s) => s.drafts.get(key));
+  const lock = useRelayDrafts((s) => s.locks.get(lockKey));
   return {
-    text: current.text,
-    busy: current.busy,
+    text: current?.text ?? "",
+    busy: !!lock,
+    label: lock?.label,
     edit: (text: string) => {
-      if (!read(key).busy) write(key, { text });
+      if (!state().locks.has(lockKey)) write(key, text);
     },
-    // One lock across all views, even if the initiating view is unmounted
-    // and reopened before the backend answers.
+    // Lock presence is independent of the label, which can be empty.
     begin: (label: string) => {
-      if (current.busy || current !== read(key)) return false;
-      write(key, { busy: label });
+      const { locks, drafts } = state();
+      if (locks.has(lockKey) || current !== drafts.get(key)) return false;
+      useRelayDrafts.setState({ locks: new Map(locks).set(lockKey, { label, settled: false }) });
       return true;
     },
-    end: () => write(key, { busy: null }),
+    end: () => {
+      const locks = new Map(state().locks);
+      locks.delete(lockKey);
+      useRelayDrafts.setState({ locks });
+    },
     clear: () => {
-      if (read(key).text === current.text) write(key, { text: "" });
+      if (state().drafts.get(key) === current) write(key, "");
     },
     restore: (words: string) => {
-      const { text, settled } = read(key);
-      if (!settled) write(key, { text: [words, text].filter(Boolean).join("\n\n") });
+      const { locks, drafts } = state();
+      if (!locks.get(lockKey)?.settled) write(key, [words, drafts.get(key)?.text].filter(Boolean).join("\n\n"));
     },
   };
 }
 
 export function settleCardDraft(id: string) {
   const prefix = cardPrefix(id);
+  const { drafts, locks } = state();
   // A late take-back must not restore a settled card.
-  for (const key of useRelayDrafts.getState().drafts.keys()) {
-    if (key.startsWith(prefix)) write(key, { text: "", settled: true });
+  const lock = locks.get(prefix);
+  if (lock) useRelayDrafts.setState({ locks: new Map(locks).set(prefix, { ...lock, settled: true }) });
+  for (const key of drafts.keys()) {
+    if (key.startsWith(prefix)) write(key, "");
   }
 }
 
 /** Recover missed settlements on resync or close. A cached or failed tray
  * read says nothing about a draft. Never prune text typed during this read. */
 export async function pruneCardDrafts() {
-  const candidates = [...useRelayDrafts.getState().drafts].filter(([key]) => key.startsWith(CARD));
+  const candidates = [...state().drafts].filter(([key]) => key.startsWith(CARD));
   if (!candidates.length) return;
   try {
     const tray = await invoke<SessionTrayView[]>("list_pending_tray", {});
     const open = new Set(tray.map(cardDraft));
     for (const [key, before] of candidates) {
-      if (!open.has(key) && read(key) === before) write(key, { text: "", settled: true });
+      if (!open.has(key) && state().drafts.get(key) === before) write(key, "");
     }
   } catch {
     // Try again on the next resync.

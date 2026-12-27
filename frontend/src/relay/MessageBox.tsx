@@ -85,8 +85,7 @@ export function MessageBox({
 }) {
   const queryClient = useQueryClient();
   const draft = useRelayDraft(stationDraft(sessionId));
-  const { text } = draft;
-  const busy = !!draft.busy;
+  const { text, busy } = draft;
   const [error, setError] = useState<string | null>(null);
   const working = useWorking(sessionId);
   const { staged, known, stage, takeBack } = useStaged(sessionId);
