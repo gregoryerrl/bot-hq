@@ -709,15 +709,19 @@ pub(crate) async fn context_reading_views(
         Some(p) => Some(crate::core::session::resolve_participant_config(storage, p).await),
         None => None,
     };
-    let compacts_at = |window: Option<i64>| {
-        let (config, window) = (config.as_ref()?, u64::try_from(window?).ok()?);
-        let auto = crate::agents::compact_window::AutoCompactWindow::of(config).tokens();
+    // Only a reading of the model the row names now: an earlier model's was
+    // compacted at a point of its own.
+    let compacts_at = |r: &crate::storage::ContextReading| {
+        use crate::agents::compact_window::{same_model, AutoCompactWindow};
+        let config = config.as_ref().filter(|c| r.model.as_deref().is_some_and(|m| same_model(m, &c.model_name)))?;
+        let window = u64::try_from(r.reported_window?).ok()?;
+        let auto = AutoCompactWindow::of(config).tokens();
         let at = crate::core::pump::meter_point(config.runtime(), window, auto)?;
         i64::try_from(at).ok()
     };
     Ok(rows
         .into_iter()
-        .map(|r| ContextReadingView { compacts_at: compacts_at(r.reported_window), ..r.into() })
+        .map(|r| ContextReadingView { compacts_at: compacts_at(&r), ..r.into() })
         .collect())
 }
 
@@ -734,6 +738,7 @@ pub struct ContextReadingView {
     pub reported_window: Option<i64>,
     /// Where a context in that window is compacted, by the participant's model
     /// row as it is NOW: a reckoning for the meter, no part of the record.
+    /// `null` for a reading of another model than the row's.
     pub compacts_at: Option<i64>,
     /// `usable` | `no_window` | `no_usage` | `implausible_window`.
     pub verdict: String,
@@ -1965,17 +1970,24 @@ mod tests {
         let role_id = storage.role_by_slug("eyes").await.unwrap().unwrap().id;
         let draft = |id: &str| crate::storage::ParticipantDraft { role_id, model_id: Some(id.into()), ..Default::default() };
         storage.seed_session_roster("s1", &[draft("a"), draft("b"), draft("c")]).await.unwrap();
-        let usable = ContextReport {
-            model: Some("m".into()),
+        let usable = |model: &str| ContextReport {
+            model: Some(model.into()),
             used_tokens: Some(300_000),
             reported_window: Some(1_000_000),
             verdict: ContextVerdict::Usable,
         };
-        for (slug, at) in [("eyes", Some(367_000)), ("eyes-2", Some(967_000)), ("eyes-3", None), ("gone", None)] {
-            storage.record_context_reading("s1", slug, &usable).await.unwrap();
+        for (slug, model, at) in [
+            ("eyes", "claude-opus-5-6[1m]", Some(367_000)),
+            ("eyes-2", "vendor/model", Some(967_000)),
+            ("eyes-3", "gpt", None),
+            ("gone", "claude-opus-5-6", None),
+        ] {
+            // An earlier model's reading is not reckoned by today's row.
+            storage.record_context_reading("s1", slug, &usable("claude-sonnet-4-6")).await.unwrap();
+            storage.record_context_reading("s1", slug, &usable(model)).await.unwrap();
             storage.record_context_reading("s1", slug, &ContextReport::none(ContextVerdict::NoWindow)).await.unwrap();
             let views = context_reading_views(&storage, "s1", slug).await.unwrap();
-            assert_eq!(views.iter().map(|v| v.compacts_at).collect::<Vec<_>>(), [at, None], "{slug}");
+            assert_eq!(views.iter().map(|v| v.compacts_at).collect::<Vec<_>>(), [None, at, None], "{slug}");
         }
     }
 

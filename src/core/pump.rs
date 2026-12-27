@@ -122,6 +122,9 @@ pub struct PumpConfig {
     /// is not the model's whole one (`agents::compact_window`). `None` for
     /// Codex, whose reports already carry its own room.
     pub auto_compact_window: Option<u64>,
+    /// The model's window to reckon with until a turn's end reports one: the
+    /// first turn after a resume is where a context is already full.
+    pub window_until_reported: Option<u64>,
     /// Whether this participant bills a Claude subscription — a model row with
     /// no gateway token and no base URL (`core::session::bills_a_subscription`).
     /// Only such a participant's limit notice marks an ACCOUNT (0091); a
@@ -272,6 +275,7 @@ impl PumpConfig {
             sequencer_tx: None,
             configured_context_window: None,
             auto_compact_window: None,
+            window_until_reported: None,
             bills_subscription: false,
             runtime: crate::agents::runtime::Runtime::ClaudeCode,
             account_dir: None,
@@ -1757,7 +1761,7 @@ pub async fn pump_agent(
                     }
                 }
             }
-            if let Some(window) = last_window {
+            if let Some(window) = last_window.or(cfg.window_until_reported) {
                 let at = compaction_point_in(window, cfg.auto_compact_window);
                 let thresholds = context_row_thresholds(window, at);
                 if let Some(first) = thresholds.first() {
@@ -1809,7 +1813,7 @@ pub async fn pump_agent(
                 cfg.runtime,
                 trigger.as_deref(),
                 pre_tokens,
-                last_window.or(cfg.auto_compact_window).or(cfg.configured_context_window),
+                last_window.or(cfg.window_until_reported),
             ) {
                 let reckoned = compaction_point_in(window, cfg.auto_compact_window);
                 if compaction_drifted(reckoned, compacted_at) {
@@ -3547,6 +3551,7 @@ mod tests {
             sequencer_tx: None,
             configured_context_window: None,
             auto_compact_window: None,
+            window_until_reported: None,
             bills_subscription: false,
             runtime: crate::agents::runtime::Runtime::ClaudeCode,
             account_dir: None,
@@ -5969,6 +5974,46 @@ mod tests {
         assert_eq!(meter_point(crate::agents::runtime::Runtime::ClaudeCode, 20_000, None), None);
     }
 
+    /// The first turn after a start or a resume has no reported window yet,
+    /// and a resumed context may be nearly full: the reminder reckons with the
+    /// model's own window until then.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_first_turn_of_a_resumed_context_gets_the_reminder() {
+        for (used, told) in [(306_999u64, false), (310_000, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (storage, state) = setup().await;
+            let storage = storage.with_handoff_dir(dir.path().to_path_buf());
+            let due = crate::agents::handoff::due_path(dir.path(), "s1", "hands").unwrap();
+            let (mut cfg, _ring_rx) = cfg_with_ring("hands");
+            cfg.auto_compact_window = Some(400_000);
+            cfg.window_until_reported = Some(1_000_000);
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
+            ev_tx.send(AgentEvent::AssistantUsage { used_tokens: used }).await.unwrap();
+            drop(ev_tx);
+            task.await.unwrap();
+            assert_eq!(due.exists(), told, "{used}");
+        }
+    }
+
+    /// A compaction before any turn's end is measured against the model's own
+    /// window: a gateway's 200,000 caps the window its row names.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_first_turns_compaction_is_measured_against_the_models_own_window() {
+        let (storage, state) = setup().await;
+        let (mut cfg, _ring_rx) = cfg_with_ring("hands");
+        cfg.auto_compact_window = Some(400_000);
+        cfg.window_until_reported = Some(200_000);
+        let (log, _guard) = crate::meeting::diag::tests::capture();
+        let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
+        let compacted = AgentEvent::Compacted { trigger: Some("auto".into()), pre_tokens: Some(168_000), post_tokens: None };
+        ev_tx.send(compacted).await.unwrap();
+        drop(ev_tx);
+        task.await.unwrap();
+        assert!(!log.text().contains("away from the point"), "{}", log.text());
+    }
+
     /// A compaction far from the point reckoned with is one line in the app
     /// log per pump: both numbers and the CLI's version. Not for one that came
     /// about there, one the user asked for, or Codex's.
@@ -5987,9 +6032,7 @@ mod tests {
             let (storage, state) = setup().await;
             let (mut cfg, _ring_rx) = cfg_with_ring("hands");
             cfg.runtime = runtime;
-            // No turn has reported a window yet, and the row's number is inert
-            // for a Claude id.
-            cfg.configured_context_window = Some(200_000);
+            cfg.window_until_reported = Some(1_000_000);
             cfg.auto_compact_window = Some(400_000);
             let (log, _guard) = crate::meeting::diag::tests::capture();
             let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);

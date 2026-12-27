@@ -797,6 +797,7 @@ async fn spawn_session_handle(
     // … and the window its conversations are compacted in, when that is not
     // the whole one: what the context rows are timed from.
     let mut auto_compact_windows: Vec<Option<u64>> = Vec::with_capacity(live.len());
+    let mut windows_until_reported: Vec<Option<u64>> = Vec::with_capacity(live.len());
     // Per participant, the config dir it spawns into — so a roster whose
     // subscription-billed participants bill different accounts is announced
     // once, below the loop (gateway participants are not accounts).
@@ -816,6 +817,7 @@ async fn spawn_session_handle(
         let cfg = resolve_participant_config(&storage, p).await;
         configured_windows.push(cfg.context_window.and_then(|w| u64::try_from(w).ok()));
         auto_compact_windows.push(crate::agents::compact_window::AutoCompactWindow::of(&cfg).tokens());
+        windows_until_reported.push(crate::agents::compact_window::window_until_reported(&cfg));
         // Composed per participant from the database — see
         // `compose_system_prompt` for why the layer-2 and layer-3 reads and the
         // prompt assembly are joined there rather than inside the spawn.
@@ -1172,6 +1174,7 @@ async fn spawn_session_handle(
             edits_files: caps.grants(crate::agents::Capability::EditFiles),
             configured_context_window: configured_windows.get(slot).copied().flatten(),
             auto_compact_window: auto_compact_windows.get(slot).copied().flatten(),
+            window_until_reported: windows_until_reported.get(slot).copied().flatten(),
             // 0091: only a subscription-billed participant's limit marks an
             // account; a gateway's balance error names none.
             bills_subscription: accounts.get(slot).is_some_and(|(_, a)| a.subscription),

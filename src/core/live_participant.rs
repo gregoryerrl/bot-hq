@@ -206,6 +206,7 @@ impl CandidateDraft {
             edits_files: capabilities.grants(crate::agents::Capability::EditFiles),
             configured_context_window: config.context_window.and_then(|v| u64::try_from(v).ok()),
             auto_compact_window: crate::agents::compact_window::AutoCompactWindow::of(&config).tokens(),
+            window_until_reported: crate::agents::compact_window::window_until_reported(&config),
             bills_subscription: bills_a_subscription(&config),
             runtime: config.runtime(),
             account_dir: Some(account_dir),

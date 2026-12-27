@@ -2849,6 +2849,7 @@ reported_window: number | null;
 /**
  * Where a context in that window is compacted, by the participant's model
  * row as it is NOW: a reckoning for the meter, no part of the record.
+ * `null` for a reading of another model than the row's.
  */
 compacts_at: number | null; 
 /**

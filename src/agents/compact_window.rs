@@ -17,6 +17,8 @@ use crate::storage::AgentConfig;
 
 /// Claude Code's own default for a current model with a native 1M window.
 pub const DEFAULT_AUTO_COMPACT_WINDOW: u64 = 400_000;
+/// The window of those models.
+const NATIVE_WINDOW: u64 = 1_000_000;
 /// The variable that carries it. It wins over `--autocompact`, `/autocompact`
 /// and every settings file's `autoCompactWindow`.
 pub const AUTO_COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
@@ -40,19 +42,11 @@ impl AutoCompactWindow {
         if config.runtime() != Runtime::ClaudeCode {
             return Self::Whole;
         }
-        let settings = config
-            .cli_settings
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .unwrap_or(Value::Null);
+        let settings = settings_of(config);
         if let Some(window) = named_by(&settings, &config.model_name) {
             return Self::Row(window);
         }
-        let own = |url: Option<&str>| url.is_some_and(|u| !u.trim().is_empty());
-        let gateway = own(config.base_url.as_deref()) || own(settings["env"]["ANTHROPIC_BASE_URL"].as_str());
-        // Not the row's own `context_window`: the CLI keeps its catalog's
-        // window for a Claude id, whatever the row says.
-        if !gateway && compacts_near_400k(&config.model_name) {
+        if native_1m(config, &settings) {
             return Self::Default;
         }
         Self::Whole
@@ -66,6 +60,41 @@ impl AutoCompactWindow {
             Self::Whole => None,
         }
     }
+}
+
+/// The model's window to reckon with until the CLI reports one, which it does
+/// at a turn's end: the first turn after a start or a resume is long enough to
+/// fill a context. `None` when nothing says it, and for Codex.
+pub fn window_until_reported(config: &AgentConfig) -> Option<u64> {
+    if config.runtime() != Runtime::ClaudeCode {
+        return None;
+    }
+    if native_1m(config, &settings_of(config)) {
+        return Some(NATIVE_WINDOW);
+    }
+    config.context_window.and_then(|w| u64::try_from(w).ok()).filter(|w| *w > 0)
+}
+
+/// Whether two model ids name one model, whatever their date or `[1m]`.
+pub fn same_model(a: &str, b: &str) -> bool {
+    canonical(a) == canonical(b)
+}
+
+fn settings_of(config: &AgentConfig) -> Value {
+    config
+        .cli_settings
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// Anthropic's own model with a native 1M window. Not the row's own
+/// `context_window`: the CLI keeps its catalog's window for a Claude id,
+/// whatever the row says.
+fn native_1m(config: &AgentConfig, settings: &Value) -> bool {
+    let own = |url: Option<&str>| url.is_some_and(|u| !u.trim().is_empty());
+    let gateway = own(config.base_url.as_deref()) || own(settings["env"]["ANTHROPIC_BASE_URL"].as_str());
+    !gateway && compacts_near_400k(&config.model_name)
 }
 
 /// The window a row's CLI settings name for `model`, in the CLI's own order:
@@ -213,6 +242,29 @@ mod tests {
         let mut codex = row("claude-opus-5-6", LARGE, Some(r#"{"autoCompactWindow":500000}"#));
         codex.runtime = "codex".into();
         assert_eq!(AutoCompactWindow::of(&codex), AutoCompactWindow::Whole, "Codex keeps its own point");
+    }
+
+    #[test]
+    fn the_window_until_the_cli_reports_one_is_the_models_or_the_rows() {
+        // The row's number is inert for such an id; for every other it is all
+        // that is known.
+        for window in [None, Some(200_000), LARGE] {
+            assert_eq!(window_until_reported(&row("claude-opus-5-6", window, None)), Some(1_000_000));
+        }
+        let named = row("claude-opus-5-6", None, Some(r#"{"autoCompactWindow":500000}"#));
+        assert_eq!(window_until_reported(&named), Some(1_000_000), "the model's, not the one it compacts in");
+        let mut gateway = row("claude-opus-5-6", Some(200_000), None);
+        gateway.base_url = Some("https://gateway.example".into());
+        assert_eq!(window_until_reported(&gateway), Some(200_000));
+        assert_eq!(window_until_reported(&row("vendor/model", Some(131_072), None)), Some(131_072));
+        assert_eq!(window_until_reported(&row("vendor/model", None, None)), None);
+        assert_eq!(window_until_reported(&row("vendor/model", Some(0), None)), None);
+        let mut codex = row("gpt", Some(1_050_000), None);
+        codex.runtime = "codex".into();
+        assert_eq!(window_until_reported(&codex), None, "its reports carry its own room");
+
+        assert!(same_model("claude-opus-5-5-20260901", "Claude-Opus-5-5[1m]"));
+        assert!(!same_model("claude-opus-5-5", "claude-opus-5-6"));
     }
 
     #[test]

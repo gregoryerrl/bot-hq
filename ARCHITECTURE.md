@@ -916,7 +916,8 @@ mechanical (feedback #54 / #63 / #67 / #74 / #81):
   its API call's prompt size, which `translate` now emits as
   `AgentEvent::AssistantUsage` (`events::used_tokens_of`, the turn-end
   numerator's sum). The pump measures it against the window the last `result`
-  reported; when it crosses a `context_row_thresholds` value not yet marked
+  reported, and in the first turn after a start or a resume, before any, against
+  the model's own (`compact_window::window_until_reported`); when it crosses a `context_row_thresholds` value not yet marked
   this fill, it writes `<data_dir>/.local/handoffs/<session>/<participant>.due`
   (`handoff::due_text`: the figures, the doc's name, what to do). A third
   PreToolUse hook on BOTH postures and every tool (no matcher) — `bot-hq
