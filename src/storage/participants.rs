@@ -2630,6 +2630,17 @@ pub struct Envelope {
     /// against. Never rendered; a build without this field ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     diff_against: Option<String>,
+    /// Host metadata on the human delivery row only. Never render this or
+    /// adopt a receipt when decoding an envelope for another post.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    late_pick: Option<LatePick>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct LatePick {
+    card: i64,
+    choice_id: String,
+    picked: String,
 }
 
 /// Which reviewer a gate was given to by name
@@ -2645,6 +2656,11 @@ fn is_zero(n: &usize) -> bool {
 }
 
 impl Envelope {
+    pub(crate) fn with_late_pick(mut self, row: &super::SessionTrayEntry, shown_pick: &str) -> Self {
+        self.late_pick = Some(LatePick { card: row.id, choice_id: row.choice_id.clone(), picked: shown_pick.to_owned() });
+        self
+    }
+
     pub fn phase(phase: impl Into<String>) -> Self {
         Self {
             phase: Some(phase.into()),

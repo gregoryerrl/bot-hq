@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A late pick stays visible to Drivers** (#309). If you answer a question
+after it was replaced or withdrawn, the Driver can see what you picked
+and when. The replacement points back to that answer. Your words still
+reach the asking session and do not approve anything.
+
 **Relay counts open cards**, including those with a staged answer.
 The age and “only you” mark stay visible as a card’s title shortens.
 For a closed session, look for the card in Find in record. The tuned

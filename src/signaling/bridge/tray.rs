@@ -1938,6 +1938,21 @@ impl SignalingBridge {
             });
         let receipt = {
             let storage = self.storage.lock().await.clone();
+            // A failed claim alone does not make a pick late (the card
+            // might already be answered). Bind the already masked pick to
+            // the human message itself. Never affect its delivery on error.
+            let mut envelope = envelope;
+            if !flipped && actor.is_none() && !is_gate && command_text.is_none() {
+                if let Some(s) = &storage {
+                    match s.get_tray_entry(choice_id).await {
+                        Ok(Some(row)) if row.session_id == session_id && row.ended_question() => {
+                            envelope = Some(envelope.unwrap_or_default().with_late_pick(&row, &shown_pick));
+                        }
+                        Err(e) => tracing::warn!(?e, choice_id, "could not check a late question pick"),
+                        _ => {}
+                    }
+                }
+            }
             match storage {
                 // The VERBATIM door (F10): every piece of `body` that is not the
                 // user's own words was redacted above, and the store must not

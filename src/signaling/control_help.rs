@@ -91,6 +91,7 @@ pub(super) fn help(topic: Option<&str>) -> anyhow::Result<Value> {
         }
         let extra = match topic {
             "rules" => RULES,
+            "choice" => "On a replaced or withdrawn question, explained.decision.late_answer records the latest late pick delivered as the user's words (at, picked, message_id), never an approval, with a note on the nearest replacement.",
             "answer" => "Optional why is one line up to 600 characters for the answered card and your driver-log. It is visible in the record but never sent as part of the answer. Keep a rejection reason in picked.",
             "create" => "Each participant needs roleId. Optional modelId selects a saved model, effort and ultracode set thinking, color and label set its appearance.",
             "history" => "query selects source (channel, said without tools, or human_words), before_id, limit (1–10), message_id, record_id and offset_bytes.",

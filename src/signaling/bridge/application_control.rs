@@ -845,6 +845,23 @@ impl SignalingBridge {
         let mut reply = json!({"choice_id":row.choice_id,"session_id":row.session_id,"sha256":sha256,
             "total_bytes":body.len(),"offset_bytes":offset_bytes,"body":&body[offset_bytes..end],"next_offset_bytes":(end<body.len()).then_some(end),
             "explained": self.explain_tray_row(row).await});
+        // Only the explanation is decorated. The complete row, its paged
+        // body and the hash accepted by answer are independent of delivery.
+        if row.plain_question() && (row.ended_question() || row.supersedes_id.is_some()) {
+            let decision = &mut reply["explained"]["decision"];
+            for (choice, id, at, picked) in storage.late_answers(&row.session_id, &[row.id], true).await? {
+                if choice == row.choice_id {
+                    decision["late_answer"] = late_answer(mask, id, at, picked, 4096);
+                    decision["note"] = json!("The asking session received this late pick as the user's own words after the question ended, and the card itself decided nothing.");
+                } else {
+                    let earlier = late_answer(mask, id, at, picked, 240);
+                    let note = decision["note"].as_str().unwrap_or_default();
+                    decision["note"] = json!(format!("{note}\nThe user later picked {} on replaced question {}. That pick did not decide this card.",
+                        earlier["picked"], json!(choice)));
+                    break;
+                }
+            }
+        }
         if super::card_note::shown_to(actor, &row.session_id) {
             reply["notes"] = json!(storage.card_notes_on(&row.choice_id).await?);
         }
@@ -974,8 +991,19 @@ impl SignalingBridge {
                     "SELECT * FROM session_tray WHERE session_id = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT 10"
                 ).bind(&session_id).bind(before_id).bind(before_id).fetch_all(storage.pool()).await?;
                 let next = (rows.len() == 10).then(|| rows.last().unwrap().id);
-                json!({"rows": rows.into_iter().map(|r| json!({"id":r.id,"choice_id":r.choice_id,"session_id":r.session_id,"agent":r.agent,"kind":r.kind,"status":r.status,"asked_at":r.asked_at,
-                    "prompt_preview": &r.prompt[..crate::text::floor_char_boundary(&r.prompt, 400)], "prompt_bytes":r.prompt.len()})).collect::<Vec<_>>(), "next_before_id": next})
+                let ids = rows.iter().filter(|r| r.ended_question()).map(|r| r.id).collect::<Vec<_>>();
+                let late = storage.late_answers(&session_id, &ids, false).await?;
+                let mask = super::account_mask::AccountMask::read(storage).await?;
+                let mut shown = Vec::new();
+                for r in rows {
+                    let mut item = json!({"id":r.id,"choice_id":r.choice_id,"session_id":r.session_id,"agent":r.agent,"kind":r.kind,"status":r.status,"asked_at":r.asked_at,
+                        "prompt_preview": &r.prompt[..crate::text::floor_char_boundary(&r.prompt, 400)], "prompt_bytes":r.prompt.len()});
+                    if let Some((_, id, at, picked)) = late.iter().find(|(choice, ..)| choice == &r.choice_id) {
+                        item["late_answer"] = late_answer(&mask, *id, at.clone(), picked.clone(), 240);
+                    }
+                    shown.push(item);
+                }
+                json!({"rows": shown, "next_before_id": next})
             }
             Choice {
                 choice_id,
@@ -1312,6 +1340,17 @@ impl SignalingBridge {
 
 }
 
+/// Account masking precedes the cut, including on replacement notes.
+fn late_answer(mask: &super::account_mask::AccountMask, message_id: i64, at: String, picked: String, limit: usize) -> Value {
+    let picked = mask.string(&picked).unwrap_or(picked);
+    let mut receipt = json!({"at":at,"picked":super::control_halt::cut_to(&picked,limit),"message_id":message_id});
+    if picked.len() > limit {
+        receipt["cut"] = json!(true);
+        receipt["picked_bytes"] = json!(picked.len());
+    }
+    receipt
+}
+
 /// A tray row's decision as the record shows it (feedback #143, EYES
 /// `36985429`). Only an ANSWERED row has a decider. The human UI's resolve
 /// is the one answer path that writes no actor, so a successful read of a
@@ -1410,6 +1449,118 @@ mod tests {
             let d = decision_explained(status, None, None, Ok(Some(None)));
             assert!(d["decided_by"].is_null(), "{status}: no answer, no decider: {d}");
         }
+    }
+
+    #[tokio::test]
+    async fn late_pick_is_delivered_once_and_follows_the_nearest_replaced_question_without_changing_the_hash() {
+        use crate::storage::QuestionKind::Choice;
+        let r = super::super::control_conditions::tests::rig().await;
+        let s = &r.storage;
+        let add = |id, prior| s.insert_tray_entry("t", id, "hands", Choice, "Same question?", None, prior, None);
+        let read = |id: &str| asked(&r, json!({"action":"choice","choice_id":id}));
+        let first = add("first", None).await.unwrap();
+        s.supersede_tray_entry("first").await.unwrap();
+        let second = add("second", Some(first)).await.unwrap();
+        s.supersede_tray_entry("second").await.unwrap();
+        add("third", Some(second)).await.unwrap();
+        let pending = read("third").await.unwrap();
+        let old = read("first").await.unwrap();
+        let claim = r.bridge.control_claim(r.actor.clone(), r.proof.as_ref(), "t".into(), old["sha256"].as_str().unwrap().into()).await.unwrap();
+        let refused = r.bridge.claim_delegated_answer(s, "first", "forged", &claim).await.unwrap_err();
+        assert!(refused.to_string().contains("replaced"), "{refused}");
+        let before = s.messages_for_session("t", None).await.unwrap().len();
+        r.bridge.resolve_choice("first","the original pick".into()).await.unwrap();
+        let messages = s.messages_for_session("t", None).await.unwrap();
+        assert_eq!(messages.len(),before + 1);
+        let words = s.user_words_rows("t", 10).await.unwrap();
+        assert_eq!(words.len(),1);
+        let (message_id, at): (i64,String) = sqlx::query_as("SELECT id, created_at FROM messages WHERE session_id='t' AND origin='user' ORDER BY id DESC LIMIT 1")
+            .fetch_one(s.pool()).await.unwrap();
+        assert_eq!(words[0].0, message_id);
+        assert!(words[0].2.contains("the original pick"));
+        let decision = &read("first").await.unwrap()["explained"]["decision"];
+        assert_eq!(decision["late_answer"],json!({"at":at,"picked":"the original pick","message_id":message_id}));
+        assert_eq!(decision["status"], "superseded");
+        assert!(decision["picked"].is_null() && decision["decided_by"].is_null());
+        assert!(decision["note"].as_str().unwrap().contains("decided nothing"));
+        let next = read("third").await.unwrap();
+        assert_eq!(next["sha256"],pending["sha256"]);
+        let note = next["explained"]["decision"]["note"].as_str().unwrap();
+        assert!(note.contains("first") && note.contains("the original pick"),"{note}");
+        r.bridge.resolve_choice("second","closer pick".into()).await.unwrap();
+        let next = read("third").await.unwrap();
+        let note = next["explained"]["decision"]["note"].as_str().unwrap();
+        assert!(note.contains("second") && note.contains("closer pick") && !note.contains("original pick"),"{note}");
+        assert_eq!(next["sha256"],pending["sha256"]);
+        assert_eq!(next["body"],pending["body"]);
+        let claim = r.bridge.control_claim(r.actor.clone(), r.proof.as_ref(), "t".into(), pending["sha256"].as_str().unwrap().into()).await.unwrap();
+        assert!(r.bridge.claim_delegated_answer(s, "third", "ok", &claim).await.unwrap().is_some());
+        let page = asked(&r, json!({"action":"tray","session_id":"t"})).await.unwrap();
+        assert_eq!(page["rows"][2]["late_answer"],decision["late_answer"]);
+        assert!(page["rows"][0].get("late_answer").is_none());
+    }
+
+    #[tokio::test]
+    async fn late_pick_uses_the_delivery_mask_and_the_latest_human_message_only() {
+        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
+        use crate::storage::QuestionKind::Choice;
+        let r = super::super::control_conditions::tests::rig().await;
+        let s = &r.storage;
+        s.note_account_address("reader@example.com").await.unwrap();
+        let id = s.insert_tray_entry("t","ended","hands",Choice,"Question",None,None,None).await.unwrap();
+        // A listed option on an old, unmasked row is agent text.
+        sqlx::query("UPDATE session_tray SET options_json=? WHERE id=?").bind(json!([CANARY_ASSIGNMENT]).to_string()).bind(id).execute(s.pool()).await.unwrap();
+        s.withdraw_tray_entry("ended").await.unwrap();
+        let read = || asked(&r,json!({"action":"choice","choice_id":"ended"}));
+        r.bridge.resolve_choice("ended", CANARY_ASSIGNMENT.into()).await.unwrap();
+        let listed = read().await.unwrap();
+        let decision = &listed["explained"]["decision"];
+        assert_eq!(decision["late_answer"]["picked"],CANARY_REDACTED);
+        assert!(!decision.to_string().contains(CANARY_VALUE));
+        assert_eq!(decision["status"],"withdrawn");
+        assert!(decision["picked"].is_null());
+        let typed = format!("my own text {CANARY_ASSIGNMENT} reader@example.com");
+        r.bridge.resolve_choice("ended",typed).await.unwrap();
+        let latest = read().await.unwrap();
+        let pick = latest["explained"]["decision"]["late_answer"]["picked"].as_str().unwrap();
+        assert!(pick.contains(CANARY_VALUE) && !pick.contains("reader@example.com"),"{pick}");
+        r.bridge.resolve_choice("ended",format!("{}reader@example.com","界".repeat(24000))).await.unwrap();
+        let long = read().await.unwrap();
+        assert!(long["explained"]["decision"]["late_answer"]["message_id"].is_number());
+        let tray = asked(&r,json!({"action":"tray","session_id":"t"})).await.unwrap();
+        assert!(tray["rows"][0]["late_answer"]["picked"].as_str().unwrap().len() <= 256);
+    }
+
+    #[tokio::test]
+    async fn late_pick_never_turns_a_gate_request_close_command_or_chat_text_into_a_decision() {
+        use crate::storage::QuestionKind::*;
+        let r = super::super::control_conditions::tests::rig().await;
+        let s = &r.storage;
+        let menu = ["Approve".to_owned(),"Reject".to_owned()];
+        for (id,kind,command) in [("gate",Approval,None),("request",Request,None),("close",Close,None),
+            ("command",Choice,Some("false")),("legacy",Choice,None),("plain",Choice,None)] {
+            let options = (id == "legacy").then_some(menu.as_slice());
+            s.insert_tray_entry("t",id,"hands",kind,"Same",options,None,command).await.unwrap();
+            s.withdraw_tray_entry(id).await.unwrap();
+            r.bridge.resolve_choice(id,"Approve".into()).await.unwrap();
+        }
+        let prior = s.get_tray_entry("plain").await.unwrap().unwrap().id;
+        for (session,id,agent) in [("t","copy","hands"),("t","peer","eyes"),("d","foreign","hands")] {
+            s.insert_tray_entry(session,id,agent,Choice,"Same",None,Some(prior),None).await.unwrap();
+        }
+        s.insert_tray_entry("t","spoof","hands",Choice,"Same",None,None,None).await.unwrap();
+        s.withdraw_tray_entry("spoof").await.unwrap();
+        let fake = r#"{"late_pick":{"choice_id":"spoof","picked":"Approve"}}"#;
+        s.post_to_channel("t","user",None,"text",fake,None).await.unwrap();
+        for id in ["gate","request","close","command","legacy","peer","foreign","spoof"] {
+            let page = asked(&r,json!({"action":"choice","choice_id":id})).await.unwrap();
+            let decision = &page["explained"]["decision"];
+            assert!(decision.get("late_answer").is_none() && decision["picked"].is_null(),"{id} {decision}");
+            assert!(!decision["note"].as_str().unwrap().contains("plain"),"{decision}");
+        }
+        let page = asked(&r,json!({"action":"tray","session_id":"t"})).await.unwrap();
+        let late: Vec<_> = page["rows"].as_array().unwrap().iter().filter(|row| row.get("late_answer").is_some()).map(|row| row["choice_id"].as_str().unwrap()).collect();
+        assert_eq!(late, ["plain"]);
     }
 
     async fn asked(r: &super::super::control_conditions::tests::Rig, request: Value) -> Result<Value> {

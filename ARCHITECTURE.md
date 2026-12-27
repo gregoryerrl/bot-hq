@@ -2144,6 +2144,23 @@ earlier answer and its decider where known. Older rows can lack these facts.
 absent field holds nothing. `total_bytes` and the offsets are of that text, and
 `sha256` is of the row as it is, which an answer names.
 
+**A pick delivered after a question ended** (#309). For a withdrawn or
+superseded question, `choice` shows the latest such delivery under
+`explained.decision.late_answer` with its time, pick and message id.
+`tray` gives a shorter receipt. A later question names the nearest
+predecessor with a late pick along its same-session, same-asker
+`supersedes_id` chain. The original decision stays unanswered. These
+receipts never change a card's body, hash, delivery or wake behavior.
+
+Only the host's human delivery path can set `Envelope.late_pick`. The
+message insert records the tray row id, choice id and the pick as shown
+in the delivery. Listed options are masked there, typed words kept as
+typed. Controllers' account masks apply before shortening (4,096 bytes
+in the decision and 240 in the tray or replacement note). The receipt
+is available while the delivery row is retained, for new deliveries
+only. No inference from chat text, and no receipts for gates, requests,
+close cards or commands. Earlier builds ignore the optional metadata.
+
 **A card that a finding withdrew**, read with `choice` (`explain_tray_row`): the
 line that the withdrawal left in the channel says which finding did it, also one
 that names no gate, and `review.finding` carries that one with who filed it, when

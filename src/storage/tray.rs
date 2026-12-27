@@ -46,6 +46,15 @@ const WITHDRAW: &str = "UPDATE session_tray SET status = 'withdrawn', \
         'withdrawn at ' || strftime('%Y-%m-%dT%H:%M:%fZ','now') || ' by ' || ?2 || ': ' || ?3) END";
 
 impl SessionTrayEntry {
+    pub(crate) fn plain_question(&self) -> bool {
+        self.kind == QuestionKind::Choice.as_str() && self.command_text.is_none()
+            && self.exec_kind.is_none() && !is_gate_row(&self.kind, self.options_json.as_deref())
+    }
+
+    pub(crate) fn ended_question(&self) -> bool {
+        self.plain_question() && matches!(self.status.as_str(), "withdrawn" | "superseded")
+    }
+
     /// Never infer the actor or time of a legacy withdrawal from its asker.
     pub(crate) fn withdrawal(&self) -> Option<String> {
         if self.status != "withdrawn" { return None; }
@@ -250,6 +259,43 @@ pub(crate) fn unread_card_id(gate: &str, body_row: i64) -> String {
 }
 
 impl Storage {
+    /// #309. One lookup for a tray page, or for a question and its chain.
+    /// A lower id at each link guarantees termination. The host envelope
+    /// must match both identifiers; no channel text is interpreted.
+    pub(crate) async fn late_answers(
+        &self, session: &str, roots: &[i64], follow: bool,
+    ) -> Result<Vec<(String, i64, String, String)>> {
+        if roots.is_empty() { return Ok(Vec::new()); }
+        let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
+            "WITH RECURSIVE cards(id, choice_id, agent, status, prior) AS ( \
+               SELECT id, choice_id, agent, status, supersedes_id FROM session_tray \
+                 WHERE session_id = ?1 AND id IN (SELECT value FROM json_each(?2)) \
+               UNION ALL \
+               SELECT p.id, p.choice_id, p.agent, p.status, p.supersedes_id \
+                 FROM cards c JOIN session_tray p ON p.id = c.prior \
+                 WHERE ?3 AND p.id < c.id AND p.session_id = ?1 AND p.agent = c.agent \
+                   AND p.status = 'superseded' AND p.kind = 'choice' AND p.options_json IS NOT ?4 \
+                   AND p.command_text IS NULL AND p.exec_kind IS NULL \
+             ), deliveries AS ( \
+               SELECT id, created_at, json_extract(CASE WHEN json_valid(envelope) THEN envelope END, '$.late_pick') AS receipt \
+               FROM messages WHERE session_id = ?1 AND origin = 'user' AND participant_id IS NULL \
+                 AND kind = 'text' AND envelope IS NOT NULL AND instr(envelope, '\"late_pick\"') > 0 \
+             ) \
+             SELECT c.choice_id, MAX(m.id), m.created_at, m.receipt FROM deliveries m JOIN cards c \
+               ON c.id = json_extract(m.receipt, '$.card') AND c.choice_id = json_extract(m.receipt, '$.choice_id') \
+             WHERE c.status IN ('withdrawn','superseded') GROUP BY c.id ORDER BY c.id DESC"
+        ).bind(session).bind(serde_json::to_string(roots)?).bind(follow).bind(GATE_OPTIONS_JSON)
+            .fetch_all(self.pool()).await?;
+        // SQLite returns the time and receipt of the unique MAX(id).
+        // Decode the pick as JSON to keep even embedded NULs verbatim.
+        rows.into_iter().map(|(choice, message, at, receipt)| {
+            let value: serde_json::Value = serde_json::from_str(&receipt)?;
+            let picked = value["picked"].as_str().context("invalid late pick")?;
+            Ok((choice, message, at, picked.into()))
+        }).collect()
+    }
+
+
     /// Insert a fresh tray-entry row in `pending` status. Returns the row id.
     /// `options` is required when kind=Choice (encoded to JSON); ignored
     /// otherwise. `supersedes_id` links to the entry this one replaces
