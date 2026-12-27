@@ -16,14 +16,16 @@ const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}.`;
 
 /** A session's live state in words: what it waits on, as every Relay surface
  *  says it (`useStanding`: its open cards, its halt), then its Pause or a
- *  running turn from the activity store and its Pause record. */
+ *  running turn from live activity or, until it arrives, the runtime snapshot. */
 export function useSessionStateLine(sessionId: string) {
-  const activity = useActivityStore((s) => s.bySession[sessionId]);
-  const detail = useActivityStore((s) => s.pauseDetailBySession[sessionId]);
-  const paused = activity === "paused";
-  const working = useWorking(sessionId);
-  const pause = useTauriQuery<SessionPause | null>("get_session_pause", { sessionId }, { enabled: paused });
   const { cards, onlyYou, halt, standing, runtime } = useStanding(sessionId);
+  const live = useActivityStore((s) => s.bySession[sessionId]);
+  const activity = live ?? runtime?.activity;
+  const detail = useActivityStore((s) => s.pauseDetailBySession[sessionId]) ??
+    (live === undefined ? runtime?.pause_detail : null);
+  const paused = activity === "paused";
+  const working = useWorking(sessionId) || activity === "busy" || activity === "cancelling";
+  const pause = useTauriQuery<SessionPause | null>("get_session_pause", { sessionId }, { enabled: paused });
   const only = onlyYou ? ` (${onlyYou})` : "";
   const waits = [
     ...(cards > 0 ? [`${cards === 1 ? `1 open card${only} waits` : `${cards} open cards${only} wait`} for you.`] : []),

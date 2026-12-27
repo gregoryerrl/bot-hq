@@ -426,6 +426,27 @@ describe("Relay's session page", () => {
     expect(roster.queryByText("not running")).toBeNull();
   });
 
+  it.each(["busy", "paused"])("uses a %s snapshot until a live activity event arrives", async activity => {
+    let runtimes: unknown[] = [];
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd, args) =>
+      cmd === "get_session_runtime" ? Promise.resolve(runtimes) : base(cmd, args),
+    );
+    renderPage();
+    const roster = within(await screen.findByRole("list", { name: "Who is in this session" }));
+    await waitFor(() => expect(roster.getAllByText("not running")).toHaveLength(2));
+    runtimes = [{ session_id: "s-1", activity, slot0_busy: activity === "busy" }];
+    // Refresh the query alone, without seeding the activity store.
+    act(() => useHealthStore.setState({ bySession: {} }));
+    await waitFor(() => expect(roster.queryByText("not running")).toBeNull());
+    expect(useActivityStore.getState().bySession["s-1"]).toBeUndefined();
+    if (activity === "busy") expect(roster.getByText("working")).toBeInTheDocument();
+    const head = within(document.querySelector<HTMLElement>(".rl-sesshead")!);
+    expect(head.getByText(activity === "busy" ? "A turn is running." : "Paused.")).toBeInTheDocument();
+    act(() => useActivityStore.getState().setActivity("s-1", "idle", { hands: false }));
+    expect(await head.findByText("Idle.")).toBeInTheDocument();
+  });
+
   it("keeps the roster unknown on a failed read after a confirmed absence", async () => {
     let fail = false;
     const base = mockInvoke.getMockImplementation()!;
