@@ -382,8 +382,9 @@ export function QueueCard({
               />
             ) : working ? (
               <p className="rl-claim" role="status">
-                The session is working: your answer is staged and delivered when its turn ends
-                {staged ? ", with what is staged for it already" : ""}, so it cuts nothing.
+                {staged
+                  ? "The session is working. If you answer now, your answer goes out with what you staged for it already, when its turn ends."
+                  : "The session is working. If you answer now, your answer waits until its turn ends, so it cuts nothing."}
               </p>
             ) : staged ? (
               <p className="rl-claim" role="status">

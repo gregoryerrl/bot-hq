@@ -452,7 +452,9 @@ describe("a question", () => {
     pending = [card({ options: ["main", "next"] })];
     renderQueue();
     const cardEl = await screen.findByRole("region", { name: /Question from/ });
-    expect(within(cardEl).getByRole("status")).toHaveTextContent(/The session is working: your answer is staged/);
+    const before = "The session is working. If you answer now, your answer waits until its turn ends, so it cuts nothing.";
+    await waitFor(() => expect(within(cardEl).getByRole("status")).toHaveTextContent(before));
+    expect(within(cardEl).queryByRole("button", { name: "Take it back" })).toBeNull();
     const next = within(cardEl).getByRole("button", { name: /next/ });
     await waitFor(() => expect(next).toBeEnabled());
     cardEl.focus();
@@ -463,6 +465,8 @@ describe("a question", () => {
       ]),
     );
     expect(await within(cardEl).findByText("Answer: “next”")).toBeInTheDocument();
+    expect(within(cardEl).getByRole("status")).toHaveTextContent("Staged: delivered when its turn ends.");
+    expect(within(cardEl).queryByText(before)).toBeNull();
     expect(await screen.findByRole("button", { name: "Open · 1 (1 staged)" })).toBeInTheDocument();
     // The session's own page reads the same pick as staged.
     expect(useTrayStaging.getState().staged["s-1"]).toEqual({ "c-1": "next" });
@@ -476,6 +480,7 @@ describe("a question", () => {
     expect(slot).toBeNull();
     expect(await screen.findByRole("button", { name: "Open · 1" })).toBeInTheDocument();
     expect(screen.queryByText(/Staged · delivered when the turn ends/)).toBeNull();
+    expect(within(cardEl).getByRole("status")).toHaveTextContent(before);
     // Own words the same way; taken back, they stand in the field again.
     fireEvent.change(within(cardEl).getByRole("textbox"), { target: { value: "neither" } });
     fireEvent.click(within(cardEl).getByRole("button", { name: "Stage answer" }));
@@ -564,7 +569,10 @@ describe("a question", () => {
     pending = [card(), card({ id: 2, choice_id: "c-2", prompt: "Which colour?" })];
     renderQueue("/relay/queue?card=c-2");
     const cardEl = await screen.findByRole("region", { name: /Question from/ });
-    expect(await within(cardEl).findByText(/with what is staged for it already/)).toBeInTheDocument();
+    expect(await within(cardEl).findByText(
+      "The session is working. If you answer now, your answer goes out with what you staged for it already, when its turn ends.",
+    )).toBeInTheDocument();
+    expect(within(cardEl).queryByRole("button", { name: "Take it back" })).toBeNull();
     expect(within(cardEl).queryByText(/neither/)).toBeNull();
     fireEvent.click(within(cardEl).getByRole("button", { name: /Yes/ }));
     expect(await within(cardEl).findByText("Answer: “Yes”")).toBeInTheDocument();

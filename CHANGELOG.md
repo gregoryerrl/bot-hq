@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay confirms a staged answer only on the card you answered.**
+During a turn, an unanswered card explains what will happen if you
+answer now. The message box tells you where to take back an answer.
+
 **Long focus files now have a map.** When a project’s `focus.md` exceeds
 96 KiB, agents see the opening, a list of scopes with line numbers and
 sizes, and the latest entries. They can find work in the middle without

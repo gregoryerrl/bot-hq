@@ -1318,7 +1318,7 @@ describe("the Driver radio", () => {
     ];
     renderRelay();
     const box = await radio().findByRole("textbox", { name: "Message this Driver" });
-    await waitFor(() => expect(radio().getByRole("status")).toHaveTextContent(/This Driver is working/));
+    await waitFor(() => expect(radio().getByRole("status")).toHaveTextContent("This Driver is working. If you stage a message now, it waits until the turn ends, so it cuts nothing."));
     // The help beside the field uses the button's word.
     fireEvent.focus(box);
     expect(radio().getByText(/^Enter stages, Shift\+Enter starts a new line/)).toBeInTheDocument();
@@ -1366,7 +1366,7 @@ describe("the Driver radio", () => {
     try {
       renderRelay();
       const box = await radio().findByRole("textbox", { name: "Message this Driver" });
-      expect(await radio().findByText("Answer: “Yes” (taken back on its card)")).toBeInTheDocument();
+      expect(await radio().findByText("Answer: “Yes” (take it back on its card)")).toBeInTheDocument();
       expect(radio().queryByRole("button", { name: "Take it back" })).toBeNull();
       fireEvent.change(box, { target: { value: "And the docs." } });
       fireEvent.click(radio().getByRole("button", { name: "Stage" }));

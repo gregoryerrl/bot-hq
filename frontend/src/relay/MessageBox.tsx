@@ -230,7 +230,7 @@ export function MessageBox({
         <span role="status">
           {working ? (
             <span className="rl-claim">
-              {whose} is working: Stage holds your message until its turn ends, so it cuts nothing.
+              {whose} is working. If you stage a message now, it waits until the turn ends, so it cuts nothing.
             </span>
           ) : (
             effect
@@ -266,7 +266,7 @@ export function StagedNote({
       {answers && (
         <p>
           Answer: {answers}
-          {!own && " (taken back on its card)"}
+          {!own && (staged.picks.length === 1 ? " (take it back on its card)" : " (take each answer back on its card)")}
         </p>
       )}
       {onTakeBack && (
