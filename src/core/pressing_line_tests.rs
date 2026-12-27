@@ -405,7 +405,7 @@ async fn watch_news_omits_passive_and_read_events_but_still_names_the_next_one()
 
 #[tokio::test(flavor="multi_thread", worker_threads=2)]
 async fn watch_news_rechecks_a_read_or_stop_before_the_hook_handoff() {
-    for how in ["inbox", "ack", "stage", "revoked", "paused", "other turn"] {
+    for how in ["inbox", "ack", "watch", "unwatch", "stage", "revoked", "paused", "other turn"] {
         let (h, runtime) = watching(false,true).await;
         news(&h, "halt_declared", None).await;
         let core = h.f.state.clone();
@@ -415,6 +415,12 @@ async fn watch_news_rechecks_a_read_or_stop_before_the_hook_handoff() {
                     "inbox" | "ack" => {
                         let read = driver_rpc(&core, json!({"action":"inbox","ack":how=="ack"})).await.unwrap();
                         assert_eq!(read["result"]["events"][0]["kind"], "halt_declared");
+                    }
+                    "watch" => {
+                        driver_rpc(&core, json!({"action":"watch","request_id":"main","sessions":["worker"],"wake":false})).await.unwrap();
+                    }
+                    "unwatch" => {
+                        driver_rpc(&core, json!({"action":"unwatch","request_id":"main"})).await.unwrap();
                     }
                     "stage" => core.stage_user_response("s1","first",vec![],None).await.unwrap(),
                     "revoked" => {
@@ -430,6 +436,26 @@ async fn watch_news_rechecks_a_read_or_stop_before_the_hook_handoff() {
         assert!(line.is_empty(), "{how}: {line}");
         h.f.end().await;
     }
+}
+
+#[tokio::test]
+async fn watch_news_previews_the_urgent_card_even_when_already_counted() {
+    let (h, runtime) = watching(false, true).await;
+    let s = &h.f.state.storage;
+    for id in ["ordinary", "urgent", "gone"] {
+        s.insert_tray_entry("worker", id, "hands", crate::storage::QuestionKind::Approval,
+            &format!("Read {id}?"), None, None, None).await.unwrap();
+        sqlx::query("UPDATE session_tray SET asked_at = datetime('now', '-1 minute'), urgent_reason = CASE WHEN choice_id != 'ordinary' THEN 'live' END WHERE choice_id = ?")
+            .bind(id).execute(s.pool()).await.unwrap();
+        news(&h, "decision_pending", Some(id)).await;
+        if id != "ordinary" {
+            news(&h, "gate_urgent", Some(id)).await;
+        }
+    }
+    s.withdraw_tray_entry("gone").await.unwrap();
+    let line = h.f.state.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current")).await;
+    assert!(line.contains("2 cards") && line.contains("Read urgent?"), "{line}");
+    h.f.end().await;
 }
 
 #[tokio::test]

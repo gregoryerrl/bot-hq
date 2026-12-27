@@ -389,7 +389,8 @@ impl SignalingBridge {
         proof: Option<&McpTokenProof>,
     ) -> Result<Value> {
         let reading = match &request {
-            AppControlRequest::Inbox { .. } | AppControlRequest::Events { .. } | AppControlRequest::Ack { .. } =>
+            AppControlRequest::Inbox { .. } | AppControlRequest::Events { .. } | AppControlRequest::Ack { .. }
+            | AppControlRequest::Watch { .. } | AppControlRequest::Unwatch { .. } =>
                 self.reading_news(source_session, source_slug).await,
             _ => None,
         };

@@ -69,8 +69,8 @@ impl News {
     }
 }
 
-// An in-flight read excludes a hook handoff, even between an ack's commit
-// and its reply. Cancellation releases the guard without recording a read.
+// A read or subscription change excludes a hook handoff, even between
+// commit and reply. Cancellation releases the guard without recording a read.
 pub(in crate::signaling::bridge) struct Reading<'a> {
     news: &'a News,
     session: String,
@@ -224,6 +224,11 @@ async fn news_line(storage: &Storage, events: &[ControlEvent]) -> Result<String>
     let mut cards = HashSet::new();
     let mut first = None;
     for event in events {
+        // A gate can turn urgent after its ordinary event was counted.
+        if first.is_none() || event.kind == "gate_urgent" ||
+            (is_card(event) && first.is_some_and(|e| !is_card(e))) {
+            first = Some(event);
+        }
         let kind = match event.kind.as_str() {
             "decision_pending" | "gate_urgent" => {
                 if let Some(id) = &event.ref_id {
@@ -237,10 +242,6 @@ async fn news_line(storage: &Storage, events: &[ControlEvent]) -> Result<String>
             _ => "event",
         };
         *counts.entry(kind).or_insert(0usize) += 1;
-        if first.is_none() || event.kind == "gate_urgent" ||
-            (kind == "card" && first.is_some_and(|e| !is_card(e))) {
-            first = Some(event);
-        }
     }
     let counts = counts.iter().map(|(name,n)| format!("{n} {name}{}", if *n == 1 { "" } else { "s" })).collect::<Vec<_>>().join(", ");
     let event = first.unwrap();

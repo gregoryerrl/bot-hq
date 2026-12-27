@@ -1530,8 +1530,9 @@ summary with its next eligible tool call, at most once a minute. The same
 hooks, turn evidence and user priority apply. The recipient must still be
 the controller that owns a waking watch. The journal offers ids even when
 an earlier row already holds the wake. The hook checks the current filters,
-cursors and what still stands, including the five-second delay on a card.
-An inbox, events page or acknowledgement in progress takes priority. Rows
+cursors and what still stands. A pending urgent gate leads the preview
+even if its ordinary event already counted the card. An inbox or events
+read, acknowledgement or watch change in progress takes priority. Rows
 already shown this turn stay out of the summary. News is best effort and
 lives only in memory. It moves no cursor and leaves the wake after the turn
 unchanged.
@@ -1794,7 +1795,8 @@ the loop two controllers can build by naming each other's sessions with
 
 **What still warrants a wake** (#284, #290). For waking watches, including
 ones that name their kinds, a `decision_pending` card must still be pending
-and at least five seconds old. `gate_urgent` stays immediate. A `halt_declared`
+and at least five seconds old. A `gate_urgent` needs a pending card too
+and skips the delay. A `halt_declared`
 must still be the halt in the slot. A countdown, including one linked to a
 restart or held for a watch, qualifies only if it still stands two minutes
 past its deadline. A provider limit's halt qualifies immediately. A dead

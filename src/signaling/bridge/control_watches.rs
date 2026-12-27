@@ -97,7 +97,7 @@ impl Standing {
     // two sets once for the entire scan, however many pages it crosses.
     pub(super) async fn read(storage: &Storage, event: Option<&ControlEvent>) -> Self {
         let mut standing = Self::default();
-        if event.is_none_or(|e| e.kind == "decision_pending") {
+        if event.is_none_or(|e| matches!(e.kind.as_str(), "decision_pending" | "gate_urgent")) {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "SELECT t.choice_id, t.session_id, t.asked_at FROM session_tray t JOIN sessions s ON s.id = t.session_id \
                  WHERE t.status = 'pending' AND s.closed_at IS NULL",
@@ -125,13 +125,13 @@ impl Standing {
     pub(super) fn due(&self, event: &ControlEvent, now: chrono::DateTime<chrono::Utc>) -> WakeDue {
         use crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
         match event.kind.as_str() {
-            "decision_pending" => {
+            "decision_pending" | "gate_urgent" => {
                 let (Some(cards), Some(id)) = (&self.cards, &event.ref_id) else { return WakeDue::Now };
                 let Some((session, asked)) = cards.get(id) else { return WakeDue::Gone };
                 if session != &event.session_id {
                     return WakeDue::Gone;
                 }
-                if super::util::parse_tray_ts(asked).is_some_and(|at| now - at < chrono::Duration::seconds(5)) {
+                if event.kind == "decision_pending" && super::util::parse_tray_ts(asked).is_some_and(|at| now - at < chrono::Duration::seconds(5)) {
                     return WakeDue::Later;
                 }
             }
@@ -507,7 +507,7 @@ impl WatchEngine {
         let mut standing = None;
         loop {
             let page = storage.control_events_after(from, REARM_PAGE).await?;
-            if watch.wake && standing.is_none() && page.iter().any(|e| matches!(e.kind.as_str(), "decision_pending" | "halt_declared")) {
+            if watch.wake && standing.is_none() && page.iter().any(|e| matches!(e.kind.as_str(), "decision_pending" | "gate_urgent" | "halt_declared")) {
                 standing = Some(Standing::read(storage, None).await);
             }
             let now = chrono::Utc::now();
@@ -1488,6 +1488,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_urgent_card_wakes_immediately_but_only_while_pending() {
+        let mut r = rig().await;
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        let w = r.bridge.control_watch_upsert(&r.storage, &actor, "urgent", None, None, true).await.unwrap();
+        let urgent = |id: &str| SignalingEvent::GateUrgent {
+            session_id: "t".into(), choice_id: id.into(), agent: "hands".into(),
+            reason: "incident".into(), command: "check".into(), under_review: false,
+        };
+        r.tracker.set_paused(true);
+        park_decision(&r.storage, "t", "gone").await;
+        r.storage.withdraw_tray_entry("gone").await.unwrap();
+        r.journal.record(&urgent("gone")).await;
+        let read = || r.storage.control_watch_by_id(w.id);
+        assert_eq!(read().await.unwrap().unwrap().pending_since, None, "live arm");
+        r.bridge.retry_all_watches().await;
+        assert_eq!(read().await.unwrap().unwrap().pending_since, None, "replay");
+
+        r.storage.insert_tray_entry("t", "new", "hands", QuestionKind::Approval, "Check?", None, None, None).await.unwrap();
+        r.journal.record(&urgent("new")).await;
+        let id = r.storage.max_control_event_id().await.unwrap();
+        assert_eq!(read().await.unwrap().unwrap().pending_since, Some(id), "no grace period");
+        r.storage.withdraw_tray_entry("new").await.unwrap();
+        r.tracker.set_paused(false);
+        r.bridge.retry_all_watches().await;
+        assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty(), "final claim");
+        assert_eq!(read().await.unwrap().unwrap().pending_since, None);
+    }
+
+    #[tokio::test]
     async fn a_surviving_card_wakes_once_on_the_tick_without_a_new_event() {
         let mut r = rig().await;
         let actor = r.storage.controller_actor("c", "hands").await.unwrap();
@@ -2439,10 +2468,12 @@ mod tests {
         for _ in 0..600 {
             r.storage.insert_control_event(&NewControlEvent { session_id: "t".into(), kind: "activity".into(), detail: Some("idle".into()), ..Default::default() }).await.unwrap();
         }
+        park_decision(&r.storage, "t", "g").await;
         let farther = r.storage.insert_control_event(&NewControlEvent { session_id: "t".into(), kind: "gate_urgent".into(), agent: Some("hands".into()), ref_id: Some("g".into()), detail: Some("prod".into()), ..Default::default() }).await.unwrap();
         let w2 = r.bridge.control_watch_ack(&r.storage, &actor, "w1", far).await.unwrap();
         assert_eq!((w2.pending_since, w2.woke_for), (Some(farther), Some(farther)), "{w2:?}");
         assert_eq!(pump(&r.bridge, "c", &mut r.rx).await.len(), 1);
+        r.storage.withdraw_tray_entry("g").await.unwrap();
         // A dropped broadcast: the decision is durable, no PendingChoice ever
         // reached the journal; `gap` reconciles it and the watcher wakes.
         let end = r.storage.max_control_event_id().await.unwrap();

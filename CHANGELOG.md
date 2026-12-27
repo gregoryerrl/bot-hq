@@ -14,7 +14,8 @@ that is thinking can also reach this threshold.
 
 **A Driver can hear about waiting work during its turn.** The next eligible
 tool call can carry a short summary of new work on its waking watches,
-at most once a minute. The inbox and the usual wake still work as before.
+at most once a minute. Pending urgent gates lead the preview and wake
+immediately. Settled gates no longer wake a Driver.
 
 **A Driver can record why it answered a card.** The optional reason stays
 with the answer and goes into the Driver's log in the same call. The asking
