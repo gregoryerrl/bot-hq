@@ -62,7 +62,7 @@ use serde_json::{json, Value};
 const CONTROLLER_SESSIONS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 /// One page of the re-arm scan; the scan pages to the journal's end.
 const REARM_PAGE: usize = 500;
-/// A watch fires at most once per this interval — a backstop that rate-limits
+/// The normal gap between wakes. This backstop rate-limits
 /// (not terminates) a loop two controllers build by naming each other's
 /// sessions with `message`/`activity`; the pending event stays and the
 /// periodic retry fires it after the gap.
@@ -101,7 +101,15 @@ pub(super) fn card_stands(event: &ControlEvent, session: &str, status: &str) -> 
     event.session_id == session && (status == "pending" || (status == "queued" && event.kind == "gate_urgent"))
 }
 
+const CARD_GRACE: chrono::Duration = chrono::Duration::seconds(5);
+
 impl Standing {
+    fn pending_since(&self, event: &ControlEvent) -> Option<chrono::DateTime<chrono::Utc>> {
+        let (session, asked, status) = self.cards.as_ref()?.get(event.ref_id.as_ref()?)?;
+        if event.kind != "decision_pending" || !card_stands(event, session, status) { return None; }
+        super::util::parse_tray_ts(asked)
+    }
+
     pub(super) fn queued(&self, id: &str) -> bool {
         self.cards.as_ref().and_then(|cards| cards.get(id)).is_some_and(|(_, _, status)| status == "queued")
     }
@@ -144,7 +152,7 @@ impl Standing {
                 if !card_stands(event, session, status) {
                     return WakeDue::Gone;
                 }
-                if event.kind == "decision_pending" && super::util::parse_tray_ts(asked).is_some_and(|at| now - at < chrono::Duration::seconds(5)) {
+                if event.kind == "decision_pending" && super::util::parse_tray_ts(asked).is_some_and(|at| now - at < CARD_GRACE) {
                     return WakeDue::Later;
                 }
             }
@@ -401,6 +409,35 @@ impl WatchEngine {
         *self.controller_sessions.lock().await = None;
     }
 
+    /// One timer per newly journaled card. Do not retain the bridge or
+    /// send a second in-turn preview. A lost timer is covered by the tick.
+    fn schedule_card(bridge: &SignalingBridge, event: &ControlEvent, asked: chrono::DateTime<chrono::Utc>) {
+        let Some(due) = asked.checked_add_signed(CARD_GRACE) else { return };
+        let delay = (due - chrono::Utc::now()).to_std().unwrap_or_default();
+        if delay > CARD_GRACE.to_std().unwrap() { return; }
+        let weak = bridge.me.clone();
+        let event_id = event.id;
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let Some(bridge) = weak.upgrade() else { return };
+            let Some(storage) = bridge.storage_handle().await else { return };
+            let Ok(Some(card)) = storage.control_event_by_id(event_id).await else { return };
+            let standing = Standing::read(&storage, Some(&card)).await;
+            if standing.pending_since(&card) != Some(asked) || standing.due(&card, chrono::Utc::now()) != WakeDue::Now {
+                return;
+            }
+            let engine = WatchEngine::new();
+            let Ok(watches) = storage.all_control_watches().await else { return };
+            let controllers = engine.controller_sessions(&storage).await;
+            for w in watches {
+                if w.wake && w.pending_since.is_none() && w.cursor < event_id && watch_matches(&w, &card, &controllers)
+                    && storage.arm_control_watch(w.id, event_id, &card.kind).await.unwrap_or(false) {
+                    engine.try_fire(&bridge, &storage, w.id).await;
+                }
+            }
+        });
+    }
+
     /// A row the journal just wrote: arm the watches it matches, then retry
     /// the pending watches of the session it is about (the controller's own
     /// state changed).
@@ -414,8 +451,15 @@ impl WatchEngine {
         };
         if !watches.is_empty() {
             let controllers = self.controller_sessions(storage).await;
-            let due = if watches.iter().any(|w| w.wake && w.pending_since.is_none() && watch_matches(w, event, &controllers)) {
-                Standing::read(storage, Some(event)).await.due(event, chrono::Utc::now())
+            let due = if watches.iter().any(|w| w.wake && watch_matches(w, event, &controllers)) {
+                let standing = Standing::read(storage, Some(event)).await;
+                let due = standing.due(event, chrono::Utc::now());
+                if due == WakeDue::Later {
+                    if let Some(asked) = standing.pending_since(event) {
+                        Self::schedule_card(bridge, event, asked);
+                    }
+                }
+                due
             } else {
                 WakeDue::Now
             };
@@ -653,8 +697,14 @@ impl WatchEngine {
         // undelivered claim is retired under its lease (a live attempt keeps
         // it). Neither moves the ack cursor; the re-arm from the cursor then
         // finds the next event that does match.
+        let mut early_target = None;
         let still_matches = match storage.control_event_by_id(pending).await {
             Ok(Some(event)) => {
+                if matches!(event.kind.as_str(), "decision_pending" | "gate_urgent" | "halt_declared"
+                    | FOR_DRIVER_KIND | "session_closed" | "native_turn_end" | "native_review_done")
+                    || CONDITION_KINDS.contains(&event.kind.as_str()) {
+                    early_target = Some(event.session_id.clone());
+                }
                 let controllers = self.controller_sessions(storage).await;
                 watch_matches(&watch, &event, &controllers)
                     && Standing::read(storage, Some(&event)).await.due(&event, chrono::Utc::now()) == WakeDue::Now
@@ -708,14 +758,15 @@ impl WatchEngine {
         };
         if !resuming {
             // The rate limit, for a NEW claim only: a resumed claim finishes.
-            if let Some(at) = watch.woke_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()) {
-                let since = chrono::Utc::now().signed_duration_since(at.with_timezone(&chrono::Utc));
-                if since < chrono::Duration::from_std(Self::min_gap(bridge)).unwrap_or_default() {
-                    return FireOutcome::Deferred("rate limited");
-                }
-            }
-            match storage.claim_control_watch_wake(watch.id, pending).await {
+            let in_gap = watch.woke_at.as_deref().and_then(super::util::parse_tray_ts).is_some_and(|at|
+                chrono::Utc::now() - at < chrono::Duration::from_std(Self::min_gap(bridge)).unwrap_or_default());
+            let early = if in_gap {
+                let Some(target) = early_target.as_deref() else { return FireOutcome::Deferred("rate limited") };
+                Some(target)
+            } else { None };
+            match storage.claim_watch(watch.id, pending, early).await {
                 Ok(true) => {}
+                Ok(false) if in_gap => return FireOutcome::Deferred("rate limited"),
                 Ok(false) => return FireOutcome::AlreadyFired,
                 Err(_) => return FireOutcome::Deferred("claim failed"),
             }
@@ -2597,14 +2648,97 @@ mod tests {
         assert!(last.content.contains(&format!("event #{swept} (no longer retained; its kind was session_closed)")), "{}", last.content);
     }
 
+    #[tokio::test]
+    async fn attention_wakes_use_ten_deliveries_not_claim_attempts_in_ten_minutes() {
+        let mut r = rig().await;
+        r.bridge.watch_min_gap_secs.store(60, Ordering::Relaxed);
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        let w = r.bridge.control_watch_upsert(&r.storage, &actor, "fast", None, None, true).await.unwrap();
+        drain(&mut r.rx);
+        r.storage.post_wake_notice("c", r.hands, &format!("watch:{}:0", w.id), "undelivered").await.unwrap();
+        for n in 1..=11 {
+            let id = format!("card-{n}");
+            park_decision(&r.storage, "t", &id).await;
+            r.journal.record(&decision("t", &id)).await;
+            let event = r.storage.max_control_event_id().await.unwrap();
+            if n == 11 {
+                assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty());
+                assert_eq!(r.journal.watches().try_fire(&r.bridge, &r.storage, w.id).await, FireOutcome::Deferred("rate limited"));
+                // One real receipt ages out. An old undelivered link is no wake.
+                sqlx::query("UPDATE participant_deliveries SET delivered_at='2000-01-01T00:00:00Z' WHERE id=(SELECT MIN(id) FROM participant_deliveries WHERE participant_id=?)")
+                    .bind(r.hands).execute(r.storage.pool()).await.unwrap();
+                r.bridge.retry_all_watches().await;
+            }
+            assert_eq!(pump(&r.bridge, "c", &mut r.rx).await, [(r.hands, w.id, event)], "wake {n}");
+            assert_eq!(r.journal.watches().try_fire(&r.bridge, &r.storage, w.id).await, FireOutcome::AlreadyFired);
+            r.bridge.control_watch_ack(&r.storage, &actor, "fast", event).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn withholding_a_fast_claim_keeps_the_previous_gap_for_turn_activity() {
+        let mut r = rig().await;
+        r.bridge.watch_min_gap_secs.store(60, Ordering::Relaxed);
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        let kinds = Some(vec!["decision_pending".into(), "activity".into()]);
+        let w = r.bridge.control_watch_upsert(&r.storage, &actor, "w", None, kinds, true).await.unwrap();
+        park_decision(&r.storage, "t", "first").await;
+        r.journal.record(&decision("t", "first")).await;
+        let first = pump(&r.bridge, "c", &mut r.rx).await[0].2;
+        r.bridge.control_watch_ack(&r.storage, &actor, "w", first).await.unwrap();
+        park_decision(&r.storage, "t", "second").await;
+        r.journal.record(&decision("t", "second")).await;
+        drain(&mut r.rx);
+        let second = r.storage.max_control_event_id().await.unwrap();
+        assert!(r.storage.unclaim_control_watch_wake(w.id, second, None).await.unwrap());
+        r.bridge.control_watch_ack(&r.storage, &actor, "w", second).await.unwrap();
+        let activity = r.storage.insert_control_event(&NewControlEvent {
+            session_id: "t".into(), kind: "activity".into(), ..Default::default()
+        }).await.unwrap();
+        assert!(r.storage.arm_control_watch(w.id, activity, "activity").await.unwrap());
+        assert_eq!(r.journal.watches().try_fire(&r.bridge, &r.storage, w.id).await, FireOutcome::Deferred("rate limited"));
+    }
+
+    #[tokio::test]
+    async fn a_card_gets_its_own_due_time_and_an_answered_card_cannot_use_it() {
+        let mut r = rig().await;
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        let w = r.bridge.control_watch_upsert(&r.storage, &actor, "cards", None, None, true).await.unwrap();
+        drain(&mut r.rx);
+        for choice in ["acked", "gone", "stays"] {
+            park_decision(&r.storage, "t", choice).await;
+            let asked = chrono::Utc::now() - chrono::Duration::seconds(4);
+            sqlx::query("UPDATE session_tray SET asked_at=? WHERE choice_id=?")
+                .bind(asked.to_rfc3339()).bind(choice).execute(r.storage.pool()).await.unwrap();
+            r.journal.record(&decision("t", choice)).await;
+            if choice == "acked" {
+                let cursor = r.storage.max_control_event_id().await.unwrap();
+                r.bridge.control_watch_ack(&r.storage, &actor, "cards", cursor).await.unwrap();
+            }
+            if choice == "gone" { r.storage.withdraw_tray_entry(choice).await.unwrap(); }
+        }
+        let event = r.storage.max_control_event_id().await.unwrap();
+        assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty());
+        let woke = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                let sent = pump(&r.bridge, "c", &mut r.rx).await;
+                if !sent.is_empty() { break sent; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await.expect("a standing card must wake without a tick");
+        assert_eq!(woke, [(r.hands, w.id, event)]);
+        r.bridge.retry_all_watches().await;
+        assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty());
+    }
+
     /// The rate limit: a second wake within the gap is deferred, the pending
     /// event stays, and the scheduler's retry fires it once the gap has passed.
     #[tokio::test]
-    async fn a_watch_wakes_at_most_once_per_gap_and_the_tick_fires_the_rest() {
+    async fn a_controller_target_wakes_at_most_once_per_gap_and_the_tick_fires_the_rest() {
         let mut r = rig().await;
         r.bridge.watch_min_gap_secs.store(1, Ordering::Relaxed);
         let actor = r.storage.controller_actor("c", "hands").await.unwrap();
-        r.bridge.control_watch_upsert(&r.storage, &actor, "w1", None, None, true).await.unwrap();
+        r.bridge.control_watch_upsert(&r.storage, &actor, "w1", Some(vec!["t".into()]), None, true).await.unwrap();
         let w = r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap();
         let engine = r.journal.watches();
         drain(&mut r.rx);
@@ -2613,6 +2747,9 @@ mod tests {
         assert_eq!(pump(&r.bridge, "c", &mut r.rx).await.len(), 1);
         let end = r.storage.max_control_event_id().await.unwrap();
         r.bridge.control_watch_ack(&r.storage, &actor, "w1", end).await.unwrap();
+        // Grant control while the cached session list still omits this target.
+        sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id = 't' AND slug = 'hands'")
+            .execute(r.storage.pool()).await.unwrap();
         park_decision(&r.storage, "t", "q2").await;
         r.journal.record(&decision("t", "q2")).await;
         let w2 = r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap();

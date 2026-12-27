@@ -89,6 +89,12 @@ pub(super) fn help(topic: Option<&str>) -> anyhow::Result<Value> {
         if topic == "watch" {
             text = text.replace("health only when a runtime is dead", "health when a runtime is dead or its turn has no text and no tool call for 10 minutes");
         }
+        if topic == "ack" {
+            text = text.replace(
+                "At most one wake per watch per 60 s; a deferred wake fires at the next scheduler tick.",
+                "The usual gap is 60 s per watch. Pending cards (after five seconds), urgent gates, halts, lines for the Driver, closures, native turn and review endings and conditions can wake sooner, up to ten deliveries per watch in ten minutes. Events from another controller session keep the gap. The scheduler retries.",
+            );
+        }
         let extra = match topic {
             "rules" => RULES,
             "choice" => "On a replaced or withdrawn question, explained.decision.late_answer records the latest late pick delivered as the user's words (at, picked, message_id), never an approval, with a note on the nearest replacement.",

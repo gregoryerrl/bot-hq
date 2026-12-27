@@ -208,6 +208,13 @@ impl TryFrom<WatchRow> for ControlWatch {
 const COLS: &str = "id, session_id, participant_id, slug, request_id, targets, kinds, wake, cursor, pending_since, pending_kind, woke_for, woke_at, wake_attempt_at, wake_delivered_at, created_at, updated_at, \
     condition, condition_base, every_secs, deadline, next_check_at, probe_errors, ended, ended_event";
 
+// Bind the watch:<row id>:* prefix. Counting receipts instead of claims
+// ignores retries and survives an ack or a process restart.
+const WAKE_RECEIPTS: &str = "FROM delegated_messages d JOIN participant_deliveries r \
+    ON r.participant_id = d.source_participant AND r.message_id = d.message_id \
+    WHERE d.source_session = control_watches.session_id AND d.source_participant = control_watches.participant_id \
+    AND d.request_id GLOB ?1 AND r.withheld_reason IS NULL";
+
 /// How long one delivery attempt owns the wake before another may resume it.
 pub const WAKE_ATTEMPT_LEASE_SECS: i64 = 60;
 
@@ -601,24 +608,24 @@ impl Storage {
     /// `lease_cutoff`) and nothing marked it delivered — the caller has
     /// already found no delivery receipt. The claim and the pending marker
     /// clear in one statement, so the ring's `HostWake` check finds the wake
-    /// stale; `woke_at` clears with the claim because nothing woke (the rate
-    /// limit spaces real wakes). The cursor is untouched.
+    /// stale. Restore the last actual delivery for the gap, since the new
+    /// claim may have arrived inside it. The cursor is untouched.
     pub async fn retire_stale_wake_claim(&self, id: i64, pending_since: i64, lease_cutoff: &str) -> Result<bool> {
-        Ok(sqlx::query(
-            "UPDATE control_watches SET pending_since = NULL, pending_kind = NULL, woke_for = NULL, woke_at = NULL, \
-             wake_attempt_at = NULL, wake_delivered_at = NULL, updated_at = ? \
-             WHERE id = ? AND pending_since = ? AND woke_for = ? AND wake_delivered_at IS NULL \
-             AND (wake_attempt_at IS NULL OR wake_attempt_at < ?)",
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE control_watches SET pending_since = NULL, pending_kind = NULL, woke_for = NULL, \
+             wake_attempt_at = NULL, wake_delivered_at = NULL, updated_at = ?1 \
+             WHERE id = ?2 AND pending_since = ?3 AND woke_for = ?3 AND wake_delivered_at IS NULL \
+             AND (wake_attempt_at IS NULL OR wake_attempt_at < ?4)",
         )
         .bind(now_utc())
         .bind(id)
         .bind(pending_since)
-        .bind(pending_since)
         .bind(lease_cutoff)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
-        .rows_affected()
-            > 0)
+        .rows_affected() > 0;
+        Self::finish_wake_release(tx, id, changed).await
     }
 
     /// The wake was decided but is being withheld (a newer halt, a Pause, a
@@ -627,21 +634,39 @@ impl Storage {
     /// attempt's lease stamp when the caller has one, so a stale attempt's
     /// outcome cannot undo a successor's claim.
     pub async fn unclaim_control_watch_wake(&self, id: i64, pending_since: i64, attempt: Option<&str>) -> Result<bool> {
-        Ok(sqlx::query(
-            "UPDATE control_watches SET woke_for = NULL, woke_at = NULL, wake_attempt_at = NULL, wake_delivered_at = NULL, updated_at = ? \
-             WHERE id = ? AND pending_since = ? AND woke_for = ? AND wake_delivered_at IS NULL \
-             AND (? IS NULL OR wake_attempt_at = ?)",
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE control_watches SET woke_for = NULL, wake_attempt_at = NULL, wake_delivered_at = NULL, updated_at = ?1 \
+             WHERE id = ?2 AND pending_since = ?3 AND woke_for = ?3 AND wake_delivered_at IS NULL \
+             AND (?4 IS NULL OR wake_attempt_at = ?4)",
         )
         .bind(now_utc())
         .bind(id)
         .bind(pending_since)
-        .bind(pending_since)
         .bind(attempt)
-        .bind(attempt)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
-        .rows_affected()
-            > 0)
+        .rows_affected() > 0;
+        Self::finish_wake_release(tx, id, changed).await
+    }
+
+    /// Keep the claim time as a conservative gap if receipt history cannot
+    /// be read. In particular, an unreadable receipt can itself be the reason
+    /// for withholding. It must not prevent the guarded release above.
+    async fn finish_wake_release(mut tx: sqlx::Transaction<'_, sqlx::Sqlite>, id: i64, changed: bool) -> Result<bool> {
+        if changed {
+            if let Err(error) = sqlx::query(&format!(
+                "UPDATE control_watches SET woke_at = (SELECT MAX(r.delivered_at) {WAKE_RECEIPTS}) WHERE id = ?2"
+            ))
+            .bind(format!("watch:{id}:*"))
+            .bind(id)
+            .execute(&mut *tx)
+            .await {
+                tracing::warn!(watch = id, %error, "retaining the wake gap without receipt history");
+            }
+        }
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// Whether the wake's notice was DELIVERED to the controller in a dealt
@@ -750,22 +775,30 @@ impl Storage {
     /// INTENT: `mark_control_watch_delivered` says it happened, and an
     /// undelivered claim is resumed, not repeated.
     pub async fn claim_control_watch_wake(&self, id: i64, pending_since: i64) -> Result<bool> {
-        let now = now_utc();
-        Ok(sqlx::query(
-            "UPDATE control_watches SET woke_for = ?, woke_at = ?, wake_attempt_at = ?, wake_delivered_at = NULL, updated_at = ? \
-             WHERE id = ? AND pending_since = ? AND (woke_for IS NULL OR woke_for <> ?)",
-        )
-        .bind(pending_since)
-        .bind(&now)
-        .bind(&now)
-        .bind(&now)
+        self.claim_watch(id, pending_since, None).await
+    }
+
+    /// For a claim inside the normal gap, require both a fresh controller
+    /// check and room in the watch's ten-minute budget in the claim itself.
+    /// A notice counts only on the ring's actual delivery receipt, even
+    /// across restarts and acknowledgements. A withheld attempt costs none.
+    pub(crate) async fn claim_watch(&self, id: i64, pending: i64, early_target: Option<&str>) -> Result<bool> {
+        let now = chrono::Utc::now();
+        let cutoff = (now - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        Ok(sqlx::query(&format!(
+            "UPDATE control_watches SET woke_for = ?2, woke_at = ?3, wake_attempt_at = ?3, wake_delivered_at = NULL, updated_at = ?3 \
+             WHERE id = ?4 AND pending_since = ?2 AND (woke_for IS NULL OR woke_for <> ?2) \
+             AND (?5 IS NULL OR ( \
+                 NOT EXISTS (SELECT 1 FROM {CONTROLLER_PARTICIPANTS} AND p.session_id = ?5) \
+                 AND NOT EXISTS (SELECT 1 {WAKE_RECEIPTS} AND r.delivered_at > ?6 LIMIT 1 OFFSET 9)))"
+        ))
+        .bind(format!("watch:{id}:*"))
+        .bind(pending)
+        .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .bind(id)
-        .bind(pending_since)
-        .bind(pending_since)
-        .execute(&self.pool)
-        .await?
-        .rows_affected()
-            > 0)
+        .bind(early_target)
+        .bind(cutoff)
+        .execute(&self.pool).await?.rows_affected() > 0)
     }
 
     /// Take the delivery-attempt lease of an undelivered claim: only when no
@@ -972,6 +1005,36 @@ mod tests {
 
     async fn event(s: &Storage, session: &str, kind: &str) -> i64 {
         s.insert_control_event(&NewControlEvent { session_id: session.into(), kind: kind.into(), ..Default::default() }).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn unreadable_receipts_keep_the_gap_but_do_not_strand_a_claim() {
+        let (s, pid) = fixture().await;
+        let mut claims = Vec::new();
+        for name in ["withheld", "stale"] {
+            let w = s.upsert_control_watch("c", pid, "hands", name, None, None, true, 0).await.unwrap();
+            let pending = event(&s, "t", "health").await;
+            assert!(s.arm_control_watch(w.id, pending, "health").await.unwrap());
+            assert!(s.claim_control_watch_wake(w.id, pending).await.unwrap());
+            claims.push((s.control_watch_by_id(w.id).await.unwrap().unwrap(), pending));
+        }
+        sqlx::query("DROP TABLE participant_deliveries").execute(s.pool()).await.unwrap();
+        for (claim, pending) in claims {
+            let id = claim.id;
+            let retire = claim.request_id == "stale";
+            if retire {
+                assert!(!s.retire_stale_wake_claim(id, pending, "2000-01-01").await.unwrap());
+                assert!(s.retire_stale_wake_claim(id, pending, "2100-01-01").await.unwrap());
+            } else {
+                assert!(!s.unclaim_control_watch_wake(id, pending, Some("older")).await.unwrap());
+                assert!(s.unclaim_control_watch_wake(id, pending, claim.wake_attempt_at.as_deref()).await.unwrap());
+            }
+            let after = s.control_watch_by_id(id).await.unwrap().unwrap();
+            assert_eq!((after.woke_for, after.wake_attempt_at), (None, None));
+            assert_eq!(after.pending_since, (!retire).then_some(pending));
+            assert!(claim.woke_at.is_some());
+            assert_eq!(after.woke_at, claim.woke_at, "retain the gap on unknown history");
+        }
     }
 
     /// Upsert keeps the cursor on a retry, the one-shot claim fires once per

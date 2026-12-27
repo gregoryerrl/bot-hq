@@ -1958,13 +1958,20 @@ standing halts into the journal), and — for an attention-kind undelivered wake
 only, by the kind kept on the watch — by the boot respawn
 (`respawn_watching_controllers`), which runs once the journal reports its
 start, however long that takes; the temporary halts' respawn does not wait for
-it. One wake per watch per `WAKE_MIN_GAP` (60 s) rate-limits, without ending,
-the loop two controllers can build by naming each other's sessions with
-`message`/`activity`.
+it. The default `WAKE_MIN_GAP` (60 s) limits feedback between controllers.
+New claims for pending cards, urgent gates, halts, lines for the Driver,
+closures, native turn or review endings and conditions can skip this gap.
+The claim checks the target's controller status and the last ten minutes of
+actual notice deliveries in one statement. A controller target or ten
+previous deliveries keeps the gap. Withdrawing a claim restores the last
+delivery time. Claims already made keep the existing attempt lease.
 
 **What still warrants a wake** (#284, #290). For waking watches, including
 ones that name their kinds, a `decision_pending` card must still be pending
-and at least five seconds old. A `gate_urgent` wakes immediately while
+and at least five seconds old. A timer tied to the journal event and the
+original ask time checks the card again then. It uses the same cursor,
+claim and release checks. The scheduler still covers a lost timer.
+A `gate_urgent` wakes immediately while
 queued for review or pending a decision. The wake, hook preview and inbox
 identify a queued urgent gate as awaiting review. Even the whole inbox
 shows only a summary without an answer hash until promotion. A `halt_declared`
