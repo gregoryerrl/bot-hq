@@ -17,7 +17,7 @@ import { isApproval, isTrayItem } from "../components/HaltBanner";
 import type { ResolveResult, SessionTrayView } from "../lib/bindings";
 import { earlierReadWords } from "../lib/cardNotes";
 import { plainLine } from "../lib/plainLine";
-import { formatShort } from "../lib/time";
+import { formatShort, parseUtcMs } from "../lib/time";
 
 export type Card = SessionTrayView;
 
@@ -160,9 +160,25 @@ export function decidedBy(c: Pick<Card, "status" | "decided_by">): "you" | "driv
   return CONTROLLER.test(c.decided_by) ? "driver" : c.decided_by === "the user" ? "you" : null;
 }
 
+/** The sentence bot-hq stores of a withdrawal (`WITHDRAW` in `storage/tray.rs`):
+ *  when, in UTC, by which slug, and why. */
+const WITHDRAWN_AT = /^withdrawn at (\d{4}-\d\d-\d\dT[\d:.]+Z) by ([^:\n]+): ([\s\S]+)$/;
+
+/** That sentence in the window's clock and by the participant's name (`nameOf`
+ *  a slug); a tool's name is no reason and goes. `null` for any other form. */
+export function withdrawalWords(stored: string, nameOf: (slug: string) => string): string | null {
+  const [, at, who, why] = WITHDRAWN_AT.exec(stored) ?? [];
+  if (!at || !who || !why || !Number.isFinite(parseUtcMs(at))) return null;
+  // Its two writers that are no participants: the user's Discard and the host.
+  const by = who === "the window" ? "with Discard" : `by ${who === "bot-hq" ? who : nameOf(who)}`;
+  const reason = why === "Discard" || /^[a-z]+(_[a-z]+)+$/.test(why) ? "" : `: ${why}`;
+  return `Withdrawn ${formatShort(at)} ${by}${reason}`;
+}
+
 /** How a settled row reads on the Answered ledger: who answered it stands
- *  first, before an answer that can run to lines. `titleOf` names a session. */
-export function ledgerWords(c: Card, titleOf: (sessionId: string) => string): string {
+ *  first, before an answer that can run to lines. `titleOf` names a session,
+ *  `nameOf` a participant of the card's own. */
+export function ledgerWords(c: Card, titleOf: (sessionId: string) => string, nameOf: (slug: string) => string): string {
   switch (c.status) {
     case "answered": {
       const answer = (c.picked_option ? `: ${c.picked_option}` : "") + (c.run_refusal ? ` · not run: ${c.run_refusal}` : "");
@@ -174,7 +190,8 @@ export function ledgerWords(c: Card, titleOf: (sessionId: string) => string): st
     }
     case "withdrawn": {
       if (c.picked_option?.startsWith("withdrawn at ")) {
-        return `Withdrawn${c.picked_option.slice("withdrawn".length)} — nobody answered it`;
+        const told = withdrawalWords(c.picked_option, nameOf) ?? `Withdrawn${c.picked_option.slice("withdrawn".length)}`;
+        return `${told} — nobody answered it`;
       }
       const why = c.picked_option?.replace(/^withdrawn\b[\s:—-]*/i, "").trim();
       // Older rows can have a reason but no attribution.

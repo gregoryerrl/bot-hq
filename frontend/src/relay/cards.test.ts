@@ -93,7 +93,8 @@ describe("a card on one line", () => {
 });
 
 describe("the ledger", () => {
-  const words = (c: Card) => ledgerWords(c, (id) => (id === "s-x" ? "alpha driver" : id));
+  const names: Record<string, string> = { hands: "HANDS · Model A" };
+  const words = (c: Card) => ledgerWords(c, (id) => (id === "s-x" ? "alpha driver" : id), (slug) => names[slug] ?? "Unknown participant");
 
   it("lists settled cards newest first and says who decided each", () => {
     const rows = [
@@ -109,7 +110,7 @@ describe("the ledger", () => {
     expect(words(rows[0])).toBe("You answered: Yes");
     // A Driver by its session's name, its slug off the screen.
     expect(words(rows[1])).toBe("The Driver “alpha driver” answered: No");
-    expect(ledgerWords(rows[1], (id) => id)).toBe("The Driver “s-x” answered: No");
+    expect(ledgerWords(rows[1], (id) => id, (slug) => slug)).toBe("The Driver “s-x” answered: No");
     expect(words({ ...rows[0], picked_option: null })).toBe("You answered");
     expect(words({ ...rows[0], decided_by: null, decided_by_unknown: "actor unreadable" })).toBe(
       "Answered: Yes — who answered is not recorded (actor unreadable)",
@@ -124,8 +125,22 @@ describe("the ledger", () => {
     expect(withdrawn("withdrawn: blocking finding")).toBe(`Withdrawn: blocking finding${nobody}`);
     expect(withdrawn("withdrawn")).toBe(`Withdrawn${nobody}`);
     expect(withdrawn("the asker took it back")).toBe(`Withdrawn: the asker took it back${nobody}`);
-    expect(withdrawn("withdrawn at 2026-12-26T19:41:02.000Z by hands: withdraw_question"))
-      .toBe("Withdrawn at 2026-12-26T19:41:02.000Z by hands: withdraw_question — nobody answered it");
+  });
+
+  it("says a recorded withdrawal by its name and in this clock, with a reason in words and no tool's name", () => {
+    const at = "2026-12-26T19:41:02.383Z";
+    const by = (rest: string) => words(card({ status: "withdrawn", picked_option: `withdrawn at ${at} by ${rest}` }));
+    const when = `Withdrawn ${formatShort(at)}`;
+    expect(by("hands: withdraw_question")).toBe(`${when} by HANDS · Model A — nobody answered it`);
+    expect(by("eyes-9: withdraw_question")).toBe(`${when} by Unknown participant — nobody answered it`);
+    expect(by("the window: Discard")).toBe(`${when} with Discard — nobody answered it`);
+    expect(by("bot-hq: the session closed")).toBe(`${when} by bot-hq: the session closed — nobody answered it`);
+    expect(by("bot-hq: blocking finding: it names the wrong branch")).toBe(
+      `${when} by bot-hq: blocking finding: it names the wrong branch — nobody answered it`,
+    );
+    // A sentence of another form is shown as it is.
+    for (const other of ["withdrawn at noon by hands: withdraw_question", `withdrawn at ${at}`, `withdrawn at ${at} by hands`, "withdrawn at 2026-99-99T99:99:99.000Z by hands: x"])
+      expect(words(card({ status: "withdrawn", picked_option: other }))).toBe(`W${other.slice(1)} — nobody answered it`);
   });
 
   it("says what an allowed run did: refused, ran with its exit, or not known", () => {

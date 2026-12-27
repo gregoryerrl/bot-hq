@@ -1,6 +1,8 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { FindField, FindSource, FindText, FoundText } from "../lib/bindings";
+import { authorLabel, useParticipantLabels } from "../lib/participants";
+import { withdrawalWords } from "./cards";
 import { cardWords, kindWord, pieces, projectWord, sessionTitle, whoWords } from "./findModel";
 import { RelayMarkdown } from "./RelayMarkdown";
 import { When } from "./When";
@@ -46,12 +48,17 @@ const FIELDS: Record<FindField, string> = {
   refusal: "Why it did not run",
 };
 
-function Section({ field, body, plain, withdrawn }: { field: FindField | null; body: FindText; plain: boolean; withdrawn: boolean }) {
+/** `withdrawnIn`: the session of a card that was withdrawn. */
+function Section({ field, body, plain, withdrawnIn }: { field: FindField | null; body: FindText; plain: boolean; withdrawnIn: string | null }) {
+  const withdrawal = withdrawnIn !== null && field === "pick";
+  const { labels } = useParticipantLabels(withdrawal ? withdrawnIn : "");
   if (field === null && !plain) return <RelayMarkdown text={body.text} marks={body.marks} />;
-  const text = <Marked of={body} />;
+  // Where the match stands in it, it is shown as it is stored.
+  const told = withdrawal && body.marks.length === 0 ? withdrawalWords(body.text, (slug) => authorLabel(slug, labels)) : null;
+  const text = told ?? <Marked of={body} />;
   return (
     <>
-      {field && <h4>{withdrawn && field === "pick" ? "Withdrawal" : FIELDS[field]}</h4>}
+      {field && <h4>{withdrawal ? "Withdrawal" : FIELDS[field]}</h4>}
       {field === "command" ? <code className="rl-findtext">{text}</code> : <div className="rl-findtext">{text}</div>}
     </>
   );
@@ -194,7 +201,7 @@ export function FindReader({
           )}
           {read.data.sections.map((s, i) => (
             <div key={i} data-section={i}>
-              <Section field={s.field} body={s.body} plain={asWritten} withdrawn={place.kind === "card" && place.status === "withdrawn"} />
+              <Section field={s.field} body={s.body} plain={asWritten} withdrawnIn={place.kind === "card" && place.status === "withdrawn" ? (source.session?.id ?? "") : null} />
             </div>
           ))}
         </div>

@@ -91,7 +91,7 @@ beforeEach(() => {
       case "list_session_tray":
         return settled;
       case "list_session_participants":
-        return [];
+        return [{ id: 1, slug: "hands", role_display_name: "HANDS", model_display_name: "Model A", turn_position: 0, participation_mode: "active", enabled: true, color: null, label: null }];
       case "resolve_choice":
         return resolveReply(a);
       case "send_user_response":
@@ -767,6 +767,14 @@ describe("the queue's reads", () => {
     expect(screen.getAllByRole("article")).toHaveLength(LEDGER_STEP + 3);
     expect(screen.getByText("Ask 0?")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^Older/ })).toBeNull();
+  });
+
+  it("says who withdrew a card by the name the page's head uses, and when in this clock", async () => {
+    const at = "2026-12-21T05:13:07.383Z";
+    settled = [card({ status: "withdrawn", picked_option: `withdrawn at ${at} by hands: withdraw_question`, answered_at: null })];
+    renderQueue();
+    fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
+    expect(await screen.findByText(`Withdrawn ${formatShort(at)} by HANDS · Model A — nobody answered it`)).toBeInTheDocument();
   });
 
   it("gives an answered row its command, its session's link and a time, and no key hint", async () => {

@@ -5,6 +5,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, SessionTrayView } from "../lib/bindings";
 import { cn } from "../lib/cn";
+import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { CardWhat, OnlyYouMark } from "./CardRow";
 import {
   KIND_LABEL,
@@ -117,6 +118,8 @@ function Ledger({ sessions, titleOf }: { sessions: SessionInfo[]; titleOf: (id: 
 function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: string) => string }) {
   const [open, setOpen] = useState(false);
   const { read, ended, failed } = runFacts(r);
+  // Only a withdrawal's words name one.
+  const { labels } = useParticipantLabels(r.status === "withdrawn" ? r.session_id : "");
   const line = cardLine(r);
   // A gate's own Approve and Reject say nothing that its answer does not; a
   // plain request's are what its asker offered.
@@ -149,7 +152,7 @@ function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: stri
         </Link>
       </small>
       <span>
-        <InlineCode text={ledgerWords(r, titleOf)} />
+        <InlineCode text={ledgerWords(r, titleOf, (slug) => authorLabel(slug, labels))} />
       </span>
       {open && others.length > 0 && (
         <div className="rl-offered">

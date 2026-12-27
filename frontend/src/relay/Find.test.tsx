@@ -5,6 +5,7 @@ import { createMemoryRouter, RouterProvider, useLocation } from "react-router-do
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import type { FindAnswer, FindHit, FindQuestion, FindState } from "../lib/bindings";
+import { formatShort } from "../lib/time";
 import { composeSnippet, type SnippetName } from "../lib/webviewSnippets";
 import { Find } from "./Find";
 import RelayApp from "./RelayApp";
@@ -392,6 +393,32 @@ describe("the list and the reader", () => {
     await search("zebra");
     expect(await screen.findByRole("heading", { name: "Withdrawal" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Picked" })).toBeNull();
+    expect(screen.getByText("withdrawn by bot-hq")).toBeInTheDocument();
+  });
+
+  it("says a withdrawal in this clock and by name, and as it is stored where the match stands in it", async () => {
+    const others = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (command, args) =>
+      command === "list_session_participants"
+        ? [{ id: 1, slug: "hands", role_display_name: "HANDS", model_display_name: "Model A", turn_position: 0, participation_mode: "active", enabled: true, color: null, label: null }]
+        : others(command, args),
+    );
+    const at = "2026-12-21T05:13:07.383Z";
+    const stored = `withdrawn at ${at} by hands: withdraw_question`;
+    const place = { kind: "card" as const, status: "withdrawn", picked: null, decided_by: null, decided_by_unknown: null };
+    const [one, two] = [2 ** 41 + 9, 2 ** 41 + 10];
+    hits = [one, two].map((row) => message(row, { session: session("s-c"), place }));
+    const sections = (marks: { from: number; to: number }[]) => [
+      { field: "question", body: { text: "zebra?", marks: [{ from: 0, to: 5 }] } },
+      { field: "pick", body: { text: stored, marks } },
+    ];
+    whole[one] = { source: hits[0]!.source, sections: sections([]) };
+    whole[two] = { source: hits[1]!.source, sections: sections([{ from: 0, to: 9 }]) };
+    draw();
+    await search("zebra");
+    expect(await screen.findByText(`Withdrawn ${formatShort(at)} by HANDS · Model A`)).toBeInTheDocument();
+    fireEvent.click(listed()[1]!);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Withdrawal" }).nextElementSibling).toHaveTextContent(stored));
   });
 
   it("shows a file of the Library, which stands in no session", async () => {
