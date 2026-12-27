@@ -1,9 +1,10 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { SettledDocument } from "../lib/bindings";
+import { driverWords } from "../lib/cardNotes";
 import { formatShort } from "../lib/time";
 import { byHand } from "../relay/byHand";
 import { relayDocPath } from "../relay/shellSetting";
@@ -27,10 +28,13 @@ export function useSettlements() {
   return rows;
 }
 
-export function TakenOff({ rows, above, openDoc }: {
+export function TakenOff({ rows, above, openDoc, titleOf, onLayout }: {
   rows: SettledDocument[];
   above: string;
   openDoc?: (slug: string) => void;
+  /** On Day and at a station this list sits above guarded Done buttons. */
+  titleOf?: (id: string) => string | undefined;
+  onLayout?: (layout: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const client = useQueryClient();
@@ -42,28 +46,35 @@ export function TakenOff({ rows, above, openDoc }: {
     onSettled: () => Promise.all([SETTLED, "list_action_items", "session_doc_search"]
       .map((key) => client.invalidateQueries({ queryKey: [key] }))),
   });
-  const aim = useAim([above, expanded, put.isError, ...rows.map((r) => r.audit_id)].join(" "), { afterClick: true });
+  const layout = JSON.stringify([expanded, isLoadingError, put.isError,
+    ...rows.map((r) => [r.audit_id, titleOf?.(r.session_id), titleOf?.(r.source_session)])]);
+  useLayoutEffect(() => onLayout?.(layout), [layout, onLayout]);
+  const aim = useAim(above + layout, { afterClick: true });
   if (isLoadingError) return <p role="alert">Could not read which documents were taken off your list.</p>;
   if (!rows.length && !put.isError) return null;
   return (
-    <div className="max-h-48 min-w-0 shrink-0 overflow-y-auto overflow-x-hidden px-3 py-1 font-body-md text-body-md [overflow-wrap:anywhere]">
+    <div className={titleOf ? "rl-taken" : "max-h-48 min-w-0 shrink-0 overflow-y-auto overflow-x-hidden px-3 py-1 font-body-md text-body-md [overflow-wrap:anywhere]"}>
       {aim.hint}
       {put.isError && <p role="alert">Could not put it back. {errorMessage(put.error)}</p>}
       {rows.length > 0 && (
-        <button type="button" className="underline" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+        <button type="button" className={titleOf ? "rl-soft" : "underline"} aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
           Taken off · {rows.length}
         </button>
       )}
       {expanded && rows.map((r) => (
-        <div className="my-2 border-l-2 border-outline-variant pl-2" key={r.audit_id}>
+        <div className={titleOf ? "rl-takenrow" : "my-2 border-l-2 border-outline-variant pl-2"} key={r.audit_id}>
           {openDoc ? (
             <button type="button" className="underline" onClick={() => openDoc(r.slug)}>{r.slug}</button>
           ) : (
-            <Link to={relayDocPath(r.session_id, r.slug)} className="underline">{r.slug} · {r.session_id}</Link>
+            <Link to={relayDocPath(r.session_id, r.slug)} className="underline">{r.slug} · {titleOf?.(r.session_id) ?? r.session_id}</Link>
           )}
-          <p>Taken off by {r.source_slug} of {r.source_session}: {r.why}</p>
+          {titleOf ? (
+            <p>Taken off by {driverWords(titleOf(r.source_session) ?? r.source_session)} — {r.why}</p>
+          ) : (
+            <p>Taken off by {r.source_slug} of {r.source_session}: {r.why}</p>
+          )}
           <time dateTime={r.at} title={r.at}>{formatShort(r.at)}</time>{" "}
-          <button type="button" className="underline disabled:opacity-50" aria-label={`Put it back: ${r.slug}`}
+          <button type="button" className={titleOf ? "rl-soft" : "underline disabled:opacity-50"} aria-label={`Put it back: ${r.slug}`}
             disabled={put.isPending} onClickCapture={aim.onClickCapture}
             onClick={(e) => { if (e.detail < 2 && byHand(e.nativeEvent)) put.mutate(r); }}>
             Put it back

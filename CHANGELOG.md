@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Documents are easier to scan on Day and at a station.** Each row
+shows the name and time, a one-line preview and the source session.
+Open the row to read it. **Taken off** now sits above the list and names
+the Driver. Expanding it makes Done wait for the mouse to move again.
+
 **Staged answers are marked in the Queue and at the station.** Cards
 and Standing show which answers will be delivered when the turn ends.
 The Queue includes a staged count when every relevant session has

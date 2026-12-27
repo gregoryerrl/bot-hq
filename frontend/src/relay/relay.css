@@ -754,7 +754,7 @@
 /* Its own rows only: a document opened among them has lists of its own. */
 .relay .rl-foryou > li { display: flex; align-items: stretch; gap: 6px; }
 .relay .rl-foryou { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
-.relay .rl-foryou .rl-arow { flex: 1; min-width: 0; flex-direction: column; align-items: stretch; gap: 3px; text-align: left; cursor: pointer; }
+.relay .rl-foryou .rl-arow { flex: 1; min-width: 0; flex-direction: column; align-items: stretch; padding: 5px 10px; gap: 1px; text-align: left; cursor: pointer; font-size: 13px; line-height: 16px; }
 .relay .rl-foryou .rl-arow.rl-opens { padding-right: 34px; }
 /* What is critical, over the stations and in one line on the Desk: always
    there and always one line high, so nothing under it moves. The list lies
@@ -781,7 +781,20 @@
 .relay .rl-changed { margin: 0 0 10px; color: var(--grape); font-size: 12.5px; }
 .relay .rl-stationdocs { padding: 12px 14px; }
 .relay .rl-stationdocs .rl-note { margin: 0 0 10px; padding: 0; }
-.relay .rl-foryou .rl-atitle, .relay .rl-foryou .rl-preview { overflow-wrap: anywhere; }
+.relay .rl-docname { display: flex; align-items: baseline; gap: 8px; justify-content: space-between; }
+.relay .rl-docname time { flex: none; color: var(--dim); font-size: 11px; }
+.relay .rl-foryou .rl-atitle,
+.relay .rl-foryou .rl-preview,
+.relay .rl-foryou .rl-source { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.relay .rl-foryou .rl-arow[aria-expanded="true"] .rl-atitle,
+.relay .rl-foryou .rl-arow[aria-expanded="true"] .rl-source { white-space: normal; overflow-wrap: anywhere; }
+.relay .rl-taken { min-width: 0; padding: 4px 0 8px; font-size: 13px; overflow-wrap: anywhere; }
+.relay .rl-radio .rl-taken { padding: 10px 14px 0; }
+.relay .rl-takenrow { margin: 9px 0; padding: 4px 10px; border-left: 2px solid var(--line2); }
+.relay .rl-takenrow a { color: var(--info); }
+.relay .rl-takenrow p { margin: 4px 0; }
+.relay .rl-takenrow time { color: var(--dim); margin-right: 8px; }
+.relay .rl-taken .rl-soft { font-size: 12px; padding: 5px 10px; }
 .relay .rl-foryou .rl-preview:empty { display: none; }
 .relay .rl-foryou small { color: var(--dim); }
 .relay .rl-foryou .rl-soft { flex: none; align-self: center; padding: 4px 12px; font-size: 12.5px; }

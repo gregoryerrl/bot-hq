@@ -1,6 +1,9 @@
 import type { CardNote, EarlierRead, SessionTrayView } from "./bindings";
 import { formatShort } from "./time";
 
+/** One name for the Driver of a recorded decision or settlement. */
+export const driverWords = (title: string) => `the Driver “${title}”`;
+
 /** The reason is the Driver's, separate from the pick sent to the asker. */
 export function answerReason(row: SessionTrayView, by: string): string {
   const pick = row.picked_option;

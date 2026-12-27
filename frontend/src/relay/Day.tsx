@@ -57,7 +57,7 @@ export function Day() {
       <section aria-labelledby="rl-day-foryou">
         <h3 id="rl-day-foryou">For you{open}</h3>
         <p className="rl-note">Documents of the open sessions. A closed session keeps its own on its page.</p>
-        <ForYou above={above} />
+        <ForYou above={above} titleOf={titleOf} />
       </section>
       <section aria-labelledby="rl-day-journal">
         <h3 id="rl-day-journal">The journal</h3>
@@ -116,7 +116,8 @@ function DayJournal({ titleOf }: { titleOf: (id: string) => string | undefined }
 
 /** The FOR YOU documents: the open ones, and the done ones behind their count.
  *  `above`: what is drawn over them. */
-function ForYou({ above }: { above: string }) {
+function ForYou({ above, titleOf }: { above: string; titleOf: (id: string) => string | undefined }) {
+  const [layout, setLayout] = useState("");
   const settled = useSettlements();
   const [showDone, setShowDone] = useState(false);
   const [doneCount, setDoneCount] = useState(0);
@@ -124,16 +125,16 @@ function ForYou({ above }: { above: string }) {
   const openRows = open.data?.pages.flatMap((p) => p.items.map((d) => d.id)) ?? [];
   return (
     <>
-      <ForYouList done={false} above={above} onCount={setDoneCount} />
+      <TakenOff rows={settled} above={above} titleOf={titleOf} onLayout={setLayout} />
+      <ForYouList done={false} above={above + layout} onCount={setDoneCount} />
       {doneCount > 0 && (
         <button type="button" className="rl-soft" aria-expanded={showDone} onClick={() => setShowDone((s) => !s)}>
           Done · {doneCount}
         </button>
       )}
       {showDone && doneCount > 0 && (
-        <ForYouList done above={[above, ...openRows, open.hasNextPage, open.isFetchNextPageError].join(" ")} />
+        <ForYouList done above={[above, layout, ...openRows, open.hasNextPage, open.isFetchNextPageError].join(" ")} />
       )}
-      <TakenOff rows={settled} above={[above, ...openRows, showDone, doneCount].join(" ")} />
     </>
   );
 }

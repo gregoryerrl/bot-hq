@@ -15,7 +15,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isApproval, isTrayItem } from "../components/HaltBanner";
 import type { ResolveResult, SessionTrayView } from "../lib/bindings";
-import { earlierReadWords } from "../lib/cardNotes";
+import { driverWords, earlierReadWords } from "../lib/cardNotes";
 import { plainLine } from "../lib/plainLine";
 import { formatShort, parseUtcMs } from "../lib/time";
 
@@ -148,7 +148,7 @@ export const approveLocked = (c: Pick<Card, "review_state">) => c.review_state =
  *  controller)`. */
 export function deciderWords(by: string, titleOf: (sessionId: string) => string): string {
   const controller = CONTROLLER.exec(by);
-  if (controller) return `the Driver “${titleOf(controller[1])}”`;
+  if (controller) return driverWords(titleOf(controller[1]));
   return by === "the user" ? "you" : by;
 }
 const CONTROLLER = /^\S+ of (\S+) \(delegated controller\)$/;

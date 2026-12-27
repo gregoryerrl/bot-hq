@@ -472,6 +472,7 @@ function Tuned({
   const open = card.all.filter((c) => place.yours.cards.some((y) => y.choice_id === c.choice_id));
   const mine = docsOf(place, docs.items ?? []);
   const settled = docsOf(place, useSettlements());
+  const [takenLayout, setTakenLayout] = useState("");
   const pane = station || UNDRIVEN_PANES.includes(asked) ? asked : "standing";
   const tabs: [Pane, string][] = [
     ["chat", "Chat"],
@@ -527,8 +528,8 @@ function Tuned({
       {pane === "docs" && (
         <div className="rl-rscroll">
           {/* Afresh for each document asked for while the pane is drawn. */}
-          <StationDocs key={link?.nth} docs={mine} read={docs} opened={link?.doc ?? null} above={card.above} />
-          <TakenOff key={place.sessionId} rows={settled} above={[card.above, ...mine.map((d) => d.id)].join(" ")} />
+          <TakenOff rows={settled} above={card.above} titleOf={card.titleOf} onLayout={setTakenLayout} />
+          <StationDocs key={link?.nth} docs={mine} read={docs} opened={link?.doc ?? null} above={card.above + takenLayout} />
         </div>
       )}
       {station && pane === "chat" && <RadioChat station={station} />}

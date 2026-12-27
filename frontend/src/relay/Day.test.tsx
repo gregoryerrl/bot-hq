@@ -218,15 +218,25 @@ const openJournal = async () =>
 
 describe("Day", () => {
   it("keeps settlements apart from Done and requires an aimed human press to put one back", async () => {
-    const row = { ...doc(4, "posted"), audit_id: 37, source_session: "alpha", source_slug: "lead",
-      why: "already sent", at: new Date().toISOString(), expires_at: new Date(Date.now() + 60000).toISOString() };
+    const row = { ...doc(4, "posted"), audit_id: 37, source_session: "s-drv", source_slug: "lead",
+      why: "already sent.", at: new Date().toISOString(), expires_at: new Date(Date.now() + 60000).toISOString() };
     taken = [row, { ...row, id: 6, slug: "old", expires_at: new Date(0).toISOString() }];
     renderDay();
     const fold = await main().findByRole("button", { name: "Taken off · 1" });
     expect(fold).toHaveAttribute("aria-expanded", "false");
     expect(main().getByRole("heading", { name: "For you · 2 open, the newest 1 shown" })).toBeInTheDocument();
+    const done = main().getByRole("button", { name: "Done: deploy-command" });
+    expect(fold.compareDocumentPosition(done) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.mouseMove(window, { clientX: 10, clientY: 10 });
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 100 });
     fireEvent.click(fold);
-    expect(main().getByText(/Taken off by lead of alpha/)).toHaveTextContent("already sent");
+    expect(main().getByText(/Taken off by/).textContent).toBe("Taken off by the Driver “alpha driver” — already sent.");
+    fireEvent.click(done, { detail: 1, clientX: 300, clientY: 100 });
+    expect(mockInvoke).not.toHaveBeenCalledWith("set_action_item_done", expect.anything());
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 140 });
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 170 });
+    fireEvent.click(fold);
+    fireEvent.click(fold);
     const put = main().getByRole("button", { name: "Put it back: posted" });
     fireEvent.click(put);
     expect(mockInvoke).not.toHaveBeenCalledWith("put_document_back", expect.anything());
@@ -332,6 +342,8 @@ describe("Day", () => {
     const router = renderDay();
     const row = await main().findByRole("button", { name: /^deploy-command/, expanded: false });
     expect(row).toHaveTextContent("the first line of deploy-command");
+    expect(row.querySelector(".rl-docname time")).toBeInTheDocument();
+    expect(row.querySelector(".rl-source")).toHaveTextContent("fix the parser");
     fireEvent.click(row);
     const open = within(await main().findByRole("region", { name: "deploy-command" }));
     expect(await open.findByText("the whole of document 9")).toBeInTheDocument();
