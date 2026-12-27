@@ -85,26 +85,31 @@ impl DriverLog {
         };
         if reply["repeated"] == true || reply["again"] == true { return Some("repeated"); }
         let state = reply["commit"]["state"].as_str()
+            .or_else(|| reply["report"]["state"].as_str())
             .or_else(|| reply["answer"]["state"].as_str())
             .or_else(|| reply["state"].as_str())
             .or_else(|| reply["status"].as_str());
         match state {
+            // A follow-up can be saved while delivery waits for the turn
+            // to end. The delivery report alone doesn't describe that write.
+            Some("nothing_to_do") if reply["answer"]["saved"] == true && reply["answer"]["tag"].is_string() => Some("queued"),
             Some("unknown" | "uncertain" | "timeout") => Some("outcome unknown"),
-            Some("refused") => None,
+            Some("refused" | "nothing_to_do") => None,
             Some("failed" | "error") => Some("failed"),
             Some("waiting" | "queued" | "scheduled" | "pending" | "applying") => Some("queued"),
-            _ if reply["did"] == false => None,
+            _ if reply["did"] == false || reply["opened"] == false => None,
             _ if reply["startup"]["status"] == "failed" => Some("startup failed"),
             _ => Some("ok"),
         }
     }
 
-    pub(super) async fn record(&self, storage: &Storage, actor: &ControlActor, target: &str, operation: &str, text: &str, result: &mut Result<Value>) {
+    /// True only after a confirmed commit, so the bridge can notify readers.
+    pub(super) async fn record(&self, storage: &Storage, actor: &ControlActor, target: &str, operation: &str, text: &str, result: &mut Result<Value>) -> bool {
         let Some(outcome) = self.outcome(result) else {
             if let Err(e) = result {
                 *e = anyhow::anyhow!("{e} (no driver-log entry)");
             }
-            return;
+            return false;
         };
         // The act and its audit have finished. Never undo either to write a
         // line, or hold the caller indefinitely behind a busy database.
@@ -134,7 +139,9 @@ impl DriverLog {
                 Ok(reply) => reply["log_warning"] = json!(warning),
                 Err(e) => *e = anyhow::anyhow!("{e}; {warning}"),
             }
+            return false;
         }
+        true
     }
 }
 
@@ -155,5 +162,22 @@ mod tests {
             let result = Ok(json!({"result":{"commit":{"state":state}}}));
             assert_eq!(log.outcome(&result), wanted, "{state}");
         }
+    }
+
+    #[tokio::test]
+    async fn driver_log_classifies_native_reports_and_refused_terminal_opens() {
+        let storage = Storage::memory().await.unwrap();
+        let mask = super::super::account_mask::AccountMask::read(&storage).await.unwrap();
+        let log = DriverLog::new(mask, 1, "reviewed").unwrap();
+        log.attempted();
+        for (state, expected) in [("failed", Some("failed")), ("unknown", Some("outcome unknown")),
+            ("nothing_to_do", None), ("succeeded", Some("ok")), ("waiting", Some("queued"))] {
+            let result = Ok(json!({"result":{"report":{"state":state}}}));
+            assert_eq!(log.outcome(&result), expected, "{state}");
+        }
+        assert_eq!(log.outcome(&Ok(json!({"result":{"opened":false}}))), None);
+        let saved = json!({"result":{"did":true,"answer":{"saved":true,"tag":"follow-up",
+            "state":"nothing_to_do","code":"waits_for_the_turn_end"}}});
+        assert_eq!(log.outcome(&Ok(saved)), Some("queued"));
     }
 }

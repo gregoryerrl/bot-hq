@@ -1474,7 +1474,11 @@ including on a replay. Request identity and delivery exclude the reason.
 A refusal before an attempt writes no line. The separate, bounded write
 appends the line and adds `driver_reason` and `driver_outcome` to the audit
 detail. A failed or unconfirmed write reports a warning without rolling
-back the act. No terminal input or raw error text goes in a line.
+back the act. Only a committed line triggers a document refresh. Native
+reports supply the outcome, and a start counts as attempted at spawn.
+No terminal input or raw error text goes in a line. Audit pages stop at
+20 rows or the byte limit and resume before the last id shown. A single
+oversized detail is marked withheld so paging can continue.
 
 Relay shows it in the Queue’s Answered list. Classic folds those cards under
 Driver answers in the Tray, outside the pending count.

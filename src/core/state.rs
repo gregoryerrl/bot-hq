@@ -872,7 +872,6 @@ impl AppState {
         let _lifecycle = lifecycle.lock().await;
         // A controller may have waited behind another startup/lifecycle action.
         if let Some(claim) = claim { self.bridge.authorize_control_effect(claim).await?; }
-        if let Some(claim) = claim { claim.attempting(); }
         // So may a start the host decided on: what owed it is read again here.
         if let Some(recheck) = recheck { recheck().await?; }
         // **A stored Pause holds a session that is not running** (#199): a
@@ -961,6 +960,7 @@ impl AppState {
         // meanwhile put its row back) comes up paused: the spawn seeds the
         // latch before the tracker is registered or the ring exists (#199,
         // `pause_record::seed_stored_pause`).
+        if let Some(claim) = claim { claim.attempting(); }
         let mut handle = self.spawn_existing_for_start(session_id, start_paused).await?;
         let started;
         {

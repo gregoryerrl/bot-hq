@@ -431,3 +431,66 @@ async fn driver_log_records_a_failed_participant_change_insert_after_validation(
     assert!(log.body.contains("failed") && log.body.contains("test change"));
     h.f.end().await;
 }
+
+#[tokio::test]
+async fn driver_log_omits_a_start_refused_by_stored_pause() {
+    let h = Held::new().await;
+    h.room("paused").await;
+    let s = &h.f.state.storage;
+    s.record_pause("paused", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    let error = h.rpc(json!({"action":"start","session_id":"paused","why":"check pause"})).await.unwrap_err();
+    assert!(error.to_string().contains("paused"), "{error}");
+    assert!(s.session_document_by_slug("driver", "driver-log").await.unwrap().is_none());
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn driver_log_notifies_only_after_a_committed_line() {
+    let h = Held::new().await;
+    h.room("room").await;
+    let mut events = h.f.state.bridge.subscribe();
+    let count = |events: &mut tokio::sync::broadcast::Receiver<crate::signaling::SignalingEvent>| {
+        std::iter::from_fn(|| events.try_recv().ok()).filter(|e| matches!(e,
+            crate::signaling::SignalingEvent::DocChanged { session_id, slug: Some(slug) } if session_id == "driver" && slug == "driver-log"
+        )).count()
+    };
+    let send = |id: &str| json!({"action":"send","session_id":"room","request_id":id,"text":"read","why":"ready"});
+    h.rpc(send("first")).await.unwrap();
+    assert_eq!(count(&mut events), 1);
+    sqlx::query("CREATE TRIGGER prevent_log BEFORE INSERT ON session_documents WHEN NEW.slug='driver-log' BEGIN SELECT RAISE(ABORT,'no'); END")
+        .execute(h.f.state.storage.pool()).await.unwrap();
+    assert!(h.rpc(send("second")).await.unwrap()["log_warning"].is_string());
+    assert_eq!(count(&mut events), 0);
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn driver_log_pages_the_audit_with_long_reasons_without_losing_ids() {
+    let h = Held::new().await;
+    h.room("room").await;
+    let mut ids = Vec::new();
+    for i in 0..20 {
+        let sent = h.rpc(json!({"action":"send","session_id":"room","request_id":format!("m{i}"),"text":"read","why":"🦀".repeat(600)})).await.unwrap();
+        ids.push(sent["audit_id"].as_i64().unwrap());
+    }
+    let mut query = json!({"action":"audit","session_id":"room"});
+    let mut pages = 0;
+    loop {
+        let page = h.rpc(query.clone()).await.unwrap();
+        assert!(page.to_string().len() <= 49152);
+        pages += 1;
+        let rows = page["result"]["rows"].as_array().unwrap();
+        for row in rows {
+            if row["operation"] == "send" && !ids.is_empty() {
+                assert_eq!(row["id"], ids.pop().unwrap());
+                assert!(row["detail"].as_str().unwrap().contains(&"🦀".repeat(600)));
+            }
+        }
+        let Some(next) = page["result"]["next_before_id"].as_i64() else { break };
+        assert_eq!(rows.last().unwrap()["id"], next);
+        assert!(pages < 25);
+        query["before_id"] = next.into();
+    }
+    assert!(ids.is_empty() && pages > 1);
+    h.f.end().await;
+}

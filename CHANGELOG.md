@@ -11,6 +11,8 @@ and in `docs/rebuild-archive/`.
 notes, session changes, restarts and planner changes goes into the
 Driver’s log alongside the outcome. The receiving session gets the
 message alone. A warning about the log does not undo the action.
+The log refreshes after each saved entry, and long reasons fit across
+multiple audit pages.
 
 **Document edits preserve concurrent additions.** An edit retries against
 the updated text. A whole replacement stops if the document changes while

@@ -466,6 +466,7 @@ impl SignalingBridge {
             AppControlRequest::History { .. } => Some("history"),
             AppControlRequest::Document { .. } => Some("document"),
             AppControlRequest::Events { .. } => Some("page of events"),
+            AppControlRequest::Audit { .. } => Some("page of audit rows"),
             _ => None,
         };
         let review = matches!(&request, AppControlRequest::Native { request, .. } if super::native_control::answers_a_review(request));
@@ -724,7 +725,9 @@ impl SignalingBridge {
             self.card_noted(session);
         }
         if let Some((log, scope, text)) = record {
-            log.record(&storage, &actor, &scope, operation, &text, &mut result).await;
+            if log.record(&storage, &actor, &scope, operation, &text, &mut result).await {
+                self.notify_doc_changed(&actor.session_id, Some("driver-log"));
+            }
         }
         result
     }
@@ -1012,9 +1015,29 @@ impl SignalingBridge {
                 let rows = storage
                     .control_audit_page(session_id.as_deref(), before_id)
                     .await?;
-                let next = (rows.len() == 20).then(|| rows.last().unwrap().id);
-                let rows = audit_rows_shown(rows, actor);
-                json!({"rows":rows,"next_before_id":next})
+                let mask = super::account_mask::AccountMask::read(storage).await?;
+                let mut more = rows.len() == 20;
+                let mut page = Vec::new();
+                // Keep receipts whole and leave room for the outer reply.
+                // Advance only through the last row actually returned.
+                let mut remaining = 46_000;
+                for mut row in audit_rows_shown(rows, actor) {
+                    mask.value(&mut row);
+                    let size = row.to_string().len() + 1;
+                    if size > remaining {
+                        if page.is_empty() {
+                            row["detail"] = Value::Null;
+                            row["detail_withheld"] = json!("This row alone exceeds the audit page budget");
+                            page.push(row);
+                        }
+                        more = true;
+                        break;
+                    }
+                    remaining -= size;
+                    page.push(row);
+                }
+                let next = page.last().filter(|_| more).and_then(|row| row["id"].as_i64());
+                json!({"rows":page,"next_before_id":next})
             }
             Watch { .. } | Ack { .. } | Unwatch { .. } | Watches => anyhow::bail!("watch operations are routed by the facade"),
             Since { session_id, since_id, since_at } => {
