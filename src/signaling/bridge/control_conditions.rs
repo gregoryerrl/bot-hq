@@ -2070,6 +2070,37 @@ pub(crate) mod tests {
         r.bridge.app_control(session, "hands", request, proof).await.map(|reply| reply["result"].clone())
     }
 
+    #[tokio::test]
+    async fn inbox_marks_stay_private_after_the_condition_watch_is_gone() {
+        let r = rig().await;
+        let key = "private-condition";
+        let w = register(&r, key, json!({"kind":"time","at":ahead(&r, 60)}), &ahead(&r, 3600), None, false).await.unwrap();
+        let event = crate::storage::NewControlEvent {
+            session_id: crate::storage::condition_event_session(key),
+            ref_id: Some(crate::storage::condition_event_ref(w.id, w.participant_id)),
+            kind: "condition_met".into(),
+            source_session: Some("c".into()),
+            source_slug: Some("hands".into()),
+            ..Default::default()
+        };
+        let id = r.storage.end_condition_watch(w.id, "met", &event).await.unwrap().unwrap().id;
+        let page = control(&r, "c", json!({"action":"inbox","ack":true}), r.proof.as_ref()).await.unwrap();
+        assert_eq!(page["marks"][key], id);
+        assert!(r.storage.control_watch_by_id(w.id).await.unwrap().is_none());
+        for owner in ["c","d"] {
+            let audit = control(&r, owner, json!({"action":"audit"}), None).await.unwrap();
+            let row = audit["rows"].as_array().unwrap().iter().find(|a| a["operation"] == "inbox").unwrap();
+            if owner == "c" {
+                let detail: serde_json::Value = serde_json::from_str(row["detail"].as_str().unwrap()).unwrap();
+                assert_eq!(detail["before"][key], w.cursor);
+                assert_eq!(detail["after"][key], id);
+            } else {
+                assert!(row["detail"].is_null() && row["detail_withheld"].is_string(), "{row}");
+                assert!(!audit.to_string().contains(key));
+            }
+        }
+    }
+
     /// EYES `0b7789d9`: a registration refused before anything is saved
     /// keeps its words (a path, a ref, a probe's error) to its owner: the
     /// audit row is a condition watch's from its start, through the real

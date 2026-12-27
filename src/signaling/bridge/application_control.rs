@@ -307,7 +307,13 @@ fn event_shown(e: &crate::storage::ControlEvent, mask: &super::account_mask::Acc
 pub(crate) fn audit_rows_shown(rows: Vec<crate::storage::ControlAudit>, actor: &ControlActor) -> Vec<Value> {
     rows.into_iter()
         .map(|row| {
-            let withheld = if row.source_participant != actor.participant_id && audit_detail_is_conditional(&row) {
+            // An acknowledged condition may already be gone. Its name and
+            // cursors in the receipt still belong to the watch owner.
+            let withheld = if row.operation == "inbox" && row.outcome == "ok" && row.detail.is_some()
+                && row.source_participant != actor.participant_id
+            {
+                Some("inbox marks are their owner's alone")
+            } else if row.source_participant != actor.participant_id && audit_detail_is_conditional(&row) {
                 Some("a condition watch's reads are its owner's alone")
             } else if row.operation == crate::storage::CARD_NOTE && row.target_session.as_deref().is_some_and(|asking| !super::card_note::shown_to(actor, asking)) {
                 Some("a note on your session's card is for the user who decides it")

@@ -1953,7 +1953,8 @@ and moves exactly the returned `marks`. The host fits, masks and serializes
 the reply first. It checks the caller, filters and cursors again while
 holding the database writer, then advances all marks, removes completed
 one-shot watches and records the audit's `before` and `after` maps in one
-transaction. Re-arming follows the commit. If the reply is lost, read
+transaction. Only the owner sees the audit’s cursor maps, even after a
+condition watch is gone. Re-arming follows the commit. If the reply is lost, read
 `events` from each old cursor to its new mark. This recovers retained events,
 not an earlier snapshot of a card. Without `ack` the read stays pure.
 
