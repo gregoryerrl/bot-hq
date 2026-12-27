@@ -5515,7 +5515,7 @@ async fn deliver_backlog(
         return Dealt::Live;
     };
     for batch in 0..max_batches {
-        let page = match deps.storage.unread_for_participant(to.id).await {
+        let mut page = match deps.storage.unread_for_participant(to.id).await {
             Ok(page) => page,
             Err(e) => {
                 warn!(
@@ -5548,6 +5548,9 @@ async fn deliver_backlog(
             };
         }
         let total = page.rows.len();
+        if let Some(bridge) = &deps.bridge {
+            bridge.mark_carried(&deps.session_id, &mut page);
+        }
         // `from_row` is what makes a row READ BACK deliverable: receipts are
         // otherwise minted only by the INSERT, and every row written before a
         // restart is only ever available this way.

@@ -11,7 +11,7 @@ pub(crate) struct ControlClaim {
     /// `app_control` action, `message_sessions` for a peer relay. Rechecked
     /// (snapshot AND live role) at every claim.
     pub grant: &'static str,
-    proof: McpTokenProof,
+    pub(super) proof: McpTokenProof,
     source: Arc<ActivityTracker>,
     source_pause: u64,
     target_session: String,
@@ -43,6 +43,8 @@ impl StartedRuntime {
 /// A controller's stored message.
 pub(crate) struct Sent {
     pub id: i64,
+    /// Only on first acceptance of a pressing line. Reuse the masked row.
+    pub line: Option<(String, String)>,
     /// The participants it calls, as they were when it was stored; none is an
     /// answer too.
     pub called: Vec<i64>,
@@ -414,8 +416,14 @@ impl SignalingBridge {
         audit: i64,
         request_id: &str,
         text: &str,
+        pressing: bool,
     ) -> Result<Sent> {
         use sha2::{Digest, Sha256};
+        if pressing {
+            anyhow::ensure!(!text.trim().is_empty() && !text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+                "A pressing line must be one nonempty line without control characters.");
+            anyhow::ensure!(text.chars().count() <= 600, "A pressing line may contain at most 600 characters.");
+        }
         anyhow::ensure!(
             !request_id.is_empty()
                 && request_id.len() <= 128
@@ -464,14 +472,24 @@ impl SignalingBridge {
             tx.rollback().await?;
             // A send of an earlier build wrote none down.
             let first = storage.called_by_send(&actor.session_id, actor.participant_id, &target, id).await?;
-            return Ok(Sent { id, called: first.unwrap_or(called) });
+            return Ok(Sent { id, called: first.unwrap_or(called), line: None });
         }
+        // Test direction before this very message can establish it. Serialize
+        // the in-memory minute through commit, after checking for a retry.
+        let mut rate = if pressing {
+            super::pressing_line::directed(&mut tx, &claim.target_session, &actor).await?;
+            let rate = self.lines.accepted.lock().await;
+            anyhow::ensure!(!rate.get(&claim.target_session).is_some_and(|at| at.elapsed().as_secs() < 60),
+                "Only one pressing line a minute may be sent to this session.");
+            Some(rate)
+        } else { None };
         let body = crate::policy::secret_scan::redact_string(format!(
             "Delegated message from {} of {}:\n{}",
             actor.slug, actor.session_id, text
         ));
+        let at = crate::storage::now_utc();
         let id = sqlx::query("INSERT INTO messages (session_id, participant_id, origin, kind, content, envelope, author, created_at) VALUES (?, NULL, 'system', 'system_notice', ?, NULL, 'user', ?)")
-            .bind(&claim.target_session).bind(body).bind(crate::storage::now_utc()).execute(&mut *tx).await?.last_insert_rowid();
+            .bind(&claim.target_session).bind(&body).bind(&at).execute(&mut *tx).await?.last_insert_rowid();
         sqlx::query("INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id) VALUES (?, ?, ?, ?, ?, ?)")
             .bind(&actor.session_id).bind(actor.participant_id).bind(request_id).bind(&claim.target_session).bind(digest).bind(id).execute(&mut *tx).await?;
         let noted = sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ? AND operation = 'send' AND outcome = 'started'")
@@ -479,6 +497,10 @@ impl SignalingBridge {
         anyhow::ensure!(noted.rows_affected() == 1, "whom the message calls could not be recorded");
         claim.check(self)?;
         tx.commit().await?;
-        Ok(Sent { id, called })
+        if let Some(rate) = rate.as_mut() {
+            rate.insert(claim.target_session.clone(), std::time::Instant::now());
+        }
+        let line = pressing.then_some((at, body));
+        Ok(Sent { id, called, line })
     }
 }

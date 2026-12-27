@@ -238,7 +238,7 @@ async fn handle_request(
         });
     }
 
-    if path == "/hooks/pre-push" || path == "/hooks/tool-gate" || path == "/hooks/posture" {
+    if path == "/hooks/pre-push" || path == "/hooks/tool-gate" || path == "/hooks/posture" || path == "/hooks/next-tool" {
         let presented = req
             .headers()
             .get(HOOK_TOKEN_HEADER)
@@ -255,8 +255,8 @@ async fn handle_request(
         // The Codex PreToolUse hook asks which posture its caller holds before
         // it decides anything — on that connector the hook is the only
         // enforcer, so it refuses whenever this answer is missing.
-        if path == "/hooks/posture" {
-            return Ok(handle_posture(req.into_body(), bridge).await);
+        if path == "/hooks/posture" || path == "/hooks/next-tool" {
+            return Ok(handle_posture(req.into_body(), bridge, path == "/hooks/next-tool").await);
         }
         // The PreToolUse Tool Gate hook parks the approval for the command it
         // just blocked, so the agent doesn't have to convert the refusal into
@@ -556,7 +556,7 @@ pub(crate) async fn pre_push_reply_for(
 /// gate decides with, so the hook and the tools agree on what a participant
 /// may do — or 404 when the roster does not know the caller (the hook fails
 /// closed on anything but a 2xx carrying the bool).
-async fn handle_posture(body: Incoming, bridge: Arc<SignalingBridge>) -> Response<Full<Bytes>> {
+async fn handle_posture(body: Incoming, bridge: Arc<SignalingBridge>, claim: bool) -> Response<Full<Bytes>> {
     let bytes = match body.collect().await {
         Ok(c) => c.to_bytes(),
         Err(e) => return text_response(StatusCode::BAD_REQUEST, &format!("body read failed: {e}")),
@@ -575,6 +575,14 @@ async fn handle_posture(body: Incoming, bridge: Arc<SignalingBridge>) -> Respons
     let (Some(session_id), Some(agent)) = (field("session_id"), field("agent")) else {
         return text_response(StatusCode::BAD_REQUEST, "missing session_id or agent");
     };
+    if claim {
+        let Some(runtime) = v["runtime"].as_u64().filter(|id| *id != 0) else {
+            return text_response(StatusCode::BAD_REQUEST, "missing runtime");
+        };
+        let budget = v["budget"].as_u64().unwrap_or(0).min(9000) as usize;
+        let context = bridge.claim_lines(&session_id, &agent, runtime, budget).await;
+        return text_response(StatusCode::OK, &context);
+    }
     // #216 A3: while the session is paused the Codex hook refuses every tool.
     if bridge.session_paused(&session_id).await {
         return text_response(StatusCode::LOCKED, crate::signaling::bridge::PAUSED_ACTION_REFUSAL);
@@ -582,7 +590,8 @@ async fn handle_posture(body: Incoming, bridge: Arc<SignalingBridge>) -> Respons
     match crate::signaling::jsonrpc::resolve_caller_capabilities(&bridge, &session_id, &agent).await {
         crate::agents::ResolvedCapabilities::Known(set) => text_response(
             StatusCode::OK,
-            &json!({ "edit_files": set.contains(crate::agents::Capability::EditFiles) }).to_string(),
+            &json!({ "edit_files": set.contains(crate::agents::Capability::EditFiles),
+                "line_waiting": bridge.line_waiting(&session_id, &agent) }).to_string(),
         ),
         crate::agents::ResolvedCapabilities::Unreadable { reason } => text_response(
             StatusCode::NOT_FOUND,

@@ -50,6 +50,7 @@ mod tell_driver;
 pub(crate) mod control_since;
 pub(crate) mod control_inbox;
 mod control_deliver;
+mod pressing_line;
 pub mod control_hold;
 mod native_control;
 pub(crate) use native_control::task_drivers;
@@ -650,6 +651,7 @@ struct CloseGateState {
 
 /// Shared signaling state.
 pub struct SignalingBridge {
+    lines: pressing_line::Lines,
     pub(crate) restart_barrier: Arc<crate::restart::barrier::Barrier>,
     #[cfg(unix)]
     restarts: restart_control::Coordinator,
@@ -1080,6 +1082,7 @@ impl SignalingBridge {
             awaiting_marks: std::sync::Mutex::new(HashMap::new()),
             session_sequencer: Mutex::new(HashMap::new()),
             gate_preparations: Mutex::new(HashMap::new()),
+            lines: Default::default(),
             halt_handoffs: std::sync::Mutex::new(HashMap::new()),
             participant_controls: Mutex::new(HashMap::new()),
             session_activity: Mutex::new(HashMap::new()),
@@ -2016,6 +2019,7 @@ impl SignalingBridge {
     /// lifetime. Idempotent — absent entries are fine. Called from
     /// `core::close_session`.
     pub async fn unregister_session(&self, session_id: &str) {
+        self.end_lines(session_id, None, None);
         // A controller's tools for the planner go with its session: a receipt of theirs is no
         // longer anybody's.
         self.native_tools.lock().unwrap_or_else(|p| p.into_inner()).retain(|(sid, _, _), _| sid != session_id);

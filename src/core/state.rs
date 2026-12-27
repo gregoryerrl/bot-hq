@@ -3213,6 +3213,11 @@ impl AppState {
         self.staged_responses.lock().await.slots.get(session_id).cloned()
     }
 
+    pub(crate) async fn has_staged_input(&self, session: &str) -> bool {
+        let stages = self.staged_responses.lock().await;
+        stages.slots.contains_key(session) || stages.taken.contains_key(session)
+    }
+
     /// The ring reached a boundary with a stage pending
     /// (`SignalingEvent::StagedDeliveryDue`, routed here by main.rs): take
     /// the content and deliver it through [`send_user_response`] — the ONE

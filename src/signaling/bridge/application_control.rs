@@ -468,16 +468,17 @@ impl SignalingBridge {
                 session_id,
                 request_id,
                 text,
-                deliver: None,
+                deliver,
             } => {
-                self.control_send(
+                Box::pin(self.control_send(
                     &storage,
                     &session_id,
                     &request_id,
                     &text,
                     claim.as_ref().unwrap(),
                     audit,
-                )
+                    deliver.is_some(),
+                ))
                 .await
             }
             AppControlRequest::Answer {
@@ -867,12 +868,26 @@ impl SignalingBridge {
         text: &str,
         claim: &super::control_claim::ControlClaim,
         audit: i64,
+        pressing: bool,
     ) -> Result<Value> {
-        let super::control_claim::Sent { id, called } = self
-            .persist_controlled_message(storage, claim, audit, request_id, text)
+        let turn = if pressing { self.line_turn(session).await } else { None };
+        let super::control_claim::Sent { id, called, line } = self
+            .persist_controlled_message(storage, claim, audit, request_id, text, pressing)
             .await?;
         self.notify_message_persisted(Arc::from(session), id);
+        if let Some((at, body)) = line {
+            self.offer_line(storage, claim, turn, id, &called, &at, &body).await;
+        }
         let wake_requested = self.summon(storage, session, id, &called).await?;
+        if pressing {
+            let receipt = self.line_status(session, id).await;
+            let rides = receipt.as_ref().is_some_and(|v| v["state"] == "offered");
+            let why = receipt.as_ref().and_then(|v| v["why"].as_str()).or_else(|| {
+                (!rides).then_some("This message was already sent. Read message_status for its receipts.")
+            });
+            return Ok(json!({"status":"queued", "message_id":id, "wake_requested":wake_requested,
+                "rides":rides, "why":why, "next_tool":receipt}));
+        }
         Ok(
             json!({"status":"queued", "message_id":id, "wake_requested":wake_requested,
             "note":"Delivery waits behind active turns, gates, Pause and declared halts; dormant sessions must be started. Read message_status for actual receipts."}),

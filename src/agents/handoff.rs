@@ -370,6 +370,11 @@ pub fn due_path(handoff_dir: &Path, session_id: &str, participant: &str) -> Opti
         .then(|| handoff_dir.join(session_id).join(format!("{participant}.due")))
 }
 
+/// Empty hint for a pressing line. Only the running app holds the line.
+pub(crate) fn line_hint(data_dir: &Path, session: &str, slug: &str) -> Option<PathBuf> {
+    due_path(&dir_under(&data_dir.join(".local")), session, slug).map(|p| p.with_extension("line"))
+}
+
 /// Opens every due reminder, so a reader can tell it from any other context.
 pub const DUE_MARKER: &str = "[bot-hq] Your context is";
 

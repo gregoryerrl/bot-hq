@@ -409,6 +409,10 @@ impl ActivityTracker {
         }
         g.end(slug);
         self.recompute_locked(&mut g, false);
+        drop(g);
+        if epoch.is_some() {
+            self.bridge.end_lines(&self.session_id, Some(slug), epoch);
+        }
         true
     }
 

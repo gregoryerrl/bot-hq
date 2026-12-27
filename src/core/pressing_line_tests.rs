@@ -1,0 +1,233 @@
+//! The optional early copy of a Driver's send, through the normal RPC.
+use super::hold_tests::Held;
+use super::*;
+use serde_json::{json, Value};
+
+fn press(session: &str, request: &str, text: &str) -> Value {
+    json!({"action":"send","session_id":session,"request_id":request,"text":text,"deliver":"next_tool"})
+}
+
+#[tokio::test]
+async fn pressing_line_requires_one_short_line_and_a_session_already_directed() {
+    let h = Held::new().await;
+    let s = &h.f.state.storage;
+    h.room("target").await;
+    for bad in ["", " ", "a\nb", "a\r", "a\tb", "a\u{2028}b", "a\u{2029}", "a\u{85}", "a\0b"] {
+        assert!(h.rpc(press("target", "bad", bad)).await.unwrap_err().to_string().contains("one nonempty line"));
+    }
+    let line = "桜".repeat(600);
+    assert!(h.rpc(press("target", "long", &format!("{line}a"))).await.unwrap_err().to_string().contains("600"));
+    s.create_session("another", "another", None).await.unwrap();
+    assert!(h.rpc(press("another", "wrong", "go")).await.unwrap_err().to_string().contains("direct"));
+    sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id = 'target' AND slug = 'hands'")
+        .execute(s.pool()).await.unwrap();
+    assert!(h.rpc(press("target", "controller", "go")).await.unwrap_err().to_string().contains("controller"));
+    sqlx::query("UPDATE session_participants SET capabilities = '[]' WHERE session_id = 'target' AND slug = 'hands'")
+        .execute(s.pool())
+        .await
+        .unwrap();
+    let first = h.rpc(press("target", "first", &line)).await.unwrap()["result"].clone();
+    assert_eq!(first["rides"], false);
+    assert!(first["why"].as_str().unwrap().contains("dormant"));
+    assert_eq!(h.rpc(press("target", "first", &line)).await.unwrap()["result"]["message_id"], first["message_id"]);
+    let status =
+        h.rpc(json!({"action":"message_status","session_id":"target","message_id":first["message_id"]})).await.unwrap();
+    assert_eq!(status["result"]["next_tool"]["state"], "queued_only");
+    assert!(h.rpc(press("target", "again", "later")).await.unwrap_err().to_string().contains("minute"));
+    let sent: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM delegated_messages WHERE target_session IN ('target','another')")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+    assert_eq!(sent, 2, "only the original brief and the accepted line");
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn pressing_lines_share_a_minute_across_competing_sends() {
+    let h = Held::new().await;
+    h.room("target").await;
+    let (a, b) = tokio::join!(h.rpc(press("target", "one", "first")), h.rpc(press("target", "two", "second")));
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    assert!(a.err().or_else(|| b.err()).unwrap().to_string().contains("minute"));
+    h.f.end().await;
+}
+
+async fn working() -> (Held, u64) {
+    let mut h = Held::new().await;
+    h.rpc(json!({"action":"send","session_id":"s1","request_id":"begin","text":"Work here."})).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), h.f.seats[0].input.recv()).await.unwrap().unwrap();
+    let runtime = h.f.state.sessions.lock().await["s1"].participants[0].handle.hook_runtime.load(Ordering::Acquire);
+    (h, runtime)
+}
+
+async fn offered(h: &Held) -> i64 {
+    let reply = h.rpc(press("s1", "first", "Wait for my change.")).await.unwrap();
+    assert_eq!(reply["result"]["rides"], true, "{reply}");
+    reply["result"]["message_id"].as_i64().unwrap()
+}
+
+async fn receipt(h: &Held, id: i64) -> Value {
+    h.rpc(json!({"action":"message_status","session_id":"s1","message_id":id})).await.unwrap()["result"].clone()
+}
+
+#[tokio::test]
+async fn pressing_line_is_carried_once_and_marked_for_both_readers_without_a_deal() {
+    for n in [2, 11] {
+        let (h, runtime) = working().await;
+        let id = offered(&h).await;
+        let bridge = &h.f.state.bridge;
+        let status = receipt(&h, id).await;
+        assert_eq!(status["next_tool"]["state"], "offered", "{status}");
+        assert!(bridge.claim_lines("s1", "eyes", runtime, 9000).await.is_empty());
+        assert!(bridge.claim_lines("s1", "hands", runtime, 2).await.is_empty());
+        let claims = futures::future::join_all((0..n).map(|_| bridge.claim_lines("s1", "hands", runtime, 9000))).await;
+        let lines: Vec<_> = claims.iter().filter(|s| !s.is_empty()).collect();
+        assert_eq!(lines.len(), 1, "{claims:?}");
+        assert!(lines[0].starts_with("[bot-hq] Pressing line from hands of driver, sent "));
+        assert!(lines[0].ends_with(&format!(" UTC (message {id}). This is a delegated Driver direction, not the user's words. Your turn continues.\n> Wait for my change.")));
+        let after = receipt(&h, id).await;
+        assert_eq!(after["state"], "unread", "{after}");
+        assert_eq!(after["next_tool"]["state"], "carried");
+        assert_eq!(after["next_tool"]["recipient"], "hands");
+        assert!(after["next_tool"]["at"].as_str().is_some());
+        for reader in &h.f.rows {
+            let mut page = h.f.state.storage.unread_for_participant(reader.id).await.unwrap();
+            assert!(page.rows.iter().find(|r| r.id == id).unwrap().content.starts_with("Delegated message"));
+            bridge.mark_carried("s1", &mut page);
+            let wire =
+                crate::storage::PersistedMessage::from_row(page.rows.iter().find(|r| r.id == id).unwrap()).wire();
+            assert_eq!(wire.matches("This line was carried to hands").count(), 1, "{wire}");
+            assert_eq!(wire.matches("Wait for my change.").count(), 1);
+        }
+        let retry = h.rpc(press("s1", "first", "Wait for my change.")).await.unwrap();
+        assert_eq!(retry["result"]["message_id"], id);
+        assert!(!bridge.line_waiting("s1", "hands"));
+        h.f.end().await;
+    }
+}
+
+#[tokio::test]
+async fn pressing_line_checks_each_stop_again_at_the_claim() {
+    for stop in [
+        "pause", "halt", "hold", "approval", "meeting", "user", "stage", "picks", "epoch", "replaced", "revoked",
+        "ended",
+    ] {
+        let (h, runtime) = working().await;
+        let id = offered(&h).await;
+        let core = &h.f.state;
+        let storage = &core.storage;
+        let activity = core.sessions.lock().await["s1"].activity.clone();
+        match stop {
+            "pause" => activity.set_paused(true),
+            "halt" | "hold" => {
+                let by =
+                    if stop == "halt" { "hands".to_owned() } else { crate::storage::hold_owner("driver", "hands") };
+                storage.declare_session_halt("s1", &by, "stay").await.unwrap();
+            }
+            "approval" => {
+                storage
+                    .insert_tray_entry(
+                        "s1",
+                        "gate",
+                        "hands",
+                        crate::storage::QuestionKind::Approval,
+                        "Run?",
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+            "meeting" => activity.set_work_hold(true),
+            "user" => {
+                storage.post_to_channel("s1", "user", None, "text", "My words", None).await.unwrap();
+            }
+            "stage" => core.stage_user_response("s1", "my draft", vec![], None).await.unwrap(),
+            "picks" => core.stage_user_response("s1", "", vec![("a".into(), "No".into())], None).await.unwrap(),
+            "epoch" => activity.mark_busy_for_epoch("hands", 12345),
+            "replaced" => core.sessions.lock().await["s1"].participants[0]
+                .handle
+                .hook_runtime
+                .store(runtime + 1, Ordering::Release),
+            "revoked" => {
+                sqlx::query("UPDATE session_participants SET capabilities = '[]' WHERE session_id = 'driver'")
+                    .execute(storage.pool())
+                    .await
+                    .unwrap();
+            }
+            "ended" => assert!(activity.clear_busy_for_epoch("hands", activity.busy_epoch("hands"))),
+            _ => unreachable!(),
+        }
+        assert!(core.bridge.claim_lines("s1", "hands", runtime, 9000).await.is_empty(), "{stop}");
+        assert!(!core.bridge.line_waiting("s1", "hands"), "{stop}");
+        if stop != "revoked" {
+            assert_eq!(receipt(&h, id).await["next_tool"]["state"], "queued_only", "{stop}");
+        }
+        h.f.end().await;
+    }
+}
+
+#[tokio::test]
+async fn pressing_line_hook_needs_authentication_and_the_offered_child() {
+    let (h, runtime) = working().await;
+    let bridge = &h.f.state.bridge;
+    bridge.set_hook_token("fixture-only");
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/hooks", h.f.state.signaling_addr);
+    let ask = |endpoint: &str, label: u64| {
+        client
+            .post(format!("{url}/{endpoint}"))
+            .body(json!({"session_id":"s1","agent":"hands","runtime":label,"budget":9000}).to_string())
+    };
+    let auth = |req: reqwest::RequestBuilder| req.header(crate::signaling::HOOK_TOKEN_HEADER, "fixture-only");
+    let id = offered(&h).await;
+    let hint = crate::agents::handoff::line_hint(bridge.data_dir().unwrap(), "s1", "hands").unwrap();
+    assert_eq!(std::fs::metadata(&hint).unwrap().len(), 0);
+    let waiting = auth(ask("posture", runtime)).send().await.unwrap().text().await.unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&waiting).unwrap()["line_waiting"], true);
+    assert_eq!(ask("next-tool", runtime).send().await.unwrap().status().as_u16(), 401);
+    assert!(auth(ask("next-tool", runtime - 1)).send().await.unwrap().text().await.unwrap().is_empty());
+    assert_eq!(receipt(&h, id).await["next_tool"]["state"], "offered");
+    let text = auth(ask("next-tool", runtime)).send().await.unwrap().text().await.unwrap();
+    assert!(text.contains("Wait for my change."), "{text}");
+    assert!(!hint.exists());
+    assert!(auth(ask("next-tool", runtime)).send().await.unwrap().text().await.unwrap().is_empty());
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn pressing_lines_wait_together_and_leave_restart_receipts_alone() {
+    let (h, runtime) = working().await;
+    let core = &h.f.state;
+    let id = offered(&h).await;
+    core.bridge.age_line_for_test("s1").await;
+    let second = h.rpc(press("s1", "second", "Then continue.")).await.unwrap();
+    assert_eq!(second["result"]["rides"], true, "{second}");
+    let claims =
+        futures::future::join_all((0..11).map(|_| core.bridge.claim_lines("s1", "hands", runtime, 9000))).await;
+    let lines: Vec<_> = claims.iter().filter(|c| !c.is_empty()).collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].matches("Pressing line from").count(), 2);
+    assert!(lines[0].find("Wait for my change.").unwrap() < lines[0].find("Then continue.").unwrap());
+    assert_eq!(receipt(&h, id).await["state"], "unread");
+    #[cfg(unix)]
+    {
+        let actor = core.storage.controller_actor("driver", "hands").await.unwrap();
+        let request = ["first".to_string()];
+        assert!(core.bridge.awaited_sends(&core.storage, &actor, &request).await.unwrap()[0].unread());
+        core.storage.commit_delivery(h.f.rows[0].id, &[(id, None)]).await.unwrap();
+        assert!(!core.bridge.awaited_sends(&core.storage, &actor, &request).await.unwrap()[0].unread());
+    }
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn pressing_line_only_rides_for_the_called_holder() {
+    let (h, runtime) = working().await;
+    let result = h.rpc(press("s1", "other", "@eyes check this")).await.unwrap();
+    assert_eq!(result["result"]["rides"], false, "{result}");
+    assert!(h.f.state.bridge.claim_lines("s1", "hands", runtime, 9000).await.is_empty());
+    h.f.end().await;
+}

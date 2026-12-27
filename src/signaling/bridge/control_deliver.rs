@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Deliver {
     Now,
+    NextTool,
 }
 
 /// What keeps a target from a turn.
@@ -121,6 +122,9 @@ impl SignalingBridge {
             }
         };
         shown["state"] = json!(state);
+        if let Some(receipt) = self.line_status(session, id).await {
+            shown["next_tool"] = receipt;
+        }
         Ok(shown)
     }
 
@@ -168,7 +172,7 @@ impl SignalingBridge {
 
     pub(super) async fn control_send_now(&self, storage: &Storage, session: &str, request_id: &str, text: &str, claim: &ControlClaim, audit: i64) -> Result<Value> {
         let core = self.app_state.get().and_then(Weak::upgrade).context("application control is not connected to the runtime")?;
-        let Sent { id, called } = self.persist_controlled_message(storage, claim, audit, request_id, text).await?;
+        let Sent { id, called, .. } = self.persist_controlled_message(storage, claim, audit, request_id, text, false).await?;
         self.notify_message_persisted(Arc::from(session), id);
         let done = if called.is_empty() {
             Done { why: Some("no participant of the session takes a turn by itself; name one with @".into()), ..Done::default() }

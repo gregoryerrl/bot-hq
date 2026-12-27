@@ -368,6 +368,9 @@ mod card_note_tests;
 #[path = "deliver_tests.rs"]
 mod deliver_tests;
 
+#[path = "pressing_line_tests.rs"]
+mod pressing_line_tests;
+
 #[cfg(unix)]
 #[path = "restart_cut_tests.rs"]
 mod restart_cut_tests;
