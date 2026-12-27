@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Document edits preserve concurrent additions.** An edit retries against
+the updated text. A whole replacement stops if the document changes while
+the replacement is being prepared.
+
 **Journal pages summarize restarts and gaps.** Drivers see how many
 occurred and when the first and last occurred. To read the individual
 entries, request the kind in `events`.

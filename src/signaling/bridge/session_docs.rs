@@ -752,30 +752,6 @@ impl SignalingBridge {
         self.write_doc(session_id, writer, slug, body, phase, append, true).await
     }
 
-    /// Store an agent's body, and with `retire` take the mark off: the row's
-    /// id, and whether a mark went.
-    #[allow(clippy::too_many_arguments)]
-    async fn store_agent_doc(
-        &self,
-        storage: &crate::storage::Storage,
-        session_id: &str,
-        slug: &str,
-        body: &str,
-        phase: Option<&str>,
-        writer: &str,
-        retire: bool,
-    ) -> Result<(i64, bool)> {
-        if !retire {
-            let writer = Some(writer).filter(|w| !w.is_empty());
-            return Ok((storage.write_session_document(session_id, slug, body, phase, writer).await?, false));
-        }
-        match storage.write_session_document_and_retire(session_id, slug, body, phase, writer, USER_WRITER).await? {
-            MarkRetired::Done { id, marked } => Ok((id, marked)),
-            MarkRetired::Refused { last } => anyhow::bail!("{}. Nothing was changed.", not_its_to_retire(slug, &last)),
-            MarkRetired::NoDocument => anyhow::bail!("no session doc `{slug}`"),
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn write_doc(
         &self,
@@ -829,25 +805,9 @@ impl SignalingBridge {
             // the slug names is the row to write; only an EXPLICIT phase
             // re-keys. The round-13 case is unchanged — `apply` keys `apply`
             // either way.
-            let adopted;
-            let (phase, key) = match phase {
-                Some(p) => (Some(p), effective_slug(slug, Some(p))),
-                None => {
-                    adopted = storage
-                        .session_document_by_slug(session_id, slug)
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|d| d.phase);
-                    (adopted.as_deref(), slug)
-                }
-            };
-            // The replace guard (feedback #102): a replace of a doc that
-            // someone else changed since this writer last saw it whole is
-            // refused, naming who and when. An append keeps every line, an
-            // unstamped row (written before 0094) cannot be attributed, and a
-            // writer with no identity (tests) is not guarded.
-            let current = storage.session_document_by_slug(session_id, key).await.ok().flatten();
+            let key = effective_slug(slug, phase);
+            let current = storage.session_document_by_slug(session_id, key).await?;
+            let phase = phase.or_else(|| current.as_ref()?.phase.as_deref());
             if !writer.is_empty() {
                 if let Some(current) = &current {
                     if let Some(refusal) = self.replace_refusal(session_id, writer, key, current).await {
@@ -856,12 +816,16 @@ impl SignalingBridge {
                 }
             }
             let cap = if phase.is_some() { MAX_DOC_ARCHIVES } else { MAX_UNTAGGED_DOC_ARCHIVES };
-            let previous = Self::archive_superseded_doc(&storage, session_id, key, body, cap).await;
-            let (id, retired) = self.store_agent_doc(&storage, session_id, key, body, phase, writer, retire).await?;
+            self.reached("before guarded document write");
+            let Some((written, previous, retired)) = storage.replace_document_if_current(
+                session_id, key, current.as_ref(), body, phase, writer, retire.then_some(USER_WRITER), cap,
+            ).await? else {
+                anyhow::bail!("Document `{key}` changed during the replace. Read it again. Nothing was changed.");
+            };
             if !writer.is_empty() {
-                self.note_own_write_seen(&storage, session_id, key, writer).await;
+                self.note_doc_seen_whole(session_id, writer, &written).await;
             }
-            (id, previous, retired, key.to_string())
+            (written.id, previous, retired, key.to_string())
         };
         // Notify the UI so the doc pane refreshes without a manual tab-switch.
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
@@ -1539,10 +1503,12 @@ impl SignalingBridge {
             anyhow::bail!("`{slug}` is an archived version — it is the record of an earlier body and is not edited");
         }
         let new = crate::policy::secret_scan::redact(new);
-        let (id, doc_phase, before, after, archived_as, retired) = {
-            let Some(storage) = self.storage.lock().await.clone() else {
-                return Err(anyhow::anyhow!("storage not configured"));
-            };
+        let Some(storage) = self.storage.lock().await.clone() else {
+            anyhow::bail!("storage not configured");
+        };
+        let mut attempts = 0;
+        let (id, doc_phase, before, after, archived_as, retired) = loop {
+            attempts += 1;
             let Some(doc) = storage.session_document_by_slug(session_id, slug).await? else {
                 anyhow::bail!(
                     "no session doc `{slug}` — session_doc_edit corrects an existing doc; create \
@@ -1557,15 +1523,18 @@ impl SignalingBridge {
                 )
             })?;
             let cap = if doc.phase.is_some() { MAX_DOC_ARCHIVES } else { MAX_UNTAGGED_DOC_ARCHIVES };
-            let archived_as = Self::archive_superseded_doc(&storage, session_id, slug, &edited, cap).await;
-            // An edit of a version the writer had seen whole keeps its view
-            // current; a blind edit does not (EYES 85ae55a4).
             let mark_seen = self.doc_seen_version(session_id, writer, slug).await == Some(doc_version(&doc));
-            let (id, retired) = self.store_agent_doc(&storage, session_id, slug, &edited, doc.phase.as_deref(), writer, retire).await?;
+            self.reached("before guarded document write");
+            let Some((written, archived_as, retired)) = storage.replace_document_if_current(
+                session_id, slug, Some(&doc), &edited, doc.phase.as_deref(), writer, retire.then_some(USER_WRITER), cap,
+            ).await? else {
+                anyhow::ensure!(attempts < 3, "Document `{slug}` kept changing during the edit. Nothing was changed.");
+                continue;
+            };
             if !writer.is_empty() && mark_seen {
-                self.note_own_write_seen(&storage, session_id, slug, writer).await;
+                self.note_doc_seen_whole(session_id, writer, &written).await;
             }
-            (id, doc.phase, doc.body.len(), edited.len(), archived_as, retired)
+            break (written.id, doc.phase, doc.body.len(), edited.len(), archived_as, retired);
         };
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),

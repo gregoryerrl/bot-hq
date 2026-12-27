@@ -292,3 +292,59 @@ async fn inbox_answer_why_is_one_line_and_a_failed_append_rolls_back() {
     assert_eq!(s.get_tray_entry("why").await.unwrap().unwrap().status,"answered");
     h.f.end().await;
 }
+
+/// Insert a line after the bridge has read the document but before it writes.
+fn race_log(h: &Held, text: &'static str, times: usize) {
+    fn arm(bridge: &std::sync::Arc<crate::signaling::SignalingBridge>, storage: crate::storage::Storage, text: &'static str, times: usize) {
+        let next = std::sync::Arc::downgrade(bridge);
+        bridge.at("before guarded document write", move || {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(
+                    sqlx::query("UPDATE session_documents SET body = body || ? WHERE slug = 'driver-log' AND session_id = 'driver'")
+                        .bind(text).execute(storage.pool())
+                ).unwrap();
+            });
+            if times > 1 { arm(&next.upgrade().unwrap(), storage, text, times - 1); }
+        });
+    }
+    arm(&h.f.state.bridge, h.f.state.storage.clone(), text, times);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guarded_document_edit_recounts_and_archives_the_version_it_changes() {
+    let h = Held::new().await;
+    let b = &h.f.state.bridge;
+    b.session_doc_write_as("driver", "hands", "driver-log", "old", None, false).await.unwrap();
+    let seen = b.doc_seen_version("driver", "hands", "driver-log").await;
+    let doc = |slug| h.f.state.storage.session_document_by_slug("driver", slug);
+    race_log(&h, "\nact", 1);
+    b.session_doc_edit("driver", "hands", "driver-log", "old", "new", 1).await.unwrap();
+    assert_eq!(doc("driver-log").await.unwrap().unwrap().body, "new\nact");
+    assert_eq!(doc("driver-log@1").await.unwrap().unwrap().body, "old\nact");
+    assert_eq!(b.doc_seen_version("driver", "hands", "driver-log").await, seen);
+    race_log(&h, "\nnew", 1);
+    let edit = || b.session_doc_edit("driver", "hands", "driver-log", "new", "fixed", 1);
+    assert!(edit().await.unwrap_err().to_string().contains("found 2"));
+    race_log(&h, ".", 3);
+    assert!(b.session_doc_edit("driver", "hands", "driver-log", "act", "fixed", 1).await.is_err());
+    assert_eq!(doc("driver-log").await.unwrap().unwrap().body, "new\nact\nnew...");
+    assert!(doc("driver-log@2").await.unwrap().is_none());
+    h.f.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guarded_document_replace_refuses_a_race_and_rolls_back_the_archive_on_failure() {
+    let h = Held::new().await;
+    let b = &h.f.state.bridge;
+    let write = |text| b.session_doc_write_as("driver", "hands", "driver-log", text, None, false);
+    write("old").await.unwrap();
+    race_log(&h, "\nact", 1);
+    assert!(write("replacement").await.is_err());
+    let s = &h.f.state.storage;
+    sqlx::query("CREATE TRIGGER reject_update BEFORE UPDATE ON session_documents WHEN OLD.slug='driver-log' BEGIN SELECT RAISE(ABORT,'refused'); END")
+        .execute(s.pool()).await.unwrap();
+    assert!(b.session_doc_edit("driver", "hands", "driver-log", "old", "new", 1).await.is_err());
+    assert_eq!(s.session_document_by_slug("driver", "driver-log").await.unwrap().unwrap().body, "old\nact");
+    assert!(s.session_document_by_slug("driver", "driver-log@1").await.unwrap().is_none());
+    h.f.end().await;
+}

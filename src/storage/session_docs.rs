@@ -273,27 +273,49 @@ impl Storage {
             .rows_affected() > 0)
     }
 
-    /// A write of `writer`'s that takes the FOR YOU mark off as well: who wrote
-    /// the document last is asked before the body replaces that answer, and
-    /// all of it is one step. Refused, nothing is written.
-    pub async fn write_session_document_and_retire(
-        &self,
-        session_id: &str,
-        slug: &str,
-        body: &str,
-        phase: Option<&str>,
-        writer: &str,
-        user: &str,
-    ) -> Result<MarkRetired> {
+    /// Only replace the row the bridge checked. A concurrent append may
+    /// change the body in the same millisecond without changing its author.
+    /// Return None on conflict, before touching archives or action marks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn replace_document_if_current(
+        &self, session: &str, slug: &str, expected: Option<&SessionDocument>,
+        body: &str, phase: Option<&str>, writer: &str, retire_for: Option<&str>, cap: u32,
+    ) -> Result<Option<(SessionDocument, Option<String>, bool)>> {
         let mut tx = self.fenced_writer().await?;
-        if let Some(last) = Self::participant_writer_on(&mut tx, session_id, slug, user).await?.filter(|last| last != writer) {
-            return Ok(MarkRetired::Refused { last });
+        let current = sqlx::query_as::<_, SessionDocument>(&format!(
+            "SELECT {DOCUMENT_COLUMNS} FROM session_documents WHERE session_id = ? AND slug = ?"
+        )).bind(session).bind(slug).fetch_optional(&mut *tx).await?;
+        let version = |doc: &SessionDocument| (doc.id, doc.updated_at.clone(), doc.phase.clone(), doc.last_writer.clone());
+        if expected.map(version) != current.as_ref().map(version)
+            || expected.map(|d| &d.body) != current.as_ref().map(|d| &d.body) {
+            return Ok(None);
         }
-        let id = Self::upsert_document_on(&mut tx, session_id, slug, body, phase, Some(writer)).await?;
-        let marked = Self::clear_user_action_on(&mut tx, id).await?;
+        if let Some(user) = retire_for {
+            if let Some(last) = Self::participant_writer_on(&mut tx, session, slug, user).await?.filter(|last| last != writer) {
+                anyhow::bail!("{}. Nothing was changed.", not_its_to_retire(slug, &last));
+            }
+        }
+        let archive = if let Some(old) = current.filter(|d| d.body != body) {
+            let occupied = Self::archive_slots_on(&mut tx, session, slug).await?;
+            let n = match (1..=cap).find(|n| !occupied.contains(n)) {
+                Some(free) => free,
+                None => {
+                    Self::rotate_archives_on(&mut tx, session, slug, cap).await?;
+                    cap
+                }
+            };
+            let name = format!("{slug}@{n}");
+            Self::upsert_document_on(&mut tx, session, &name, &old.body, None, None).await?;
+            Some(name)
+        } else { None };
+        let id = Self::upsert_document_on(&mut tx, session, slug, body, phase, (!writer.is_empty()).then_some(writer)).await?;
+        let retired = retire_for.is_some() && Self::clear_user_action_on(&mut tx, id).await?;
+        let written = sqlx::query_as::<_, SessionDocument>(&format!(
+            "SELECT {DOCUMENT_COLUMNS} FROM session_documents WHERE id = ?"
+        )).bind(id).fetch_one(&mut *tx).await?;
         tx.commit().await?;
-        self.sync_handoff_file(session_id, slug).await;
-        Ok(MarkRetired::Done { id, marked })
+        self.sync_handoff_file(session, slug).await;
+        Ok(Some((written, archive, retired)))
     }
 
     /// The participant that wrote the document last, also when the user has
@@ -702,6 +724,11 @@ impl Storage {
         session_id: &str,
         slug: &str,
     ) -> Result<Vec<u32>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::archive_slots_on(&mut conn, session_id, slug).await
+    }
+
+    async fn archive_slots_on(conn: &mut sqlx::SqliteConnection, session_id: &str, slug: &str) -> Result<Vec<u32>> {
         let mut pattern = String::with_capacity(slug.len() + 3);
         for ch in slug.chars() {
             if matches!(ch, '%' | '_' | '\\') {
@@ -716,7 +743,7 @@ impl Storage {
         )
         .bind(session_id)
         .bind(&pattern)
-        .fetch_all(&self.pool)
+        .fetch_all(conn)
         .await?;
         let prefix = format!("{slug}@");
         let mut slots: Vec<u32> = rows
@@ -739,20 +766,25 @@ impl Storage {
         cap: u32,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        Self::rotate_archives_on(&mut tx, session_id, slug, cap).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn rotate_archives_on(conn: &mut sqlx::SqliteConnection, session_id: &str, slug: &str, cap: u32) -> Result<()> {
         sqlx::query("DELETE FROM session_documents WHERE session_id = ? AND slug = ?")
             .bind(session_id)
             .bind(format!("{slug}@1"))
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         for k in 2..=cap {
             sqlx::query("UPDATE session_documents SET slug = ? WHERE session_id = ? AND slug = ?")
                 .bind(format!("{slug}@{}", k - 1))
                 .bind(session_id)
                 .bind(format!("{slug}@{k}"))
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 

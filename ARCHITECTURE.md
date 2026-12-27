@@ -4093,7 +4093,11 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   the rows alone. A search without bodies counts as no read, and a replace names the archive it made (`previous_body`, feedback
   #246).
   `session_doc_edit` corrects a passage in place with `cl_edit_file`'s
-  contract (one shared `replace_exactly`); `session_doc_write` can take its
+  contract (one shared `replace_exactly`). Agent edits and replacements
+  check the row again inside the transaction that archives and writes it.
+  An edit recomputes the match on conflict for up to three attempts. A
+  replacement stops on conflict so the writer can read the changed text.
+  `session_doc_write` can take its
   body from a file (`content_path`, 256 KiB); `cl_write_file(session_doc:)`
   copies a doc to the Context Library byte for byte. Every write stamps
   `last_writer` (a participant's slug, or `user` for a save in the doc's tab;
