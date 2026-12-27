@@ -8,6 +8,8 @@ import { useTauriEvent } from "../hooks/useTauriEvent";
 import { useStoredPause } from "../hooks/useStoredPause";
 import { useHealthStore } from "../stores/health";
 import { useActivityStore } from "../stores/activity";
+import { useRuntimes } from "../relay/useRelayData";
+import { NOT_RUNNING, runtimeFor } from "../stores/runtime";
 import { HealthDot } from "../components/HealthDot";
 import { ContextMeter } from "../components/ContextMeter";
 import { BacklogChip, type ParticipantBacklog } from "../components/BacklogChip";
@@ -408,13 +410,17 @@ export function SessionView() {
   // the invalidated read re-runs this effect, which then finds the roster
   // already live and no-ops.
   const closedAt = session?.closed_at ?? null;
+  const dormant = runtimeFor(useRuntimes(), sessionId) === null && !closedAt;
   const sessionKnown = session !== undefined;
   useEffect(() => {
     if (!sessionId || !sessionKnown || closedAt) return;
     setRespawnError(null);
     respawn.mutate(
       { sessionId },
-      { onError: (err) => setRespawnError(err) },
+      {
+        onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["get_session_runtime"] }),
+        onError: (err) => setRespawnError(err),
+      },
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, sessionKnown, closedAt]);
@@ -676,7 +682,8 @@ export function SessionView() {
                     whole roster because a slot is a place IN it: the backend
                     numbers slots over the SPAWNABLE rows, so a disabled or
                     on-demand row shifts every slot after it. */}
-                <HealthDot health={participantRuntime(health, participants, p)} name={label} />
+                <HealthDot health={dormant && p.enabled ? "dormant" : participantRuntime(health, participants, p)} name={label} />
+                {dormant && p.enabled && <span className="font-code-sm text-code-sm text-on-surface-variant">{NOT_RUNNING}</span>}
                 <ContextMeter
                   context={participantRuntime(agentContext, participants, p)}
                   name={label}

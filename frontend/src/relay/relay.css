@@ -1002,6 +1002,7 @@
 .relay .rl-skin .text-on-surface { color: var(--text); }
 .relay .rl-skin .text-on-surface-variant { color: var(--mute); }
 .relay .rl-skin .text-muted { color: var(--dim); }
+.relay .rl-skin .bg-muted { background-color: var(--dim); }
 .relay .rl-skin .border-outline-variant,
 .relay .rl-skin .border-outline-variant\/40 { border-color: var(--line); }
 .relay .rl-skin .text-primary { color: var(--grape); }

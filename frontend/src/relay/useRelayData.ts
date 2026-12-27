@@ -28,7 +28,7 @@ import type {
 } from "../lib/bindings";
 import { isLocked, useActivityStore } from "../stores/activity";
 import { useHealthStore } from "../stores/health";
-import type { SessionRuntime } from "../stores/runtime";
+import { runtimeFor, type SessionRuntime } from "../stores/runtime";
 import { onlyYouWords, queueOrder, type Card } from "./cards";
 import { criticalRows, unreadDrivers, type Critical } from "./critical";
 import { onDesk, sessionMember, taskMember, workItems, type Member, type WorkItem } from "./model";
@@ -226,11 +226,12 @@ export function useTaskDrivers(): (project: string, task: number) => { id: strin
 
 /** Whose move one session is, by the derivation every Relay surface reads. */
 export function useStanding(sessionId: string) {
-  const { bySession, now, pending } = useNeeds();
+  const { bySession, now, pending, runtimeRead } = useNeeds();
   const { controllers } = useControllers();
   const needs = bySession[sessionId];
   const isDriver = controllers.some((c) => c.session_id === sessionId);
   return {
+    runtime: runtimeFor(runtimeRead, sessionId),
     standing: haltStanding(needs, isDriver),
     cards: openCards(needs),
     onlyYou: onlyYouWords(pending, sessionId),

@@ -336,9 +336,12 @@ describe("Relay's session page", () => {
 
   it("a closed session keeps its record, offers the classic Reopen and no composer or controls", async () => {
     closedAt = "2026-12-21T12:00:00Z";
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd, args) => cmd === "get_session_runtime" ? Promise.resolve([]) : base(cmd, args));
     renderPage();
     const bar = await screen.findByRole("status", { name: "Session closed" });
     expect(screen.getByText("Phase: apply")).toBeInTheDocument();
+    expect(screen.queryByText("not running")).toBeNull();
     expect(screen.queryByRole("combobox", { name: "Session phase" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Rename" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Pause" })).not.toBeInTheDocument();
@@ -391,6 +394,51 @@ describe("Relay's session page", () => {
     await moveTo("verify");
     // The answered question does not come back with the next phase.
     await moveTo("plan");
+  });
+
+  it("shows an absent runtime on each enabled seat and follows its start", async () => {
+    let reply = (_: unknown[]) => {};
+    let runtimes: unknown[] | Promise<unknown[]> = new Promise(resolve => { reply = resolve; });
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd, args) =>
+      cmd === "get_session_runtime" ? Promise.resolve(runtimes) : base(cmd, args),
+    );
+    renderPage();
+    const roster = within(await screen.findByRole("list", { name: "Who is in this session" }));
+    expect(await roster.findByText("Turn unknown")).toBeInTheDocument();
+    expect(roster.queryByText("not running")).toBeNull();
+    act(() => {
+      useHealthStore.setState({ bySession: { "s-1": { hands: "stalled" } } });
+      reply([]);
+    });
+    await waitFor(() => expect(roster.getAllByText("not running")).toHaveLength(2));
+    expect(roster.getByLabelText("HANDS · Model A not running")).toHaveClass("bg-muted");
+    expect(roster.queryByText("Turn unknown")).toBeNull();
+    expect(screen.queryByText(/No live activity read/)).toBeNull();
+    runtimes = [{ session_id: "s-1", activity: "busy", slot0_busy: true }];
+    act(() => {
+      useHealthStore.setState({ bySession: {} });
+      useActivityStore.getState().setActivity("s-1", "busy", { hands: true });
+    });
+    expect(await roster.findByText("working")).toBeInTheDocument();
+    expect(roster.getByLabelText("HANDS · Model A running")).toHaveClass("bg-success");
+    expect(roster.getByText("on mention")).toBeInTheDocument();
+    expect(roster.queryByText("not running")).toBeNull();
+  });
+
+  it("keeps the roster unknown on a failed read after a confirmed absence", async () => {
+    let fail = false;
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd, args) => cmd === "get_session_runtime"
+      ? fail ? Promise.reject(new Error("unavailable")) : Promise.resolve([])
+      : base(cmd, args));
+    renderPage();
+    const roster = within(await screen.findByRole("list", { name: "Who is in this session" }));
+    await waitFor(() => expect(roster.getAllByText("not running")).toHaveLength(2));
+    fail = true;
+    act(() => useHealthStore.setState({ bySession: {} }));
+    expect(await roster.findByText("Turn unknown", {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(roster.queryByText("not running")).toBeNull();
   });
 
   it("separates a timed halt, an inactive turn and a tool awaiting its result", async () => {

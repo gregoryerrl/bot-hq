@@ -29,6 +29,7 @@ import { pausedByLine } from "../lib/pause";
 import { runningTool } from "../lib/runningTool";
 import { formatShort } from "../lib/time";
 import { useStoredPause } from "../hooks/useStoredPause";
+import { busyBySlot, NOT_RUNNING } from "../stores/runtime";
 import { useActivityStore } from "../stores/activity";
 import { useChatStore } from "../stores/chat";
 import { useContextStore } from "../stores/context";
@@ -44,7 +45,7 @@ import { ControlAsk, ControlButtons, useSessionControls } from "./SessionControl
 import { SessionFindings } from "./SessionFindings";
 import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
 import { useAim } from "./useAim";
-import { useSessionProjects, useStanding } from "./useRelayData";
+import { useSessionProjects } from "./useRelayData";
 import { When } from "./When";
 
 /** The classic session page, hosted unchanged inside Relay. */
@@ -183,7 +184,6 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   // an unread approval must not look like "none" (rc3 D33).
   const trayKnown = tray.data !== undefined && !tray.isError;
   const { data: halt = null } = useSessionHalt(sessionId);
-  const { standing } = useStanding(sessionId);
   const { data: phaseRaw = null } = useTauriQuery<string | null>("get_session_phase", { sessionId });
   const phase = asPhase(phaseRaw);
   const { projectOf } = useSessionProjects(sessionId ? [sessionId] : []);
@@ -200,6 +200,9 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   const [openTraySignal, setOpenTraySignal] = useState(0);
   const openTray = useCallback(() => setOpenTraySignal((n) => n + 1), []);
   const controls = useSessionControls(sessionId);
+  const { standing, runtime } = controls;
+  // The roster itself says "not running". Keep the cards and halt beside it.
+  const stateLine = runtime === null && participants.some(p => p.enabled) ? controls.waits : controls.line;
   const [meetingOpen, setMeetingOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // The title being renamed (null: not renaming) and what the last header
@@ -236,12 +239,12 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   // do at the station, and again when something in the head moves them. The
   // question of "Close…" comes after a read, so it waits from when it comes.
   const aim = useAim(
-    [session.data?.title, project, renaming !== null, phaseAsked, headError, controls.line, JSON.stringify(controls.confirm)].join(" "),
+    [session.data?.title, project, renaming !== null, phaseAsked, headError, stateLine, JSON.stringify(controls.confirm)].join(" "),
     { afterClick: true },
   );
   const slugOf = (key: string) => (Object.hasOwn(slugs, key) ? slugs[key]! : key);
   const busySlugs = new Set(
-    Object.entries(busy ?? {})
+    Object.entries(busy ?? (runtime && !session.data?.closed_at ? busyBySlot(runtime) : {}))
       .filter(([, b]) => b)
       .map(([key]) => slugOf(key)),
   );
@@ -409,26 +412,29 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
           <ul className="rl-roster" aria-label="Who is in this session">
             {participants.map((p) => {
               const label = participantLabel(p);
-              const state = participantRuntime(health, participants, p) ?? "running";
+              const dormant = !closed && p.enabled && runtime === null;
+              const state = dormant ? "dormant" : participantRuntime(health, participants, p) ?? "running";
               const since = participantRuntime(healthSince, participants, p);
               return (
-                <li key={p.slug} data-state={!p.enabled ? "off" : busySlugs.has(p.slug) ? "busy" : "idle"}>
+                <li key={p.slug} data-state={!p.enabled ? "off" : dormant ? "dormant" : busySlugs.has(p.slug) ? "busy" : "idle"}>
                   <HealthDot health={state} name={label} />
                   <span>{label}</span>
                   <small data-health={state}>
                     {!p.enabled
                       ? "disabled"
-                      : state !== "running"
-                        ? HEALTH_WORDS[state]
-                        : busySlugs.has(p.slug)
-                          ? "working"
-                          : p.participation_mode === "on_mention"
-                            ? "on mention"
-                            : activity === undefined
-                              ? "Turn unknown"
-                              : "No active turn"}
+                      : state === "dormant"
+                        ? NOT_RUNNING
+                        : state !== "running"
+                          ? HEALTH_WORDS[state]
+                          : busySlugs.has(p.slug)
+                            ? "working"
+                            : p.participation_mode === "on_mention"
+                              ? "on mention"
+                              : activity === undefined && (closed || runtime === undefined)
+                                ? "Turn unknown"
+                                : "No active turn"}
                     {p.enabled && state === "running" && <PendingTool sessionId={sessionId} slug={p.slug} />}
-                    {p.enabled && state !== "running" && since !== undefined && (
+                    {p.enabled && !dormant && state !== "running" && since !== undefined && (
                       <>
                         {" since "}
                         <When at={new Date(since).toISOString()} />
@@ -440,7 +446,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
               );
             })}
           </ul>
-          {!closed && <p className="rl-sessstate">{controls.line}</p>}
+          {!closed && stateLine && <p className="rl-sessstate">{stateLine}</p>}
           <SessionFindings sessionId={sessionId} nameOf={(agent) => authorLabel(agent, labels)} />
         </div>
       </header>

@@ -1250,6 +1250,11 @@ edits the library.
 Header: title + back link, the
 live roster rendered `ROLE · Model`, the phase picker, and the gear button
 that opens the Session Settings panel (the per-session policy snapshot).
+For an open session in either shell, a successful `get_session_runtime`
+read with no matching row puts a grey dot and “not running” beside each
+enabled participant. A pending or failed read cannot establish absence.
+Runtime changes refresh the list. Relay keeps the card and halt text beside
+the roster, and classic refreshes the runtime list after its start request.
 A CLOSED session's view is read-only history (round 10): its mount respawns
 nothing (`ensure_session_started` refuses a closed row on every path), and the
 composer's slot shows a **Reopen** bar — the one control that applies — whose

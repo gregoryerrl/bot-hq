@@ -4,7 +4,7 @@ import { plainLine } from "../lib/plainLine";
 import { haltStanding, openCards, OVERDUE, standingWords, stoppedWord, usersMove, wakeTime, wakingWords } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
 import type { AgentHealth } from "../stores/health";
-import { anyHealth, type SessionRuntime } from "../stores/runtime";
+import { anyHealth, NOT_RUNNING, type SessionRuntime } from "../stores/runtime";
 import { haltedAgo, newestLine, type NewestLine } from "./model";
 import { span } from "./silence";
 
@@ -111,7 +111,7 @@ const silentWords = (row: SessionRuntime | undefined, since: number | undefined,
 
 /** What the runtime does, in the words a row under another state adds. */
 export function runtimeWords(row: SessionRuntime | undefined): string | null {
-  if (!row) return "not running";
+  if (!row) return NOT_RUNNING;
   if (anyHealth(row, "dead")) return "a participant stopped after errors";
   if (row.activity === "paused") return "paused";
   if (row.activity === "busy") return "a turn is running";

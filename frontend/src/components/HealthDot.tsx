@@ -1,8 +1,11 @@
+import { NOT_RUNNING } from "../stores/runtime";
 import { cn } from "../lib/cn";
 import type { AgentHealth } from "../stores/health";
 
 // Semantic status tokens: `success` (green) / `warning` (amber) / `error` (red).
-const STYLES: Record<AgentHealth, { dot: string; label: string }> = {
+type DotState = AgentHealth | "dormant";
+const STYLES: Record<DotState, { dot: string; label: string }> = {
+  dormant: { dot: "bg-muted", label: NOT_RUNNING },
   running: { dot: "bg-success", label: "running" },
   retrying: { dot: "bg-warning animate-pulse", label: "retrying (transient API error)" },
   stalled: { dot: "bg-error animate-pulse", label: "stalled — no response, possibly hung" },
@@ -17,11 +20,11 @@ export function HealthDot({
   name,
   hideWhenHealthy = false,
 }: {
-  health?: AgentHealth;
+  health?: DotState;
   name: string;
   hideWhenHealthy?: boolean;
 }) {
-  const state: AgentHealth = health ?? "running";
+  const state: DotState = health ?? "running";
   if (hideWhenHealthy && state === "running") return null;
   const s = STYLES[state];
   return (

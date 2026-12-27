@@ -33,6 +33,18 @@ export interface SessionRuntime {
   attention: string | null;
 }
 
+export const NOT_RUNNING = "not running";
+
+/** null means the runtime list answered without this session. A pending or
+ *  failed read (even with cached rows) leaves its presence unknown. */
+export function runtimeFor(
+  read: { isSuccess: boolean; data: SessionRuntime[] | undefined },
+  sessionId: string,
+): SessionRuntime | null | undefined {
+  if (!read.isSuccess || !Array.isArray(read.data)) return undefined;
+  return read.data.find(row => row.session_id === sessionId) ?? null;
+}
+
 /** Whether any participant of the session has this health. */
 export const anyHealth = (
   r: Pick<SessionRuntime, "slot0_health" | "slot1_health" | "rest_health">,

@@ -23,7 +23,7 @@ export function useSessionStateLine(sessionId: string) {
   const paused = activity === "paused";
   const working = useWorking(sessionId);
   const pause = useTauriQuery<SessionPause | null>("get_session_pause", { sessionId }, { enabled: paused });
-  const { cards, onlyYou, halt } = useStanding(sessionId);
+  const { cards, onlyYou, halt, standing, runtime } = useStanding(sessionId);
   const only = onlyYou ? ` (${onlyYou})` : "";
   const waits = [
     ...(cards > 0 ? [`${cards === 1 ? `1 open card${only} waits` : `${cards} open cards${only} wait`} for you.`] : []),
@@ -35,10 +35,10 @@ export function useSessionStateLine(sessionId: string) {
       ? "A turn is running."
       : waits.length > 0
         ? null
-        : activity === undefined
+        : activity === undefined && runtime === undefined
           ? "No live activity read; it may not be running."
-          : "Idle.";
-  return { paused, line: [...waits, runs].filter(Boolean).join(" ") };
+          : runtime === null ? "Not running." : "Idle.";
+  return { paused, standing, runtime, waits: waits.join(" "), line: [...waits, runs].filter(Boolean).join(" ") };
 }
 
 const PAUSE_HELP = "Pause stops its turn and holds every wake until it is resumed or sent a message.";
@@ -54,7 +54,7 @@ const CLOSE_HELP = "Close… asks first. It stops the runtime and archives the s
  * puts the buttons among its tools. No card is answered here.
  */
 export function useSessionControls(sessionId: string) {
-  const { paused, line } = useSessionStateLine(sessionId);
+  const state = useSessionStateLine(sessionId);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<{ seen: AtClose | null; changed?: boolean } | null>(null);
@@ -85,8 +85,7 @@ export function useSessionControls(sessionId: string) {
   };
 
   return {
-    paused,
-    line,
+    ...state,
     busy,
     error,
     confirm,

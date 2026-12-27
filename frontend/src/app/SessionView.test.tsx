@@ -31,6 +31,7 @@ const advanceCall = vi.hoisted(() => ({
 }));
 
 const roster = vi.hoisted(() => ({
+  live: true,
   rows: [] as unknown[],
   default: [
     {
@@ -103,6 +104,8 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "list_participant_context_readings":
         readingsCall.lastArgs = args ?? null;
         return Promise.resolve(readingsCall.rows);
+      case "get_session_runtime":
+        return Promise.resolve(roster.live ? [{ session_id: "s1", activity: "idle" }] : []);
       case "get_session":
         return Promise.resolve({
           id: "s1",
@@ -205,6 +208,7 @@ beforeEach(() => {
   useHealthStore.setState({ bySession: {} });
   useContextStore.setState({ bySession: {} });
   roster.rows = roster.default;
+  roster.live = true;
   promptCall.reply = {};
   promptCall.lastArgs = null;
   readingsCall.rows = [];
@@ -442,6 +446,18 @@ describe("SessionView health dots + context meters (rc3 D10)", () => {
     expect(
       screen.getByLabelText("EYES-2 · DeepSeek R2 context 31 percent used"),
     ).toBeInTheDocument();
+  });
+
+  it("shows a grey dot only for enabled participants without a runtime and updates on start", async () => {
+    roster.live = false;
+    roster.rows = [roster.default[0], { ...(roster.default[1] as object), enabled: false }];
+    renderSessionView();
+    expect(await screen.findByLabelText("EYES · Claude Opus 5 not running")).toHaveClass("bg-muted");
+    expect(screen.getAllByText("not running")).toHaveLength(1);
+    roster.live = true;
+    act(() => useActivityStore.getState().setActivity("s1", "idle", {}));
+    expect(await screen.findByLabelText("EYES · Claude Opus 5 running")).toHaveClass("bg-success");
+    expect(screen.queryByText("not running")).toBeNull();
   });
 
   it("leaves a participant nothing reported for reading as healthy, not as another's state", async () => {

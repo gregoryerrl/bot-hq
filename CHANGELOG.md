@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Session headers show when a session isn’t running.** In Relay and classic, a grey dot and “not running” appear beside each enabled participant when the runtime list confirms the session is absent. The header updates when the session starts.
+
 **macOS screenshots can trim an empty bottom band.** When the page width matches and the picture is up to 200 device pixels taller than the measured page, the screenshot ends at the page height. The tool reports the sampled height and number of rows removed.
 
 **Background commands on macOS and Linux.** When a session closes, a participant is replaced or bot-hq restarts, it also tries to stop that participant’s commands in separate process groups. The restart requester sees which processes were still running at shutdown or whether the check was incomplete. This takes effect on restarts initiated by the updated build.
