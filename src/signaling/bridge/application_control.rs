@@ -264,13 +264,20 @@ const EVENTS_ROOM_BYTES: usize = 44_000;
 
 /// A journal row as `events` shows it, and what it takes in the reply, masked
 /// or not, whichever is more. A halt's words are cut (`halt` reads them), and
-/// so is a text that would take half the page by itself.
+/// so is a text that would take half the page by itself. The text is masked
+/// before it is cut: of an address across the cut a half would stay that no
+/// mask knows. `detail_bytes` is the masked text's size, as `halt` pages it.
 fn event_shown(e: &crate::storage::ControlEvent, mask: &super::account_mask::AccountMask) -> (Value, usize) {
+    let mut e = e.clone();
+    if let Some(masked) = e.detail.as_deref().and_then(|detail| mask.string(detail)) {
+        e.detail = Some(masked);
+    }
+    let whole = e.detail.as_deref().map_or(0, str::len);
     let shown_with = |detail: Option<&str>| {
         let mut shown = json!(e);
-        if let (Some(whole), Some(cut)) = (&e.detail, detail.filter(|cut| Some(cut.len()) != e.detail.as_ref().map(String::len))) {
+        if let Some(cut) = detail.filter(|cut| cut.len() < whole) {
             shown["detail"] = json!(cut);
-            shown["detail_bytes"] = json!(whole.len());
+            shown["detail_bytes"] = json!(whole);
         }
         let bytes = shown.to_string().len();
         let mut masked = shown.clone();
@@ -1237,6 +1244,28 @@ mod tests {
         let page = asked(&r, json!({"action": "events", "since_id": 0, "limit": 1})).await.unwrap();
         assert_eq!((page["events"].as_array().unwrap().len(), &page["events"][0]["id"], &page["scanned"], &page["more"]), (1, &json!(mine), &json!(2), &json!(false)));
         assert!(!page.to_string().contains("secret-plan") && !page.to_string().contains("their file"), "{page}");
+    }
+
+    /// A text cut to its start is masked first: whichever part of an address
+    /// the cut would leave, none of it is in the reply, of a halt or of a text
+    /// too long for the page.
+    #[tokio::test]
+    async fn an_address_across_the_cut_of_an_event_leaves_no_half() {
+        use crate::storage::{NewControlEvent, EVENT_DETAIL_BYTES};
+        let r = super::super::control_conditions::tests::rig().await;
+        r.storage.note_account_address("quizzical.owl@example.com").await.unwrap();
+        for before in [1, 5, 9, 13, 14, 15, 20, 24, 25] {
+            for (kind, after) in [("halt_declared", 500), ("message", 30_000)] {
+                let detail = format!("{} quizzical.owl@example.com {}", "x".repeat(EVENT_DETAIL_BYTES - before - 1), "y".repeat(after));
+                let row = NewControlEvent { session_id: "t".into(), kind: kind.into(), detail: Some(detail), ..Default::default() };
+                let id = r.storage.insert_control_event(&row).await.unwrap();
+                let page = asked(&r, json!({"action": "events", "since_id": id - 1, "limit": 1})).await.unwrap();
+                let shown = &page["events"][0];
+                assert!(shown["detail_bytes"].is_u64() && shown["detail"].as_str().unwrap().len() <= EVENT_DETAIL_BYTES, "{shown}");
+                let text = shown["detail"].as_str().unwrap().trim_start_matches('x').trim_end_matches('y').trim();
+                assert!("[address]".starts_with(text), "{kind}, {before} bytes before the cut: {text}");
+            }
+        }
     }
 
     /// What was said is masked for a controller like the whole channel.
