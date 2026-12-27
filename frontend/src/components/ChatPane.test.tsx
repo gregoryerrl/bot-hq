@@ -181,15 +181,59 @@ describe("ChatPane", () => {
     unmount();
 
     renderPane({ foldNotices: true });
-    const line = await screen.findByText("EYES · DeepSeek R2 now uses Model 6.2 (codex).");
+    const line = await screen.findByText("EYES now uses Model 6.2 (codex).");
     expect(line).not.toHaveClass("text-warning");
     expect(line.querySelector("svg")).toBeNull();
-    expect(screen.getByText("HANDS · Claude Opus 5 now uses high effort in the same conversation.")).not.toHaveClass("text-warning");
+    expect(screen.getByText("HANDS now uses high effort in the same conversation.")).not.toHaveClass("text-warning");
     // What is no such change stays as it is drawn.
     expect(screen.getByText("a limit")).toHaveClass("text-warning");
     // The one with more to read opens; the short one has nothing behind it.
     fireEvent.click(screen.getByRole("button", { name: "show the whole notice" }));
     expect(screen.getByText(change)).not.toHaveClass("text-warning");
+  });
+
+  it("names no model above a participant's last change of model, only where notices are folded", async () => {
+    const to = (slug: string, model: string) => `${slug} now uses ${model} (codex). Capabilities: ["read_channel"]. This starts a fresh runtime.`;
+    const notice = (id: number, content: string) => msg(id, content, "system_notice", "user");
+    const newest = [
+      msg(202, "said before both", "text", "eyes"),
+      msg(203, JSON.stringify({ name: "Bash", input: { command: "ls" } }), "tool_use", "eyes"),
+      msg(204, "the other's", "text", "hands"),
+      msg(205, "(passed — nothing to add this round)", "text", "eyes"),
+      notice(206, to("eyes", "Model 6.1")),
+      msg(207, "said between them", "text", "eyes"),
+      notice(208, to("eyes", "DeepSeek R2")),
+      notice(209, "hands now uses high effort in the same conversation."),
+      msg(210, "said since", "text", "eyes"),
+      // Quoted by somebody, it changes nothing.
+      msg(211, to("hands", "Model 9"), "text", "hands"),
+    ];
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      cmd === "get_session_messages" ? Promise.resolve(newest) : defaultInvoke(cmd),
+    );
+    const by = async (text: string) => {
+      const row = (await screen.findByText(text)).closest("[data-index]") as HTMLElement;
+      return row.querySelector("header span");
+    };
+    const { unmount } = renderPane();
+    expect(await by("said before both")).toHaveTextContent("EYES · DeepSeek R2");
+    unmount();
+    useChatStore.setState({ messages: {}, watermarks: {} });
+
+    renderPane({ foldNotices: true });
+    const before = await by("said before both");
+    const since = await by("said since");
+    await waitFor(() => expect(before).toHaveTextContent(/^EYES$/));
+    expect(await by("said between them")).toHaveTextContent(/^EYES$/);
+    expect(since).toHaveTextContent("EYES · DeepSeek R2");
+    expect(await by("the other's")).toHaveTextContent("HANDS · Claude Opus 5");
+    expect(screen.getByTestId("pass-line")).toHaveTextContent("passed — EYES");
+    expect(screen.getByTestId("pass-line")).not.toHaveTextContent("DeepSeek");
+    // An older page that is loaded later stands above them too.
+    act(() => useChatStore.getState().prependOlder("s1", [msg(1, "said long ago", "text", "eyes")]));
+    expect(await by("said long ago")).toHaveTextContent(/^EYES$/);
+    // One participant, one colour.
+    expect(before!.className).toBe(since!.className);
   });
 
   it.each([

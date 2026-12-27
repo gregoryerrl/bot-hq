@@ -15,7 +15,7 @@ import { CHAT_PAGE, useChatStore } from "../stores/chat";
 import { ChatMessage, MessageHeader } from "./ChatMessage";
 import { ToolBurst } from "./ToolBurst";
 import { cn } from "../lib/cn";
-import { authorLabel, useParticipantLabels } from "../lib/participants";
+import { authorLabel, modelChanges, useParticipantLabels } from "../lib/participants";
 import { chatRows, firstLine } from "../lib/chatRows";
 import type { AgentMessage } from "../lib/bindings";
 import { SkipIcon } from "./icons";
@@ -54,11 +54,11 @@ function noticeLine(m: AgentMessage): string | null {
  *  changed, and a list for machines after it (`participant_runtime.rs`,
  *  `participant_effort.rs`). */
 const CHANGED = /^(\S+) (now uses .*?\.)(?: Capabilities: .*)?$/s;
-/** Such a notice in one line, by the name the page has for the participant, and
- *  whether it says more than that; null for any other row. */
-function changeLine(m: AgentMessage, labels: Record<string, string>): { line: string; more: boolean } | null {
+/** Such a notice in one line, by the participant's name with no model in it,
+ *  and whether it says more than that; null for any other row. */
+function changeLine(m: AgentMessage, names: Record<string, string>): { line: string; more: boolean } | null {
   const [whole, slug, what] = (m.kind === "system_notice" && CHANGED.exec(m.content)) || [];
-  return slug && what ? { line: `${authorLabel(slug, labels)} ${what}`, more: whole!.length > slug.length + 1 + what.length } : null;
+  return slug && what ? { line: `${authorLabel(slug, names)} ${what}`, more: whole!.length > slug.length + 1 + what.length } : null;
 }
 /** How long after a burst is opened or closed its resize counts as the
  *  user's own (it is measured within a frame or two). */
@@ -110,11 +110,17 @@ export function ChatPane({
 
   // rc3 D10: a message's stored `author` is a participant slug and is never
   // shown. The roster turns it into `ROLE · Model` for the byline.
-  const { labels, hues } = useParticipantLabels(sessionId);
+  const { labels, names, hues } = useParticipantLabels(sessionId);
 
   const messages = useChatStore(
     (s) => s.messages[sessionId] ?? EMPTY_MESSAGES,
   );
+  // Above its last change of model a participant is named without one: what is
+  // there came from another. The newest rows are always loaded, so a later
+  // change is always among them.
+  const changes = useMemo(() => (foldNotices ? modelChanges(messages) : {}), [foldNotices, messages]);
+  const nameAt = (author: string, id: number) =>
+    authorLabel(author, Object.hasOwn(changes, author) && id < changes[author] ? names : labels);
   const setMessages = useChatStore((s) => s.setMessages);
   const applyBatch = useChatStore((s) => s.applyBatch);
 
@@ -301,7 +307,7 @@ export function ChatPane({
                   className="absolute left-0 top-0 w-full"
                   style={{ transform: `translateY(${vi.start}px)` }}
                 >
-                  <PassLine authors={row.authors} labels={labels} />
+                  <PassLine authors={row.authors} nameOf={(author) => nameAt(author, row.key)} />
                 </div>
               );
             }
@@ -330,7 +336,7 @@ export function ChatPane({
                 >
                   <article className={grouped ? "mt-0" : "mt-3"}>
                     {!grouped && (
-                      <MessageHeader label={authorLabel(row.author, labels)} createdAt={row.firstAt} hues={hues} />
+                      <MessageHeader label={nameAt(row.author, row.key)} createdAt={row.firstAt} hues={hues} />
                     )}
                     <ToolBurst
                       burst={row}
@@ -343,7 +349,7 @@ export function ChatPane({
               );
             }
             const m = row.message;
-            const change = foldNotices ? changeLine(m, labels) : null;
+            const change = foldNotices ? changeLine(m, names) : null;
             const short = foldNotices ? (change?.line ?? noticeLine(m)) : null;
             const more = change ? change.more : short !== null;
             const open = more && expandedIds.has(row.key);
@@ -357,7 +363,7 @@ export function ChatPane({
               >
                 <ChatMessage
                   message={short === null || open ? m : { ...m, content: short }}
-                  authorLabel={authorLabel(m.author, labels)}
+                  authorLabel={nameAt(m.author, m.id)}
                   authorHues={hues}
                   groupedWithPrev={!HOST_ROWS.has(m.kind) && prevAuthor === m.author}
                   calm={change !== null}
@@ -407,10 +413,10 @@ export function ChatPane({
  */
 function PassLine({
   authors,
-  labels,
+  nameOf,
 }: {
   authors: string[];
-  labels: Parameters<typeof authorLabel>[1];
+  nameOf: (author: string) => string;
 }) {
   const runs: { author: string; count: number }[] = [];
   for (const a of authors) {
@@ -419,7 +425,7 @@ function PassLine({
     else runs.push({ author: a, count: 1 });
   }
   const text = runs
-    .map((r) => `${authorLabel(r.author, labels)}${r.count > 1 ? ` ×${r.count}` : ""}`)
+    .map((r) => `${nameOf(r.author)}${r.count > 1 ? ` ×${r.count}` : ""}`)
     .join(" · ");
   return (
     <div

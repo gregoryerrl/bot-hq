@@ -249,7 +249,9 @@ beforeEach(() => {
               { id: 1, slug: "driver", role_display_name: "DRIVER", model_display_name: "Model A", turn_position: 0, participation_mode: "active", enabled: true, color: null, label: null },
               { id: 2, slug: "eyes", role_display_name: "EYES", model_display_name: "Model B", turn_position: 1, participation_mode: "active", enabled: true, color: null, label: null },
             ]
-          : [];
+          : a["sessionId"] === "s-b"
+            ? [{ id: 3, slug: "hands", role_display_name: "HANDS", model_display_name: "Model C", turn_position: 0, participation_mode: "active", enabled: true, color: null, label: null }]
+            : [];
       case "list_stuck_drivers":
         if (stuckFail) throw { kind: "DbError", message: "unreadable" };
         return stuck;
@@ -619,6 +621,9 @@ describe("the Driver radio", () => {
     expect(within(chat).queryByText(/Bash/)).toBeNull();
     // rc3 D10: the slug is never shown as a byline.
     expect(within(chat).queryByText("driver")).toBeNull();
+    // Nor is a model: what this chat reads does not tell of a change of it.
+    expect(await within(chat).findByText("DRIVER")).toBeInTheDocument();
+    expect(chat).not.toHaveTextContent("Model A");
   });
 
   it("never says that nothing was said when older lines were left out", async () => {
@@ -1740,6 +1745,8 @@ describe("the Driver radio", () => {
       const router = await openRow();
       const own = within(await radio().findByRole("region", { name: "Its last words" }));
       expect(own.getByText("all").closest("p")).toHaveTextContent("And all of the rest.");
+      // Signed with no model, which can have changed since.
+      expect(await own.findByText(/^HANDS ·/)).not.toHaveTextContent("Model C");
       expect(within(radio().getByRole("region", { name: "Its Driver's last words to it" })).getByText("Then report.")).toBeInTheDocument();
       expect(await radio().findByText("Working")).toBeInTheDocument();
       const docsOfIt = within(await radio().findByRole("region", { name: "Its documents" }));

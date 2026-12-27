@@ -128,10 +128,7 @@ export function participantLabel(
     "slug" | "role_display_name" | "model_display_name" | "label"
   >,
 ): string {
-  const ordinal = slugOrdinal(p.slug);
-  const named = p.label?.trim() || null;
-  const bare = p.role_display_name?.trim() || null;
-  const role = named ?? (bare && ordinal ? `${bare}-${ordinal}` : bare);
+  const role = participantRole(p);
   const model = p.model_display_name?.trim() || null;
   if (role && model) return `${role} · ${model}`;
   if (role) return role;
@@ -139,8 +136,16 @@ export function participantLabel(
   return p.slug;
 }
 
+/** The first half of {@link participantLabel}: the user's own name for it, or
+ *  its role with its ordinal; null where it has neither. */
+function participantRole(p: Pick<ParticipantView, "slug" | "role_display_name" | "label">): string | null {
+  const ordinal = slugOrdinal(p.slug);
+  const bare = p.role_display_name?.trim() || null;
+  return p.label?.trim() || (bare && ordinal ? `${bare}-${ordinal}` : bare);
+}
+
 /**
- * The `-N` a duplicate slug carries: `eyes-2` → `2`, `eyes` → `null`
+ * The `-N` a duplicate slug carries:`eyes-2` → `2`, `eyes` → `null`
  * (rc3 **D20**).
  *
  * **Two participants of one role rendered identically**, character for
@@ -362,6 +367,33 @@ export function participantLabelIndex(
 }
 
 /**
+ * {@link participantLabelIndex} with no model in a name. A message is stored
+ * with its author and no model, and a label says the model that runs NOW: where
+ * the rows on the page do not show that it ran then too, a line is signed with
+ * this name instead (the twelfth look's X1).
+ */
+export function participantNameIndex(participants: readonly ParticipantView[]): Record<string, string> {
+  return Object.fromEntries(participants.map((p) => [p.slug, participantRole(p) ?? UNKNOWN_PARTICIPANT]));
+}
+
+/** bot-hq's word that a participant runs on another model from here on
+ *  (`participant_runtime.rs`). A change of effort says "now uses" too. */
+const MODEL_CHANGED = /^(\S+) now uses .+ \([^()]*\)\. Capabilities: /s;
+
+/** The last change of model of each participant in `messages`: its slug, and
+ *  the row that tells of it. What it said above that row came from another. */
+export function modelChanges(
+  messages: readonly { id: number; kind: string; content: string }[],
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const m of messages) {
+    const slug = m.kind === "system_notice" && MODEL_CHANGED.exec(m.content)?.[1];
+    if (slug) out[slug] = Math.max(m.id, out[slug] ?? m.id);
+  }
+  return out;
+}
+
+/**
  * Display name for an author slug or a slot key.
  *
  * Order matters: the roster wins over everything, so a participant is named by
@@ -404,13 +436,19 @@ export function participantSlugIndex(
   return out;
 }
 
-/** Hook form of {@link participantLabelIndex}, memoised on the roster. */
+/** Hook form of {@link participantLabelIndex}, memoised on the roster; `names`
+ *  are those with no model ({@link participantNameIndex}). */
 export function useParticipantLabels(sessionId: string) {
   const { participants } = useSessionParticipants(sessionId);
   const labels = useMemo(() => participantLabelIndex(participants), [participants]);
-  const hues = useMemo(() => participantHueIndex(participants), [participants]);
+  const names = useMemo(() => participantNameIndex(participants), [participants]);
+  const hues = useMemo(() => {
+    const byLabel = participantHueIndex(participants);
+    // The same colour under the name with no model.
+    return { ...Object.fromEntries(participants.map((p) => [names[p.slug], byLabel[participantLabel(p)]!])), ...byLabel };
+  }, [participants, names]);
   const slugs = useMemo(() => participantSlugIndex(participants), [participants]);
-  return { participants, labels, hues, slugs };
+  return { participants, labels, names, hues, slugs };
 }
 
 /**

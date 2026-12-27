@@ -81,7 +81,7 @@ export function WorkerDetail({
   /** Where the user answers its halt, when that is their move. */
   box?: ReactNode;
 }) {
-  const { labels } = useParticipantLabels(who.id);
+  const { labels, names } = useParticipantLabels(who.id);
   const runtimes = useRuntimes();
   const read = useTauriQuery<LastWordsView>("read_session_last_words", { sessionId: who.id });
   const root = useRef<HTMLDivElement>(null);
@@ -140,7 +140,8 @@ export function WorkerDetail({
       {said && (
         <section aria-label="Its last words">
           <small>
-            {label(said.slug!)}
+            {/* The model can have changed since: this read does not say. */}
+            {authorLabel(said.slug!, names)}
             {said.halt && " halted"} · <When at={said.at} age />
           </small>
           <Words text={said.text} />

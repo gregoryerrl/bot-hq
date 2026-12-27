@@ -35,7 +35,9 @@ const AT_END_PX = 80;
  */
 export function RadioChat({ station }: { station: Station }) {
   const sessionId = station.sessionId;
-  const { labels } = useParticipantLabels(sessionId);
+  // Its two reads hold no word of a change of model, so no line can be said to
+  // come from the one that runs now.
+  const { names } = useParticipantLabels(sessionId);
   const client = useQueryClient();
   // The earlier lines too, once the user asked for them.
   const [most, setMost] = useState(false);
@@ -64,7 +66,7 @@ export function RadioChat({ station }: { station: Station }) {
     (h) => !h.at_rest && !station.slugs.includes(h.declared_by) && h.declared_at !== station.halt?.declared_at,
   );
   const { rows, standing } = chat ? withHalt(withReleased(chat.rows, released, chat.cut), halt) : { rows: [], standing: null };
-  const by = (slug: string) => haltAuthor(slug, (s) => authorLabel(s, labels)) || "This Driver's session";
+  const by = (slug: string) => haltAuthor(slug, (s) => authorLabel(s, names)) || "This Driver's session";
   // The chat opens at its newest line and follows new ones, as the classic
   // chat does, until the user scrolls up to read; back at the end, it follows
   // again. What takes of the pane's height (the box under it as it grows, a
@@ -160,7 +162,7 @@ export function RadioChat({ station }: { station: Station }) {
             {r === chat?.gap && earlier("The Driver's lines before this")}
             <div className={cn("rl-msg", r.slug === null ? "rl-mine" : "rl-theirs")}>
               <small>
-                <b>{r.slug === null ? "You" : r.halt ? by(r.slug) : authorLabel(r.slug, labels)}</b>
+                <b>{r.slug === null ? "You" : r.halt ? by(r.slug) : authorLabel(r.slug, names)}</b>
                 {r.halt && ` ${r === standing ? station.haltWords : "halted"}`} · <When at={r.at} age />
                 {!!r.halt?.earlier && ` · and ${r.halt.earlier} earlier halt${r.halt.earlier === 1 ? "" : "s"}`}
               </small>

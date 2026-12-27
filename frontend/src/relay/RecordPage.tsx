@@ -79,7 +79,8 @@ const authorOf = (row: ChatRowWithBursts | undefined): string | null => {
 };
 
 function Lines({ sessionId, spot, first }: { sessionId: string; spot: RecordSpot; first: RecordLines }) {
-  const { labels, hues } = useParticipantLabels(sessionId);
+  // Rows newer than these can tell of a change of model: no name carries one.
+  const { names, hues } = useParticipantLabels(sessionId);
   const [shown, setShown] = useState(first);
   const { lines, older, newer } = shown;
   const [reading, setReading] = useState(false);
@@ -165,17 +166,17 @@ function Lines({ sessionId, spot, first }: { sessionId: string; spot: RecordSpot
               </p>
             )}
             {row.kind === "passes" ? (
-              <p className="rl-note">passed — {row.authors.map((a) => authorLabel(a, labels)).join(" · ")}</p>
+              <p className="rl-note">passed — {row.authors.map((a) => authorLabel(a, names)).join(" · ")}</p>
             ) : row.kind === "burst" ? (
               <>
-                {!grouped && <MessageHeader label={authorLabel(row.author, labels)} createdAt={row.firstAt} hues={hues} />}
+                {!grouped && <MessageHeader label={authorLabel(row.author, names)} createdAt={row.firstAt} hues={hues} />}
                 <ToolBurst burst={row} expanded={open.has(row.key)} onToggle={() => toggle(row.key)} />
               </>
             ) : (
               <ChatMessage
                 message={row.message}
                 groupedWithPrev={grouped}
-                authorLabel={authorLabel(row.message.author, labels)}
+                authorLabel={authorLabel(row.message.author, names)}
                 authorHues={hues}
               />
             )}

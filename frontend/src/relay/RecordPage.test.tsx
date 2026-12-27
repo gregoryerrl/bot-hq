@@ -30,11 +30,13 @@ const line = (id: number, content = `line ${id}`, over: Partial<AgentMessage> = 
 
 let around: (spot: RecordSpot) => RecordLines | Promise<RecordLines>;
 let tray: unknown[];
+let roster: unknown[];
 let closedAt: string | null;
 let scrolledTo: (Element | null)[];
 
 beforeEach(() => {
   tray = [];
+  roster = [];
   closedAt = null;
   around = () => ({ lines: [line(4), line(5), line(6)], older: false, newer: false });
   scrolledTo = [];
@@ -56,6 +58,7 @@ beforeEach(() => {
       };
     if (command === "read_record_around") return around(a["spot"] as RecordSpot);
     if (command === "list_session_tray") return tray;
+    if (command === "list_session_participants") return roster;
     if (command.startsWith("list_") || command === "session_doc_search" || command === "cl_index_search" || command === "get_session_messages") return [];
     return null;
   });
@@ -123,6 +126,16 @@ describe("a session's chat as a view of the record", () => {
     expect(marked()).toHaveTextContent(/The message you opened/);
     expect(document.querySelectorAll("[data-target]")).toHaveLength(1);
     expect(marked()).toHaveTextContent(/passed — .+ · .+/);
+  });
+
+  it("signs its lines with no model: rows newer than these can tell of a change", async () => {
+    roster = [{ id: 1, slug: "hands", role_display_name: "HANDS", model_display_name: "Model A", turn_position: 0, participation_mode: "active", enabled: true, color: null, label: null }];
+    around = () => ({ lines: [line(3, PASS_NOTICE), line(5)], older: false, newer: true });
+    await open("?at=5");
+    const pane = await record();
+    expect(await within(pane).findByText("HANDS")).toBeInTheDocument();
+    expect(within(pane).getByText(/^passed — /)).toHaveTextContent(/^passed — HANDS$/);
+    expect(pane).not.toHaveTextContent("Model A");
   });
 
   it("reads further on both sides, and keeps his place", async () => {
