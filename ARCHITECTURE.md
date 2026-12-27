@@ -3295,7 +3295,13 @@ three stays refused, and so does every form the check does not know.
   inspect code run inside an interpreter, pager or extension.
 - **Pushes past the hook** (`policy/push_check.rs`; same date). The push gate is
   a git hook, and a repository inside the session's folder has none of bot-hq's.
-  Before a line with a push runs, git is asked which hooks each push in it uses
+  A push through SSH cannot rely on a local hook. Under `push_gate: ask`
+  the card says it runs on another machine and binds no local commit or
+  ref. The SSH client starts from the session folder. A separate notice
+  tied to the command in the existing pin map must agree with the card and
+  the fresh classification at approval. Local pushes on the same line
+  still need their own repository checks.
+  Before a local push runs, git is asked which hooks it uses
   (`rev-parse --git-path hooks`, with the push's own `-C`, `--git-dir`, `-c` and
   `GIT_*`). bot-hq's is the managed, executable `pre-push` that names this data
   folder and whose program exists, in whatever project's repository: it asks with

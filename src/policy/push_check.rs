@@ -16,7 +16,7 @@
 //! the shell computes; one that `--recurse-submodules` makes in a submodule;
 //! what a repository's own configuration, or one in `GIT_CONFIG_*`, turns into a
 //! forced push; a hooks folder that an earlier command of the same line moves.
-//! A push that `ssh` makes on another machine is judged as if it ran here.
+//! A push through SSH has no local repository or trusted local push hook.
 //! `git send-pack` runs no hook in any repository and is not held. Nor is a
 //! hook told from bot-hq's that is written to look like it: one with its marker
 //! and its call as the first line that is no comment, with any file that exists
@@ -61,6 +61,15 @@ const HOOK_MUST_RUN: &str = "NOT RUN: bot-hq's push hook must run, and this comm
 /// ([`card_says_held`]).
 const HELD: &str = "whose push hook is not bot-hq's, so it is held for approval";
 
+pub(crate) const SSH_NOTICE: &str = "This push runs on another machine through SSH. Approval binds no local commit or ref";
+// A NUL cannot occur in a filesystem path. Keep this notice separate from
+// every local repository on the same card.
+pub(crate) const SSH_NOTICE_KEY: &str = "\0ssh-push";
+
+pub(crate) fn card_says_remote(card: &str, command: &str) -> bool {
+    card.split_once(&format!("`{command}`")).is_some_and(|(_, reason)| reason.starts_with(&format!("\n\n{SSH_NOTICE}")))
+}
+
 /// Whether a card's text says that `command` is held as a push. The reason
 /// stands behind the command, which can hold the same words.
 pub(crate) fn card_says_held(card: &str, command: &str) -> bool {
@@ -78,7 +87,7 @@ pub fn check(command: &str, place: &PushPlace) -> Option<PushVerdict> {
     judge(command, place, &mut Vec::new())
 }
 
-/// The repositories of the pushes for which `command` is held, by folder, each
+/// An SSH notice if held remotely, plus every local repository held, each
 /// with its [`repository_mark`]; empty when it is not held. `Err` is why no
 /// approval could stand for it: the line is refused, or git finds no repository
 /// in one of the folders.
@@ -89,9 +98,11 @@ pub fn held_places(command: &str, place: &PushPlace) -> Result<Vec<(String, Stri
         Some(PushVerdict::Refuse(why)) => return Err(why),
         Some(PushVerdict::Hold(_)) => {}
     }
-    folders
-        .iter()
-        .map(|folder| match repository_mark(folder, None) {
+    folders.iter().map(|where_| {
+        let HeldPlace::Local(folder) = where_ else {
+            return Ok((SSH_NOTICE_KEY.into(), "ssh".into()));
+        };
+        match repository_mark(folder, None) {
             Some(mark) => Ok((folder.display().to_string(), mark)),
             None => Err(format!(
                 "NOT RUN: git finds no repository in {}, where this push may run, so an approval could not say what it \
@@ -99,8 +110,8 @@ pub fn held_places(command: &str, place: &PushPlace) -> Result<Vec<(String, Stri
                  `cd <folder> && git push …`.",
                 folder.display()
             )),
-        })
-        .collect()
+        }
+    }).collect()
 }
 
 /// What tells the repository in `folder` from another one that lies there
@@ -171,8 +182,10 @@ fn git_says(folder: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8(out.stdout).ok()?.trim_end_matches(['\n', '\r']).to_string())
 }
 
-/// [`check`], with the folder of each push that is held.
-fn judge(command: &str, place: &PushPlace, held_in: &mut Vec<PathBuf>) -> Option<PushVerdict> {
+enum HeldPlace { Local(PathBuf), Ssh }
+
+/// [`check`], with the local folders and SSH notice for the held pushes.
+fn judge(command: &str, place: &PushPlace, held_in: &mut Vec<HeldPlace>) -> Option<PushVerdict> {
     judge_with(command, place, held_in, Push::runs_own_hook, same_folder)
 }
 
@@ -180,7 +193,7 @@ fn judge(command: &str, place: &PushPlace, held_in: &mut Vec<PathBuf>) -> Option
 fn judge_with(
     command: &str,
     place: &PushPlace,
-    held_in: &mut Vec<PathBuf>,
+    held_in: &mut Vec<HeldPlace>,
     own_hook: impl Fn(&Push, &Path, bool, &Path) -> bool,
     same: impl Fn(&Path, &Path) -> bool,
 ) -> Option<PushVerdict> {
@@ -193,6 +206,7 @@ fn judge_with(
     // `cp` may be anything on a line that makes a function or an alias.
     let redefines = ["()", "( )", "function", "alias"].iter().any(|made| command.contains(made));
     let mut held = None;
+    let mut remote = false;
     let pushes = runs.iter().enumerate().flat_map(|(at, run)| {
         Push::readings(run, &runs[..at], !redefines).into_iter().map(move |push| (at, run, push))
     });
@@ -206,6 +220,26 @@ fn judge_with(
         let Some(folders) = push.folders(run, &runs[..at], place.shell) else {
             return Some(PushVerdict::Refuse(WRITE_IT_OUT.to_string()));
         };
+        // No local repository can vouch for a hook on another machine.
+        // The client still starts in the session folder on approval.
+        if push.remote {
+            if push.skips_hook || !push.overrides.is_empty() {
+                return Some(PushVerdict::Refuse(HOOK_MUST_RUN.to_string()));
+            }
+            if let Some(forced) = push.forced.as_deref().filter(|_| no_force) {
+                return Some(PushVerdict::Refuse(format!(
+                    "NOT RUN: this push runs on another machine and {}. The session blocks force pushes.",
+                    forcing(forced)
+                )));
+            }
+            if asks {
+                if !(place.session)().is_some_and(|session| same(&session, place.shell)) {
+                    return Some(PushVerdict::Refuse("NOT RUN: issue the SSH command from the session folder so approval starts the client there.".into()));
+                }
+                remote = true;
+            }
+            continue;
+        }
         for folder in &folders {
             let asks_here = own_hook(&push, folder, true, place.data_dir);
             if push.skips_hook || !asks_here {
@@ -246,12 +280,17 @@ fn judge_with(
                      it with the folder written out: `cd {folder} && git push …`.{rest}"
                 )));
             }
-            held_in.push(push.place_in(folder));
+            held_in.push(HeldPlace::Local(push.place_in(folder)));
             held.get_or_insert_with(|| {
                 let forced = push.forced.as_deref().map(|word| format!("; {}", forcing(word))).unwrap_or_default();
                 format!("this push runs in {}, {HELD}{forced}", push.place_in(folder).display())
             });
         }
+    }
+    if remote {
+        held_in.push(HeldPlace::Ssh);
+        let local = held.map(|why| format!(". Also, {why}")).unwrap_or_default();
+        return Some(PushVerdict::Hold(format!("{SSH_NOTICE}{local}")));
     }
     held.map(PushVerdict::Hold)
 }
@@ -361,6 +400,7 @@ fn surely_before(step: &RunCommand, run: &RunCommand) -> bool {
 /// One `git push` as the line writes it.
 #[derive(Default)]
 struct Push {
+    remote: bool,
     /// `-C <folder>` and `env -C <folder>`, in their order; `None` in place of
     /// one the shell computes.
     moves: Vec<Option<PathBuf>>,
@@ -388,6 +428,19 @@ struct Settings {
 impl Settings {
     fn is_empty(&self) -> bool {
         self.args.is_empty() && self.env.is_empty()
+    }
+}
+
+// An unquoted SSH command may also be seen as words of its outer
+// wrapper. Only follow known wrapper positions, never a folder named ssh.
+fn starts_ssh(words: &[String]) -> bool {
+    let Some((first, mut args)) = words.split_first() else { return false };
+    let mut tool = first.rsplit('/').next().unwrap_or(first).to_string();
+    loop {
+        if tool == "ssh" { return true; }
+        let Some((inner, rest)) = super::read_only_rules::unwrap_wrapper(&tool, args) else { return false };
+        tool = inner;
+        args = rest;
     }
 }
 
@@ -428,6 +481,10 @@ impl Push {
             }
         }
         let mut push = Push::default();
+        push.remote = local_shells(run) > 0 || run.around.iter().any(|s| starts_ssh(&s.words))
+            || (git > 0 && starts_ssh(&std::iter::once(run.program.clone())
+                .chain(words[..git].iter().map(|w| w.text.clone())).collect::<Vec<_>>()));
+
         let mut rest = words[git..].iter();
         let verb = loop {
             let word = rest.next()?;
@@ -1015,8 +1072,6 @@ mod tests {
             "GIT_DIR=inner/.git sh -c 'GIT_DIR=.git git push'",
             "export GIT_DIR=inner/.git; GIT_DIR=.git sh -c 'git push'",
             "find . -name x -exec sh -c 'git push' \\;",
-            // Another machine inherits nothing.
-            "GIT_DIR=inner/.git ssh host 'git push'",
         ] {
             assert_eq!(at.judge(&asks(), command), None, "{command}");
         }
@@ -1085,6 +1140,29 @@ mod tests {
         for command in ["git -C tree push", "cd module && git push"] {
             held(at.judge(&asks(), command), command);
         }
+    }
+
+    #[test]
+    fn ssh_push_does_not_inherit_the_local_hook() {
+        let at = place();
+        for command in [
+            "ssh host 'git push'", "ssh host git push", "timeout 5 ssh host git push",
+            "GIT_DIR=inner/.git ssh host 'git push'", "ssh -p 22 host 'git push'", "ssh host 'cd sub && git push'",
+        ] {
+            let why = held(at.judge(&asks(), command), command);
+            assert!(why.contains("another machine") && why.contains("no local commit or ref"), "{why}");
+            assert!(!why.contains(&at.own.display().to_string()), "{why}");
+        }
+        for command in [
+            "ssh host 'git push --force'", "ssh host git push -f", "ssh host 'git push --no-verify'",
+            "ssh host 'git push' --force", "ssh host 'git push' --no-verify",
+            "ssh host 'git -c core.hooksPath=elsewhere push'",
+        ] {
+            refused(at.judge(&asks(), command), command);
+        }
+        refused(at.judge_from(&at.root, &asks(), "ssh host 'git push'"), "different local folder");
+        let auto = policy(PushGateMode::Auto, ForcePushMode::Blocked);
+        assert_eq!(at.judge(&auto, "ssh host 'git push'"), None);
     }
 
     #[test]

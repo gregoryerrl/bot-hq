@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**SSH push cards say where the push runs.** The card explains that approval binds no local commit or ref. A local push on the same line keeps its repository checks.
+
 **Read checks continue past punctuation.** An argument containing only spaces and symbols no longer hides a later write verb or SQL statement.
 
 **Option values no longer cut a command short.** When an option value looks like a shell or publishing tool, the reader also checks the remaining arguments for restricted operations, scripts and text to publish.

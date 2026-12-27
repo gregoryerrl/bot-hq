@@ -2146,7 +2146,14 @@ impl SignalingBridge {
             }
         };
         let marked = marked.map_err(|error| error.to_string())??;
-        Ok(marked.into_iter().map(|(folder, mark)| (folder, format!("{REPOSITORY_PIN}{mark}"))).collect())
+        Ok(marked.into_iter().map(|(folder, mark)| {
+            let pin = if folder == push_check::SSH_NOTICE_KEY {
+                format!("{REPOSITORY_PIN}ssh:{}", sha256_hex(command))
+            } else {
+                format!("{REPOSITORY_PIN}{mark}")
+            };
+            (folder, pin)
+        }).collect())
     }
 
     /// Why an approved push does not run: a repository it was parked for is not
@@ -2159,13 +2166,27 @@ impl SignalingBridge {
         command: &str,
         pinned_json: Option<&str>,
         needs_one: bool,
+        remote_notice: bool,
     ) -> Option<(String, String)> {
-        let pins: std::collections::BTreeMap<String, String> = all_pins(pinned_json);
+        let mut pins = all_pins(pinned_json);
+        let ssh = pins.remove(push_check::SSH_NOTICE_KEY);
         let places: Vec<(String, String)> = pins
             .into_iter()
             .filter_map(|(folder, pin)| Some((folder, pin.strip_prefix(REPOSITORY_PIN)?.to_string())))
             .collect();
-        let now = self.push_places(session_id, command).await;
+        let mut now = self.push_places(session_id, command).await;
+        // Neither a stale local-only card nor an absent notice can authorize
+        // a remote push. A notice never satisfies a local repository check.
+        let current = now.as_mut().ok().and_then(|marks| {
+            let index = marks.iter().position(|(key, _)| key == push_check::SSH_NOTICE_KEY)?;
+            Some(marks.swap_remove(index).1)
+        });
+        if remote_notice != ssh.is_some() || ssh != current {
+            return Some((
+                "NOT RUN: the SSH push does not match the remote notice on this card. Issue the command again for review.".into(),
+                "the SSH push notice is missing or changed".into(),
+            ));
+        }
         let unnamed = match &now {
             Ok(now) => (needs_one && places.is_empty()) || now.iter().any(|(folder, _)| !places.iter().any(|(named, _)| named == folder)),
             // With a card that names them, what moved is told below.
@@ -2346,7 +2367,12 @@ impl SignalingBridge {
                 format!("\n\n⚠ You REJECTED this identical command at {at}: \"{picked}\"")
             })
             .unwrap_or_default();
-        format!("Run gated command in this session's repo?\n\n`{command}`{why}{extra}{rejected}")
+        let question = if why.starts_with(&format!("\n\n{}", push_check::SSH_NOTICE)) {
+            "Start this SSH command from the session folder?"
+        } else {
+            "Run gated command in this session's repo?"
+        };
+        format!("{question}\n\n`{command}`{why}{extra}{rejected}")
     }
 
     /// What becomes of `command` for a push in it whose own hook would not
@@ -4562,6 +4588,40 @@ mod tests {
         git
     }
 
+    /// Exercise the card and the check immediately before execution. No
+    /// approval is issued and no SSH client is started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_push_card_separates_remote_notice_and_local_marks() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let git = second_repository(data.path(), repo.path());
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        let remote = "ssh host 'git push'";
+        let mixed = "git -C inner push && ssh host 'git push'";
+        for command in [remote, mixed] {
+            let card = bridge.gate_card_prompt("s1", command, "").await;
+            assert!(card.starts_with("Start this SSH"), "{card}");
+            assert!(card.contains("another machine") && card.contains("no local commit or ref"), "{card}");
+            let local = crate::policy::push_check::card_says_held(&card, command);
+            assert_eq!(local, command == mixed);
+            assert!(push_check::card_says_remote(&card, command));
+            let marks = bridge.push_places("s1", command).await.unwrap();
+            assert_eq!(marks.len(), if local { 2 } else { 1 });
+            let marked = serde_json::to_string(&marks.into_iter().collect::<std::collections::BTreeMap<_, _>>()).unwrap();
+            assert!(pins_of(Some(&marked)).is_empty());
+            assert!(bridge.moved_push_place("s1", command, Some(&marked), local, false).await.is_some());
+            assert!(bridge.moved_push_place("s1", command, None, false, false).await.is_some());
+            assert!(bridge.moved_push_place("s1", command, Some(&marked), local, true).await.is_none());
+            assert!(bridge.moved_push_place("s1", command, None, local, true).await.is_some());
+            if local {
+                git("inner", &["remote", "set-url", "origin", "../different"]);
+                assert!(bridge.moved_push_place("s1", command, Some(&marked), true, true).await.is_some());
+            }
+        }
+        assert!(storage.pending_gate_ids("s1").await.unwrap().is_empty());
+    }
+
     /// A push that no hook of bot-hq's would ask for waits for the user, an
     /// `auto_allow` on pushes or not, and approved it runs where it was written
     /// for. What no approval could mend is not parked at all.
@@ -4619,10 +4679,10 @@ mod tests {
         std::fs::rename(repo.path().join("inner"), repo.path().join("away-too")).unwrap();
         let pins = serde_json::json!({ place: "repository:none" }).to_string();
         for command in [command, "true && cd inner && git push"] {
-            assert!(bridge.moved_push_place("s1", command, Some(&pins), false).await.is_some(), "{command}");
-            assert!(bridge.moved_push_place("s1", command, None, false).await.is_some(), "{command}");
+            assert!(bridge.moved_push_place("s1", command, Some(&pins), false, false).await.is_some(), "{command}");
+            assert!(bridge.moved_push_place("s1", command, None, false, false).await.is_some(), "{command}");
         }
-        assert!(bridge.moved_push_place("s1", "echo a push", None, false).await.is_none());
+        assert!(bridge.moved_push_place("s1", "echo a push", None, false, false).await.is_none());
         std::fs::rename(repo.path().join("away-too"), repo.path().join("inner")).unwrap();
 
         // What the card was asked for counts, not what the check would say now:

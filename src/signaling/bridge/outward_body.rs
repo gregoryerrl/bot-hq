@@ -762,14 +762,18 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
                         }
                     }
                     "ssh" => {
-                        // `ssh [opts] host [command…]` — the remote command.
+                        // Keep the old reading, but never drop the remote
+                        // program's own options (such as a push's force flag).
                         let own = own_words(&args);
-                        let rest: Vec<&Word> = own.iter().filter(|w| !w.text.starts_with('-')).skip(1).collect();
-                        if rest.iter().any(|w| w.dynamic) {
-                            opaque = true;
-                        } else if !rest.is_empty() {
-                            let s = rest.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                            out.extend(chained_commands(&s, depth + 1, walk, &within(walk.last_chain, ShellKind::Remote)));
+                        let tail: Vec<_> = own.iter().skip_while(|w| w.text.starts_with('-')).skip(1).collect();
+                        let short: Vec<_> = tail.iter().copied().filter(|w| !w.text.starts_with('-')).collect();
+                        for rest in [&short, &tail].into_iter().take(if tail.len() == short.len() { 1 } else { 2 }) {
+                            if rest.iter().any(|w| w.dynamic) {
+                                opaque = true;
+                            } else if !rest.is_empty() {
+                                let s = rest.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+                                out.extend(chained_commands(&s, depth + 1, walk, &within(walk.last_chain, ShellKind::Remote)));
+                            }
                         }
                     }
                     _ => {}
