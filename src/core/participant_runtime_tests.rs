@@ -418,6 +418,29 @@ async fn decision_args(f: &Fixture, id: &str, picked: &str) -> serde_json::Value
     serde_json::json!({"action":"answer","choice_id":id,"picked":picked,"expected_choice_sha256":choice["result"]["sha256"],"confirm_stale":true})
 }
 
+/// A card is shown without the fields that hold nothing. Its `sha256` stays
+/// that of the whole row, which an answer names.
+#[tokio::test]
+async fn a_card_is_shown_without_its_empty_fields_and_answered_by_the_whole_rows_hash() {
+    use sha2::{Digest, Sha256};
+    let f = driver_fixture(false).await;
+    let s = &f.state.storage;
+    s.insert_tray_entry("s1", "plain", "hands", crate::storage::QuestionKind::Choice, "Next?", Some(&["Yes".into()]), None, None).await.unwrap();
+    let row = serde_json::to_value(s.get_tray_entry("plain").await.unwrap().unwrap()).unwrap();
+    let read = driver_rpc(&f.state, serde_json::json!({"action":"choice","choice_id":"plain"})).await.unwrap()["result"].clone();
+    let body = read["body"].as_str().unwrap();
+    let mut held = row.as_object().unwrap().clone();
+    held.retain(|_, value| !value.is_null());
+    assert!(held.len() < row.as_object().unwrap().len(), "the row has empty fields: {row}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap(), serde_json::Value::Object(held));
+    assert_eq!(read["total_bytes"], body.len());
+    let whole = serde_json::to_string(&s.get_tray_entry("plain").await.unwrap().unwrap()).unwrap();
+    assert_eq!(read["sha256"], format!("{:x}", Sha256::digest(whole.as_bytes())));
+    let answer = decision_args(&f, "plain", "Yes").await;
+    assert_eq!(driver_rpc(&f.state, answer).await.unwrap()["result"]["status"], "recorded");
+    f.end().await;
+}
+
 #[tokio::test]
 async fn a_late_controller_answer_names_the_withdrawal_without_answering() {
     let f = driver_fixture(false).await;

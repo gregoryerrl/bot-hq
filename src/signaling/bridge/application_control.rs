@@ -807,7 +807,10 @@ impl SignalingBridge {
                 use sha2::{Digest, Sha256};
                 // Of the row as it is: what the answer claim recomputes.
                 let sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
-                let body = super::account_mask::AccountMask::read(storage).await?.in_json(&body);
+                // Shown without the fields that hold nothing.
+                let mut shown = serde_json::to_value(&row)?;
+                shown.as_object_mut().context("a card is an object")?.retain(|_, value| !value.is_null());
+                let body = super::account_mask::AccountMask::read(storage).await?.in_json(&shown.to_string());
                 anyhow::ensure!(
                     offset_bytes <= body.len() && body.is_char_boundary(offset_bytes),
                     "offset_bytes must be a UTF-8 boundary in this choice"

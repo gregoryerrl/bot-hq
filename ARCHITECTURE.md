@@ -1946,6 +1946,10 @@ card retired it. A different command by itself does not withdraw another
 card. A late controller answer reports the withdrawal, replacement or
 earlier answer and its decider where known. Older rows can lack these facts.
 
+**A card read with `choice`** is the row without its fields that are null; an
+absent field holds nothing. `total_bytes` and the offsets are of that text, and
+`sha256` is of the row as it is, which an answer names.
+
 **A card that a finding withdrew**, read with `choice` (`explain_tray_row`): the
 line that the withdrawal left in the channel says which finding did it, also one
 that names no gate, and `review.finding` carries that one with who filed it, when
