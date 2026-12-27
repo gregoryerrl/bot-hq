@@ -1966,8 +1966,8 @@ adds its address to a list that only grows (`Storage::note_account_address`, one
 (`keep_recorded_addresses`, also run by every write that clears or replaces
 one, which fails when it does), and an address that cannot be added is left out of
 the notices. The addresses are read again after a call; while they can't be, its
-answer is held back and only says whether the request went through. The pages of a halt, a document, a card and a history, and the parts of a document, are cut from the masked
-text, so their offsets and `total_bytes` are that text's. A history's bodies are
+answer is held back and only says whether the request went through. The pages of a halt, a document, a card and a history, the parts of a document and the start of an event's text are cut from the masked
+text and not masked again, so their offsets and `total_bytes` are that text's. A history's bodies are
 read whole for it, their sizes first, up to 8 MiB in one answer; one beyond that is
 left out by name (`body_left_out`). `session_history`, a session's read of its own,
 masks nothing. A card's `sha256` is
@@ -1977,7 +1977,7 @@ what the user sees are not. A card, and a string that is a JSON array or object,
 is masked by what the strings in it say (`in_json`), not by its letters, where
 the `n` of a line break reads as part of a name; a piece of such a text, as a
 preview can be, still is read by its letters. When an address
-is recorded while a card or a history is read, the read is refused and says to read it again. Two edges: a short form (a line of `since`, a
+is recorded while a card, a history, a document or a page of events is read, the read is refused and says to read it again. Two edges: a short form (a line of `since`, a
 preview) that ends inside an address's name, before the `@`, shows that piece,
 and a text that begins with an address whose name is the end of a recorded one
 (same domain) is masked too. The window shows what it showed. The app log

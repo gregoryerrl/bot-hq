@@ -140,7 +140,7 @@ pub(super) fn masked(result: Result<Value>, mask: Result<AccountMask>) -> Result
 }
 
 /// [`masked`] for pages cut from a text that `before` masked whole, by what its
-/// strings say when it is JSON: `of` a card, a history or a document. Such a page read by
+/// strings say when it is JSON: `of` a card, a history, a document or events. Such a page read by
 /// its letters would lose some of its escapes, so it is left as it is; with
 /// another list of addresses by now the text is to be read again.
 pub(super) fn masked_pages(mut result: Result<Value>, before: &AccountMask, after: Result<AccountMask>, of: &str) -> Result<Value> {
@@ -157,12 +157,13 @@ pub(super) fn masked_pages(mut result: Result<Value>, before: &AccountMask, afte
 }
 
 /// A reply's pages: a card's body or a document's, that of each record of a
-/// history, and the lines a search of a document found.
+/// history, the lines a search of a document found, and the text of an event.
 fn bodies(reply: &mut Value) -> Vec<&mut Value> {
     let mut found = Vec::new();
     for (field, value) in reply.get_mut("result").and_then(Value::as_object_mut).into_iter().flatten() {
         match field.as_str() {
             "body" => found.push(value),
+            "events" | "markers" => found.extend(value.as_array_mut().into_iter().flatten().filter_map(|event| event.get_mut("detail"))),
             "records" => found.extend(value.as_array_mut().into_iter().flatten().filter_map(|record| record.get_mut("body"))),
             "matches" => found.extend(value.as_array_mut().into_iter().flatten().filter_map(|line| line.get_mut("text"))),
             _ => {}
@@ -303,6 +304,8 @@ mod tests {
         assert_eq!(shown, json!({"result": {"body": page, "notes": [MASK]}}));
         let history = |author: &str| json!({"result": {"records": [{"author": author, "body": page}, {"author": "a", "body": "b"}], "note": "n"}});
         assert_eq!(masked_pages(Ok(history("name@example.com")), &before, Ok(list(&["name@example.com"])), "history").unwrap(), history(MASK));
+        let events = |ref_id: &str| json!({"result": {"events": [{"ref_id": ref_id, "detail": page}, {"detail": null}], "markers": [{"detail": page}]}});
+        assert_eq!(masked_pages(Ok(events("name@example.com")), &before, Ok(list(&["name@example.com"])), "page of events").unwrap(), events(MASK));
         let refused = masked_pages(reply(), &before, Ok(list(&["other@example.com", "name@example.com"])), "card").unwrap_err().to_string();
         assert!(refused.contains("read the card again") && !refused.contains('@'), "{refused}");
         assert!(masked_pages(reply(), &before, Err(anyhow::anyhow!("disk I/O error")), "card").is_err());

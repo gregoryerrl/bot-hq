@@ -382,6 +382,7 @@ impl SignalingBridge {
             AppControlRequest::Choice { .. } => Some("card"),
             AppControlRequest::History { .. } => Some("history"),
             AppControlRequest::Document { .. } => Some("document"),
+            AppControlRequest::Events { .. } => Some("page of events"),
             _ => None,
         };
         // Boxed: a request's futures stay out of this frame.
@@ -1265,6 +1266,24 @@ mod tests {
                 let text = shown["detail"].as_str().unwrap().trim_start_matches('x').trim_end_matches('y').trim();
                 assert!("[address]".starts_with(text), "{kind}, {before} bytes before the cut: {text}");
             }
+        }
+    }
+
+    /// The start of a text that is JSON is shown as the mask of the whole left
+    /// it: by its letters, `\n` and another's address would read as a known one
+    /// and the escape would be gone.
+    #[tokio::test]
+    async fn the_start_of_an_events_json_text_keeps_its_escapes() {
+        use crate::storage::{NewControlEvent, EVENT_DETAIL_BYTES};
+        let r = super::super::control_conditions::tests::rig().await;
+        r.storage.note_account_address("name@example.com").await.unwrap();
+        for (kind, rest) in [("halt_declared", 500), ("message", 30_000)] {
+            let detail = json!({"a": "asked\name@example.com, then name@example.com", "z": "y".repeat(rest)}).to_string();
+            let row = NewControlEvent { session_id: "t".into(), kind: kind.into(), detail: Some(detail.clone()), ..Default::default() };
+            let id = r.storage.insert_control_event(&row).await.unwrap();
+            let page = asked(&r, json!({"action": "events", "since_id": id - 1, "limit": 1})).await.unwrap();
+            let expected = detail.replace("then name@example.com", "then [address]");
+            assert_eq!(page["events"][0]["detail"], expected[..EVENT_DETAIL_BYTES], "{kind}");
         }
     }
 
