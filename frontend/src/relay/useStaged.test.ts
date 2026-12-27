@@ -35,7 +35,7 @@ const two = async (first = "s-1", second = "s-1") => {
   const box = renderHook(() => useStaged(first), { wrapper }).result;
   const card = renderHook(() => useStaged(second), { wrapper }).result;
   await waitFor(() => expect(box.current.known && card.current.known).toBe(true));
-  return { box, card };
+  return { box, card, client };
 };
 const pick = { choice_id: "c-1", picked: "Yes" };
 
@@ -44,6 +44,32 @@ it("stages a message and an answer that come at the same moment, both", async ()
   const ends = await act(() => Promise.allSettled([box.current.stage("Stop that.", []), card.current.stage("", [pick])]));
   expect(ends.map((e) => e.status)).toEqual(["fulfilled", "fulfilled"]);
   expect(slots["s-1"]).toEqual({ text: "Stop that.", picks: [pick] });
+});
+
+it("does not let a slower read restore a withdrawn answer", async () => {
+  const old = { text: "", picks: [pick] };
+  slots["s-1"] = old;
+  const { card, client } = await two();
+  const key = ["get_staged_response", { sessionId: "s-1" }];
+  let finish = () => {};
+  vi.mocked(invoke).mockImplementationOnce(() => new Promise((done) => (finish = () => done(old))));
+  const refresh = client.invalidateQueries({ queryKey: key });
+  await act(() => expect(card.current.takeBack("c-1")).resolves.toBe("Yes"));
+  await act(async () => { finish(); await refresh; });
+  expect(client.getQueryData(key)).toBeNull();
+  expect(slots["s-1"]).toBeNull();
+});
+
+it("shows a changed pick and waits for a fresh take-back", async () => {
+  slots["s-1"] = { text: "", picks: [pick] };
+  const { card } = await two();
+  const changed = { text: "", picks: [{ ...pick, picked: "No" }] };
+  slots["s-1"] = changed;
+  await act(() => expect(card.current.takeBack("c-1")).rejects.toThrow("what is staged has changed"));
+  expect(slots["s-1"]).toBe(changed);
+  await waitFor(() => expect(card.current.staged).toEqual(changed));
+  await act(() => expect(card.current.takeBack("c-1")).resolves.toBe("No"));
+  expect(slots["s-1"]).toBeNull();
 });
 
 it("takes back an empty option by its choice id", async () => {

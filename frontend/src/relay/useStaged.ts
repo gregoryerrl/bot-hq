@@ -55,6 +55,12 @@ export function useStaged(sessionId: string) {
   // Read again before each change: the session's own page can have filled the
   // slot since, or the turn's end delivered it.
   const inSlot = () => invoke<StagedResponseView | null>("get_staged_response", { sessionId });
+  // An earlier background read must not overwrite a newer slot or undo a
+  // confirmed take-back when it completes.
+  const publish = async (slot: StagedResponseView | null) => {
+    await queryClient.cancelQueries({ queryKey: key });
+    queryClient.setQueryData(key, slot);
+  };
   // The backend refuses the change when the slot is not as it was read any
   // more: a delivery in between would be sent twice, or handed back as unsent.
   const change = async (command: string, to: object, held: StagedResponseView | null) => {
@@ -70,7 +76,7 @@ export function useStaged(sessionId: string) {
   // still sees staged when the picks change, and would stage a delivered
   // message anew. A change that waits its turn begins after both.
   const show = async (empty: boolean, dropPicks: () => void) => {
-    if (empty) queryClient.setQueryData(key, null);
+    if (empty) await publish(null);
     // A refetch already updates the cache. On failure its data can be the
     // old slot. Writing that back would mark a stale answer as confirmed.
     else await read.refetch();
@@ -95,7 +101,7 @@ export function useStaged(sessionId: string) {
         }
         const now = await inSlot();
         if (now && ((text && now.text.trim()) || picks.some((p) => now.picks.some((q) => q.choice_id === p.choice_id)))) {
-          queryClient.setQueryData(key, now);
+          await publish(now);
           throw new Error(`${text ? "a message" : "an answer to this card"} is staged already`);
         }
         const slot = { text: text || (now?.text ?? ""), picks: [...(now?.picks ?? []), ...picks] };
@@ -115,14 +121,16 @@ export function useStaged(sessionId: string) {
         // Delivered a moment ago, it must not come back as if it was not sent.
         // A choice can have an empty option. Only a message must have text.
         if (!now || words === undefined || (choiceId === null && !words)) {
-          queryClient.setQueryData(key, now);
+          await publish(now);
           throw new Error("it was delivered already");
         }
-        // The message this hook's page shows, which the user pressed on, can be
-        // delivered and another staged before this change has its turn.
+        // A change to a different pick does not replace this card's answer.
         const shown = read.data;
-        if (choiceId === null && (shown?.text !== now.text || (shown.id ?? null) !== (now.id ?? null))) {
-          queryClient.setQueryData(key, now);
+        const changed = choiceId === null
+          ? shown?.text !== now.text || (shown.id ?? null) !== (now.id ?? null)
+          : shown?.picks.find((p) => p.choice_id === choiceId)?.picked !== words;
+        if (changed) {
+          await publish(now);
           throw new Error("what is staged has changed");
         }
         const left = choiceId === null ? { ...now, text: "" } : { ...now, picks: now.picks.filter((p) => p.choice_id !== choiceId) };
@@ -131,7 +139,7 @@ export function useStaged(sessionId: string) {
         let there = false;
         if (choiceId === null) {
           // Every reader sees which response it is before it goes.
-          queryClient.setQueryData(key, now);
+          await publish(now);
           move(sessionId, now.id ?? null);
         }
         try {

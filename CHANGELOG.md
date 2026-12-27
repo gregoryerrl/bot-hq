@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Take it back checks the answer you saw.** If the pick changed, Relay
+shows the new answer and waits for another click. An earlier read can
+no longer bring a withdrawn answer back.
+
 **The radio leaves more room for Chat.** A quiet status shares the
 heading. Warnings keep their own line. The tuned station drops the
 preview when Chat shows the same message. Other stations keep their
