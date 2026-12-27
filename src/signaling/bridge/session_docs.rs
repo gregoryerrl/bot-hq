@@ -558,6 +558,12 @@ async fn codoc_noticed_this_run(
 /// The writer a user's save in the doc's tab is stamped with (0094).
 pub const USER_WRITER: &str = "user";
 
+enum ActionMark {
+    Keep,
+    Add,
+    Retire,
+}
+
 /// What a participant has seen of a session doc (feedback #102): the version,
 /// and how many leading lines of it were read in ranges — `usize::MAX` once it
 /// has been seen whole.
@@ -710,7 +716,7 @@ impl SignalingBridge {
         phase: Option<&str>,
         append: bool,
     ) -> Result<(i64, Option<String>)> {
-        self.write_doc(session_id, writer, slug, body, phase, append, false).await.map(|(id, previous, _)| (id, previous))
+        self.write_doc(session_id, writer, slug, body, phase, append, ActionMark::Keep).await.map(|(id, previous, _)| (id, previous))
     }
 
     /// The same, taking the FOR YOU mark off in the step that stores the body
@@ -724,7 +730,13 @@ impl SignalingBridge {
         phase: Option<&str>,
         append: bool,
     ) -> Result<(i64, Option<String>, bool)> {
-        self.write_doc(session_id, writer, slug, body, phase, append, true).await
+        self.write_doc(session_id, writer, slug, body, phase, append, ActionMark::Retire).await
+    }
+
+    pub(crate) async fn session_doc_write_for_user(
+        &self, session: &str, writer: &str, slug: &str, body: &str, append: bool,
+    ) -> Result<(i64, Option<String>, bool)> {
+        self.write_doc(session, writer, slug, body, None, append, ActionMark::Add).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -736,8 +748,10 @@ impl SignalingBridge {
         body: &str,
         phase: Option<&str>,
         append: bool,
-        retire: bool,
+        mark: ActionMark,
     ) -> Result<(i64, Option<String>, bool)> {
+        let retire = matches!(mark, ActionMark::Retire);
+        let require_custom = matches!(mark, ActionMark::Add);
         // **F10: what an AGENT writes is redacted, before anything else sees it**
         // — before an append composes `{prev}` + new (so a prefix the user
         // typed into a custom doc stays as written) and before the archive
@@ -752,7 +766,7 @@ impl SignalingBridge {
             let seen = self.doc_seen_version(session_id, writer, key).await;
             self.reached("before document append");
             let (before, written, retired) = storage
-                .append_session_document(session_id, key, body, phase, writer, retire.then_some(USER_WRITER))
+                .append_session_document(session_id, key, body, phase, writer, retire.then_some(USER_WRITER), require_custom)
                 .await?;
             // An append is no whole read. Only carry a view of the version
             // we actually appended to, never of a later concurrent write.
@@ -783,6 +797,8 @@ impl SignalingBridge {
             let key = effective_slug(slug, phase);
             let current = storage.session_document_by_slug(session_id, key).await?;
             let phase = phase.or_else(|| current.as_ref()?.phase.as_deref());
+            // replace_document_if_current checks the phase again under the writer lock.
+            anyhow::ensure!(!require_custom || phase.is_none(), "user_action requires an untagged doc");
             if !writer.is_empty() {
                 if let Some(current) = &current {
                     if let Some(refusal) = self.replace_refusal(session_id, writer, key, current).await {

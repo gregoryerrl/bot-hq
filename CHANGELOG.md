@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**FOR YOU is limited to custom documents.** Marking a phase document now fails before it changes the text, even if the writer omits the phase.
+
 **Session previews show the latest update.** Quickview compares the last message with the current halt, shows how long ago it happened and includes scheduled wake times. In Relay it also shows when a watch will wake a resting Driver.
 
 **Taking a message back keeps its staged answers.** Even after a window reload, you can edit the message while its answers stay queued for delivery.

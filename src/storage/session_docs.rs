@@ -100,9 +100,10 @@ impl Storage {
 
     /// Use the stored prefix at the write itself. The two versions are for
     /// the seen guard only: never mark a prefix that arrived meanwhile as read.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn append_session_document(
         &self, session: &str, slug: &str, body: &str, phase: Option<&str>,
-        writer: &str, retire_for: Option<&str>,
+        writer: &str, retire_for: Option<&str>, require_custom: bool,
     ) -> Result<(Option<SessionDocument>, SessionDocument, bool)> {
         let mut tx = self.fenced_writer().await?;
         if let Some(user) = retire_for {
@@ -113,6 +114,10 @@ impl Storage {
         let previous = sqlx::query_as::<_, SessionDocument>(&format!(
             "SELECT {DOCUMENT_COLUMNS} FROM session_documents WHERE session_id = ? AND slug = ?"
         )).bind(session).bind(slug).fetch_optional(&mut *tx).await?;
+        if require_custom {
+            anyhow::ensure!(phase.is_none() && previous.as_ref().is_none_or(|d| d.phase.is_none()),
+                "user_action requires an untagged doc");
+        }
         let now = now_utc();
         let written = sqlx::query_as::<_, SessionDocument>(&format!(
             "INSERT INTO session_documents (session_id, slug, body, created_at, updated_at, phase, last_writer) \

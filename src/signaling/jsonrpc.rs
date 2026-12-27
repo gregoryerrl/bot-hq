@@ -1768,10 +1768,11 @@ async fn call_tool(
                     ));
                 }
                 Some(crate::storage::DOC_KIND_USER_ACTION) => {
-                    if phase.is_some() {
+                    if phase.is_some() || crate::storage::phase_doc_slug(&slug).is_some()
+                        || crate::storage::reviewer_codoc_phase(&slug).is_some() {
                         return Err(JsonRpcError::new(
                             JsonRpcError::INVALID_PARAMS,
-                            "kind: \"user_action\" is for an untagged doc — give no phase; the action \
+                            "kind: \"user_action\" is for an untagged doc — use a custom name and give no phase; the action \
                              item is a custom document the user acts on, not the phase's narrative",
                         ));
                     }
@@ -1839,6 +1840,8 @@ async fn call_tool(
                     let (session, writer, phase) = (&caller.session_id, &caller.agent, phase.as_deref());
                     let written = if retire {
                         bridge.session_doc_write_and_retire(session, writer, &slug, &body, phase, append).await
+                    } else if user_action {
+                        bridge.session_doc_write_for_user(session, writer, &slug, &body, append).await
                     } else {
                         bridge.session_doc_write_as(session, writer, &slug, &body, phase, append).await.map(|(id, previous)| (id, previous, false))
                     };
@@ -7338,6 +7341,30 @@ mod tests {
         assert!(err.message.contains("untagged doc"), "{}", err.message);
         let err = write(json!({"slug": "d", "body": "x", "kind": "reviewed"})).await.unwrap_err();
         assert!(err.message.contains("the one kind is 'user_action'"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn action_mark_refuses_phase_before_writing_any_text() {
+        let (bridge, s) = two_role_session().await;
+        for slug in ["plan", "legacy", "plan-eyes"] {
+            let writer = if slug == "plan-eyes" { "eyes" } else { "hands" };
+            s.write_session_document("s1", slug, "original", Some("plan"), Some(writer)).await.unwrap();
+        }
+        for slug in ["legacy", "plan", "plan-eyes", "verify"] {
+            let before = s.session_document_by_slug("s1", slug).await.unwrap();
+            for mode in ["append", "replace"] {
+                for who in [caller(), eyes_caller()] {
+                    let args = json!({"slug":slug,"body":"changed","mode":mode,"kind":"user_action"});
+                    let result = tool(&bridge, who, "session_doc_write", args).await;
+                    let after = s.session_document_by_slug("s1", slug).await.unwrap();
+                    assert_eq!(after.as_ref().map(|d| &d.body), before.as_ref().map(|d| &d.body), "{slug} {mode}");
+                    assert!(s.session_document_archive_slots("s1", slug).await.unwrap().is_empty());
+                    let err = result.unwrap_err();
+                    assert_eq!(err.code, JsonRpcError::INVALID_PARAMS);
+                    assert!(err.message.contains("untagged doc"), "{}", err.message);
+                }
+            }
+        }
     }
 
     async fn settled_draft() -> (Arc<SignalingBridge>, crate::storage::Storage, i64, i64) {
