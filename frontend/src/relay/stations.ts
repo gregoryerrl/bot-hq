@@ -44,6 +44,8 @@ export interface Station {
   line: string;
   /** When the Driver last said something itself: a text, or a halt's reason. */
   saidAt: string | null;
+  /** Which Driver message supplies the preview, if any. */
+  previewId?: number;
   /** The halt the backend records for it, if any. */
   halt: OpenSessionHalt | null;
   /** That halt as every Relay surface says it (`lib/standing.ts`), and when a
@@ -251,6 +253,7 @@ export function stations(input: {
             wakes,
           ),
           saidAt: said?.at ?? null,
+          previewId: said?.id,
           halt,
           resumesItself: !paused(c.session_id) && !!(wakes || timed),
           haltWords: stands && wakes ? `${stands}, ${wakesWords(wakes, now)}` : stands,

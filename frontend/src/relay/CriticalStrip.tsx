@@ -10,11 +10,9 @@ const STEP_LABEL: Record<CriticalStep["kind"], string> = {
   session: "Open the session",
 };
 
-/** What is critical, at the top of the Driver radio: one line of one height,
- *  also when there is nothing, and the whole list over what stands below it
- *  while the user holds it open. So what comes or goes here moves nothing, an
- *  open card's buttons least of all. `onGo` tunes the radio to a card or a
- *  Driver. */
+/** A quiet status shares the radio's heading. A warning gets its own
+ *  line. The expanded list overlays the stations. `onGo` tunes the radio
+ *  to a card or a Driver. */
 export function CriticalStrip({ critical, onGo }: { critical: Critical; onGo: (step: CriticalStep) => void }) {
   const { rows, unread } = critical;
   const [open, setOpen] = useState(false);

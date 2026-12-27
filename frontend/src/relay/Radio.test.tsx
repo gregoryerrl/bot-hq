@@ -465,6 +465,23 @@ describe("the Driver radio", () => {
     expect(radio().getByRole("button", { name: /^alpha\s*alpha at night/ })).toHaveAttribute("aria-pressed", "true");
   });
 
+  it("shares the quiet heading and omits only the preview repeated in the visible chat", async () => {
+    messages = [msg(7, "driver", "text", "Check the weekly totals.")];
+    controllers = [{ session_id: "s-drv", slugs: ["driver"], last: messages }];
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    const chat = within(await radio().findByLabelText("Chat with this Driver"));
+    await chat.findByText("Check the weekly totals.");
+    await waitFor(() => expect(station).not.toHaveTextContent("Check the weekly totals."));
+    expect(station).toHaveTextContent("2 open cards");
+    expect(station).toHaveTextContent("last said");
+    const quiet = radio().getByRole("button", { name: "Nothing critical" }).closest(".rl-radiohead");
+    expect(quiet).toHaveClass("rl-quiet");
+    expect(quiet).toHaveTextContent("Driver radio");
+    fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+    expect(station).toHaveTextContent("Check the weekly totals.");
+  });
+
   it("says in words what the rings mean, and how old its line is", async () => {
     runtime = [
       { session_id: "s-drv", activity: "busy", slot0_busy: true, slot1_busy: false, busy_slots: ["driver"], slot0_health: null, slot1_health: null, attention: null },

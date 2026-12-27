@@ -82,6 +82,8 @@ const stationName = (s: Station) => (s.project === null ? s.title : projectName(
 export function Radio({ onTuned }: { onTuned?: (project: string | null) => void }) {
   const desk = useDesk();
   const critical = useCritical(desk);
+  const quiet = !critical.pending && !critical.rows.length && !critical.unread.length;
+  const [previewInChat, setPreviewInChat] = useState<string | null>(null);
   const { state, stood, list, rest, docs, working, now } = useStations(desk);
   const { tuned, pane, title, lost, cardId, spread, wanted } = useRadio();
   // The document a tile's link asked for, open in the Docs pane.
@@ -145,7 +147,18 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
   }, [at, folded, order]);
   /** How a station the user is not tuned to stands, in a few words; `null`
    *  where nothing of it does. */
-  const stands = (s: Station) => (s.state === "paused" ? "paused" : working(s.sessionId) ? "working now" : s.haltWords);
+  const stands = (s: Station) => {
+    const active = s.state === "paused" ? "paused" : working(s.sessionId) ? "working now" : null;
+    if (s.halt?.wake_at && wakesLater(s.halt, now)) {
+      const wake = s.resumesItself ? "wakes" : "wake set for";
+      return `${active ?? "halted"} · ${wake} ${formatShort(s.halt.wake_at, now)}`;
+    }
+    if (active) return active;
+    // The full explanation is in Standing. A free-form reason cannot fit
+    // the single status line of another station.
+    if (s.halt?.driver?.cannot_be_woken) return "its Driver cannot be woken";
+    return s.haltWords;
+  };
   const failed =
     state.state === "failed"
       ? `No answer from ${state.what.join(", ")}: the stations are ${stood ? "shown as they last stood" : "not shown"}.`
@@ -201,16 +214,16 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
   };
   return (
     <>
-      <CriticalStrip critical={critical} onGo={go} />
+      <div className={cn("rl-radiohead", quiet && "rl-quiet")}>
+        <h2 className="rl-radiotitle"><Icon name="signal" /> Driver radio</h2>
+        <CriticalStrip critical={critical} onGo={go} />
+      </div>
       <div className="rl-standing" aria-label="Standing lines" ref={standing}>
-        <h2 className="rl-radiotitle">
-          <Icon name="signal" /> Driver radio
-          {folded && (
-            <button type="button" className="rl-soft" onClick={showStations}>
-              Show the {places.length === 1 ? "station" : `${places.length} stations`}
-            </button>
-          )}
-        </h2>
+        {folded && (
+          <button type="button" className="rl-soft" onClick={showStations}>
+            Show the {places.length === 1 ? "station" : `${places.length} stations`}
+          </button>
+        )}
         {state.state === "loading" && !stood && <p className="rl-empty">Tuning in…</p>}
         {failed && (
           <p className="rl-alert" role="alert">
@@ -246,7 +259,9 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
                 />
                 {s === place ? (
                   <>
-                    <PlaceLine place={s} />
+                    {previewInChat === s.sessionId && pane === "chat" ? (
+                      <ChatStatus station={s} />
+                    ) : <PlaceLine place={s} />}
                     {/* What the two rings mean, in words. */}
                     <small className="rl-ringwords">
                       {working(s.sessionId) && <b>working now · </b>}
@@ -327,6 +342,7 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
             picked,
             above: `${above}`,
           }}
+          onPreview={setPreviewInChat}
           panes={setPanes}
           docs={docs}
           link={link}
@@ -367,6 +383,20 @@ function PlaceLine({ place }: { place: Station | Undriven }) {
     <small>
       {cards && <b className="rl-linecards">{cards}</b>}
       {rest}
+    </small>
+  );
+}
+
+/** The preview is already in Chat. Cards, Pause and wake remain visible. */
+function ChatStatus({ station }: { station: Station }) {
+  const [cards] = lineParts(station);
+  const state = [station.state === "paused" && "Paused", station.haltWords].filter(Boolean).join(" · ");
+  if (!cards && !state) return null;
+  return (
+    <small className="rl-chatstatus">
+      {cards && <b className="rl-linecards">{cards}</b>}
+      {cards && state && " · "}
+      {state}
     </small>
   );
 }
@@ -443,6 +473,7 @@ function Tuned({
   place,
   station,
   pane: asked,
+  onPreview,
   onPane,
   card,
   docs,
@@ -457,6 +488,7 @@ function Tuned({
   station: Station | null;
   pane: Pane;
   onPane: (p: Pane) => void;
+  onPreview: (id: string | null) => void;
   card: OpenCard;
   docs: StationDocsRead;
   /** The document a tile's link asked for. */
@@ -532,7 +564,7 @@ function Tuned({
           <StationDocs key={link?.nth} docs={mine} read={docs} opened={link?.doc ?? null} above={card.above + takenLayout} />
         </div>
       )}
-      {station && pane === "chat" && <RadioChat station={station} />}
+      {station && pane === "chat" && <RadioChat station={station} onPreview={onPreview} />}
       {station && pane === "log" && <RadioLog station={station} />}
       {station && pane === "watches" && <RadioWatches station={station} />}
       {pane === "control" && (station ? (

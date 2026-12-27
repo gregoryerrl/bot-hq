@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**The radio leaves more room for Chat.** A quiet status shares the
+heading. Warnings keep their own line. The tuned station drops the
+preview when Chat shows the same message. Other stations keep their
+height when a wake time or activity changes.
+
 **A delivered message stays protected if its confirmation fails.**
 Both interfaces retry twice. If needed, **Check again** repeats the full
 delivery check, as does the next resync. The composer blocks a second

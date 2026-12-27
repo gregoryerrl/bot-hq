@@ -482,10 +482,14 @@
 /* ---- the Driver radio ---- */
 /* The tuned station's pane has the most of the radio's height: more stations
    than fit above it scroll, the tuned one in view (`Radio.tsx`). */
-.relay .rl-standing { flex: none; max-height: 40%; overflow-y: auto; overflow-x: hidden; padding: 12px 17px 3px; }
-.relay .rl-radiotitle { display: flex; align-items: center; gap: 8px; margin: 0 3px 9px; font-size: 18px; line-height: 1.2; font-weight: 700; letter-spacing: -0.55px; color: var(--ink); }
+.relay .rl-standing { flex: none; max-height: 40%; overflow-y: auto; overflow-x: hidden; padding: 4px 14px 0; }
+.relay .rl-radiotitle { display: flex; align-items: center; gap: 8px; margin: 9px 16px; font-size: 17px; line-height: 1.2; font-weight: 700; letter-spacing: -0.55px; color: var(--ink); }
 .relay .rl-radiotitle .rl-icon { color: var(--grape); width: 20px; height: 20px; }
-.relay .rl-radiotitle .rl-soft { margin-left: auto; padding: 3px 9px; font-size: 12px; letter-spacing: 0; }
+.relay .rl-radiohead { flex: none; }
+.relay .rl-radiohead.rl-quiet { display: flex; align-items: center; justify-content: space-between; }
+.relay .rl-quiet .rl-critical { border: 0; }
+.relay .rl-quiet .rl-crithead { height: auto; }
+.relay .rl-standing > .rl-soft { display: block; margin: 0 0 6px auto; padding: 3px 9px; font-size: 12px; letter-spacing: 0; }
 .relay .rl-station { position: relative; margin-bottom: 6px; padding: 8px 12px 6px; border: 1px solid var(--line); border-radius: 13px; }
 .relay .rl-station.rl-tunedst { background: var(--selected); border-color: var(--accent-line); box-shadow: 0 0 0 1px var(--accent-line); }
 .relay .rl-station.rl-busy { box-shadow: 0 0 0 1px var(--driver); }
@@ -503,6 +507,7 @@
 .relay .rl-tune .rl-linecards { font-weight: inherit; color: var(--warn); }
 .relay .rl-tune:hover strong,
 .relay .rl-counts button:hover { text-decoration: underline; }
+.relay .rl-tune small.rl-chatstatus { display: block; }
 .relay .rl-tune small.rl-ringwords { display: block; color: var(--dim); font-size: 11.5px; }
 .relay .rl-tune .rl-ringwords b { color: var(--driver); font-weight: 650; }
 .relay .rl-counts { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px; margin: 7px 0 0 48px; }
@@ -516,13 +521,13 @@
 /* The session's title beside its station's name, on the name's one line. */
 .relay .rl-tunedst .rl-tune strong { display: flex; align-items: baseline; gap: 8px; }
 .relay .rl-tune em { flex: 1; min-width: 0; font: 400 12px var(--sans); letter-spacing: 0; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* One the user is not tuned to: its name, whether a card is open there and how
-   it stands, on one line while they fit and on more when they do not, and what
-   waits there. Only the name is ever cut. */
-.relay .rl-untuned { display: flex; align-items: center; gap: 10px; padding-block: 4px; }
-.relay .rl-untuned .rl-tune { flex: 1; min-width: 0; gap: 10px; }
+/* A fixed pair of lines: name and cards, then the entire status. A wake
+   replacing a short age must not shift the panes under the pointer. */
+.relay .rl-untuned { display: flex; align-items: center; gap: 7px; height: 42px; padding: 3px 9px; }
+.relay .rl-untuned .rl-tune { flex: 1; min-width: 0; gap: 8px; }
 .relay .rl-untuned .rl-sprite { width: 24px; height: 25px; }
-.relay .rl-untuned .rl-tune span { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; }
+.relay .rl-untuned .rl-tune span { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; column-gap: 5px; }
+.relay .rl-untuned .rl-tune small:last-child { grid-column: 1 / -1; }
 .relay .rl-untuned .rl-tune strong,
 .relay .rl-untuned .rl-tune small { display: block; max-width: 100%; margin: 0; line-height: 17px; }
 .relay .rl-untuned .rl-tune strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -633,9 +638,7 @@
 /* The colour of what is being worked; what waits or rests does not wear it. */
 .relay .rl-rcard .rl-live { color: var(--driver); }
 @media (max-height: 800px) {
-  .relay .rl-station { padding-block: 6px; }
-  .relay .rl-standing { padding-top: 10px; }
-  .relay .rl-radiotitle { margin-bottom: 8px; }
+  .relay .rl-tunedst { padding-block: 5px; }
 }
 
 /* ---- the keyboard map ---- */
@@ -757,9 +760,7 @@
 .relay .rl-foryou { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
 .relay .rl-foryou .rl-arow { flex: 1; min-width: 0; flex-direction: column; align-items: stretch; padding: 5px 10px; gap: 1px; text-align: left; cursor: pointer; font-size: 13px; line-height: 16px; }
 .relay .rl-foryou .rl-arow.rl-opens { padding-right: 34px; }
-/* What is critical, over the stations and in one line on the Desk: always
-   there and always one line high, so nothing under it moves. The list lies
-   over the stations. */
+/* Critical warnings keep their own line. The opened list overlays the stations. */
 .relay .rl-critical { position: relative; flex: none; border-bottom: 1px solid var(--line); }
 .relay .rl-crithead { display: flex; align-items: center; gap: 10px; width: 100%; height: 36px; padding: 0 14px; text-align: left; font-size: 12.5px; color: var(--text); background: none; border: 0; border-left: 3px solid var(--clear); cursor: pointer; }
 .relay .rl-crithead:disabled { cursor: default; }

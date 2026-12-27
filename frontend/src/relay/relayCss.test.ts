@@ -165,7 +165,9 @@ describe("relay.css", () => {
 
   it("gives the tuned station's pane the most of the radio's height, and a station that is not tuned in no line that is cut without need", () => {
     expect(Number(/max-height: (\d+)%/.exec(all(".relay .rl-standing"))?.[1])).toBeLessThanOrEqual(40);
-    expect(all(".relay .rl-untuned .rl-tune span")).toMatch(/flex-wrap: wrap/);
+    expect(all(".relay .rl-untuned")).toMatch(/height: 4[0-9]px/);
+    expect(all(".relay .rl-untuned .rl-tune span")).toMatch(/display: grid/);
+    expect(all(".relay .rl-untuned .rl-tune small:last-child")).toMatch(/grid-column: 1 \/ -1/);
     // Its name may be cut; how it stands wraps, so that no time is lost.
     expect(all(".relay .rl-untuned .rl-tune strong")).toMatch(/text-overflow: ellipsis/);
     // (`display: block` takes the two-line clamp of the tuned one's words off.)
