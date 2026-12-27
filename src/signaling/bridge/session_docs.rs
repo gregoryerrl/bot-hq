@@ -741,7 +741,7 @@ impl SignalingBridge {
         // **F10: what an AGENT writes is redacted, before anything else sees it**
         // — before an append composes `{prev}` + new (so a prefix the user
         // typed into a custom doc stays as written) and before the archive
-        // step. The user's own save, `session_doc_save_custom`, is not.
+        // step. The user's own save, `save_custom_from`, is not.
         let body = crate::policy::secret_scan::redact(body);
         let body: &str = &body;
         let Some(storage) = self.storage.lock().await.clone() else {
@@ -1190,6 +1190,13 @@ impl SignalingBridge {
             .map(|s| s.version.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) async fn session_doc_save_custom(&self, session: &str, slug: &str, body: &str) -> Result<()> {
+        let storage = self.storage.lock().await.clone().unwrap();
+        let opened = storage.session_document_by_slug(session, slug).await?.map(|d| (d.id, d.updated_at, d.body));
+        self.save_custom_from(session, slug, body, opened).await.map(|_| ())
+    }
+
     /// The USER's save of a CUSTOM document (round 12 — `ideas.md`: custom
     /// session documents editable and creatable by the user; the I/P/A/V docs
     /// stay the agents'). Creates or replaces the untagged doc `slug`. Refused
@@ -1198,38 +1205,23 @@ impl SignalingBridge {
     /// (`name@3`), a reviewer co-doc (`plan-eyes`), or an existing PHASE-tagged
     /// doc under that slug — an upsert would silently turn a phase doc into a
     /// custom one. Emits `DocChanged` like every other write.
-    pub async fn session_doc_save_custom(
-        &self,
-        session_id: &str,
-        slug: &str,
-        body: &str,
-    ) -> Result<i64> {
+    pub async fn save_custom_from(
+        &self, session_id: &str, slug: &str, body: &str, opened: Option<(i64, String, String)>,
+    ) -> Result<Option<(String, Option<String>, String)>> {
         custom_slug_check(slug)?;
-        // F10: stored exactly as the user typed it — the one doc write that is
-        // not redacted (the user's pick `7e3308f1`).
-        let id = {
-            let Some(storage) = self.storage.lock().await.clone() else {
-                return Err(anyhow::anyhow!("storage not configured"));
-            };
-            if let Some(existing) = storage.session_document_by_slug(session_id, slug).await? {
-                if existing.phase.is_some() {
-                    anyhow::bail!(
-                        "`{slug}` is a phase document ({}); phase documents are written by the \
-                         participants, not edited here",
-                        existing.phase.as_deref().unwrap_or("?")
-                    );
-                }
-            }
-            // The user's save (feedback #102): the next agent replace must
-            // read this version first.
-            storage.save_session_document_as_user(session_id, slug, body, USER_WRITER).await?
+        // F10: stored exactly as the user typed it. The next agent replace must read it first.
+        let Some(storage) = self.storage.lock().await.clone() else {
+            anyhow::bail!("storage not configured");
         };
+        let kept = storage.save_session_document_as_user(
+            session_id, slug, body, USER_WRITER, opened, MAX_UNTAGGED_DOC_ARCHIVES,
+        ).await?;
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
             slug: Some(slug.to_string()),
         });
         self.note_user_action_write(session_id, slug, USER_WRITER).await;
-        Ok(id)
+        Ok(kept)
     }
 
     /// The USER's delete of a CUSTOM document (round 12). A phase doc is
@@ -2244,6 +2236,29 @@ mod tests {
         assert_eq!(doc.phase.as_deref(), Some("investigate"));
         // An append supersedes nothing — no archive row.
         assert!(bridge.session_doc_read("s1", "investigate-eyes@1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn user_save_keeps_the_displaced_text() {
+        let b = SignalingBridge::new();
+        let s = crate::storage::Storage::memory().await.unwrap();
+        b.set_storage(s.clone()).await;
+        s.create_session("s1", "t", None).await.unwrap();
+        let id = s.write_session_document("s1", "draft", "agent", None, Some("hands")).await.unwrap();
+        let at = s.session_document_by_slug("s1", "draft").await.unwrap().unwrap().updated_at;
+        // A duplicate New has no baseline, even if it would save an empty string.
+        let kept = b.save_custom_from("s1", "draft", "", None).await.unwrap().unwrap();
+        assert_eq!(kept, ("draft@1".into(), Some("hands".into()), at));
+        assert_eq!(s.session_document_by_slug("s1", "draft@1").await.unwrap().unwrap().body, "agent");
+        assert_eq!(s.session_document_by_slug("s1", "draft").await.unwrap().unwrap().body, "");
+        for (n, opened_id, text) in [(2, id, "older"), (3, id + 100, "agent"), (4, id, "agent")] {
+            s.write_session_document("s1", "draft", "agent", None, Some("hands")).await.unwrap();
+            let at = s.session_document_by_slug("s1", "draft").await.unwrap().unwrap().updated_at;
+            let base = Some((opened_id, at, text.into()));
+            let kept = b.save_custom_from("s1", "draft", "mine", base).await.unwrap();
+            assert_eq!(kept.map(|k| k.0), (n != 4).then(|| format!("draft@{n}")));
+            assert_eq!(s.session_document_by_slug("s1", "draft").await.unwrap().unwrap().body, "mine");
+        }
     }
 
     /// Round 12: the user's save/delete of CUSTOM documents. The reserved

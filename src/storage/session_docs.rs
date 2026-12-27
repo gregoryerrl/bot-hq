@@ -214,14 +214,24 @@ impl Storage {
     /// participant that had written it last, since a save does not make the
     /// document the user's. That is kept as long as the document is; one that
     /// nobody but the user has written has none.
-    pub async fn save_session_document_as_user(&self, session_id: &str, slug: &str, body: &str, user: &str) -> Result<i64> {
+    pub(crate) async fn save_session_document_as_user(
+        &self, session_id: &str, slug: &str, body: &str, user: &str,
+        opened: Option<(i64, String, String)>, cap: u32,
+    ) -> Result<Option<(String, Option<String>, String)>> {
         let mut tx = self.fenced_writer().await?;
-        let last = sqlx::query_scalar::<_, Option<String>>("SELECT last_writer FROM session_documents WHERE session_id = ? AND slug = ?")
-            .bind(session_id)
-            .bind(slug)
-            .fetch_optional(&mut *tx)
-            .await?
-            .flatten();
+        let current = sqlx::query_as::<_, SessionDocument>(&format!(
+            "SELECT {DOCUMENT_COLUMNS} FROM session_documents WHERE session_id = ? AND slug = ?"
+        )).bind(session_id).bind(slug).fetch_optional(&mut *tx).await?;
+        let last = current.as_ref().and_then(|d| d.last_writer.clone());
+        let mut kept = None;
+        if let Some(d) = current {
+            anyhow::ensure!(d.phase.is_none(), "`{slug}` is a phase document and cannot be edited here");
+            let unchanged = opened.is_some_and(|(id, at, text)| id == d.id && at == d.updated_at && text == d.body);
+            if !unchanged && d.body != body {
+                let name = Self::archive_body_on(&mut tx, session_id, slug, &d.body, cap).await?;
+                kept = Some((name, d.last_writer, d.updated_at));
+            }
+        }
         // At an earlier save of the user's the participant was kept already;
         // a new document inherits none from a deleted one of its name.
         if last.as_deref() != Some(user) {
@@ -235,10 +245,10 @@ impl Storage {
                 Self::set_setting_on(&mut tx, &participant_writers_key(session_id), &serde_json::to_string(&writers)?).await?;
             }
         }
-        let id = Self::upsert_document_on(&mut tx, session_id, slug, body, None, Some(user)).await?;
+        Self::upsert_document_on(&mut tx, session_id, slug, body, None, Some(user)).await?;
         tx.commit().await?;
         self.sync_handoff_file(session_id, slug).await;
-        Ok(id)
+        Ok(kept)
     }
 
     /// Take a document's FOR YOU mark off for `writer`, in one step with the
@@ -312,6 +322,22 @@ impl Storage {
         Ok(Ok(next))
     }
 
+    async fn archive_body_on(
+        tx: &mut sqlx::SqliteConnection, session: &str, slug: &str, body: &str, cap: u32,
+    ) -> Result<String> {
+        let occupied = Self::archive_slots_on(tx, session, slug).await?;
+        let n = match (1..=cap).find(|n| !occupied.contains(n)) {
+            Some(free) => free,
+            None => {
+                Self::rotate_archives_on(tx, session, slug, cap).await?;
+                cap
+            }
+        };
+        let name = format!("{slug}@{n}");
+        Self::upsert_document_on(tx, session, &name, body, None, None).await?;
+        Ok(name)
+    }
+
     /// Only replace the row the bridge checked. A concurrent append may
     /// change the body in the same millisecond without changing its author.
     /// Return None on conflict, before touching archives or action marks.
@@ -335,17 +361,7 @@ impl Storage {
             }
         }
         let archive = if let (Some(cap), Some(old)) = (archive_cap, current.filter(|d| d.body != body)) {
-            let occupied = Self::archive_slots_on(&mut tx, session, slug).await?;
-            let n = match (1..=cap).find(|n| !occupied.contains(n)) {
-                Some(free) => free,
-                None => {
-                    Self::rotate_archives_on(&mut tx, session, slug, cap).await?;
-                    cap
-                }
-            };
-            let name = format!("{slug}@{n}");
-            Self::upsert_document_on(&mut tx, session, &name, &old.body, None, None).await?;
-            Some(name)
+            Some(Self::archive_body_on(&mut tx, session, slug, &old.body, cap).await?)
         } else { None };
         let id = Self::upsert_document_on(&mut tx, session, slug, body, phase, (!writer.is_empty()).then_some(writer)).await?;
         let retired = retire_for.is_some() && Self::clear_user_action_on(&mut tx, id).await?;

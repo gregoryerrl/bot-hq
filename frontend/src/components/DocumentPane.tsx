@@ -160,6 +160,7 @@ export const DocumentPane = memo(function DocumentPane({
         .sort((a, b) => a.created_at.localeCompare(b.created_at)),
     [allDocs],
   );
+  // Freeze the version on Edit, before a refresh or the first keystroke.
   // Keep the keyed editor mounted when a refresh removes its tab. The
   // textarea still owns the draft. Leaving this tab ends the edit as usual.
   const [dirtyDoc, setDirtyDoc] = useState<SessionDocumentView | null>(null);
@@ -197,12 +198,20 @@ export const DocumentPane = memo(function DocumentPane({
   const [newSlug, setNewSlug] = useState("");
   const [docError, setDocError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ sessionId: string; slug: string; text: string } | null>(null);
+  const save = async (slug: string, body: string, base: SessionDocumentView | null) => {
+    const opened = base && [base.id, base.updated_at, base.body];
+    const kept = await invoke<[string, string | null, string] | null>("session_doc_save", { sessionId, slug, body, opened });
+    setNotice(kept?.length ? { sessionId, slug,
+      text: `Written again${kept[1] ? " by " + kept[1] : ""} at ${formatShort(kept[2])}. That version is kept as ${kept[0]}.`,
+    } : null);
+  };
   const createDoc = async () => {
     const slug = newSlug.trim();
     if (!slug) return;
     setDocError(null);
     try {
-      await invoke("session_doc_save", { sessionId, slug, body: "" });
+      await save(slug, "", null);
       setCreating(false);
       setNewSlug("");
       setShowTray(false);
@@ -215,7 +224,7 @@ export const DocumentPane = memo(function DocumentPane({
   const saveDoc = async (slug: string, body: string) => {
     setDocError(null);
     try {
-      await invoke("session_doc_save", { sessionId, slug, body });
+      await save(slug, body, dirtyDoc);
       void refreshDocs();
       return true;
     } catch (e) {
@@ -427,6 +436,9 @@ export const DocumentPane = memo(function DocumentPane({
           </Button>
         </form>
       )}
+      {!showTray && notice?.sessionId === sessionId && notice.slug === customDoc?.slug && (
+        <p role="status" className="break-words px-4 py-2 text-on-surface">{notice.text}</p>
+      )}
       {docError && (
         <div className="px-3 pt-2">
           <ErrorBanner
@@ -476,7 +488,7 @@ export const DocumentPane = memo(function DocumentPane({
           />
         ) : customDoc ? (
           <DocArticle
-            key={customDoc.slug}
+            key={JSON.stringify([sessionId, customDoc.slug])}
             doc={customDoc}
             newest={newestOf(customDoc)}
             putAway={putAway}
@@ -625,6 +637,7 @@ function DocArticle({
               size="sm"
               onClick={() => {
                 setDraft(doc.body);
+                onDirty?.(true);
                 setEditing(true);
               }}
               title="Edit this document"
@@ -661,10 +674,8 @@ function DocArticle({
           )}
           <textarea
             value={draft}
-            onChange={(e) => {
-              setDraft(e.target.value);
-              onDirty?.(putAway || e.target.value !== doc.body);
-            }}
+            readOnly={saving}
+            onChange={(e) => setDraft(e.target.value)}
             aria-label={`Edit ${doc.slug}`}
             rows={Math.min(24, Math.max(6, draft.split("\n").length + 1))}
             className="w-full resize-y rounded border border-outline-variant bg-surface-container px-2 py-1 font-code-sm text-code-sm text-on-surface"

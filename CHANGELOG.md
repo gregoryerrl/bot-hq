@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Save keeps intervening edits.** If someone writes to a document after you open the editor, Save keeps their text in an archive and shows who wrote it, when, and the archive name. Creating a document under an existing name also keeps the displaced text.
+
 **Shorter startup instructions.** Participants now receive the detailed
 steps for asking questions, requesting approval, halting, closing, writing the
 library, routing commands and reviewing work according to their permissions.

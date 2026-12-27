@@ -4238,7 +4238,10 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   same row, session, slug and writer as the preceding body write.
   If an open custom tab disappears during editing, DocumentPane keeps
   the unsaved draft until Save, Cancel or a tab change. Save uses the
-  same name. An archived version remains available.
+  same name. DocumentPane captures the row ID, timestamp and body on Edit.
+  When Save displaces a different version, including a reused name or a
+  collision on New, the writer transaction archives that text under the
+  custom replacement cap and returns its name, writer and time for display.
   `session_doc_edit` corrects a passage in place with `cl_edit_file`'s
   contract (one shared `replace_exactly`). Agent edits and replacements
   check the row again inside the transaction that archives and writes it.

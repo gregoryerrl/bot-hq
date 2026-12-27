@@ -63,8 +63,9 @@ pub async fn session_doc_save(
     session_id: String,
     slug: String,
     body: String,
-) -> Result<i64, AppError> {
-    Ok(bridge.session_doc_save_custom(&session_id, &slug, &body).await?)
+    opened: Option<(i64, String, String)>,
+) -> Result<Option<(String, Option<String>, String)>, AppError> {
+    Ok(bridge.save_custom_from(&session_id, &slug, &body, opened).await?)
 }
 
 /// The user's delete of a CUSTOM session document (round 12). `true` when a

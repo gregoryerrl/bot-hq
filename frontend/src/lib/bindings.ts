@@ -2169,9 +2169,9 @@ async sessionDocSearch(sessionId: string, query: string | null, phase: string | 
  * create or edit the untagged doc `slug` in this session. Phase documents and
  * the reserved names are refused by the bridge; the pane shows the error.
  */
-async sessionDocSave(sessionId: string, slug: string, body: string) : Promise<Result<number, AppError>> {
+async sessionDocSave(sessionId: string, slug: string, body: string, opened: [number, string, string] | null) : Promise<Result<[string, string | null, string] | null, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("session_doc_save", { sessionId, slug, body }) };
+    return { status: "ok", data: await TAURI_INVOKE("session_doc_save", { sessionId, slug, body, opened }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

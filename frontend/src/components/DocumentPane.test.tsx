@@ -2,6 +2,7 @@ import { cleanup, render, screen, fireEvent, waitFor } from "@testing-library/re
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
+import { formatTimestamp } from "../lib/time";
 import { DocumentPane } from "./DocumentPane";
 import type { SessionTrayView } from "../lib/bindings";
 
@@ -632,6 +633,21 @@ describe("custom document tabs", () => {
     return { ...view, qc };
   }
 
+  const opened = [2, docs[1].updated_at, docs[1].body];
+  it("keeps the Edit version through a refresh before typing and names the archive", async () => {
+    const { qc } = renderDocs();
+    fireEvent.click(await screen.findByRole("tab", { name: "tasks.md" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const changed = docs.map(d => d.id === 2 ? { ...d, id: 4, body: "agent", updated_at: docs[2].updated_at } : d);
+    qc.setQueryData(["session_doc_search", { sessionId: "s1" }], changed);
+    await screen.findByTitle(formatTimestamp(docs[2].updated_at));
+    mockInvoke.mockImplementation(async cmd => cmd === "session_doc_save" ? ["tasks.md@2", "hands", docs[2].updated_at] : changed);
+    fireEvent.change(screen.getByRole("textbox", { name: "Edit tasks.md" }), { target: { value: "mine" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(mockInvoke).toHaveBeenCalledWith("session_doc_save", { sessionId: "s1", slug: "tasks.md", body: "mine", opened });
+    expect(await screen.findByText(/hands.*tasks.md@2/)).toBeInTheDocument();
+  });
+
   it.each(["Cancel", "Save"])("ends the draft hold after same-name recreation and %s", async (finish) => {
     const { qc } = renderDocs();
     const key = ["session_doc_search", { sessionId: "s1" }];
@@ -672,7 +688,7 @@ describe("custom document tabs", () => {
       expect(editor).toHaveValue("my unsaved answer");
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
       await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("session_doc_save", {
-        sessionId: "s1", slug: "tasks.md", body: "my unsaved answer",
+        sessionId: "s1", slug: "tasks.md", body: "my unsaved answer", opened,
       }));
     } else {
       fireEvent.change(editor, { target: { value: docs[1].body } }); // Undo must leave Save and Cancel available.
@@ -794,7 +810,7 @@ describe("custom document tabs", () => {
       expect(mockInvoke).toHaveBeenCalledWith("session_doc_save", {
         sessionId: "s1",
         slug: "tasks.md",
-        body: "- [x] first task",
+        body: "- [x] first task", opened,
       }),
     );
   });
@@ -824,7 +840,7 @@ describe("custom document tabs", () => {
       expect(mockInvoke).toHaveBeenCalledWith("session_doc_save", {
         sessionId: "s1",
         slug: "checklist",
-        body: "",
+        body: "", opened: null,
       }),
     );
   });
