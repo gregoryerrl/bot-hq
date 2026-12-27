@@ -528,6 +528,40 @@ async fn watch_news_skips_an_urgent_event_after_the_inbox_showed_its_card() {
     h.f.end().await;
 }
 
+async fn wait_for_reminder(h: &Held) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !h.f.state.bridge.line_waiting("s1", "hands") {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("waiting input should eventually reach the hook");
+}
+
+#[tokio::test]
+async fn a_stage_never_waits_for_the_reminders_sessions_lock() {
+    let (h, _) = watching(false, false).await;
+    let core = &h.f.state;
+    let held = core.sessions.lock().await;
+    tokio::time::timeout(Duration::from_secs(2), core.stage_user_response("s1", "later", vec![], None))
+        .await.expect("the stage waited for its reminder").unwrap();
+    drop(held);
+    wait_for_reminder(&h).await;
+    h.f.end().await;
+}
+
+#[tokio::test]
+async fn a_tray_answer_never_waits_for_the_reminders_sessions_lock() {
+    let (h, _) = watching(false, false).await;
+    let core = &h.f.state;
+    core.storage.insert_tray_entry("s1", "q", "hands", crate::storage::QuestionKind::Choice,
+        "Which?", None, None, None).await.unwrap();
+    let held = core.sessions.lock().await;
+    tokio::time::timeout(Duration::from_secs(2), core.bridge.resolve_choice("q", "second".into()))
+        .await.expect("the answer waited for its reminder").unwrap();
+    drop(held);
+    wait_for_reminder(&h).await;
+    h.f.end().await;
+}
+
 // The controller learns only that input waits. Neither hook consumes it.
 #[tokio::test]
 async fn waiting_user_input_reaches_both_hooks_once_without_its_words() {
@@ -536,7 +570,7 @@ async fn waiting_user_input_reaches_both_hooks_once_without_its_words() {
         let core = &h.f.state;
         let call = if claude { HookCall::Claude("current") } else { HookCall::Codex("current") };
         core.stage_user_response("s1", "Private draft", vec![], None).await.unwrap();
-        assert!(core.bridge.line_waiting("s1", "hands"));
+        wait_for_reminder(&h).await;
         let claim = || core.bridge.claim_lines("s1", "hands", runtime, 9000, call);
         assert!(core.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("stale")).await.is_empty());
         assert!(core.bridge.claim_lines("s1", "hands", runtime + 1, 9000, call).await.is_empty());
@@ -554,6 +588,7 @@ async fn waiting_user_input_reaches_both_hooks_once_without_its_words() {
         assert_eq!(core.staged_response("s1").await.unwrap().text, "Private draft");
         core.unstage_user_response("s1", None).await.unwrap();
         core.stage_user_response("s1", "Another", vec![], None).await.unwrap();
+        wait_for_reminder(&h).await;
         assert!(claim().await.is_empty(), "same minute");
         h.f.end().await;
     }
@@ -568,6 +603,7 @@ async fn waiting_user_pick_is_visible_only_to_its_asker_and_never_disclosed() {
         "Which?", None, None, None).await.unwrap();
     let before = driver_rpc(core, args.clone()).await.unwrap();
     core.stage_user_response("s1", "", vec![("mine".into(), "Private answer".into())], None).await.unwrap();
+    wait_for_reminder(&h).await;
     let mine = driver_rpc(core, args.clone()).await.unwrap();
     assert_eq!(mine["result"]["sha256"], before["result"]["sha256"]);
     assert!(mine["result"]["answer_staged"].as_str().unwrap().contains("turn"), "{mine}");
@@ -597,11 +633,13 @@ async fn waiting_user_answer_after_a_take_back_can_still_reach_the_controller() 
     let core = &h.f.state;
     let claim = || core.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current"));
     core.stage_user_response("s1", "Taken back", vec![], None).await.unwrap();
+    wait_for_reminder(&h).await;
     core.unstage_user_response("s1", None).await.unwrap();
     assert!(claim().await.is_empty());
     core.storage.insert_tray_entry("s1", "answer", "hands", crate::storage::QuestionKind::Choice,
         "Which?", None, None, None).await.unwrap();
     core.resolve_choice("answer", "Private answer".into(), false).await.unwrap();
+    wait_for_reminder(&h).await;
     let line = claim().await;
     assert!(line.contains("an answer waiting since") && !line.contains("Private"), "{line}");
     assert!(claim().await.is_empty());
@@ -613,14 +651,15 @@ async fn user_wait_moves_past_delivered_answers_to_newer_answers_and_stages() {
     for another in [true, false] {
         let (h, runtime) = watching(false, false).await;
         let core = &h.f.state;
+        core.stage_user_response("s1", "Later message", vec![], None).await.unwrap();
+        wait_for_reminder(&h).await;
         for n in 0..2 {
             let id = core.storage.post_to_channel("s1", "user", None, "text", "choice recorded", None).await.unwrap().message_id();
-            core.bridge.offer_user_wait("s1", Some(id)).await;
+            core.bridge.offer_user_wait("s1", Some(id), chrono::Utc::now()).await;
             if n == 0 || !another {
                 core.storage.commit_delivery(h.f.rows[0].id, &[(id, None)]).await.unwrap();
             }
         }
-        core.stage_user_response("s1", "Later message", vec![], None).await.unwrap();
         let line = core.bridge.claim_lines("s1", "hands", runtime, 9000, HookCall::Codex("current")).await;
         let expected = if another { "an answer" } else { "a message" };
         assert!(line.contains(&format!("{expected} waiting since")), "{expected}: {line}");

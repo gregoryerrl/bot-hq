@@ -137,14 +137,31 @@ impl SignalingBridge {
         self.lines.news.lock().get_mut(session).unwrap().last = None;
     }
 
+    // Delivery may hold the sessions lock. Neither the stage nor the tray
+    // answer can wait for the reminder's turn lookup. The hook still checks
+    // that the slot or undelivered receipt stands when it claims the line.
+    pub(crate) fn schedule_user_wait(&self, session: &str, answer: Option<i64>) {
+        let Some(core) = self.app_state.get().cloned() else { return };
+        let session = session.to_owned();
+        let at = chrono::Utc::now();
+        tokio::spawn(async move {
+            if let Some(core) = core.upgrade() {
+                core.bridge.offer_user_wait(&session, answer, at).await;
+            }
+        });
+    }
+
     // A stage has no channel row yet. A recorded human answer has one, but
     // its ordinary delivery is still owed. Keep only times and a receipt id.
-    pub(crate) async fn offer_user_wait(&self, session: &str, answer: Option<i64>) {
+    pub(crate) async fn offer_user_wait(&self, session: &str, answer: Option<i64>, now: chrono::DateTime<chrono::Utc>) {
         let Some(turn) = self.line_turn(session).await else { return };
         let Some(storage) = self.storage_handle().await else { return };
         if !matches!(storage.controller_actor(session, &turn.slug).await, Ok(a) if a.participant_id == turn.participant) { return; }
+        if answer.is_none() {
+            let Some(core) = self.app_state.get().and_then(Weak::upgrade) else { return };
+            if core.staged_has_text(session).await.is_none() { return; }
+        }
         if self.line_turn(session).await.as_ref() != Some(&turn) { return; }
-        let now = chrono::Utc::now();
         {
             let mut all = self.lines.news.lock();
             let w = all.entry(session.into()).or_default().enter(&turn);

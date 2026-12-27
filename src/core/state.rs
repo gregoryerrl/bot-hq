@@ -3206,7 +3206,7 @@ impl AppState {
             self.bridge.notify_ring_stage(session_id, true).await;
         }
         drop(stages);
-        self.bridge.offer_user_wait(session_id, None).await;
+        self.bridge.schedule_user_wait(session_id, None);
         Ok(())
     }
 

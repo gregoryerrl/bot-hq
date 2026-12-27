@@ -1995,7 +1995,7 @@ impl SignalingBridge {
         if let Some(receipt) = &receipt {
             self.notify_message_persisted(Arc::from(session_id.as_str()), receipt.message_id());
             if flipped && actor.is_none() {
-                self.offer_user_wait(&session_id, Some(receipt.message_id())).await;
+                self.schedule_user_wait(&session_id, Some(receipt.message_id()));
             }
         }
         // 0087: link the gate to its run — the delivery row that carries the

@@ -902,11 +902,16 @@ impl WatchEngine {
                 let masked = mask.string(&safe);
                 let reason = masked.as_deref().unwrap_or(&safe);
                 let mut preview: String = reason.chars().take(200).collect();
-                let more = if preview.len() < reason.len() {
+                if preview.len() < reason.len() {
                     preview.push('…');
-                    " `halt` reads it whole."
-                } else { "" };
-                format!(" This wake releases your halt ({}, declared by {by}) unless a newer stop has landed.{more} If everyone only passes, it stands again.", json!(preview))
+                    // A cut marker can look like an unclosed array. Screen
+                    // the fragment alone before appending the instructions
+                    // or the storage filter can swallow the rest of the row.
+                    let preview = crate::policy::secret_scan::redact(&preview);
+                    format!(" This wake releases your halt ({}, declared by {by}) unless a newer stop has landed. `halt` reads it whole. If everyone only passes, it stands again.", json!(preview))
+                } else {
+                    format!(" This wake releases your halt ({}, declared by {by}) unless a newer stop has landed. If everyone only passes, it stands again.", json!(preview))
+                }
             }
             None => String::new(),
         };
@@ -1545,19 +1550,32 @@ mod tests {
 
     #[tokio::test]
     async fn a_wake_quotes_only_two_hundred_characters_of_the_halt_it_releases() {
+        let prefix = "é".repeat(200);
+        check_halt_preview(&prefix, &prefix).await;
+    }
+
+    #[tokio::test]
+    async fn a_wake_masks_before_clipping_and_keeps_the_instructions_after_a_cut_marker() {
+        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED};
+        let start = "é".repeat(171);
+        check_halt_preview(&format!("{start} {CANARY_ASSIGNMENT}"), &format!("{start} {CANARY_REDACTED}")).await;
+    }
+
+    async fn check_halt_preview(start: &str, prefix: &str) {
         let r = rig().await;
         let actor = r.storage.controller_actor("c", "hands").await.unwrap();
         r.bridge.control_watch_upsert(&r.storage, &actor, "short", None, None, true).await.unwrap();
-        let prefix = "é".repeat(200);
-        let reason = format!("{prefix}do not repeat");
+        let reason = format!("{start} do not repeat");
         r.storage.declare_session_halt_stamped("c", "hands", &reason).await.unwrap();
         park_decision(&r.storage, "t", "wake").await;
         r.journal.record(&decision("t", "wake")).await;
         let notice = r.storage.messages_for_session("c", None).await.unwrap().into_iter()
             .find(|m| m.content.contains("watch short woke")).unwrap();
-        assert!(notice.content.contains(&prefix));
+        assert!(notice.content.contains(prefix), "{}", notice.content);
+        assert!(!notice.content.contains("canary-"));
         assert!(!notice.content.contains("do not repeat"), "{}", notice.content);
         assert!(notice.content.contains("`halt` reads it whole"), "{}", notice.content);
+        assert!(notice.content.contains("app_control {"), "{}", notice.content);
     }
 
     #[tokio::test]

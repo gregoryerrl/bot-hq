@@ -745,6 +745,7 @@ mod tests {
             ("signaling/bridge/control_hold.rs", 1),
             ("signaling/bridge/control_inbox.rs", 3),
             ("signaling/bridge/control_since.rs", 2),
+            ("signaling/bridge/control_watches.rs", 2),
             ("signaling/bridge/direct_commands.rs", 1),
             ("signaling/bridge/driver_log.rs", 2),
             ("signaling/bridge/feedback.rs", 2),
