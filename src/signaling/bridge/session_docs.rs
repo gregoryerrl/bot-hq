@@ -3,7 +3,7 @@
 //! isn't wired (test bridges built via `new()`).
 
 use super::*;
-use crate::storage::{not_its_to_retire, MarkRetired};
+use crate::storage::{not_its_to_retire, MarkRetired, MAX_UNTAGGED_DOC_ARCHIVES};
 use anyhow::Context;
 
 /// Resolve the storage slug for a doc write. Phase-tagged docs are keyed by
@@ -46,16 +46,8 @@ fn effective_slug<'a>(slug: &'a str, phase: Option<&'a str>) -> &'a str {
     phase.unwrap_or(slug)
 }
 
-/// Cap on archived versions per phase doc. Past this the oldest archive is
-/// dropped and the rest shift down, so the newest versions survive — bounded
-/// storage beats an unbounded loop on a doc rewritten hundreds of times.
+/// Each phase keeps its newest fifty numbered versions.
 const MAX_DOC_ARCHIVES: u32 = 50;
-
-/// Cap on archived versions per UNTAGGED (custom) doc — lower, because a
-/// custom doc is rewritten far more often than a phase doc (feedback #37: an
-/// EOD draft went through 15 full rewrites, and a correction applied at rev 6
-/// was silently reverted with no earlier revision left to diff against).
-const MAX_UNTAGGED_DOC_ARCHIVES: u32 = 10;
 
 /// Is `slug` an archived version (`name@<n>`)?
 pub(crate) fn is_archive_slug(slug: &str) -> bool {
@@ -625,53 +617,6 @@ impl SignalingBridge {
         }
     }
 
-    /// [`Self::archive_doc_body`] at an untagged document's cap.
-    pub(crate) async fn archive_untagged_doc_body(
-        storage: &crate::storage::Storage,
-        session_id: &str,
-        slug: &str,
-        old_body: &str,
-    ) -> Option<String> {
-        Self::archive_doc_body(storage, session_id, slug, old_body, MAX_UNTAGGED_DOC_ARCHIVES).await
-    }
-
-    /// Keep `old_body` as the next `<slug>@<n>` archive of `slug` (the cap
-    /// rotates the oldest out): the body a write replaced, when the writer
-    /// already knows it — the meeting's notes save, slice 1b G.
-    pub(crate) async fn archive_doc_body(
-        storage: &crate::storage::Storage,
-        session_id: &str,
-        slug: &str,
-        old_body: &str,
-        cap: u32,
-    ) -> Option<String> {
-        // One read of the occupied slots (round 10) — this used to probe
-        // `{slug}@1`, `{slug}@2`, … with a SELECT each until it found a free
-        // one, up to fifty round-trips per phase-doc rewrite. Slot rule: the
-        // first free number; past the cap, the rotation below.
-        let occupied = storage
-            .session_document_archive_slots(session_id, slug)
-            .await
-            .unwrap_or_default();
-        // The first free number; with every slot taken, the oldest archive is
-        // dropped and the rest shift down, so the NEWEST `cap` versions survive.
-        let n = match (1..=cap).find(|n| !occupied.contains(n)) {
-            Some(free) => free,
-            None => {
-                storage
-                    .rotate_session_document_archives(session_id, slug, cap)
-                    .await
-                    .ok()?;
-                cap
-            }
-        };
-        let candidate = format!("{slug}@{n}");
-        storage
-            .upsert_session_document(session_id, &candidate, old_body, None)
-            .await
-            .ok()?;
-        Some(candidate)
-    }
     /// Agent-callable: upsert a per-session scratch document. Phase-tagged
     /// writes are keyed by phase (one rewritable doc per IPAV phase — see
     /// `effective_slug`); untagged writes are keyed by `slug`.
@@ -766,6 +711,7 @@ impl SignalingBridge {
         if let Some(key) = phase {
             Self::check_agent_doc_name(key, writer)?;
         }
+        anyhow::ensure!(!is_archive_slug(effective_slug(slug, phase)), "an archived version is read-only");
         let retire = matches!(mark, ActionMark::Retire);
         let require_custom = matches!(mark, ActionMark::Add);
         // **F10: what an AGENT writes is redacted, before anything else sees it**
@@ -1260,6 +1206,7 @@ impl SignalingBridge {
     /// refused with a reason; an unknown slug is a no-op `false`. Emits
     /// `DocChanged` when a row went.
     pub async fn session_doc_delete_custom(&self, session_id: &str, slug: &str) -> Result<bool> {
+        anyhow::ensure!(!is_archive_slug(slug), "an archived version is read-only");
         let deleted = {
             let Some(storage) = self.storage.lock().await.clone() else {
                 return Err(anyhow::anyhow!("storage not configured"));
@@ -1637,7 +1584,7 @@ impl SignalingBridge {
         let Some(storage) = self.storage.lock().await.clone() else {
             return Ok(None);
         };
-        storage.session_document_by_slug(session_id, slug).await
+        storage.document_for_read(session_id, slug).await
     }
 }
 
@@ -2102,7 +2049,7 @@ mod tests {
             Some("v1")
         );
         // …at the lower cap, keeping the NEWEST ten: v1..v18 were superseded,
-        // so @1..@10 hold v9..v18 (the recent middle survives).
+        // so @9..@18 still mean v9..v18. A citation never moves.
         for i in 3..20 {
             bridge.session_doc_write("s1", "scratch", &format!("v{i}"), None, false).await.unwrap();
         }
@@ -2112,9 +2059,34 @@ mod tests {
                 bridge.session_doc_read("s1", &format!("scratch@{n}")).await.unwrap().map(|d| d.body)
             }
         };
-        assert_eq!(body(1).await.as_deref(), Some("v9"));
-        assert_eq!(body(10).await.as_deref(), Some("v18"));
-        assert!(body(11).await.is_none());
+        let missing = bridge.session_doc_read("s1", "scratch@1").await.unwrap_err().to_string();
+        assert!(missing.contains("dropped") && missing.contains("scratch@9"), "{missing}");
+        assert_eq!(body(9).await.as_deref(), Some("v9"));
+        assert_eq!(body(10).await.as_deref(), Some("v10"));
+        assert_eq!(body(18).await.as_deref(), Some("v18"));
+        assert!(body(19).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn phase_archive_numbers_survive_the_cap_and_never_fill_a_hole() {
+        let b = SignalingBridge::new();
+        let s = crate::storage::Storage::memory().await.unwrap();
+        b.set_storage(s.clone()).await;
+        s.create_session("s1", "test", None).await.unwrap();
+        for n in 1..=52 {
+            b.session_doc_write("s1", "apply", &format!("v{n}"), Some("apply"), false).await.unwrap();
+        }
+        assert_eq!(s.session_document_archive_slots("s1","apply").await.unwrap(), (2..=51).collect::<Vec<_>>());
+        assert_eq!(b.session_doc_read("s1","apply@2").await.unwrap().unwrap().body, "v2");
+        assert!(b.session_doc_delete_custom("s1", "apply@51").await.is_err());
+        for append in [false, true] {
+            assert!(b.session_doc_write("s1", "apply@51", "other", None, append).await.is_err());
+        }
+        assert_eq!(b.session_doc_read("s1","apply@51").await.unwrap().unwrap().body, "v51");
+        s.upsert_session_document("s1", "name@home@12", "kept", None).await.unwrap();
+        b.session_doc_write("s1", "name@home", "first", None, false).await.unwrap();
+        let (_, prior) = b.session_doc_write_as("s1", "", "name@home", "next", None, false).await.unwrap();
+        assert_eq!(prior.as_deref(), Some("name@home@13"));
     }
 
     fn own(bytes: usize) -> DocRoom {

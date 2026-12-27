@@ -182,9 +182,6 @@ impl super::MeetingRegistry {
             bail!("{} changed after this draft was made{by}, so nothing was saved. Prepare the notes again to include \
                    that change.", draft.slug);
         }
-        if let Some(previous) = &draft.expected {
-            crate::signaling::SignalingBridge::archive_untagged_doc_body(storage, session_id, &draft.slug, &previous.body).await;
-        }
         draft.saved_at = Some(saved_at.clone());
         store_draft(self.data_dir(), session_id, &draft)?;
         let row = store::TranscriptRow { turn: None, ms: None,

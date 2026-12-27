@@ -74,6 +74,7 @@ mod retrieval_events;
 mod session_direction;
 pub use session_direction::{answer_detail, answer_parts, held_by, hold_owner, AuditedDirection, DirectedBy, DrivenSession};
 mod session_docs;
+pub(crate) use session_docs::MAX_UNTAGGED_DOC_ARCHIVES;
 mod document_settlements;
 pub use document_settlements::SettledDocument;
 mod session_pauses;

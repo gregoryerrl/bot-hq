@@ -1039,7 +1039,7 @@ impl SignalingBridge {
                 grep,
             } => {
                 let doc = storage
-                    .session_document_by_slug(&session_id, &slug)
+                    .document_for_read(&session_id, &slug)
                     .await?
                     .context("document does not exist")?;
                 // Before it is cut or searched: a part never holds half an

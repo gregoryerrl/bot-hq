@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// Automatic replacements of ordinary documents, including meeting notes.
+pub(crate) const MAX_UNTAGGED_DOC_ARCHIVES: u32 = 10;
+
 /// The reviewer's co-located review docs, one per IPAV phase: `plan-eyes` sits
 /// beside the executor's `plan` under the same phase tag. One list, because
 /// two things must agree on it exactly — the redirect that writes them
@@ -58,6 +61,10 @@ pub enum MarkRetired {
 
 /// The one document kind besides "ordinary" (0099, feedback #89).
 pub const DOC_KIND_USER_ACTION: &str = "user_action";
+
+fn next_archive(versions: &[(u64, i64)]) -> Option<u64> {
+    versions.last().map_or(0, |(n, _)| *n).checked_add(1)
+}
 
 impl Storage {
     /// Upsert a per-session document by (session_id, slug). On conflict the
@@ -207,6 +214,9 @@ impl Storage {
         }
         .with_context(|| format!("conditional write of session_documents session={session_id} slug={slug}"))?
         .rows_affected() == 1;
+        if let (true, Some((_, previous))) = (written, expected) {
+            Self::archive_body_on(&mut tx, session_id, slug, previous, MAX_UNTAGGED_DOC_ARCHIVES).await?;
+        }
         tx.commit().await?;
         if written {
             self.sync_handoff_file(session_id, slug).await;
@@ -305,20 +315,13 @@ impl Storage {
             && Self::restorable_on(&mut tx, doc.id).await? {
             return Ok(Err("the user can still restore this item for seven days"));
         }
-        let prefix = format!("{}@", doc.slug);
-        let occupied: Vec<String> = sqlx::query_scalar(
-            "SELECT slug FROM session_documents WHERE session_id = ? AND instr(slug, ?) = 1"
-        ).bind(&doc.session_id).bind(&prefix).fetch_all(&mut *tx).await?;
-        let last = occupied.iter().filter_map(|s| {
-            let n = s.strip_prefix(&prefix)?;
-            (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse::<u64>().unwrap_or(u64::MAX))
-        }).max().unwrap_or(0);
-        let Some(next) = last.checked_add(1) else { return Ok(Err("archive version limit reached")); };
+        let versions = Self::archive_versions_on(&mut tx, &doc.session_id, &doc.slug).await?;
+        let Some(next) = next_archive(&versions) else { return Ok(Err("archive version limit reached")); };
         let changed = sqlx::query(
             "UPDATE session_documents SET slug = ?, kind = NULL, dismissed_at = NULL \
              WHERE id = ? AND session_id = ? AND slug = ? AND phase IS NULL AND last_writer = ? \
              AND updated_at = ? AND body = ? AND kind IS ? AND (kind IS NULL OR kind GLOB 'settled:*')"
-        ).bind(format!("{prefix}{next}")).bind(doc.id).bind(&doc.session_id).bind(&doc.slug).bind(writer)
+        ).bind(format!("{}@{next}", doc.slug)).bind(doc.id).bind(&doc.session_id).bind(&doc.slug).bind(writer)
             .bind(&doc.updated_at).bind(&doc.body).bind(doc.kind.as_deref()).execute(&mut *tx).await?;
         if changed.rows_affected() != 1 {
             return Ok(Err("document changed before archiving, read it again"));
@@ -330,14 +333,15 @@ impl Storage {
     async fn archive_body_on(
         tx: &mut sqlx::SqliteConnection, session: &str, slug: &str, body: &str, cap: u32,
     ) -> Result<String> {
-        let occupied = Self::archive_slots_on(tx, session, slug).await?;
-        let n = match (1..=cap).find(|n| !occupied.contains(n)) {
-            Some(free) => free,
-            None => {
-                Self::rotate_archives_on(tx, session, slug, cap).await?;
-                cap
+        let versions = Self::archive_versions_on(tx, session, slug).await?;
+        let n = next_archive(&versions).context("archive version limit reached")?;
+        // An explicit move can already have taken us past the replacement
+        // cap. Displace just one oldest row per replacement, never renumber.
+        if versions.len() >= cap as usize {
+            if let Some((_, oldest)) = versions.first() {
+                sqlx::query("DELETE FROM session_documents WHERE id = ?").bind(oldest).execute(&mut *tx).await?;
             }
-        };
+        }
         let name = format!("{slug}@{n}");
         Self::upsert_document_on(tx, session, &name, body, None, None).await?;
         Ok(name)
@@ -782,81 +786,46 @@ impl Storage {
             .await
     }
 
-    /// The occupied archive slots of a phase doc — the `n` of every
-    /// `{slug}@{n}` row in the session (round 10). One query where the
-    /// bridge's `archive_superseded_doc` used to probe `{slug}@1`,
-    /// `{slug}@2`, … one `SELECT` each until it found a free one, up to fifty
-    /// round-trips per phase-doc rewrite. `%`, `_` and `\` in the slug are
-    /// escaped so a slug like `plan_v2` cannot match `planXv2@1`; rows whose
-    /// suffix is not a number are ignored (a scratch doc the agent happened
-    /// to name `plan@final`).
-    pub async fn session_document_archive_slots(
-        &self,
-        session_id: &str,
-        slug: &str,
-    ) -> Result<Vec<u32>> {
+    /// Numeric order, independent of display sorting and creation timestamps.
+    pub async fn session_document_archive_slots(&self, session_id: &str, slug: &str) -> Result<Vec<u64>> {
         let mut conn = self.pool.acquire().await?;
-        Self::archive_slots_on(&mut conn, session_id, slug).await
+        Ok(Self::archive_versions_on(&mut conn, session_id, slug).await?
+            .into_iter().map(|(n, _)| n).collect())
     }
 
-    async fn archive_slots_on(conn: &mut sqlx::SqliteConnection, session_id: &str, slug: &str) -> Result<Vec<u32>> {
-        let mut pattern = String::with_capacity(slug.len() + 3);
-        for ch in slug.chars() {
-            if matches!(ch, '%' | '_' | '\\') {
-                pattern.push('\\');
-            }
-            pattern.push(ch);
-        }
-        pattern.push_str("@%");
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT slug FROM session_documents \
-             WHERE session_id = ? AND slug LIKE ? ESCAPE '\\'",
-        )
-        .bind(session_id)
-        .bind(&pattern)
-        .fetch_all(conn)
-        .await?;
+    async fn archive_versions_on(
+        conn: &mut sqlx::SqliteConnection, session_id: &str, slug: &str,
+    ) -> Result<Vec<(u64, i64)>> {
         let prefix = format!("{slug}@");
-        let mut slots: Vec<u32> = rows
-            .into_iter()
-            .filter_map(|(s,)| s.strip_prefix(&prefix)?.parse().ok())
-            .collect();
-        slots.sort_unstable();
-        Ok(slots)
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, slug FROM session_documents WHERE session_id = ? AND instr(slug, ?) = 1"
+        ).bind(session_id).bind(&prefix).fetch_all(conn).await?;
+        let mut versions: Vec<_> = rows.into_iter().filter_map(|(id, name)| {
+            let n = name.strip_prefix(&prefix)?;
+            (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| (n.parse().unwrap_or(u64::MAX), id))
+        }).collect();
+        versions.sort_unstable();
+        Ok(versions)
     }
 
-    /// Make room at the top of a FULL archive run: drop `{slug}@1` (the
-    /// oldest) and shift `@2..=@cap` down one, in one transaction, so
-    /// `{slug}@cap` is free for the newest superseded body. Keeps the NEWEST
-    /// `cap` versions — overwriting the last slot instead kept the oldest and
-    /// lost the recent middle, where a revert shows up (EYES, C13 review).
-    pub async fn rotate_session_document_archives(
-        &self,
-        session_id: &str,
-        slug: &str,
-        cap: u32,
-    ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        Self::rotate_archives_on(&mut tx, session_id, slug, cap).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    async fn rotate_archives_on(conn: &mut sqlx::SqliteConnection, session_id: &str, slug: &str, cap: u32) -> Result<()> {
-        sqlx::query("DELETE FROM session_documents WHERE session_id = ? AND slug = ?")
-            .bind(session_id)
-            .bind(format!("{slug}@1"))
-            .execute(&mut *conn)
-            .await?;
-        for k in 2..=cap {
-            sqlx::query("UPDATE session_documents SET slug = ? WHERE session_id = ? AND slug = ?")
-                .bind(format!("{slug}@{}", k - 1))
-                .bind(session_id)
-                .bind(format!("{slug}@{k}"))
-                .execute(&mut *conn)
-                .await?;
+    /// A reader following an expired citation needs the first revision it
+    /// can still request. Unknown names and future numbers remain absent.
+    pub(crate) async fn document_for_read(&self, session: &str, name: &str) -> Result<Option<SessionDocument>> {
+        let doc = self.session_document_by_slug(session, name).await?;
+        if doc.is_none() {
+            if let Some((slug, number)) = name.rsplit_once('@') {
+                if let Ok(n) = number.parse::<u64>() {
+                    if n > 0 && n.to_string() == number {
+                        if let Some(first) = self.session_document_archive_slots(session, slug).await?.first() {
+                            if n < *first {
+                                anyhow::bail!("This archived version was dropped. The oldest kept is {slug}@{first}.");
+                            }
+                        }
+                    }
+                }
+            }
         }
-        Ok(())
+        Ok(doc)
     }
 
     /// Delete a CUSTOM (untagged) document by (session_id, slug). Returns
@@ -975,6 +944,20 @@ mod session_doc_tests {
         plain.create_session("s1", "t", None).await.unwrap();
         plain.upsert_session_document("s1", "handoff-hands", "x", None).await.unwrap();
         plain.remove_handoff_files("s1");
+    }
+
+    #[tokio::test]
+    async fn conditional_notes_save_archives_the_exact_previous_body_in_the_writer() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("s1", "test", None).await.unwrap();
+        s.upsert_session_document("s1","notes@99","earlier", None).await.unwrap();
+        s.upsert_session_document("s1","notes","old", None).await.unwrap();
+        let current = s.session_document_by_slug("s1","notes").await.unwrap().unwrap();
+        let expected = Some((current.updated_at.as_str(), "old"));
+        assert!(s.write_session_document_if("s1","notes",expected,"new","notes").await.unwrap());
+        assert!(!s.write_session_document_if("s1","notes",expected,"stale","notes").await.unwrap());
+        assert_eq!(s.session_document_archive_slots("s1","notes").await.unwrap(), vec![99, 100]);
+        assert_eq!(s.session_document_by_slug("s1","notes@100").await.unwrap().unwrap().body, "old");
     }
 
     /// The archive-slot read is one query and reads only THIS slug's numbered

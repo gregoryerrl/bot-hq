@@ -4301,7 +4301,14 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   `bodies: true`; otherwise a row shows the doc's first headings and, for a
   `query`, the lines that match (`add_doc_glimpse`), and `bodies: false` lists
   the rows alone. A search without bodies counts as no read, and a replace names the archive it made (`previous_body`, feedback
-  #246).
+  #246). Replacements and edits allocate the next number above the highest
+  retained suffix under the writer lock. At the cap (50 phase versions or
+  10 custom versions) they drop one oldest row and never rename a survivor.
+  The meeting notes save now archives the old text in the same transaction.
+  Numeric archive names are read-only. The window does not offer them for
+  deletion, and the custom delete command refuses them. A read before the
+  oldest retained number says it was dropped and names the oldest kept.
+  Numbers that were reused before this change cannot be reconstructed.
   `session_doc_archive` accepts 1–50 slugs in the caller's session.
   It renames each eligible custom document to its next numeric archive
   under the writer lock, preserving prior versions even at the ordinary
