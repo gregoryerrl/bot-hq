@@ -173,6 +173,17 @@ fn git_says(folder: &Path, args: &[&str]) -> Option<String> {
 
 /// [`check`], with the folder of each push that is held.
 fn judge(command: &str, place: &PushPlace, held_in: &mut Vec<PathBuf>) -> Option<PushVerdict> {
+    judge_with(command, place, held_in, Push::runs_own_hook, same_folder)
+}
+
+// Inject the two filesystem probes so reader tests never consult a repository.
+fn judge_with(
+    command: &str,
+    place: &PushPlace,
+    held_in: &mut Vec<PathBuf>,
+    own_hook: impl Fn(&Push, &Path, bool, &Path) -> bool,
+    same: impl Fn(&Path, &Path) -> bool,
+) -> Option<PushVerdict> {
     if !may_push(command) {
         return None;
     }
@@ -196,9 +207,9 @@ fn judge(command: &str, place: &PushPlace, held_in: &mut Vec<PathBuf>) -> Option
             return Some(PushVerdict::Refuse(WRITE_IT_OUT.to_string()));
         };
         for folder in &folders {
-            let asks_here = push.runs_own_hook(folder, true, place.data_dir);
+            let asks_here = own_hook(&push, folder, true, place.data_dir);
             if push.skips_hook || !asks_here {
-                let would_ask = asks_here || (!push.overrides.is_empty() && push.runs_own_hook(folder, false, place.data_dir));
+                let would_ask = asks_here || (!push.overrides.is_empty() && own_hook(&push, folder, false, place.data_dir));
                 if would_ask {
                     return Some(PushVerdict::Refuse(HOOK_MUST_RUN.to_string()));
                 }
@@ -221,7 +232,7 @@ fn judge(command: &str, place: &PushPlace, held_in: &mut Vec<PathBuf>) -> Option
             // whatever else is on its line.
             let fixed = push.folders(run, &runs[..at], Path::new("/nowhere")).as_ref() == Some(&folders);
             let others = || line_stays(command, &runs, at, place.shell, !redefines);
-            if !(fixed && others()) && !(place.session)().is_some_and(|session| same_folder(&session, place.shell)) {
+            if !(fixed && others()) && !(place.session)().is_some_and(|session| same(&session, place.shell)) {
                 let folder = folder.display();
                 let rest = if fixed {
                     " An approved line runs in the session's folder, and another command of this line, or a file it \
@@ -1539,3 +1550,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod reader_replay;
