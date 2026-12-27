@@ -55,8 +55,8 @@ export function Tile({
   const line = firstCard ? cardLine(firstCard) : item.reason;
   const told = docPreview(said?.said ?? "");
   const numbers = sessionNumbers(item.members);
-  // The member the item's move comes from opens first.
-  const lead = item.members.find((m) => m.move === item.move) ?? item.members[0];
+  // The member the tile tells of opens first.
+  const { lead } = item;
   return (
     <article
       className={cn("rl-tile", `rl-${item.move}`)}

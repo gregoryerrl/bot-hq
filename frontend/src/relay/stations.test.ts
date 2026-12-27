@@ -16,16 +16,10 @@ const halt = (wake_at: string | null, reason = "waiting on CI\nmore"): OpenSessi
   at_rest: false,
   driver: null,
 });
-const item = (project: string | null | undefined, move: WorkItem["move"], sessionId = "x"): WorkItem => ({
-  key: `${project}|${sessionId}`,
-  ref: null,
-  project,
-  title: sessionId,
-  move,
-  reason: "",
-  members: [{ kind: "session", id: sessionId, title: sessionId, project, move, reason: "", cards: 0, stopped: null, openedAt: "t" }],
-  cards: 0,
-});
+const item = (project: string | null | undefined, move: WorkItem["move"], sessionId = "x"): WorkItem => {
+  const lead: Member = { kind: "session", id: sessionId, title: sessionId, project, move, reason: "", cards: 0, stopped: null, openedAt: "t" };
+  return { key: `${project}|${sessionId}`, ref: null, project, title: sessionId, move, reason: "", members: [lead], lead, cards: 0 };
+};
 const word = (id: number): UserWordsView => ({ message_id: id, created_at: "t", text: `you ${id}` });
 const row = (id: number, author = "driver"): AgentMessage => ({
   id,

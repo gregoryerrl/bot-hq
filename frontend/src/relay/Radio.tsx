@@ -756,9 +756,10 @@ function Moves({
             const numbers = sessionNumbers(i.members);
             const line = <RowReason row={i} />;
             const isOpen = !open?.answering && sessions.some((who) => who.id === open?.id);
-            const lead = sessions.find((who) => who.move === m) ?? sessions[0];
+            // The one the row tells of, or beside a task the session to open.
+            const lead = i.lead.kind === "session" ? i.lead : (sessions.find((who) => who.move === m) ?? sessions[0]);
             return !lead ? (
-              taskRow(i.members.find((who) => who.move === m) ?? i.members[0], line)
+              taskRow(i.lead, line)
             ) : (
               <Fragment key={i.key}>
                 <button type="button" className="rl-rcard rl-opens" aria-expanded={isOpen} onClick={toggle(lead.id, isOpen)}>

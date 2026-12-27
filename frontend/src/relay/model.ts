@@ -144,9 +144,12 @@ export interface WorkItem {
   move: Move;
   reason: string;
   members: Member[];
+  /** The member its title, move, reason and times come from: the first in the
+   *  order of a station's rows ({@link newestHaltFirst}). */
+  lead: Member;
   /** Open cards across its sessions. */
   cards: number;
-  /** Since when, of the member its move and reason come from. */
+  /** Since when, of that member. */
   since?: string | null;
   /** The same member's. */
   spoken?: Spoken;
@@ -307,6 +310,21 @@ const spokenOf = (m: Member) => (m.kind === "session" ? m.spoken : undefined);
 
 const haltOf = (m: Member) => (m.kind === "session" ? m.halt : undefined);
 
+const cardsOf = (m: Member) => (m.kind === "session" ? m.cards : 0);
+
+const rankOf = (m: Member) => ({ move: m.move, halt: haltOf(m), cards: cardsOf(m) });
+
+/** What an item says of itself, all of it from one member. */
+const toldBy = (m: Member) => ({
+  lead: m,
+  title: m.title,
+  move: m.move,
+  reason: m.reason,
+  since: sinceOf(m),
+  spoken: spokenOf(m),
+  halt: haltOf(m),
+});
+
 const memberKey = (m: Member) => (m.kind === "session" ? `s:${m.id}` : `t:${m.project}:${m.number}`);
 
 /**
@@ -326,27 +344,15 @@ export function workItems(members: Member[]): WorkItem[] {
         key,
         ref,
         project: m.project,
-        title: m.title,
-        move: m.move,
-        reason: m.reason,
         members: [m],
-        cards: m.kind === "session" ? m.cards : 0,
-        since: sinceOf(m),
-        spoken: spokenOf(m),
-        halt: haltOf(m),
+        cards: cardsOf(m),
+        ...toldBy(m),
       });
       continue;
     }
     item.members.push(m);
-    if (m.kind === "session") item.cards += m.cards;
-    if (MOVE_RANK[m.move] < MOVE_RANK[item.move]) {
-      item.move = m.move;
-      item.reason = m.reason;
-      item.title = m.title;
-      item.since = sinceOf(m);
-      item.spoken = spokenOf(m);
-      item.halt = haltOf(m);
-    }
+    item.cards += cardsOf(m);
+    if (newestHaltFirst(rankOf(m), rankOf(item.lead)) < 0) Object.assign(item, toldBy(m));
   }
   return [...byKey.values()]
     .map((item, order) => ({ item, order }))

@@ -328,6 +328,37 @@ describe("work items", () => {
     expect(items[0]).toMatchObject({ title: "#7 follow-up", reason: "1 question", cards: 1 });
   });
 
+  it("tell one member where several stand at the same move: a card's, then the newest halt's", () => {
+    const halted = (title: string, at: string | undefined, over = {}) => {
+      const halt = { how: "halted", tells: title, saidAt: null, at };
+      return m({ title, project: "a", move: "parked", reason: `halted — ${title}`, since: at, halt, ...over } as never);
+    };
+    const old = halted("#7 old", "2026-12-21T09:00:00Z");
+    const fresh = halted("#7 fresh", "2026-12-21T11:00:00Z");
+    const told = (...of: Member[]) => {
+      const [item, ...others] = workItems(of);
+      expect(others).toEqual([]);
+      const { title, reason, since, halt } = item.lead as Extract<Member, { kind: "session" }>;
+      expect(item).toMatchObject({ title, reason, move: item.lead.move });
+      expect([item.since ?? null, item.halt]).toEqual([since ?? null, halt]);
+      // They stand as they were given: only what the row tells changes.
+      expect(item.members).toEqual(of);
+      return item.title;
+    };
+    expect(told(old, fresh)).toBe("#7 fresh");
+    expect(told(fresh, old)).toBe("#7 fresh");
+    expect(told(halted("#7 untimed", undefined), old, fresh)).toBe("#7 fresh");
+    // A move that comes first still tells it, and so does an open card.
+    const works = m({ title: "#7 works", project: "a" });
+    expect(told(old, works, fresh)).toBe("#7 works");
+    const asks = m({ title: "#7 asks", project: "a", move: "yours", reason: "1 question", cards: 1 });
+    const his = halted("#7 his", "2026-12-21T11:00:00Z", { move: "yours" });
+    expect(told(his, asks)).toBe("#7 asks");
+    expect(told(asks, his)).toBe("#7 asks");
+    // Without a halt or a card between them, the first one given.
+    expect(told(works, m({ title: "#7 works too", project: "a" }))).toBe("#7 works");
+  });
+
   it("merge a number only once the backend has named the project", () => {
     const items = workItems([
       m({ title: "fix #7", project: undefined }),

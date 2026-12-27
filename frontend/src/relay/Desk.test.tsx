@@ -266,6 +266,16 @@ describe("the Desk", () => {
     expect(screen.queryByText(/your move$/)).toBeNull();
   });
 
+  it("opens the session its tile tells of, where two of one item halted: the newer halt's", async () => {
+    cards = [];
+    halts = [halt("s-1"), { ...halt("s-2"), reason: "the tests are written", declared_at: "2026-12-21T11:00:00Z" }];
+    const router = renderDesk();
+    const tile = within(await screen.findByRole("article", { name: "#7 tests" }));
+    expect(tile.getByText("the tests are written")).toBeInTheDocument();
+    fireEvent.click(tile.getByRole("button", { name: "Open" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/sessions/s-2"));
+  });
+
   it("says a session is held at rest, and hands it back when its Driver cannot be woken", async () => {
     cards = [];
     halts = ["s-1", "s-2"].map((id) => ({ ...halt(id, "controller:s-drv/hands"), driver: driver({ held: true }) }));
