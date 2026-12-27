@@ -1017,18 +1017,19 @@ async fn the_task_list_counts_places_and_shortens_finished_gone_sessions() {
     let w = world().await;
     let (task, run, _) = a_started_task(&w, "Count this").await;
     did(&w.tools, "task_mark", json!({"task":task,"status":"done"})).await;
-    let db = w.db().await;
-    sqlx::query("UPDATE runs SET set_going_at = '2000-01-01T00:00:00Z' WHERE id = ?")
-        .bind(run).execute(&db).await.unwrap();
     let working = did(&w.tools, "tasks_list", json!({})).await;
     assert_eq!(working["places_taken"], 1);
     assert!(working["tasks"][0]["run"].get("sight").is_some());
-    // A read cannot clear the start marker on the runner's behalf.
+    // The watcher may clear a marker it saw before a live listing. Empty
+    // the list first so no such look can have read this particular marker.
+    w.list.rows.lock().unwrap().clear();
+    let db = w.db().await;
+    sqlx::query("UPDATE runs SET set_going_at = '2000-01-01T00:00:00Z' WHERE id = ?")
+        .bind(run).execute(&db).await.unwrap();
+    let gone = did(&w.tools, "tasks_list", json!({})).await;
     let marker: String = sqlx::query_scalar("SELECT set_going_at FROM runs WHERE id = ?")
         .bind(run).fetch_one(&db).await.unwrap();
     assert_eq!(marker, "2000-01-01T00:00:00Z");
-    w.list.rows.lock().unwrap().clear();
-    let gone = did(&w.tools, "tasks_list", json!({})).await;
     assert_eq!(gone["places_taken"], 0, "{gone}");
     assert!(gone.get("running_now").is_none());
     assert_eq!(gone["tasks"][0], json!({"task":task,"number":1,"title":"Count this","status":"done","run":{"run":run}}));
