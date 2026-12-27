@@ -5,6 +5,7 @@
 
 pub mod account_setup;
 pub mod capability;
+pub mod api_error;
 pub mod codex;
 pub mod compact_window;
 pub mod capability_prompt;

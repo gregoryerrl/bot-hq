@@ -246,7 +246,7 @@ async fn codex_probe(f: &Fixture, brief: &str, trace: &mut Trace, pause: bool) -
             "fixture MCP tool was not registered: {inventory}");
         let turn = client.request("turn/start", json!({"threadId":id,"input":[{"type":"text","text":brief}],"effort":"low"})).await?;
         let turn_id = turn["turn"]["id"].as_str().context("no native turn")?;
-        let mut translator = crate::agents::codex::events::Translator::new(model,"Sign in to the chosen probe account.");
+        let mut translator = crate::agents::codex::events::Translator::new(model);
         let interrupt = gate_interrupt_due(f, pause);
         tokio::pin!(interrupt);
         let mut interrupted = false;

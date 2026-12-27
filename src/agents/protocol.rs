@@ -111,6 +111,16 @@ pub struct AssistantEvent {
     /// parent's stdout, so without this they read as the parent speaking.
     #[serde(default)]
     pub parent_tool_use_id: Option<String>,
+    /// On a message the CLI writes itself: its word for the API error
+    /// (`agents::api_error`), and the HTTP status, spelled either way
+    /// (measured on 2.1.354: `api_error_status`; its transcript has the
+    /// other). Any kind of value, so that none makes the line unreadable.
+    #[serde(default)]
+    pub error: Option<Value>,
+    #[serde(default)]
+    pub api_error_status: Option<Value>,
+    #[serde(default, rename = "apiErrorStatus")]
+    pub api_error_status_camel: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -14,6 +14,7 @@
 //! 14,603 → 14,911 while `total` summed to 59,082 — plan-eyes P4), so it is
 //! the numerator and `total` never is.
 
+use crate::agents::api_error::ApiErrorClass;
 use crate::agents::spawn::{AgentEvent, ContextReport, ContextVerdict};
 use serde_json::Value;
 
@@ -37,9 +38,6 @@ pub struct Translator {
     turn: Option<String>,
     /// The model the thread runs (for the context report's label).
     pub model: String,
-    /// Where to send the user for a fresh sign-in when Codex says
-    /// `unauthorized` (the row's home, for the notice).
-    pub login_command: String,
     /// The model row's context window, the one the spawn asked Codex to run
     /// (`model_context_window`); `None` leaves Codex's default unchecked.
     configured_window: Option<u64>,
@@ -62,8 +60,8 @@ struct CompactionSignal {
 }
 
 impl Translator {
-    pub fn new(model: impl Into<String>, login_command: impl Into<String>) -> Self {
-        Self { usage: None, turn: None, model: model.into(), login_command: login_command.into(), configured_window: None, clamp_said: false, last_compaction: None }
+    pub fn new(model: impl Into<String>) -> Self {
+        Self { usage: None, turn: None, model: model.into(), configured_window: None, clamp_said: false, last_compaction: None }
     }
 
     /// Codex answered `turn/start` with this id: the turn runs, whether or not
@@ -187,7 +185,7 @@ impl Translator {
                 if p["willRetry"].as_bool() == Some(true) {
                     return Vec::new();
                 }
-                error_notice(&p["error"], &self.login_command).into_iter().map(AgentEvent::Notice).collect()
+                vec![error_event(&p["error"])]
             }
             "hook/completed" => {
                 let run = &p["run"];
@@ -235,7 +233,7 @@ impl Translator {
         if failed {
             let err = &turn["error"];
             api_error_status = transient_status(&err["codexErrorInfo"]);
-            out.extend(error_notice(err, &self.login_command).into_iter().map(AgentEvent::Notice));
+            out.push(error_event(err));
         }
         out.push(AgentEvent::TurnComplete {
             stop_reason: Some(status.clone()),
@@ -271,13 +269,13 @@ fn transient_status(info: &Value) -> Option<u16> {
     }
 }
 
-/// The notice a failed turn posts: Codex's message, prefixed so the pump's
-/// limit detector (which keys on claude's wording) recognises a usage limit,
-/// and the sign-in command for an `unauthorized`.
-fn error_notice(err: &Value, login_command: &str) -> Option<String> {
+/// What a failed turn posts: Codex's message with its class, prefixed so the
+/// pump's limit detector (which keys on claude's wording) recognises a usage
+/// limit.
+fn error_event(err: &Value) -> AgentEvent {
     let message = err["message"].as_str().unwrap_or("Codex reported an error").trim().to_string();
-    let info = err["codexErrorInfo"].as_str().unwrap_or("");
-    Some(match info {
+    let info = &err["codexErrorInfo"];
+    let text = match info.as_str().unwrap_or("") {
         "usageLimitExceeded" => {
             // Codex writes a typographic apostrophe; the detector a plain one.
             let message = message.replacen('\u{2019}', "'", 1);
@@ -287,13 +285,13 @@ fn error_notice(err: &Value, login_command: &str) -> Option<String> {
                 format!("You've hit your usage limit. {message}")
             }
         }
-        "unauthorized" => format!(
-            "{message} — the Codex home is no longer signed in; sign in again in your terminal: \
-             {login_command}"
-        ),
+        "unauthorized" => format!("{message} — the Codex home is no longer signed in"),
         "contextWindowExceeded" => format!("{message} — the context window is full; the participant needs a compaction or a fresh thread."),
         _ => message,
-    })
+    };
+    // `{"httpConnectionFailed": {"httpStatusCode": 502}}`; a word has none.
+    let status = info.as_object().and_then(|o| o.values().next()?["httpStatusCode"].as_u64()).and_then(|s| u16::try_from(s).ok());
+    AgentEvent::api_error(ApiErrorClass::of_codex(info), status, text)
 }
 
 /// A started item: the tool uses the transcript shows while they run.
@@ -433,7 +431,7 @@ mod tests {
     /// Fixtures are the shapes measured on 0.163.0 (s-de77e2f0).
     #[test]
     fn a_command_is_a_bash_tool_use_and_its_output_the_result() {
-        let mut t = Translator::new("gpt-6.1-sol", "CODEX_HOME=/h codex login");
+        let mut t = Translator::new("gpt-6.1-sol");
         let started = t.translate(&note("item/started", json!({"item": {"type": "commandExecution", "id": "exec-1", "command": "/bin/zsh -lc 'echo plain-probe'", "cwd": "/tmp", "status": "inProgress"}})));
         assert!(matches!(&started[..], [AgentEvent::ToolUse { id, name, input }] if id == "exec-1" && name == "Bash" && input["command"] == "/bin/zsh -lc 'echo plain-probe'"));
         let done = t.translate(&note("item/completed", json!({"item": {"type": "commandExecution", "id": "exec-1", "command": "/bin/zsh -lc 'echo plain-probe'", "aggregatedOutput": "plain-probe\n", "exitCode": 0, "status": "completed"}})));
@@ -482,7 +480,7 @@ mod tests {
         let usage = |window: u64| {
             note("thread/tokenUsage/updated", json!({"threadId": "x", "turnId": "y", "tokenUsage": {"total": {"totalTokens": 100, "inputTokens": 90, "cachedInputTokens": 0, "outputTokens": 10, "reasoningOutputTokens": 0}, "last": {"totalTokens": 100, "inputTokens": 90, "cachedInputTokens": 0, "outputTokens": 10, "reasoningOutputTokens": 0}, "modelContextWindow": window}}))
         };
-        let mut t = Translator::new("gpt-6.1-sol", "").with_configured_window(Some(1_050_000));
+        let mut t = Translator::new("gpt-6.1-sol").with_configured_window(Some(1_050_000));
         t.translate(&turn_started());
         let events = t.translate(&usage(828_400));
         let [AgentEvent::AssistantUsage { used_tokens: 90 }, AgentEvent::Notice(notice)] = &events[..] else {
@@ -491,11 +489,11 @@ mod tests {
         assert!(notice.contains("828,400") && notice.contains("1,050,000") && notice.contains("872,000"), "{notice}");
         assert!(matches!(&t.translate(&usage(828_400))[..], [AgentEvent::AssistantUsage { .. }]), "said once");
         // The row at Codex's maximum: the report is exactly its 95%, nothing to say.
-        let mut t = Translator::new("gpt-6-astra", "").with_configured_window(Some(872_000));
+        let mut t = Translator::new("gpt-6-astra").with_configured_window(Some(872_000));
         t.translate(&turn_started());
         assert!(matches!(&t.translate(&usage(828_400))[..], [AgentEvent::AssistantUsage { .. }]));
         // No window on the row: Codex's default, nothing to compare.
-        let mut t = Translator::new("gpt-6-astra", "");
+        let mut t = Translator::new("gpt-6-astra");
         t.translate(&turn_started());
         assert!(matches!(&t.translate(&usage(258_400))[..], [AgentEvent::AssistantUsage { .. }]));
     }
@@ -513,7 +511,7 @@ mod tests {
         let report = |turn: &str, input: u64| {
             note("thread/tokenUsage/updated", json!({"threadId": "x", "turnId": turn, "tokenUsage": {"last": {"inputTokens": input}, "modelContextWindow": 475_000}}))
         };
-        let mut t = Translator::new("gpt-6.1-sol", "").with_configured_window(Some(872_000));
+        let mut t = Translator::new("gpt-6.1-sol").with_configured_window(Some(872_000));
         assert!(matches!(&t.translate(&report("before", 700))[..], [AgentEvent::Notice(_)]), "the replay keeps the clamp notice");
         t.translate(&turn_started());
         assert!(t.translate(&report("before", 700)).is_empty(), "another turn's report");
@@ -537,7 +535,7 @@ mod tests {
     /// updates in one turn (the 4-call fixture's shape) must leave the last.
     #[test]
     fn token_usage_feeds_the_meter_per_model_call_and_the_turn_report() {
-        let mut t = Translator::new("gpt-6.1-sol", "");
+        let mut t = Translator::new("gpt-6.1-sol");
         t.translate(&turn_started());
         let mut update = |last_input: u64, total_input: u64| {
             t.translate(&note("thread/tokenUsage/updated", json!({"threadId": "x", "turnId": "y", "tokenUsage": {"total": {"totalTokens": total_input + 100, "inputTokens": total_input, "cachedInputTokens": 0, "outputTokens": 100, "reasoningOutputTokens": 0}, "last": {"totalTokens": last_input + 20, "inputTokens": last_input, "cachedInputTokens": 14_000, "outputTokens": 20, "reasoningOutputTokens": 0}, "modelContextWindow": 475_000}})))
@@ -556,35 +554,36 @@ mod tests {
         assert_eq!((usage.used_tokens, usage.context_window, usage.model.as_str()), (14_911, 425_000, "gpt-6.1-sol"));
         assert_ne!(usage.used_tokens, 59_082, "the running total is not the numerator");
         // No usage yet → no reading, and the pump records why.
-        let mut fresh = Translator::new("gpt-6-astra", "");
+        let mut fresh = Translator::new("gpt-6-astra");
         let done = fresh.translate(&note("turn/completed", json!({"turn": {"id": "y", "status": "completed"}})));
         assert!(matches!(&done[..], [AgentEvent::TurnComplete { context, .. }] if context.verdict == ContextVerdict::NoUsage));
     }
 
     #[test]
     fn a_failed_turn_is_an_error_with_a_notice_and_the_limit_wording_the_pump_knows() {
-        let mut t = Translator::new("gpt-6-astra", "CODEX_HOME='/Users/me/.codex-bot-hq' codex login");
+        let mut t = Translator::new("gpt-6-astra");
         let limit = t.translate(&note("turn/completed", json!({"turn": {"id": "y", "status": "failed", "error": {"message": "You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Oct 9th, 2026 11:19 PM.", "codexErrorInfo": "usageLimitExceeded"}}})));
-        assert!(matches!(&limit[..], [AgentEvent::Notice(n), AgentEvent::TurnComplete { is_error: true, api_error_status: None, .. }] if n.starts_with("You've hit your usage limit")));
+        assert!(matches!(&limit[..], [AgentEvent::ApiError { class: ApiErrorClass::RateLimit, status: None, text: n }, AgentEvent::TurnComplete { is_error: true, api_error_status: None, .. }] if n.starts_with("You've hit your usage limit")));
         let curly = t.translate(&note("turn/completed", json!({"turn": {"status": "failed", "error": {"message": "You\u{2019}ve hit your usage limit. Try again at 11:19 PM.", "codexErrorInfo": "usageLimitExceeded"}}})));
-        assert!(matches!(&curly[..], [AgentEvent::Notice(n), ..] if n == "You've hit your usage limit. Try again at 11:19 PM."), "said once: {curly:?}");
+        assert!(matches!(&curly[..], [AgentEvent::ApiError { text: n, .. }, ..] if n == "You've hit your usage limit. Try again at 11:19 PM."), "said once: {curly:?}");
         let limit2 = t.translate(&note("turn/completed", json!({"turn": {"status": "failed", "error": {"message": "Usage exhausted", "codexErrorInfo": "usageLimitExceeded"}}})));
-        assert!(matches!(&limit2[..], [AgentEvent::Notice(n), ..] if n.starts_with("You've hit your usage limit. Usage exhausted")));
+        assert!(matches!(&limit2[..], [AgentEvent::ApiError { text: n, .. }, ..] if n.starts_with("You've hit your usage limit. Usage exhausted")));
         let rate = t.translate(&note("turn/completed", json!({"turn": {"status": "failed", "error": {"message": "slow down", "codexErrorInfo": "rateLimitExceeded"}}})));
-        assert!(matches!(&rate[..], [AgentEvent::Notice(_), AgentEvent::TurnComplete { is_error: true, api_error_status: Some(429), .. }]));
+        assert!(matches!(&rate[..], [AgentEvent::ApiError { class: ApiErrorClass::RateLimit, .. }, AgentEvent::TurnComplete { is_error: true, api_error_status: Some(429), .. }]));
         let over = t.translate(&note("turn/completed", json!({"turn": {"status": "failed", "error": {"message": "busy", "codexErrorInfo": "serverOverloaded"}}})));
-        assert!(matches!(&over[..], [_, AgentEvent::TurnComplete { api_error_status: Some(529), .. }]));
+        assert!(matches!(&over[..], [AgentEvent::ApiError { class: ApiErrorClass::Server, status: None, .. }, AgentEvent::TurnComplete { api_error_status: Some(529), .. }]));
         let conn = t.translate(&note("turn/completed", json!({"turn": {"status": "failed", "error": {"message": "no route", "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 502}}}}})));
-        assert!(matches!(&conn[..], [_, AgentEvent::TurnComplete { api_error_status: Some(502), .. }]));
+        assert!(matches!(&conn[..], [AgentEvent::ApiError { class: ApiErrorClass::Server, status: Some(502), .. }, AgentEvent::TurnComplete { api_error_status: Some(502), .. }]));
         let auth = t.translate(&note("turn/completed", json!({"turn": {"status": "failed", "error": {"message": "401 Unauthorized", "codexErrorInfo": "unauthorized"}}})));
-        assert!(matches!(&auth[..], [AgentEvent::Notice(n), AgentEvent::TurnComplete { is_error: true, api_error_status: None, .. }] if n.contains("codex login")));
+        // The pump's row says how to sign in again, with the folder's name.
+        assert!(matches!(&auth[..], [AgentEvent::ApiError { class: ApiErrorClass::Refused, text: n, .. }, AgentEvent::TurnComplete { is_error: true, api_error_status: None, .. }] if n == "401 Unauthorized — the Codex home is no longer signed in"), "{auth:?}");
         let interrupted = t.translate(&note("turn/completed", json!({"turn": {"status": "interrupted", "error": null}})));
         assert!(matches!(&interrupted[..], [AgentEvent::TurnComplete { is_error: false, stop_reason: Some(s), .. }] if s == "interrupted"));
         // Codex's own `error` notification: a retry it handles is silent; a
-        // final one is the notice (the turn/completed after it carries the
-        // same message again — the pump dedups nothing, so only the final).
+        // final one is told (the turn/completed after it carries the same
+        // message again — the pump posts one row for both).
         assert!(t.translate(&note("error", json!({"error": {"message": "stream reset"}, "willRetry": true}))).is_empty());
-        assert!(matches!(&t.translate(&note("error", json!({"error": {"message": "stream reset"}, "willRetry": false})))[..], [AgentEvent::Notice(n)] if n == "stream reset"));
+        assert!(matches!(&t.translate(&note("error", json!({"error": {"message": "stream reset"}, "willRetry": false})))[..], [AgentEvent::ApiError { class: ApiErrorClass::Other, text: n, .. }] if n == "stream reset"));
     }
 
     #[test]

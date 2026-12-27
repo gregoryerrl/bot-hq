@@ -1,6 +1,7 @@
 //! Stdout/stderr readers for an agent subprocess. Parses one stream-json
 //! event per line; translates wire events into high-level `AgentEvent`.
 
+use crate::agents::api_error::ApiErrorClass;
 use crate::agents::protocol::*;
 use crate::agents::spawn::{AgentEvent, ContextReport, ContextVerdict};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -278,12 +279,18 @@ pub fn translate(
             // `isApiErrorMessage && message.model === "<synthetic>"`, probed on
             // CLI 2.1.281). That text is not the participant speaking
             // (feedback #17); a participant's own prose that merely starts
-            // "API Error:" stays its speech.
+            // "API Error:" stays its speech. With the CLI's word for the error
+            // it is an `ApiError`, in place of the notice.
             let synthetic = asst.message.model.as_deref() == Some(SYNTHETIC_MODEL);
+            let class = asst.error.as_ref().and_then(|e| e.as_str()).map(ApiErrorClass::of_claude);
+            let status = extract_api_status(&asst.api_error_status).or_else(|| extract_api_status(&asst.api_error_status_camel));
             mid_turn
                 .into_iter()
                 .chain(asst.message.content.into_iter().filter_map(|block| match block {
-                    ContentBlock::Text { text } if synthetic => Some(AgentEvent::Notice(text)),
+                    ContentBlock::Text { text } if synthetic => Some(match class {
+                        Some(class) => AgentEvent::api_error(class, status, text),
+                        None => AgentEvent::Notice(text),
+                    }),
                     ContentBlock::Text { text } => Some(AgentEvent::Text(text)),
                     ContentBlock::ToolUse { id, name, input } => Some(AgentEvent::ToolUse { id, name, input }),
                     ContentBlock::Thinking { .. } => None,
@@ -870,6 +877,41 @@ mod tests {
             r#"{"type":"assistant","message":{"id":"m2","model":"claude-opus-5-5","content":[{"type":"text","text":"API Error: that is what the log said"}]}}"#,
         );
         assert!(matches!(translate(quoting, &mut carry).as_slice(), [AgentEvent::Text(_)]));
+    }
+
+    /// The CLI names what its request failed on beside its own message: the
+    /// class is read there, in both spellings of the status, and never from
+    /// what a participant says.
+    #[test]
+    fn the_clis_word_for_an_api_error_is_read_beside_its_message() {
+        const REFUSED: &str = "Claude Code can't use your Claude subscription, usually because your plan has ended";
+        let line = |model: &str, extra: serde_json::Value| {
+            let mut event = serde_json::json!({
+                "type": "assistant",
+                "message": {"id": "m1", "model": model, "content": [{"type": "text", "text": REFUSED}]},
+            });
+            event.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let events = translate(serde_json::from_value(event).unwrap(), &mut None);
+            assert_eq!(events.len(), 1, "{extra}: {events:?}");
+            events.into_iter().next().unwrap()
+        };
+        for (extra, class, status) in [
+            (serde_json::json!({"error": "oauth_org_not_allowed", "apiErrorStatus": 403}), ApiErrorClass::Refused, Some(403)),
+            (serde_json::json!({"error": "authentication_failed", "api_error_status": 401}), ApiErrorClass::Refused, Some(401)),
+            (serde_json::json!({"error": "rate_limit", "api_error_status": 429, "apiErrorStatus": 429}), ApiErrorClass::RateLimit, Some(429)),
+            (serde_json::json!({"error": "server_error"}), ApiErrorClass::Server, None),
+            (serde_json::json!({"error": "unknown", "api_error_status": {}}), ApiErrorClass::Other, None),
+        ] {
+            let AgentEvent::ApiError { class: read, status: with, text } = line("<synthetic>", extra.clone()) else {
+                panic!("{extra}: no class");
+            };
+            assert_eq!((read, with, text.as_str()), (class, status, REFUSED), "{extra}");
+        }
+        for extra in [serde_json::json!({}), serde_json::json!({"error": null}), serde_json::json!({"error": {"type": "x"}})] {
+            assert!(matches!(line("<synthetic>", extra.clone()), AgentEvent::Notice(_)), "{extra}");
+        }
+        let prose = line("claude-opus-5-6", serde_json::json!({"error": "authentication_failed"}));
+        assert!(matches!(prose, AgentEvent::Text(_)), "{prose:?}");
     }
 
     /// Feedback #46: a thinking block is never posted — the texts a participant

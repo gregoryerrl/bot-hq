@@ -701,6 +701,7 @@ mod tests {
         let mut doors = std::collections::BTreeMap::new();
         walk(&root, &root, &mut doors);
         let named: std::collections::BTreeMap<String, usize> = [
+            ("agents/api_error.rs", 1),
             ("core/broadcast.rs", 1),
             ("core/participant_effort.rs", 1),
             ("core/participant_runtime.rs", 1),

@@ -554,6 +554,13 @@ pub enum AgentEvent {
     /// names the participant, never as the participant talking (feedback #17:
     /// "API Error: Connection refused" read as the reviewer saying it).
     Notice(String),
+    /// Such a message where the CLI also names what the request failed on.
+    /// `status` is the HTTP status when it says one. Built by [`AgentEvent::api_error`].
+    ApiError {
+        class: super::api_error::ApiErrorClass,
+        status: Option<u16>,
+        text: String,
+    },
     /// Agent invoked a tool (typically `ask_user_choice` or `mark_awaiting_user`).
     ToolUse {
         id: String,
@@ -663,6 +670,18 @@ pub enum AgentEvent {
     /// pump to the UI as a health dot. Not produced by the stream-json translator —
     /// emitted directly by `supervise` at running/retrying/dead transitions.
     Health(AgentHealth),
+}
+
+impl AgentEvent {
+    /// An [`AgentEvent::ApiError`]. The line of a refusal is made fit to be
+    /// shown here, once: a mark, an event and a halt take it as it is.
+    pub fn api_error(class: super::api_error::ApiErrorClass, status: Option<u16>, text: String) -> Self {
+        let text = match class {
+            super::api_error::ApiErrorClass::Refused => super::api_error::refusal_line(&text),
+            _ => text,
+        };
+        Self::ApiError { class, status, text }
+    }
 }
 
 /// How full an agent's context window is, as of its last completed turn.

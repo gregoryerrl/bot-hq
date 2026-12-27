@@ -432,7 +432,7 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
         let _ = event_tx.send(AgentEvent::CommandTree(Arc::downgrade(tree))).await;
     }
 
-    let translator = translator_for(&cfg, &home);
+    let translator = translator_for(&cfg);
     let effort = codex_effort(cfg.overrides.effort.as_deref()).map(str::to_string);
     let turn_effort = Arc::new(std::sync::Mutex::new(crate::agents::effort::EffortPair {
         effort: effort.clone().unwrap_or_else(|| crate::claude_config::DEFAULT_EFFORT.into()), ultracode: false,
@@ -499,14 +499,9 @@ fn kill_group(pid: Option<u32>) {
     let _ = pid;
 }
 
-/// The participant's translator: the row's model and window, and the home's
-/// sign-in command for the `unauthorized` notice.
-fn translator_for(cfg: &SpawnConfig, home: &str) -> Translator {
-    Translator::new(
-        cfg.config.model_name.clone(),
-        crate::agents::account_setup::codex_login_command(crate::agents::account_setup::Shell::host(), home),
-    )
-    .with_configured_window(cfg.config.context_window.and_then(|w| u64::try_from(w).ok()))
+/// The participant's translator: the row's model and window.
+fn translator_for(cfg: &SpawnConfig) -> Translator {
+    Translator::new(cfg.config.model_name.clone()).with_configured_window(cfg.config.context_window.and_then(|w| u64::try_from(w).ok()))
 }
 
 /// initialize → hooks/list (the gate must be armed) → thread/start or
@@ -1542,7 +1537,7 @@ mod tests {
     #[test]
     fn the_translator_knows_the_rows_window() {
         let (cfg, _) = cfg();
-        let mut t = translator_for(&cfg, "/h");
+        let mut t = translator_for(&cfg);
         let usage = crate::agents::codex::client::Incoming::Notification(crate::agents::codex::client::Notification {
             method: "thread/tokenUsage/updated".into(),
             params: serde_json::json!({"tokenUsage": {"last": {"inputTokens": 90}, "modelContextWindow": 258_400}}),
@@ -1550,8 +1545,6 @@ mod tests {
         let events = t.translate(&usage);
         assert!(matches!(&events[..], [AgentEvent::Notice(n)] if n.contains("872,000")), "{events:?}");
         assert_eq!(t.model, "gpt-6-astra");
-        // The host shell's sign-in command (PowerShell on Windows), for the home.
-        assert!(t.login_command.contains("'/h'") && t.login_command.contains("codex login"), "{}", t.login_command);
     }
 
     #[test]
@@ -1686,7 +1679,7 @@ mod tests {
         let driver = Driver {
             client: Arc::new(client),
             thread_id: "thr".into(),
-            translator: Translator::new("gpt-6-astra", ""),
+            translator: Translator::new("gpt-6-astra"),
             effort: Some("high".into()),
             turn_effort: Some(turn_effort),
             agent_name: "eyes".into(),

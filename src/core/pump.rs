@@ -3,6 +3,7 @@
 //! turn's completion to the ring; the ring delivers rows off each peer's cursor
 //! (rc3 D19 — no fan-out lives here since the router's deletion).
 
+use crate::agents::api_error::ApiErrorClass;
 use crate::agents::{AgentEvent, AgentHealth};
 use crate::core::activity::{ActivityTracker, BackgroundWork, SessionActivity};
 use crate::core::ipav::{IpavPhase, IpavState};
@@ -1036,6 +1037,14 @@ fn ends_like_a_cli_limit(line: &str) -> bool {
         || (rest.starts_with(", or manage usage credits at ") && rest.ends_with(", to continue."))
 }
 
+/// The first line of `text` that names a reset: a limit in a wording no list
+/// has yet. Asked only of what the CLI itself calls a rate limit; without a
+/// reset that is a passing 429, which is retried.
+fn line_with_a_reset(text: &str) -> Option<String> {
+    let now = chrono::Local::now();
+    text.lines().map(str::trim).find(|l| parse_reset_time(l, now, &host_zone()).is_some()).map(str::to_string)
+}
+
 /// The first line of `text` containing a provider-limit phrase, if any.
 /// Terse chunks only (see [`PROVIDER_LIMIT_MAX_CHUNK`]).
 fn detect_provider_limit(text: &str) -> Option<String> {
@@ -1276,6 +1285,17 @@ fn limit_clock(at: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::
     }
 }
 
+/// The channel row for what the CLI said itself, under the participant's name.
+async fn post_cli_line(storage: &Storage, cfg: &PumpConfig, text: &str) {
+    let row = format!("⚠ {} — {}", cfg.slug, text.trim());
+    if crate::core::post_system_notice(storage, cfg.bridge.as_deref(), &cfg.session_id, MessageKind::SystemNotice, row, None)
+        .await
+        .is_none()
+    {
+        warn!(agent = %cfg.slug, "persisting a CLI notice failed");
+    }
+}
+
 /// Mark the participant's ACCOUNT + MODEL limited (0091): the dir and the
 /// organisation answering at this spawn, and the model it runs. Advisory —
 /// read by the next spawn onto that pair and the Models list, never a
@@ -1492,6 +1512,8 @@ pub async fn pump_agent(
     // Did THIS turn already post a CLI notice (`AgentEvent::Notice`)? Then the
     // errored-turn row must not quote the same line again (EYES, C17 nit).
     let mut turn_had_notice = false;
+    // The last failure the CLI named in this turn (`AgentEvent::ApiError`).
+    let mut last_api_error: Option<String> = None;
     // D3: has THIS stray turn already asked to be stopped? Once per turn; reset
     // at completion with the other per-turn flags.
     let mut stray_stop_asked = false;
@@ -1565,6 +1587,7 @@ pub async fn pump_agent(
                 pass_pending = false;
                 stray_stop_asked = false;
                 turn_had_notice = false;
+                last_api_error = None;
                 limit_line = None;
                 limit_from_notice = false;
                 halt_tool = None;
@@ -1975,6 +1998,7 @@ pub async fn pump_agent(
                         event,
                         AgentEvent::Text(_)
                             | AgentEvent::Notice(_)
+                            | AgentEvent::ApiError { .. }
                             | AgentEvent::ToolUse { .. }
                             | AgentEvent::ToolResult { .. }
                             | AgentEvent::Init { .. }
@@ -2073,7 +2097,11 @@ pub async fn pump_agent(
             if let (Some(stray), Some(activity), Some(bridge)) = (stray_open, &cfg.activity, &cfg.bridge) {
                 let running = matches!(
                     event,
-                    AgentEvent::Text(_) | AgentEvent::Notice(_) | AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. }
+                    AgentEvent::Text(_)
+                        | AgentEvent::Notice(_)
+                        | AgentEvent::ApiError { .. }
+                        | AgentEvent::ToolUse { .. }
+                        | AgentEvent::ToolResult { .. }
                 );
                 if running && !stray_paused_stop && activity.is_paused() {
                     stray_paused_stop = true;
@@ -2186,31 +2214,32 @@ pub async fn pump_agent(
                 buffer.push_str(&text);
                 buffer.push('\n');
             }
-            AgentEvent::Notice(text) => {
+            cli_line @ (AgentEvent::Notice(_) | AgentEvent::ApiError { .. }) => {
+                let (class, text) = match cli_line {
+                    AgentEvent::ApiError { class, text, .. } => (Some(class), text),
+                    AgentEvent::Notice(text) => (None, text),
+                    _ => continue,
+                };
                 // Not the participant speaking (feedback #17): claude-code's
                 // own synthetic message or the retry supervisor's note. A
                 // system row that NAMES the participant — the line used to be
                 // stored as their prose, so "API Error: Connection refused"
                 // read as the reviewer talking. It still feeds limit detection
                 // and the buffer: the halt banner quotes the turn's last line.
-                if crate::core::post_system_notice(
-                    &storage,
-                    cfg.bridge.as_deref(),
-                    &cfg.session_id,
-                    MessageKind::SystemNotice,
-                    format!("⚠ {} — {}", cfg.slug, text.trim()),
-                    None,
-                )
-                .await
-                .is_none()
-                {
-                    warn!(agent = %cfg.slug, "persisting a CLI notice failed");
+                // Codex names a failure in its `error` and again at the turn's
+                // end: one row for both.
+                let repeated = class.is_some() && last_api_error.as_ref() == Some(&text);
+                if !repeated {
+                    post_cli_line(&storage, &cfg, &text).await;
                 }
                 // The CLI's own line wins over a candidate from the agent's
                 // prose earlier in the turn (#198, EYES `097c050a`): only it
                 // can name a reset bot-hq resumes at, or mark the account.
                 if !limit_from_notice {
-                    if let Some(line) = detect_cli_limit_notice(&text).or_else(|| detect_provider_limit(&text)) {
+                    if let Some(line) = detect_cli_limit_notice(&text)
+                        .or_else(|| detect_provider_limit(&text))
+                        .or_else(|| (class == Some(ApiErrorClass::RateLimit)).then(|| line_with_a_reset(&text)).flatten())
+                    {
                         limit_line = Some(line);
                         limit_from_notice = true;
                     }
@@ -2218,6 +2247,9 @@ pub async fn pump_agent(
                 buffer.push_str(&text);
                 buffer.push('\n');
                 turn_had_notice = true;
+                if class.is_some() {
+                    last_api_error = Some(text);
+                }
             }
             AgentEvent::ToolUse { id, name, input } => {
                 // peer_ack: the agent explicitly acked its peer this turn — flag it
@@ -3061,6 +3093,7 @@ pub async fn pump_agent(
                     buffer.clear();
                 }
                 turn_had_notice = false;
+                last_api_error = None;
                 // A pass gets a ROW, so declining a turn is something the user can
                 // see rather than a gap in the transcript (design §1).
                 //
@@ -4132,7 +4165,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn an_interrupted_codex_completion_before_first_output_keeps_its_old_epoch() {
         use crate::agents::codex::client::{Incoming, Notification};
-        let mut translator = crate::agents::codex::events::Translator::new("test-model", "");
+        let mut translator = crate::agents::codex::events::Translator::new("test-model");
         let events = translator.translate(&Incoming::Notification(Notification {
             method: "turn/completed".into(),
             params: serde_json::json!({"turn": {"id": "old-turn", "status": "interrupted", "error": null}}),
@@ -4707,7 +4740,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_resumed_codex_threads_replayed_usage_opens_no_turn() {
         use crate::agents::codex::client::{Incoming, Notification};
-        let mut translator = crate::agents::codex::events::Translator::new("test-model", "");
+        let mut translator = crate::agents::codex::events::Translator::new("test-model");
         let mut heard = |method: &str, params: serde_json::Value| {
             translator.translate(&Incoming::Notification(Notification { method: method.into(), params }))
         };
@@ -8451,6 +8484,40 @@ mod tests {
         let mark = storage.get_account_mark("", "org-1", FABLE).await.unwrap().expect("marked");
         assert_eq!(mark.limited_text, live);
         assert_eq!(mark.limited_until, None, "no reset is named");
+    }
+
+    /// What the CLI itself calls a rate limit is one when its line names a
+    /// reset, in a wording no list has; a passing 429 is none. A failure named
+    /// twice (Codex) is one row.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_named_rate_limit_counts_when_its_line_names_a_reset() {
+        let zone = host_zone();
+        for (class, line, limited) in [
+            (ApiErrorClass::RateLimit, format!("The plan's window is used up \u{b7} resets 8pm ({zone})"), true),
+            (ApiErrorClass::Server, format!("The plan's window is used up \u{b7} resets 8pm ({zone})"), false),
+            (ApiErrorClass::RateLimit, "API Error: 429 slow down".into(), false),
+            (ApiErrorClass::Other, "You've hit your weekly limit".into(), true),
+        ] {
+            let (storage, state) = setup().await;
+            let id = seed_marked_participant(&storage).await;
+            let (mut cfg, _ring_rx) = cfg_with_ring("hands");
+            cfg.participant_id = Some(id);
+            on_account(&mut cfg);
+            cfg.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(1)));
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+            for _ in 0..2 {
+                ev_tx.send(AgentEvent::api_error(class, None, line.clone())).await.unwrap();
+            }
+            ev_tx.send(turn_complete(true)).await.unwrap();
+            drop(ev_tx);
+            task.await.unwrap();
+            let mark = storage.get_account_mark("", "org-1", FABLE).await.unwrap();
+            assert_eq!(mark.map(|m| m.limited_text), limited.then(|| line.clone()), "{class:?}");
+            let rows = storage.messages_for_session("s1", None).await.unwrap();
+            let told = rows.iter().filter(|m| m.content == format!("⚠ hands — {line}")).count();
+            assert_eq!(told, 1, "one row for one failure: {rows:?}");
+        }
     }
 
     /// What a pump told controllers of its provider's limit.
