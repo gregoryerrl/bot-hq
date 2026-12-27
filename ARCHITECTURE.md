@@ -845,8 +845,11 @@ mechanical (feedback #54 / #63 / #67 / #74 / #81):
   reads the same rendered file as the put-back below and prints
   `agents/handoff.rs::compaction_instructions`; claude-code appends a
   PreCompact hook's stdout to the prompt that writes the summary (probed on
-  2.1.291). The summary is written as usual and ends with a section on
-  everything since the doc was last written: the user's words verbatim with
+  2.1.291). The hook asks for at most 12,000 characters with a handoff and
+  20,000 without one, including the closing section. It asks the model to
+  avoid duplicating restored material and keep active user instructions,
+  limits and approvals at risk of loss verbatim. The closing section covers
+  changes since the last handoff or the whole session, with instructions and
   their times, decisions, what was done with its evidence, what is in flight,
   open ids, and what in the doc is no longer true. The summary is the one
   artifact written AT the compaction, so this is what keeps the time between

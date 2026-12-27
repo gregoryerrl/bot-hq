@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Shorter compaction summaries.** The Claude hook asks for at most 12,000
+characters with a handoff or 20,000 without one, including the closing
+section. These are instructions to the model, not a hard cutoff.
+
 **Drivers can record why they acted.** An optional reason on messages,
 notes, session changes, restarts and planner changes goes into the
 Driver’s log alongside the outcome. The receiving session gets the

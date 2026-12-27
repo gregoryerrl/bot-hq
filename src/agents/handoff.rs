@@ -218,7 +218,7 @@ fn human_age(secs: u64) -> String {
 ///
 /// The summary is the one artifact written AT the compaction, so this is how
 /// what happened after the handoff doc's last write survives it: the summary
-/// is asked, ADDITIVELY, for a closing section about everything since then
+/// is asked for a closing section about everything since then
 /// (EYES D3 — not "carry on from the doc", which would let the summary drop
 /// what only it holds: the put-back is cut at [`FILE_BUDGET_BYTES`], and a doc
 /// the user edited is not in the transcript at all). `written_at` is the doc's
@@ -228,30 +228,32 @@ fn human_age(secs: u64) -> String {
 /// does as JSON, and `{"decision":"block"}` would BLOCK the compaction.
 pub fn compaction_instructions(session_id: &str, participant: &str, written_at: Option<&str>) -> String {
     let slug = doc_slug(participant);
-    let lists = "every instruction or correction the user gave, verbatim, with its time; each decision \
-                 and who took it; what was done and verified, with its evidence (commit, test run, \
-                 document, gate id); what is in flight and the exact next step; question and gate ids \
-                 still open; anything the participant was told not to do";
-    match written_at {
-        Some(at) => format!(
-            "[bot-hq] This conversation is participant `{participant}` in bot-hq session {session_id}. \
-             After this compaction bot-hq puts its handoff doc `{slug}` (last written {at}) back into \
-             its context beside your summary, and the user's own messages from after that time, \
-             verbatim. Write the summary as you normally would. Then end it with a section headed \
-             \"Since `{slug}` was last written ({at})\" that lists, from after that time: {lists}; and \
-             each statement in `{slug}` you know to be no longer true, with what replaced it. Quote \
-             the user exactly: where your quotation and the verbatim text differ, the verbatim text \
-             wins."
+    let (limit, sources, heading) = match written_at {
+        Some(at) => (
+            "12,000",
+            format!("The handoff doc `{slug}` (last written {at}) and the user's messages since {at} accompany this summary."),
+            format!("\"Since `{slug}` was last written ({at})\" covering the time since then. Include each statement in `{slug}` you know to be no longer true, with what replaced it."),
         ),
-        None => format!(
-            "[bot-hq] This conversation is participant `{participant}` in bot-hq session {session_id}. \
-             It has no handoff doc, so your summary and the user's own messages of this session, \
-             which bot-hq puts back verbatim beside it, are all it carries across this compaction. \
-             Write the summary as you normally would. Then end it with a section headed \"Standing \
-             instructions and state\" that lists: {lists}. Quote the user exactly: where your \
-             quotation and the verbatim text differ, the verbatim text wins."
+        None => (
+            "20,000",
+            "It has no handoff doc. The user's messages from this session accompany this summary.".to_owned(),
+            "\"Standing instructions and state\" covering the session.".to_owned(),
         ),
-    }
+    };
+    format!(
+        "[bot-hq] This conversation is participant `{participant}` in bot-hq session {session_id}. \
+         Use at most {limit} characters for the whole summary, including the closing section. \
+         {sources} Bot-hq also supplies current state. Name these sources and do not repeat what they cover. \
+         They may be cut or unavailable. Preserve all active user instructions, limits and approvals \
+         missing from them or at risk of being lost, word for word. Keep numbers, ids, hashes and \
+         paths needed for the next step. Give one line with evidence per completed item. No code \
+         unless the next step requires it and no file holds it.\n\
+         End with a section headed {heading} Include each user instruction or correction that must \
+         be preserved verbatim, with its time, each decision and who took it, what was done and \
+         verified with evidence, work in flight, the exact next step, open question and gate ids, \
+         and anything the participant was told not to do. Where a quotation and the user's \
+         verbatim text differ, the verbatim text wins."
+    )
 }
 
 /// Was `hook_output` printed from a rendered handoff file? `Some(true)` when
@@ -980,15 +982,17 @@ mod tests {
 
     /// The PreCompact instructions: plain text (never JSON — `{"decision":
     /// "block"}` would block the compaction), naming the doc and its time, and
-    /// ADDITIVE — the summary is written as usual and gains a closing section
-    /// (EYES D3).
+    /// the length request includes the closing section.
     #[test]
     fn compaction_instructions_ask_for_a_closing_section_and_never_parse_as_json() {
         let with = compaction_instructions("s-1", "hands", Some("2026-10-12T05:40:12.345Z"));
         let without = compaction_instructions("s-1", "eyes", None);
-        for text in [&with, &without] {
+        for (text, limit) in [(&with, "12,000"), (&without, "20,000")] {
             assert!(text.starts_with("[bot-hq]") && !text.trim_start().starts_with('{'), "{text}");
-            assert!(text.contains("Write the summary as you normally would."), "additive: {text}");
+            assert!(text.contains(&format!("at most {limit} characters")), "{text}");
+            for part in ["including the closing section", "do not repeat", "approvals", "hashes", "No code"] {
+                assert!(text.contains(part), "{text}");
+            }
             assert!(text.contains("verbatim, with its time"), "{text}");
             assert!(text.contains("question and gate ids"), "{text}");
             assert!(text.len() < 2_000, "{} bytes", text.len());
