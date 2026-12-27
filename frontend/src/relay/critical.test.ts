@@ -123,10 +123,11 @@ describe("what is critical", () => {
       expect(other[1].what).toContain("sign in there again, or pick a model of another account, then write to its session");
       expect(rows({ w1: fails("refused", { account: "gateway some-model" }) })[0].what).toContain("check the key and the balance");
       // Two model rows with a key of their own are two, also under one name.
+      // A row that got another name in between stays one.
       const key = (row: string, account = "gateway a row") => fails("refused", { account, row });
-      expect(short(rows({ w1: key("r2"), w2: key("r1"), d1: key("r2") }))).toEqual([
-        ["account gateway a row r1", true, "w2"],
-        ["account gateway a row r2", true, "d1"],
+      expect(short(rows({ w1: key("r2"), w2: key("r1"), d1: key("r2", "gateway its new name") }))).toEqual([
+        ["account r1", true, "w2"],
+        ["account r2", true, "d1"],
       ]);
       expect(rows({ w1: key("r2") })[0].what).toContain("gateway a row is refused by its provider since 09:05: check the key");
       // Its limit halt adds no second line.

@@ -139,8 +139,9 @@ function failingRows(sessions: Session[], input: CriticalInput): { rows: Critica
   const said = new Set<string>();
 
   const refused = failing.flatMap(({ s, on }) => on.filter((f) => f.on === "refused").map((f) => ({ id: s.id, f })));
-  // A model row with a key of its own by its id: two may bear one name.
-  const keyOf = ({ account, row }: TurnsFailing) => (row ? `${account} ${row}` : account);
+  // A model row with a key of its own by its id: two may bear one name, and
+  // one may get another.
+  const keyOf = ({ account, row }: TurnsFailing) => row ?? account;
   for (const key of [...new Set(refused.map((r) => keyOf(r.f)))].sort()) {
     const of = refused.filter((r) => keyOf(r.f) === key);
     const { account } = of[0].f;
