@@ -117,7 +117,7 @@ pub(crate) async fn at_restart() -> Report {
 type Inspect = fn(u32) -> anyhow::Result<Option<(Process, u32)>>;
 
 async fn inventory(roots: Vec<Option<Process>>, inspect: Inspect) -> Option<Report> {
-    let (mut report, mut live) = tokio::task::spawn_blocking(move || {
+    let (report, live) = tokio::task::spawn_blocking(move || {
         let mut report = Report::default();
         let mut live = Vec::new();
         for root in roots {
@@ -153,31 +153,45 @@ async fn inventory(roots: Vec<Option<Process>>, inspect: Inspect) -> Option<Repo
             }
             children.entry(parent).or_default().push(pid);
         }
-        while let Some(parent) = live.pop() {
-            for pid in children.remove(&parent.pid).unwrap_or_default() {
-                let child = match observe(pid) {
-                    Ok(Some((p, owner))) if owner == parent.pid => p,
-                    Ok(None) => continue,
-                    _ => {
-                        report.incomplete = true;
-                        continue;
-                    }
-                };
-                // The parent must still be the one already linked to this
-                // participant AFTER observing the child's actual parent.
-                if !matches!(same(&parent), Ok(Some(_))) {
-                    report.incomplete = true;
-                    break;
-                }
-                live.push(child.clone());
-                report.left.push(child);
-            }
-        }
-        report.left.reverse();
-        Some(report)
+        Some(walk_listed(children, live, report, inspect))
     })
     .await
     .ok()?
+}
+
+fn walk_listed(
+    mut children: HashMap<u32, Vec<u32>>,
+    mut live: Vec<Process>,
+    mut report: Report,
+    inspect: Inspect,
+) -> Report {
+    while let Some(parent) = live.pop() {
+        for pid in children.remove(&parent.pid).unwrap_or_default() {
+            let child = match inspect(pid) {
+                Ok(Some((p, owner))) if owner == parent.pid => p,
+                Ok(None) => {
+                    // A vanished leaf is finished. A vanished parent
+                    // breaks the only link to its listed children.
+                    report.incomplete |= children.contains_key(&pid);
+                    continue;
+                }
+                _ => {
+                    report.incomplete = true;
+                    continue;
+                }
+            };
+            // The parent must still be the one already linked to this
+            // participant AFTER observing the child's actual parent.
+            if !matches!(same(&parent), Ok(Some(_))) {
+                report.incomplete = true;
+                break;
+            }
+            live.push(child.clone());
+            report.left.push(child);
+        }
+    }
+    report.left.reverse();
+    report
 }
 
 fn same(p: &Process) -> anyhow::Result<Option<Process>> {
@@ -291,6 +305,27 @@ async fn signal_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vanished_parent_leaves_its_listed_children_unconfirmed() {
+        for subtree in [false, true] {
+            let mut children = HashMap::from([(40, vec![41])]);
+            if subtree {
+                children.insert(41, vec![42]);
+            }
+            let owner = Process {
+                pid: 40,
+                start: "first".into(),
+                program: "owner".into(),
+            };
+            let report = walk_listed(children, vec![owner], Report::default(), |pid| {
+                assert_eq!(pid, 41, "never follow a broken parent link");
+                Ok(None)
+            });
+            assert!(report.left.is_empty());
+            assert_eq!(report.incomplete, subtree);
+        }
+    }
 
     // A mismatched start on a live pid is as good as a different process.
     // Even a broken check can reach only this test's own unreaped child.

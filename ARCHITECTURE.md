@@ -701,6 +701,8 @@ The restart record can carry a `background-survivor` milestone per
 observed survivor (PID, kernel start identity and masked executable name)
 or `background-unconfirmed` when coverage is incomplete. Only the
 requester's wake notice includes those details. Recording is best effort.
+If a process disappears during the walk and the list gave it children,
+the check is incomplete. The walk stops at that broken parent link.
 Processes already reparented before the inventory and children started
 after it can escape the walk. The first install of this change still uses
 the previous build's shutdown.
