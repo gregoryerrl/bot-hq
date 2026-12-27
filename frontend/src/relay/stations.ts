@@ -23,7 +23,7 @@ import { haltStanding, haltWords, openCards, waitingCount, wakingWords, type Doc
 import { formatShort, parseUtcMs } from "../lib/time";
 import type { TurnStarts } from "../stores/activity";
 import type { Card } from "./cards";
-import { workItems, type Member, type Move, type WorkItem } from "./model";
+import { beforeTurns, workItems, type Member, type Move, type WorkItem } from "./model";
 import { plainLine } from "../lib/plainLine";
 
 export type Counts = Record<Move, number>;
@@ -350,9 +350,7 @@ export function ownRows(messages: AgentMessage[], slugs: string[]): ChatRow[] {
  *  turns that run, where they are known. */
 export function newestOwn(messages: AgentMessage[], slugs: string[], turn: TurnStarts): ChatRow | undefined {
   const row = ownRows(messages, slugs).pop();
-  const starts = Object.values(turn);
-  // The turn that declared it can still be ending.
-  if (!row?.halt || starts.length === 0 || starts.some((start) => parseUtcMs(row.at) >= start)) return row;
+  if (!row?.halt || !beforeTurns(row.at, turn)) return row;
   return { ...row, text: `before this turn: ${plainLine(row.text)}` };
 }
 

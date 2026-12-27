@@ -55,6 +55,19 @@ const msg = (id: number, author: string, kind: string, content: string) => ({
   created_at: "2026-12-21T10:00:00Z",
 });
 
+/** A session whose turn runs since so many minutes. */
+const turnOf = (session_id: string, minutes: number) => ({
+  session_id,
+  activity: "busy",
+  slot0_busy: true,
+  slot1_busy: false,
+  busy_slots: [0],
+  busy_turns: [{ slot: 0, started_at: new Date(Date.now() - minutes * 60_000).toISOString() }],
+  slot0_health: null,
+  slot1_health: null,
+  attention: null,
+});
+
 const LIMIT =
   'Provider limit: "You\'ve hit your 5-hour limit" — the limit names a reset; bot-hq resumes the Driver by itself.\nA message from you releases it sooner.';
 
@@ -144,7 +157,7 @@ const watch = (over: Record<string, unknown>) => ({
 
 beforeEach(() => {
   handlers.clear();
-  useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
+  useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {}, startedBySession: {} });
   const last = { ...msg(1, "driver", "text", "watching the queue"), created_at: new Date(Date.now() - 20 * 60_000).toISOString() };
   controllers = [{ session_id: "s-drv", slugs: ["driver"], last: [last] }];
   drivers = [];
@@ -2242,6 +2255,7 @@ describe("the radio's Log and Control", () => {
     created = [session("s-new", "review the parser #7", "reading")];
     projectOfNew = Promise.resolve({ project: "alpha", provenance: "explicit" });
     tasks = [{ id: 30, number: 3, title: "sort the shelf", status: "running", hold: false, archived_at: null, run: { sight: "working", asking: null, last_line: "sorting" } }];
+    runtime = [turnOf("s-new", 30)];
     renderRelay();
     await radio().findByRole("region", { name: "Driver of alpha" });
     fireEvent.click(radio().getByRole("tab", { name: "Control" }));
@@ -2252,6 +2266,25 @@ describe("the radio's Log and Control", () => {
     const reason = (title: RegExp) => under.getByRole("button", { name: title }).querySelector("span");
     expect(reason(/review the parser/)).toHaveClass("rl-live", "rl-clamp2");
     expect(reason(/fix the parser/)).not.toHaveClass("rl-live");
+  });
+
+  it.each([
+    ["of the turn that runs", 30, "20m ago · reading", true],
+    ["from before the turn that runs", 10, "20m ago · before this turn: reading", false],
+    ["of no turn that runs", null, "20m ago · reading", false],
+  ])("says how old a worked session's line is, in Standing and in Control: %s", async (_, minutes, words, live) => {
+    created = [session("s-new", "review the reader", "reading")];
+    projectOfNew = Promise.resolve({ project: "alpha", provenance: "explicit" });
+    runtime = minutes === null ? [] : [turnOf("s-new", minutes)];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+    const line = async () => (await radio().findByRole("button", { name: /review the reader/ })).querySelector("span")!;
+    await waitFor(async () => expect((await line()).textContent).toBe(words));
+    expect((await line()).classList.contains("rl-live")).toBe(live);
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    expect((await line()).textContent).toBe(words);
+    expect((await line()).classList.contains("rl-live")).toBe(live);
   });
 
   it("controls the sessions that stand under no Driver too", async () => {

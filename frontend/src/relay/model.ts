@@ -17,6 +17,7 @@ import { askingWords, hasSession, sightWords, statusWord, tasksByStatus, type As
 import { plainLine } from "../lib/plainLine";
 import { haltStanding, openCards, standingWords, stoppedWord, usersMove } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
+import type { TurnStarts } from "../stores/activity";
 
 /** Whose move an item is. */
 export type Move = "yours" | "watching" | "parked";
@@ -51,6 +52,17 @@ export function parseRef(title: string): Ref | null {
 
 export const refLabel = (r: Ref) => (r.kind === "pr" ? `PR ${r.n}` : `#${r.n}`);
 
+/** Does a session's latest line come from the turn that runs (`now`), or from
+ *  before it (`before`)? `null` where no turn runs or nobody of it said it. */
+export type Spoken = "now" | "before" | null;
+
+/** Is a line older than every turn that runs? The turn that said it can still
+ *  be ending. A turn with no start known proves nothing. */
+export function beforeTurns(at: string, turn: TurnStarts): boolean {
+  const starts = Object.values(turn);
+  return starts.length > 0 && starts.every((start) => parseUtcMs(at) < start);
+}
+
 /** One session or task on the Desk. */
 export type Member =
   | {
@@ -70,6 +82,8 @@ export type Member =
       /** Since when it is that move: its oldest open card, its halt, or its
        *  latest line. A Pause says its own time. */
       since?: string | null;
+      /** Where its reason is its latest line ({@link Spoken}). */
+      spoken?: Spoken;
     }
   | {
       kind: "task";
@@ -97,13 +111,16 @@ export interface WorkItem {
   cards: number;
   /** Since when, of the member its move and reason come from. */
   since?: string | null;
+  /** The same member's. */
+  spoken?: Spoken;
 }
 
 /** A session's move: what waits on the user (`lib/standing.ts`: a card
  *  wherever it is, or a halt that is theirs), then a Pause, then a halt that
  *  is its Driver's or wakes by itself, then its latest line. `paused` is the
  *  Pause in words (`pauseWords`), `null` without one; `times` when its oldest
- *  open card was asked and its halt declared. */
+ *  open card was asked and its halt declared; `turn` the starts of the turns
+ *  that run in it, `null` without one. */
 export function sessionMember(
   s: Pick<SessionInfo, "id" | "title" | "last_message" | "last_author" | "last_message_at" | "created_at">,
   project: string | null | undefined,
@@ -111,6 +128,7 @@ export function sessionMember(
   paused: string | null,
   now: number,
   times: { asked?: string; halted?: string } = {},
+  turn: TurnStarts | null = null,
 ): Member {
   const base = { kind: "session" as const, id: s.id, title: s.title, project, openedAt: s.created_at };
   const cards = openCards(needs);
@@ -134,7 +152,8 @@ export function sessionMember(
   }
   if (paused) return { ...base, cards, stopped: "paused", move: "parked", reason: paused };
   if (halted) return { ...base, cards, stopped, move: "parked", reason: told(words), since: times.halted };
-  return { ...base, cards, stopped, move: "watching", reason: said.text, since: said.at };
+  const spoken = !turn || !said.at || s.last_author === "user" ? null : beforeTurns(said.at, turn) ? "before" : "now";
+  return { ...base, cards, stopped, move: "watching", reason: said.text, since: said.at, spoken };
 }
 
 /** What was said last in a session, and when. */
@@ -234,6 +253,8 @@ export function taskGroups(tasks: TaskView[]): TaskGroup[] {
 /** The planner's read has no time for a task's move, so none is said. */
 const sinceOf = (m: Member) => (m.kind === "session" ? (m.since ?? null) : null);
 
+const spokenOf = (m: Member) => (m.kind === "session" ? m.spoken : undefined);
+
 const memberKey = (m: Member) => (m.kind === "session" ? `s:${m.id}` : `t:${m.project}:${m.number}`);
 
 /**
@@ -259,6 +280,7 @@ export function workItems(members: Member[]): WorkItem[] {
         members: [m],
         cards: m.kind === "session" ? m.cards : 0,
         since: sinceOf(m),
+        spoken: spokenOf(m),
       });
       continue;
     }
@@ -269,6 +291,7 @@ export function workItems(members: Member[]): WorkItem[] {
       item.reason = m.reason;
       item.title = m.title;
       item.since = sinceOf(m);
+      item.spoken = spokenOf(m);
     }
   }
   return [...byKey.values()]

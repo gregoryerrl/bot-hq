@@ -154,6 +154,30 @@ describe("a session's move", () => {
     const bare = sessionMember(sess("s-1", "t", { last_message: "42" }), null, undefined, null, NOW);
     expect(bare.reason).toBe("its last line: 42");
   });
+
+  it("says whether its latest line is of the turn that runs", () => {
+    const at = "2026-12-21T11:00:00Z";
+    const [early, late] = [Date.parse("2026-12-21T10:59:00Z"), Date.parse("2026-12-21T11:01:00Z")];
+    const spoken = (turn: Record<number, number> | null, over: Parameters<typeof sess>[2] = {}) => {
+      const m = sessionMember(sess("s-1", "t", { last_message: "ran the suite", last_author: "hands", last_message_at: at, ...over }), null, undefined, null, NOW, {}, turn);
+      return m.kind === "session" ? m.spoken : undefined;
+    };
+    expect(spoken({ 0: early })).toBe("now");
+    expect(spoken({ 0: late })).toBe("before");
+    // One of two turns can have said it.
+    expect(spoken({ 0: late, 1: early })).toBe("now");
+    // A start that is not known proves nothing.
+    expect(spoken({})).toBe("now");
+    // Nothing runs, or no participant said it.
+    expect(spoken(null)).toBeNull();
+    expect(spoken({ 0: early }, { last_author: "user" })).toBeNull();
+  });
+
+  it("gives its work item the line's turn with the line", () => {
+    const at = "2026-12-21T11:00:00Z";
+    const m = sessionMember(sess("s-1", "t", { last_message: "ran the suite", last_author: "hands", last_message_at: at }), null, undefined, null, NOW, {}, { 0: Date.parse("2026-12-21T11:01:00Z") });
+    expect(workItems([m])[0]).toMatchObject({ reason: "ran the suite", since: at, spoken: "before" });
+  });
 });
 
 describe("a task", () => {

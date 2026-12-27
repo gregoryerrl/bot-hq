@@ -26,7 +26,7 @@ import type {
   StuckDriverView,
   TaskDriverView,
 } from "../lib/bindings";
-import { useActivityStore } from "../stores/activity";
+import { isLocked, useActivityStore } from "../stores/activity";
 import { useHealthStore } from "../stores/health";
 import type { SessionRuntime } from "../stores/runtime";
 import { onlyYouWords, queueOrder, type Card } from "./cards";
@@ -372,6 +372,8 @@ export function useDesk(): Desk {
   const needs = useNeeds();
   const { bySession, now } = needs;
   const activity = useActivityStore((s) => s.bySession);
+  const busy = useActivityStore((s) => s.busyBySession);
+  const starts = useActivityStore((s) => s.startedBySession);
   const native = useNativeBoards();
   const docs = useOpenDocs();
   const { driverOf, said, read: directionRead, taskRead } = useDirection();
@@ -393,10 +395,18 @@ export function useDesk(): Desk {
   const tasks = taskMembers(native.boards);
   const members: Member[] = [
     ...deskSessions.map((s) =>
-      sessionMember(s, projectOf[s.id], bySession[s.id], paused.has(s.id) ? pauseWords(paused.get(s.id), titleOf, now) : null, now, {
-        asked: cards.filter((c) => c.session_id === s.id).map((c) => c.asked_at).sort()[0],
-        halted: needs.halts.find((h) => h.session_id === s.id)?.declared_at,
-      }),
+      sessionMember(
+        s,
+        projectOf[s.id],
+        bySession[s.id],
+        paused.has(s.id) ? pauseWords(paused.get(s.id), titleOf, now) : null,
+        now,
+        {
+          asked: cards.filter((c) => c.session_id === s.id).map((c) => c.asked_at).sort()[0],
+          halted: needs.halts.find((h) => h.session_id === s.id)?.declared_at,
+        },
+        isLocked(activity[s.id], busy[s.id]) ? (starts[s.id] ?? {}) : null,
+      ),
     ),
     ...tasks,
   ];

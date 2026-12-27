@@ -28,7 +28,7 @@ import { NO_DRIVER, docsOf, lineParts, waitingAt, wakesLater, type Station, type
 import { memberPath } from "./Tile";
 import { STATION_DOCS_MAX, useCritical, useDesk, type Desk, type StationDocsRead } from "./useRelayData";
 import { useStations } from "./useStations";
-import { When } from "./When";
+import { RowReason, When } from "./When";
 import { WorkerDetail, type SessionMember } from "./WorkerDetail";
 
 type Pane = "chat" | "standing" | "cards" | "docs" | "log" | "watches" | "control";
@@ -749,7 +749,7 @@ function Moves({
           {rowsOf(m).map((i) => {
             const sessions = i.members.filter((who) => who.kind === "session");
             const numbers = sessionNumbers(i.members);
-            const line = <span className={cn("rl-clamp2", m === "watching" && "rl-live")}>{i.reason}</span>;
+            const line = <RowReason row={i} />;
             const isOpen = !open?.answering && sessions.some((who) => who.id === open?.id);
             const lead = sessions.find((who) => who.move === m) ?? sessions[0];
             return !lead ? (

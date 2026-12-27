@@ -7,7 +7,6 @@ import { ScheduledRuns } from "../components/ScheduledRuns";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { HALT_REFRESH_MS } from "../hooks/useSessionHalts";
 import type { ContextReadingView, SessionDocumentView, SessionTrayView } from "../lib/bindings";
-import { cn } from "../lib/cn";
 import { authorLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
 import { useContextStore } from "../stores/context";
 import { OnlyYouOf } from "./CardRow";
@@ -17,7 +16,7 @@ import { newestPart, RelayMarkdown } from "./RelayMarkdown";
 import { SessionControls } from "./SessionControls";
 import { relayDocPath, relaySessionPath } from "./shellSetting";
 import type { Station, Undriven } from "./stations";
-import { When } from "./When";
+import { RowReason, When } from "./When";
 
 /** The slug of the document a Driver keeps its log in. */
 export const DRIVER_LOG_SLUG = "driver-log";
@@ -185,10 +184,9 @@ function SessionsUnder({ place, own, above }: { place: Pick<Station, "items" | "
             {s.title}
             {/* Two lines of it: whole, a few halts pushed Context out of reach. */}
             {s.id !== openId && (
-              <span className={cn("rl-clamp2", s.move === "watching" && "rl-live")}>
+              <RowReason row={s}>
                 <OnlyYouOf rows={place.yours.cards} sessionId={s.id} />
-                {s.reason}
-              </span>
+              </RowReason>
             )}
           </button>
           {gatesOf(s.id).length > 0 && <Scheduled sessionId={s.id} rows={gatesOf(s.id)} />}
@@ -200,7 +198,7 @@ function SessionsUnder({ place, own, above }: { place: Pick<Station, "items" | "
                 title={s.title}
                 beside={[
                   above,
-                  ...sessions.slice(0, i).map((above) => `${above.id} ${above.reason}`),
+                  ...sessions.slice(0, i).map((above) => `${above.id} ${above.spoken} ${above.reason}`),
                   ...[own, ...sessions.slice(0, i + 1).map((above) => above.id)].map((id) => (id ? gatesOf(id).length : 0)),
                   gates.isError,
                 ].join(" ")}
