@@ -1422,8 +1422,9 @@ describe("the Driver radio", () => {
     expect(none.getByRole("button", { pressed: false })).toHaveTextContent(/^No Driver\s*1 open card\s*what no open Driver directs$/);
     fireEvent.click(none.getByRole("button", { name: "Yours 1" }));
     expect(none.getByText("1 open card").parentElement).toHaveTextContent(/^1 open card · No Driver session open for beta$/);
-    // Its line, cut in the entry, stands whole here, with what the entry is.
-    expect(radio().getByText(/^1 open card · No Driver session open for beta\. Here stands what no Driver directed yet/)).toBeInTheDocument();
+    // Standing says what the entry is, and its line not once more.
+    expect(radio().getByText(/^Here stands what no Driver directed yet/)).toBeInTheDocument();
+    expect(radio().getAllByText(/No Driver session open for beta/)).toHaveLength(1);
     expect(radio().getAllByRole("tab").map((t) => t.textContent)).toEqual(["Standing", "Cards 1", "Control"]);
     fireEvent.click(await radio().findByRole("button", { name: /Which colour\?/ }));
     fireEvent.click(within(await radio().findByRole("region", { name: /^Question from/ })).getByRole("button", { name: /Yes/ }));

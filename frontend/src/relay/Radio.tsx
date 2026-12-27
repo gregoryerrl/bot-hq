@@ -486,8 +486,8 @@ function Tuned({
         <div className="rl-rscroll">
           {!station && (
             <p className="rl-note">
-              {place.line}. Here stands what no Driver directed yet, or only one that is closed or no longer in control, while its
-              project has no Driver open.
+              Here stands what no Driver directed yet, or only one that is closed or no longer in control, while its project has
+              no Driver open.
             </p>
           )}
           <Moves

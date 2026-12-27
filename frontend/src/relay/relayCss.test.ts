@@ -120,6 +120,13 @@ describe("relay.css", () => {
     expect(body(".relay .rl-record h3")).toMatch(/overflow-wrap: anywhere/);
   });
 
+  it("cuts no line of the tuned No Driver entry, which stands nowhere else", () => {
+    const body = (selector: string) => rules.find((r) => r.prelude === selector)?.body ?? "";
+    // The cut needs the box display of the general rule.
+    expect(body(".relay .rl-tune small")).toMatch(/display: -webkit-box/);
+    expect(body(".relay .rl-undriven.rl-tunedst .rl-tune small")).toMatch(/display: block/);
+  });
+
   it("sets where a marked card is answered on a line of its own, and its mark on a row in one piece", () => {
     const body = (selector: string) => rules.find((r) => r.prelude === selector)?.body ?? "";
     expect(body(".relay .rl-only span")).toMatch(/display: block/);

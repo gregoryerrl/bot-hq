@@ -510,6 +510,8 @@
 .relay .rl-counts button.rl-due { color: var(--owner); }
 .relay .rl-counts b { font-weight: 700; }
 .relay .rl-undriven .rl-counts { margin-left: 0; }
+/* Its line stands nowhere else, so it is not cut. */
+.relay .rl-undriven.rl-tunedst .rl-tune small { display: block; }
 /* The session's title beside its station's name, on the name's one line. */
 .relay .rl-tunedst .rl-tune strong { display: flex; align-items: baseline; gap: 8px; }
 .relay .rl-tune em { flex: 1; min-width: 0; font: 400 12px var(--sans); letter-spacing: 0; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
