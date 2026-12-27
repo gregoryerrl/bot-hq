@@ -132,26 +132,26 @@ async fn details(
         "unnamed remote"
     );
     let oid = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
-    let mut tips = Vec::new();
-    let mut old = Vec::new();
+    let mut ranges = Vec::new();
     let mut created = Vec::new();
+    let mut known_tips = Vec::new();
     let mut deletes = Vec::new();
     let mut files = HashSet::new();
     for update in updates {
         let (from, to) = (update.remote_oid.as_str(), update.local_oid.as_str());
         ensure!(oid(from) && oid(to), "bad object id");
         if !is_zero_oid(from) {
-            old.push(from);
+            known_tips.push(from);
         }
         if is_zero_oid(to) {
             deletes.push(format!("Deletes {}", line(&update.remote_ref, 160)));
             continue;
         }
-        tips.push(to);
         if is_zero_oid(from) {
             created.push(to);
             continue;
         }
+        ranges.push(vec![to, "--not", from, "--"]);
         *non_ff |= !git(repo, &["merge-base", "--is-ancestor", from, to], &[])
             .await?
             .is_empty();
@@ -188,19 +188,13 @@ async fn details(
         line(&url, 512)
     )];
     lines.extend(deletes);
-    if tips.is_empty() {
-        return Ok(lines);
-    }
-
-    // One set of revisions for the whole push. Shared ancestors count once.
+    // Git applies exclusions to every positive tip in a walk. Only a new
+    // branch uses local tracking refs. Each existing branch has its own base.
     let known = format!("--remotes={remote}");
-    let mut excluded = vec!["--not"];
-    excluded.extend(old);
     if !created.is_empty() {
-        excluded.push(&known);
-        let mut range = created;
-        range.extend_from_slice(&excluded);
-        range.push("--");
+        created.push("--not");
+        created.extend(known_tips);
+        created.extend([known.as_str(), "--"]);
         let paths = git(
             repo,
             &[
@@ -214,7 +208,7 @@ async fn details(
                 "--no-ext-diff",
                 "--diff-merges=first-parent",
             ],
-            &range,
+            &created,
         )
         .await?;
         files.extend(
@@ -223,11 +217,37 @@ async fn details(
                 .filter(|p| !p.is_empty())
                 .map(<[u8]>::to_vec),
         );
+        ranges.insert(0, created);
     }
-    tips.extend(excluded);
-    tips.push("--");
-    let count = git(repo, &["rev-list", "--count"], &tips).await?;
-    let count = std::str::from_utf8(&count)?.trim().parse::<usize>()?;
+    if ranges.is_empty() {
+        return Ok(lines);
+    }
+    let mut newest = Vec::new();
+    let (count, tips) = if ranges.len() == 1 {
+        // A single range needs no list of ids, even for long histories.
+        let count = git(repo, &["rev-list", "--count"], &ranges[0]).await?;
+        (
+            std::str::from_utf8(&count)?.trim().parse::<usize>()?,
+            ranges.remove(0),
+        )
+    } else {
+        let mut seen = HashSet::new();
+        for range in ranges {
+            let revisions = git(repo, &["rev-list", "--timestamp"], &range).await?;
+            for row in std::str::from_utf8(&revisions)?.lines() {
+                let (time, id) = row.split_once(' ').context("missing commit id")?;
+                ensure!(oid(id), "unexpected commit id");
+                if seen.insert(id.to_owned()) {
+                    newest.push((time.parse::<i64>()?, id.to_owned()));
+                }
+            }
+        }
+        newest.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+        let mut tips = vec!["--no-walk=unsorted"];
+        tips.extend(newest.iter().take(5).map(|(_, id)| id.as_str()));
+        tips.push("--");
+        (seen.len(), tips)
+    };
     let plural = |n| if n == 1 { "" } else { "s" };
     lines.push(format!(
         "{count} commit{} · {} file{} changed",
@@ -235,6 +255,9 @@ async fn details(
         files.len(),
         plural(files.len())
     ));
+    if count == 0 {
+        return Ok(lines);
+    }
     // %s folds the first paragraph into one line. A subject on the card
     // must never acquire words from the next line of a commit message.
     let subjects = git(repo, &["log", "-5", "-z", "--format=%H %B"], &tips).await?;
@@ -380,6 +403,38 @@ mod tests {
         assert_eq!(text.matches("entry-").count(), 5);
         assert!(text.find("entry-6").unwrap() < text.find("entry-5").unwrap());
         assert!(text.contains(&ids[6][..8]));
+        // The tracking tip already contains commits 1–3. They still belong
+        // to the existing branch's 0..4 range. Commit 4 is in both ranges.
+        git(repo, &["update-ref", "refs/remotes/origin/main", &ids[3]]);
+        let mut existing = change(4, &ids[0]);
+        existing.remote_ref = "refs/heads/other".into();
+        let mixed = preview(repo, Some("origin"), &[existing, change(6, &zero)])
+            .await
+            .to_string();
+        assert!(mixed.contains("6 commits · 6 files changed"), "{mixed}");
+        assert!(
+            mixed.contains("entry-3") && mixed.contains("entry-6"),
+            "{mixed}"
+        );
+        assert_eq!(mixed.matches("entry-4").count(), 1);
+        assert_eq!(mixed.matches("entry-").count(), 5);
+        let new_only = preview(repo, Some("origin"), &[change(6, &zero)])
+            .await
+            .to_string();
+        assert!(
+            new_only.contains("3 commits · 3 files changed"),
+            "{new_only}"
+        );
+
+        // A remote tip supplied by the hook can be newer than our tracking
+        // refs. It is known history for a new branch even in that case.
+        let mut ahead = change(6, &ids[5]);
+        ahead.remote_ref = "refs/heads/other".into();
+        let mixed = preview(repo, Some("origin"), &[ahead, change(7, &zero)])
+            .await
+            .to_string();
+        assert!(mixed.contains("2 commits · 2 files changed"), "{mixed}");
+
         let rewrite = preview(repo, Some("origin"), &[change(2, &ids[5])]).await;
         assert_eq!(rewrite["non_ff"], true);
         let delete = PushRef {

@@ -2661,8 +2661,9 @@ so it does not warn) but parses into nothing and is not enforced.
   exit 0, reject → exit 1. Both hook routes include a local preview for up to
   eight ref updates. The hook reads Git's object IDs, limits each output to
   256 KiB and the combined read to two seconds, and disables lazy fetching.
-  The preview counts unique commits across the proposed tips, excluding
-  previous remote tips and, for new branches, the remote-tracking refs.
+  The preview counts each commit once across the push. Each existing branch
+  contributes its own old-to-new range. Only new branches exclude history
+  known through the remote-tracking refs.
   It counts paths in existing tip diffs and paths touched in new history once.
   Subjects are masked before shortening, numbered and kept on one line each.
   It removes login details, query and fragment from the destination address.
