@@ -2325,9 +2325,11 @@ words. Its descriptor stays deferred.
 the Context Library readers, the gates, the commit checks) carries
 `_meta["anthropic/alwaysLoad"]` on the entries that caller can use, so
 claude-code keeps those schemas in context instead of deferring them behind
-`ToolSearch` (feedback #88). The rest of the registry stays deferred; a test
-holds the always-loaded set to a byte budget (about 23 KB for the executor
-preset, 15 KB for the reviewer, of a 48 KB registry).
+`ToolSearch` (feedback #88). A controller also starts with `app_control`
+and `session_doc_edit`, plus `cl_edit_file` and `cl_write_file` when it
+can write the library. A separate 48,000-byte test ceiling covers the
+executor preset with application control. The ordinary executor and
+reviewer budgets and all capability checks stay unchanged.
 
 This list is checked against the live registry by
 `protocol.rs::every_registered_tool_is_documented` — it said 36 for four tools'

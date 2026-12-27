@@ -196,13 +196,19 @@ pub const ALWAYS_LOADED_TOOLS: &[&str] = &[
 /// read-only role never needs the commit checks in its context.
 const COMMITTER_TOOLS: &[&str] = &["check_commit_message", "check_open_findings"];
 
+/// Controllers need these after each compaction. The normal capability
+/// check still applies to every entry, including the two library writers.
+const CONTROLLER_TOOLS: &[&str] = &["app_control", "session_doc_edit", "cl_edit_file", "cl_write_file"];
+
 /// Is `tool` loaded from the first turn for a caller holding `caps`? Only a
-/// core tool ([`ALWAYS_LOADED_TOOLS`]) the caller can actually use: a gated
+/// core or controller tool the caller can actually use: a gated
 /// tool needs its capability, a commit check needs `edit_files`. An unreadable
 /// roster grants nothing, so only the ungated core tools are marked for it.
 pub fn always_loaded_for(tool: &str, caps: &crate::agents::ResolvedCapabilities) -> bool {
     use crate::agents::capability::{required_for, Capability};
-    if !ALWAYS_LOADED_TOOLS.contains(&tool) {
+    if !ALWAYS_LOADED_TOOLS.contains(&tool)
+        && !(caps.grants(Capability::ControlBotHq) && CONTROLLER_TOOLS.contains(&tool))
+    {
         return false;
     }
     if required_for(tool).is_some_and(|cap| !caps.grants(cap)) {
@@ -1399,6 +1405,25 @@ mod tests {
     }
 
     #[test]
+    fn controllers_start_with_their_tools_and_only_their_grants() {
+        use crate::agents::CapabilitySet;
+        let driver = known(CapabilitySet::from_slugs(&["control_bot_hq"]));
+        for tool in ["app_control", "session_doc_edit"] {
+            assert!(always_loaded_for(tool, &driver), "{tool}");
+        }
+        for tool in ["cl_edit_file", "cl_write_file"] {
+            assert!(!always_loaded_for(tool, &driver), "{tool}");
+            assert!(always_loaded_for(tool, &controller_with_writes()), "{tool}");
+        }
+    }
+
+    fn controller_with_writes() -> crate::agents::ResolvedCapabilities {
+        let mut slugs = crate::agents::CapabilitySet::preset_hands().to_slugs();
+        slugs.push("control_bot_hq");
+        known(crate::agents::CapabilitySet::from_slugs(&slugs))
+    }
+
+    #[test]
     fn a_run_window_bounds_only_the_start() {
         let gate = tool_descriptors().iter().find(|d| d.name == "action_gate").unwrap();
         let example = gate.input_schema["properties"]["run_not_after"]["description"].as_str().unwrap();
@@ -1438,6 +1463,9 @@ mod tests {
             .sum();
         let hands = bytes(&known(crate::agents::CapabilitySet::preset_hands()));
         let eyes = bytes(&known(crate::agents::CapabilitySet::preset_eyes()));
+        let driver = bytes(&controller_with_writes());
+        eprintln!("always-loaded controller bytes: {driver}");
+        assert!(hands < driver && driver <= DRIVER_ALWAYS_LOADED_BUDGET, "the controller's always-loaded tools are {driver} bytes");
         eprintln!("always-loaded bytes: hands {hands}, eyes {eyes}; whole registry {all}");
         assert!(hands <= HANDS_ALWAYS_LOADED_BUDGET, "the executor's always-loaded tools are {hands} bytes");
         assert!(eyes <= EYES_ALWAYS_LOADED_BUDGET, "the reviewer's always-loaded tools are {eyes} bytes");
@@ -1491,6 +1519,9 @@ mod tests {
     /// bytes).
     const HANDS_ALWAYS_LOADED_BUDGET: usize = 27_850;
     const EYES_ALWAYS_LOADED_BUDGET: usize = 17_550;
+    // The executor preset with application control loads four more tools
+    // (47,482 bytes in total when introduced). Keep its ceiling separate.
+    const DRIVER_ALWAYS_LOADED_BUDGET: usize = 48_000;
 
 
     /// **The canonical docs list every registered tool** (audit M-F10/M-T1).

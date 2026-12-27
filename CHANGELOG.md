@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Drivers start with their everyday tools.** Claude Code loads application
+control and document editing from the first turn, including after compaction.
+Library editing and writing load too when the Driver has that grant.
+
 **A working Driver hears that your input is waiting.** A tool call can
 carry a reminder to finish the step and end the turn, once a minute.
 Your words still land between turns. The Driver that asked a question can
