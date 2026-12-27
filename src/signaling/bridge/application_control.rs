@@ -99,6 +99,10 @@ pub(crate) enum AppControlRequest {
         slug: String,
         #[serde(default)]
         offset_bytes: usize,
+        /// A part in place of a page, as `session_doc_read` gives it.
+        heading: Option<String>,
+        lines: Option<String>,
+        grep: Option<String>,
     },
     Audit {
         session_id: Option<String>,
@@ -370,6 +374,7 @@ impl SignalingBridge {
         let paged = match request {
             AppControlRequest::Choice { .. } => Some("card"),
             AppControlRequest::History { .. } => Some("history"),
+            AppControlRequest::Document { .. } => Some("document"),
             _ => None,
         };
         // Boxed: a request's futures stay out of this frame.
@@ -817,12 +822,26 @@ impl SignalingBridge {
                 session_id,
                 slug,
                 offset_bytes,
+                heading,
+                lines,
+                grep,
             } => {
                 let doc = storage
                     .session_document_by_slug(&session_id, &slug)
                     .await?
                     .context("document does not exist")?;
+                // Before it is cut or searched: a part never holds half an
+                // address, and a search never finds one.
                 let body = super::account_mask::without_addresses(storage, doc.body).await?;
+                let part = super::DocPart { heading: heading.as_deref(), lines: lines.as_deref(), grep: grep.as_deref() };
+                if heading.is_some() || lines.is_some() || grep.is_some() {
+                    anyhow::ensure!(offset_bytes == 0, "offset_bytes pages the whole body: leave it out with heading, lines or grep");
+                    let mut shown = super::doc_part(&doc.slug, &body, part, super::DocRoom::CONTROLLER)?;
+                    shown["slug"] = json!(doc.slug);
+                    shown["updated_at"] = json!(doc.updated_at);
+                    shown["total_bytes"] = json!(body.len());
+                    return Ok(shown);
+                }
                 anyhow::ensure!(
                     offset_bytes <= body.len() && body.is_char_boundary(offset_bytes),
                     "offset_bytes must be a UTF-8 boundary in this document"
@@ -1232,6 +1251,48 @@ mod tests {
         let page = asked(&r, json!({"action": "history", "session_id": "t", "query": {"source": "said"}})).await.unwrap();
         assert_eq!((page["records"].as_array().unwrap().len(), &page["records"][0]["body"]), (1, &json!("billed to [address]")));
         assert!(page["next_before_id"].is_null() && page["note"].as_str().unwrap().contains("thinking is never recorded"), "{page}");
+    }
+
+    /// The same part as the session's own participant gets, of the masked text:
+    /// an address in it can't be searched for, and a line too long names the
+    /// place its pages start at in that text.
+    #[tokio::test]
+    async fn a_part_of_a_document_is_cut_from_the_masked_text() {
+        let r = super::super::control_conditions::tests::rig().await;
+        r.storage.note_account_address("me@example.com").await.unwrap();
+        let line = format!("{}The bill of me@example.com; {}", "x".repeat(900), "y".repeat(900));
+        let control_chars = "\u{1}".repeat(9_000);
+        let body = format!("# Plan\nme@example.com wrote\n## Costs\n{line}\nshort bill\n## Raw\n{control_chars}\nend");
+        r.storage.upsert_session_document("t", "plan", &body, Some("plan")).await.unwrap();
+        let read = |part: Value| {
+            let mut request = json!({"action": "document", "session_id": "t", "slug": "plan"});
+            request.as_object_mut().unwrap().extend(part.as_object().unwrap().clone());
+            asked(&r, request)
+        };
+        let shown = read(json!({"grep": "bill"})).await.unwrap();
+        assert_eq!((shown["matches"].as_array().unwrap().len(), &shown["matches"][0]["line"], &shown["matches"][1]["text"]), (2, &json!(4), &json!("short bill")));
+        let text = shown["matches"][0]["text"].as_str().unwrap();
+        assert!(text.contains("The bill of [address]; yyy") && text.len() < 700, "{text}");
+        assert_eq!(read(json!({"grep": "me@example"})).await.unwrap()["matches"], json!([]));
+        let shown = read(json!({"heading": "costs", "grep": "short"})).await.unwrap();
+        assert_eq!((&shown["heading"], &shown["matches"]), (&json!("Costs"), &json!([{"line": 5, "text": "short bill"}])));
+        let masked = body.replace("me@example.com", "[address]");
+        let own = super::super::doc_part("plan", &masked, super::super::DocPart { heading: Some("costs"), ..Default::default() }, super::super::DocRoom::OWN).unwrap();
+        let shown = read(json!({"heading": "costs"})).await.unwrap();
+        assert_eq!((&shown["body"], &shown["lines"], &shown["total_bytes"]), (&own["body"], &own["lines"], &json!(masked.len())));
+
+        let refused = read(json!({"lines": "7"})).await.unwrap_err().to_string();
+        let at: usize = refused.rsplit(' ').next().unwrap().parse().unwrap();
+        assert_eq!(at, masked.find('\u{1}').unwrap(), "{refused}");
+        let (mut rest, mut offset) = (String::new(), json!(at));
+        while !offset.is_null() {
+            let page = read(json!({"offset_bytes": offset})).await.unwrap();
+            rest += page["body"].as_str().unwrap();
+            offset = page["next_offset_bytes"].clone();
+        }
+        assert_eq!(rest, masked[at..]);
+        let refused = read(json!({"lines": "1", "offset_bytes": 4})).await.unwrap_err().to_string();
+        assert!(refused.contains("offset_bytes pages the whole body"), "{refused}");
     }
 
     /// A page of long texts stays inside a reply, its markers with it; the row

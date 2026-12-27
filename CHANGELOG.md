@@ -12,6 +12,8 @@ minute can reach a working participant with a tool call. It interrupts no
 command and stays in the next batch. The user’s input and session stops take
 priority when the hook asks. The receipt says when the app handed it over.
 
+**A part of a document costs a part.** `app_control document` can give one section, a range of lines or the lines that match a search, as `session_doc_read` does, instead of pages from the start. A search shows a matching line of more than 600 bytes as the pieces around its matches, since a document with long lines gave whole paragraphs for one word. The accounts' addresses are masked before the document is cut or searched.
+
 **A session's history can be read without its tool calls.** `source: "said"` in `session_history` and in `app_control history` gives the texts and notices of a session and leaves out tool calls and their results, so a page of ten holds ten things that were said. Masking, paging and who may read are as before.
 
 **A filtered read of the event journal finds its rows in one call.** `app_control events` read the next 100 rows and then dropped those that did not pass the filters, so a Driver looking for one session's rows could walk through several empty pages. The limit now counts the rows that pass. A call goes over at most 20,000 rows, `next_since_id` names the last of them, and the new field `more` says whether any remain. A page of long texts ends before it is too long for a reply.

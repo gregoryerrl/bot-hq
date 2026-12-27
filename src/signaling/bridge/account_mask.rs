@@ -140,7 +140,7 @@ pub(super) fn masked(result: Result<Value>, mask: Result<AccountMask>) -> Result
 }
 
 /// [`masked`] for pages cut from a text that `before` masked whole, by what its
-/// strings say when it is JSON: `of` a card or a history. Such a page read by
+/// strings say when it is JSON: `of` a card, a history or a document. Such a page read by
 /// its letters would lose some of its escapes, so it is left as it is; with
 /// another list of addresses by now the text is to be read again.
 pub(super) fn masked_pages(mut result: Result<Value>, before: &AccountMask, after: Result<AccountMask>, of: &str) -> Result<Value> {
@@ -156,13 +156,15 @@ pub(super) fn masked_pages(mut result: Result<Value>, before: &AccountMask, afte
     Ok(reply)
 }
 
-/// A reply's pages: a card's body, and that of each record of a history.
+/// A reply's pages: a card's body or a document's, that of each record of a
+/// history, and the lines a search of a document found.
 fn bodies(reply: &mut Value) -> Vec<&mut Value> {
     let mut found = Vec::new();
     for (field, value) in reply.get_mut("result").and_then(Value::as_object_mut).into_iter().flatten() {
         match field.as_str() {
             "body" => found.push(value),
             "records" => found.extend(value.as_array_mut().into_iter().flatten().filter_map(|record| record.get_mut("body"))),
+            "matches" => found.extend(value.as_array_mut().into_iter().flatten().filter_map(|line| line.get_mut("text"))),
             _ => {}
         }
     }

@@ -1986,12 +1986,7 @@ async fn call_tool(
             let grep = args.get("grep").and_then(Value::as_str);
             let lines = args.get("lines").and_then(Value::as_str);
             let heading = args.get("heading").and_then(Value::as_str);
-            if heading.is_some() && lines.is_some() {
-                return Err(JsonRpcError::new(
-                    JsonRpcError::INVALID_PARAMS,
-                    "pass `heading` or `lines`, not both — a heading already names a line range",
-                ));
-            }
+            let part = crate::signaling::bridge::DocPart { heading, lines, grep };
             let row = bridge
                 .session_doc_read(&caller.session_id, &slug)
                 .await
@@ -2012,43 +2007,16 @@ async fn call_tool(
                 }
                 out.to_string()
             };
-            // `heading`: one section, as the line range it spans (feedback
-            // #75 / #77 — the latest design in a 130 KB plan was found by
-            // slicing character offsets by hand).
-            let section = match heading {
-                None => None,
-                Some(needle) => match crate::signaling::bridge::doc_section(&d.body, needle) {
-                    Some(found) => Some(found),
-                    None => {
-                        let known: Vec<String> = crate::signaling::bridge::doc_headings(&d.body)
-                            .into_iter()
-                            .take(40)
-                            .map(|h| h.text)
-                            .collect();
-                        return Err(JsonRpcError::new(
-                            JsonRpcError::INVALID_PARAMS,
-                            format!(
-                                "no heading in `{}` contains {needle:?}. Its headings: {}",
-                                d.slug,
-                                if known.is_empty() { "(none)".to_string() } else { known.join(" | ") }
-                            ),
-                        ));
-                    }
-                },
-            };
-            let range = section.as_ref().map(|(_, from, to)| format!("{from}-{to}"));
-            let lines = range.as_deref().or(lines);
-            if grep.is_some() || lines.is_some() {
-                // `grep` / `lines` / `heading`: a selective view, not the whole
-                // body (feedback #37).
-                let mut excerpt = crate::signaling::bridge::doc_excerpt(&d.body, grep, lines)
+            if heading.is_some() || grep.is_some() || lines.is_some() {
+                // A selective view, not the whole body (feedback #37). `heading`:
+                // one section, as the line range it spans (feedback #75 / #77 — the
+                // latest design in a 130 KB plan was found by slicing character
+                // offsets by hand).
+                let excerpt = crate::signaling::bridge::doc_part(&d.slug, &d.body, part, crate::signaling::bridge::DocRoom::OWN)
                     .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, e.to_string()))?;
-                if let Some((h, _, _)) = &section {
-                    excerpt["heading"] = json!(h.text);
-                }
                 // A plain line range (no grep, no heading) counts toward a whole
                 // read of a doc too long to return at once (feedback #102).
-                if grep.is_none() && section.is_none() {
+                if grep.is_none() && heading.is_none() {
                     // `lines` in the reply is the range actually SHOWN ("a-b",
                     // after the budget cut), which is what was seen.
                     let shown = excerpt["lines"]

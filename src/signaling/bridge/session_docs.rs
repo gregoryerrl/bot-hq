@@ -62,6 +62,118 @@ pub(crate) fn is_archive_slug(slug: &str) -> bool {
         .is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// The part of a document that a reader asks for: a section by its heading or a
+/// line range, and in it the lines that match `grep`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DocPart<'a> {
+    pub heading: Option<&'a str>,
+    pub lines: Option<&'a str>,
+    pub grep: Option<&'a str>,
+}
+
+/// How much of a document one reply takes, and whether that is counted as the
+/// text's own bytes or as they are written in the JSON of the reply.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DocRoom {
+    pub bytes: usize,
+    pub encoded: bool,
+}
+
+impl DocRoom {
+    /// A participant's read of its own session's documents.
+    pub(crate) const OWN: Self = Self { bytes: DOC_REPLY_BUDGET_BYTES, encoded: false };
+    /// A controller's: its whole reply is bounded at 48,000 bytes.
+    pub(crate) const CONTROLLER: Self = Self { bytes: 40_000, encoded: true };
+
+    fn text(self, text: &str) -> usize {
+        if self.encoded { serde_json::json!(text).to_string().len() } else { text.len() }
+    }
+}
+
+/// `part` of `body`, as `session_doc_read` and `app_control document` show it.
+/// An error is the reader's to put right, and says how.
+pub(crate) fn doc_part(slug: &str, body: &str, part: DocPart<'_>, room: DocRoom) -> anyhow::Result<serde_json::Value> {
+    anyhow::ensure!(
+        part.heading.is_none() || part.lines.is_none(),
+        "pass `heading` or `lines`, not both — a heading already names a line range"
+    );
+    let Some(needle) = part.heading else {
+        return doc_excerpt_within(body, part.grep, part.lines, room);
+    };
+    let Some((heading, from, to)) = doc_section(body, needle) else {
+        let known: Vec<String> = doc_headings(body).into_iter().take(40).map(|h| h.text).collect();
+        anyhow::bail!(
+            "no heading in `{slug}` contains {needle:?}. Its headings: {}",
+            if known.is_empty() { "(none)".to_string() } else { known.join(" | ") }
+        );
+    };
+    let room = DocRoom { bytes: room.bytes.saturating_sub(if room.encoded { room.text(&heading.text) } else { 0 }), ..room };
+    let mut excerpt = doc_excerpt_within(body, part.grep, Some(&format!("{from}-{to}")), room)?;
+    excerpt["heading"] = serde_json::json!(heading.text);
+    Ok(excerpt)
+}
+
+/// A matching line up to this size is shown whole by `grep`.
+const GREP_LINE_BYTES: usize = 600;
+/// Around each match of a longer one: this much before it and after it, and at
+/// most this much of the match itself.
+const GREP_AROUND_BYTES: usize = 200;
+const GREP_PARTS: usize = 10;
+
+/// `line` as `grep` shows it, where `needle` is in lower case; `None` when it
+/// does not match. Of a long line: the parts around its matches.
+fn grep_line(number: usize, line: &str, needle: &str) -> Option<serde_json::Value> {
+    let low = line.to_lowercase();
+    if !low.contains(needle) {
+        return None;
+    }
+    if line.len() <= GREP_LINE_BYTES {
+        return Some(serde_json::json!({ "line": number, "text": line }));
+    }
+    // A letter may take more or fewer bytes in lower case: where each byte of
+    // `low` comes from in `line`.
+    let mut origin = Vec::with_capacity(low.len() + 1);
+    for (at, c) in line.char_indices() {
+        for l in c.to_lowercase() {
+            origin.extend(std::iter::repeat_n((at, at + c.len_utf8()), l.len_utf8()));
+        }
+    }
+    let place = |from: usize, to: usize| -> (usize, usize) {
+        let start = origin.get(from).map_or(line.len(), |o| o.0);
+        let end = if to > from { origin.get(to - 1).map_or(line.len(), |o| o.1) } else { start };
+        let end = end.min(crate::text::floor_char_boundary(line, start + GREP_AROUND_BYTES).max(start));
+        (
+            crate::text::floor_char_boundary(line, start.saturating_sub(GREP_AROUND_BYTES)),
+            crate::text::floor_char_boundary(line, end + GREP_AROUND_BYTES),
+        )
+    };
+    let found: Vec<usize> = if needle.is_empty() { vec![0] } else { low.match_indices(needle).map(|(at, _)| at).collect() };
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut shown = 0;
+    for &at in &found {
+        let (start, end) = place(at, at + needle.len());
+        let size: usize = parts.iter().map(|(a, b)| b - a).sum();
+        let full = parts.len() == GREP_PARTS;
+        match parts.last_mut() {
+            Some(last) if start <= last.1 => {
+                if size + end.saturating_sub(last.1) > GREP_PARTS * 3 * GREP_AROUND_BYTES {
+                    break;
+                }
+                last.1 = last.1.max(end);
+            }
+            _ if full => break,
+            _ => parts.push((start, end)),
+        }
+        shown += 1;
+    }
+    let text = parts.iter().map(|&(a, b)| &line[a..b]).collect::<Vec<_>>().join(" … ");
+    let mut entry = serde_json::json!({ "line": number, "text": text, "cut": true, "line_bytes": line.len() });
+    if shown < found.len() {
+        entry["more_in_line"] = serde_json::json!(found.len() - shown);
+    }
+    Some(entry)
+}
+
 /// `session_doc_read`'s selective views (feedback #37: every mechanical check
 /// of a doc used to round-trip its whole body through the transcript):
 /// `lines` = "a-b" / "a-" / "a" (1-based, inclusive; "a-" runs to the end)
@@ -72,12 +184,13 @@ pub(crate) fn is_archive_slug(slug: &str) -> bool {
 /// participant to call (`agents::handoff::render`: `lines: "N-"`). It used to
 /// be refused, so the first step after a compaction returned an error (EYES'
 /// advisory `d2ced691`).
-pub(crate) fn doc_excerpt(
+#[cfg(test)]
+fn doc_excerpt(
     body: &str,
     grep: Option<&str>,
     lines: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
-    doc_excerpt_within(body, grep, lines, DOC_REPLY_BUDGET_BYTES)
+    doc_excerpt_within(body, grep, lines, DocRoom::OWN)
 }
 
 /// How many bytes of document BODY one session-doc reply carries at most
@@ -196,13 +309,14 @@ pub(crate) fn doc_section(body: &str, needle: &str) -> Option<(DocHeading, usize
     Some((start.clone(), start.line, end))
 }
 
-/// [`doc_excerpt`] with the byte budget as a parameter, so a test can exercise
-/// the cut without a 48 KB fixture.
-pub(crate) fn doc_excerpt_within(
+/// `grep` and `lines` of [`doc_part`], within `room`. A text counted by its own
+/// bytes gives its first line however long it is; one counted as encoded is
+/// refused then, with the place to read it from.
+fn doc_excerpt_within(
     body: &str,
     grep: Option<&str>,
     lines: Option<&str>,
-    budget: usize,
+    room: DocRoom,
 ) -> anyhow::Result<serde_json::Value> {
     let all: Vec<&str> = body.lines().collect();
     let total = all.len();
@@ -231,19 +345,36 @@ pub(crate) fn doc_excerpt_within(
         }
     };
     let window = || all.iter().enumerate().skip(from - 1).take(to.saturating_sub(from - 1));
+    let budget = room.bytes;
+    let too_long = |i: usize, l: &str| {
+        anyhow::anyhow!(
+            "line {} is {} bytes long, too long for one reply. Read it in pages, from offset_bytes {}",
+            i + 1,
+            l.len(),
+            l.as_ptr() as usize - body.as_ptr() as usize
+        )
+    };
     match grep {
         Some(pattern) => {
             let needle = pattern.to_lowercase();
             let mut spent = 0usize;
             let mut matches: Vec<serde_json::Value> = Vec::new();
             let mut left_out = 0usize;
-            for (i, l) in window().filter(|(_, l)| l.to_lowercase().contains(&needle)) {
-                if !matches.is_empty() && spent + l.len() > budget {
-                    left_out += 1;
-                    continue;
+            for (i, l) in window() {
+                let Some(entry) = grep_line(i + 1, l, &needle) else { continue };
+                // In the reply the entry stands with its field names.
+                let size = if room.encoded { entry.to_string().len() + 1 } else { entry["text"].as_str().map_or(0, str::len) };
+                if spent + size > budget {
+                    if !matches.is_empty() {
+                        left_out += 1;
+                        continue;
+                    }
+                    if room.encoded {
+                        return Err(too_long(i, l));
+                    }
                 }
-                spent += l.len();
-                matches.push(serde_json::json!({ "line": i + 1, "text": l }));
+                spent += size;
+                matches.push(entry);
             }
             let mut out = serde_json::json!({ "total_lines": total, "matches": matches });
             if left_out > 0 {
@@ -259,10 +390,19 @@ pub(crate) fn doc_excerpt_within(
             // always returned, however long, so the reply is never empty.
             let mut text = String::new();
             let mut last = from.saturating_sub(1);
+            let mut spent = 0usize;
             for (i, l) in window() {
-                if last >= from && text.len() + 1 + l.len() > budget {
-                    break;
+                // Its quotes are the line break before it.
+                let size = room.text(l) + if room.encoded { 0 } else { usize::from(last >= from) };
+                if spent + size > budget {
+                    if last >= from {
+                        break;
+                    }
+                    if room.encoded {
+                        return Err(too_long(i, l));
+                    }
                 }
+                spent += size;
                 if last >= from {
                     text.push('\n');
                 }
@@ -1469,7 +1609,7 @@ mod tests {
     #[test]
     fn an_excerpt_over_the_budget_is_cut_on_a_line_and_says_where_to_continue() {
         let body: String = (1..=20).map(|i| format!("line {i:02} ........\n")).collect();
-        let v = doc_excerpt_within(&body, None, Some("3-"), 60).unwrap();
+        let v = doc_excerpt_within(&body, None, Some("3-"), own(60)).unwrap();
         assert_eq!(v["lines"], "3-5", "three 16-byte lines and two newlines are 50 bytes; a fourth would be 67: {v}");
         assert_eq!(v["body"], "line 03 ........\nline 04 ........\nline 05 ........");
         assert!(
@@ -1477,15 +1617,15 @@ mod tests {
             "the note names the next line: {v}"
         );
         // Within the budget: no note, and "a-" reaches the last line.
-        let v = doc_excerpt_within(&body, None, Some("18-"), 60).unwrap();
+        let v = doc_excerpt_within(&body, None, Some("18-"), own(60)).unwrap();
         assert_eq!(v["lines"], "18-20");
         assert!(v.get("note").is_none(), "{v}");
         // One line over the budget is returned whole rather than nothing.
-        let v = doc_excerpt_within("a very long single line that is over budget\nnext", None, Some("1-2"), 10).unwrap();
+        let v = doc_excerpt_within("a very long single line that is over budget\nnext", None, Some("1-2"), own(10)).unwrap();
         assert_eq!(v["lines"], "1-1");
         assert_eq!(v["body"], "a very long single line that is over budget");
         // grep: matches past the budget are counted, not silently dropped.
-        let v = doc_excerpt_within(&body, Some("line"), None, 40).unwrap();
+        let v = doc_excerpt_within(&body, Some("line"), None, own(40)).unwrap();
         assert_eq!(v["matches"].as_array().unwrap().len(), 2, "{v}");
         assert!(v["note"].as_str().unwrap().starts_with("18 more matching line(s)"), "{v}");
     }
@@ -1829,6 +1969,71 @@ mod tests {
         assert_eq!(body(1).await.as_deref(), Some("v9"));
         assert_eq!(body(10).await.as_deref(), Some("v18"));
         assert!(body(11).await.is_none());
+    }
+
+    fn own(bytes: usize) -> DocRoom {
+        DocRoom { bytes, ..DocRoom::OWN }
+    }
+
+    /// A long matching line costs the parts around its matches; `lines` reads
+    /// it whole. Positions hold where a letter's lower case has another length.
+    #[test]
+    fn a_grep_shows_the_parts_of_a_long_line() {
+        let entry = |line: &str, needle: &str| grep_line(7, line, needle).unwrap();
+        let line = format!("{}NEEDLE one{}Needle two{}", "a".repeat(1_000), "b".repeat(3_000), "c".repeat(980));
+        let shown = entry(&line, "needle");
+        assert_eq!((line.len(), &shown["line"], &shown["cut"], &shown["line_bytes"]), (5_000, &serde_json::json!(7), &serde_json::json!(true), &serde_json::json!(5_000)));
+        let text = shown["text"].as_str().unwrap();
+        assert_eq!(text, format!("{}NEEDLE one{} … {}Needle two{}", "a".repeat(200), "b".repeat(196), "b".repeat(200), "c".repeat(196)));
+        assert!(text.len() < 1_000 && shown.get("more_in_line").is_none(), "{shown}");
+        let whole = format!("needle{}", "x".repeat(594));
+        assert_eq!(entry(&whole, "needle"), serde_json::json!({"line": 7, "text": whole}));
+
+        // 'İ' is two bytes and three in lower case, 'ẞ' three and two.
+        for (before, needle, shown) in [("İ", "needle", "NEEDLE"), ("ẞ", "needle", "NEEDLE"), ("é", "i\u{307}n", "İN"), ("é", "ßn", "ẞN")] {
+            let line = format!("{}{shown}{}", before.repeat(700), "z".repeat(700));
+            let entry = entry(&line, needle);
+            let text = entry["text"].as_str().unwrap();
+            assert!(text.contains(shown) && text.ends_with(&"z".repeat(200)) && !text.ends_with(&"z".repeat(201)), "{before} {needle}: {text}");
+            assert!((200..=203).contains(&text.find(shown).unwrap()), "{before} {needle}: {text}");
+        }
+
+        // Far more matches than parts, matches that touch, and an empty one.
+        let many = format!("{}hit", "y".repeat(500)).repeat(30);
+        let shown = entry(&many, "hit");
+        assert_eq!((shown["text"].as_str().unwrap().matches("hit").count(), &shown["more_in_line"]), (10, &serde_json::json!(20)));
+        let dense = "a".repeat(100_000);
+        for needle in ["a", "", &"a".repeat(50_000)] {
+            let shown = entry(&dense, needle);
+            assert!((200..=6_000).contains(&shown["text"].as_str().unwrap().len()), "{needle:.3}");
+        }
+        assert!(grep_line(1, &dense, "b").is_none());
+    }
+
+    /// A controller's part is counted as it is written in the reply: letters
+    /// that take six bytes there, and many short lines with their names.
+    #[test]
+    fn a_controllers_part_stays_inside_its_reply() {
+        let part = |body: &str, part: DocPart| doc_part("plan", body, part, DocRoom::CONTROLLER);
+        let lines = "\u{1}\u{1}\u{1}\"\n".repeat(30_000);
+        for ask in [DocPart { lines: Some("1-"), ..Default::default() }, DocPart { grep: Some(""), ..Default::default() }] {
+            let shown = part(&lines, ask).unwrap();
+            assert!((38_000..41_000).contains(&shown.to_string().len()), "{}", shown.to_string().len());
+            assert!(shown["note"].as_str().is_some(), "{ask:?}");
+        }
+        let body = format!("# Top\n{}\r\n## Long\n{}\nlast", "é".repeat(10), "\u{1}".repeat(9_000));
+        let refused = part(&body, DocPart { lines: Some("4"), ..Default::default() }).unwrap_err().to_string();
+        let at = body.find('\u{1}').unwrap();
+        assert!(refused.contains("line 4 is 9000 bytes") && refused.ends_with(&format!("offset_bytes {at}")), "{refused}");
+        // Under its heading the lines before it still come.
+        let shown = part(&body, DocPart { heading: Some("long"), ..Default::default() }).unwrap();
+        assert_eq!((&shown["heading"], &shown["lines"], &shown["body"]), (&serde_json::json!("Long"), &serde_json::json!("3-3"), &serde_json::json!("## Long")));
+        let shown = part(&body, DocPart { grep: Some("\u{1}"), ..Default::default() }).unwrap();
+        assert_eq!(shown["matches"][0]["cut"], serde_json::json!(true));
+        assert!(shown.to_string().len() < 40_000);
+        let both = part(&body, DocPart { heading: Some("long"), lines: Some("1"), grep: None }).unwrap_err().to_string();
+        assert!(both.contains("not both"), "{both}");
+        assert!(part(&body, DocPart { heading: Some("nope"), ..Default::default() }).unwrap_err().to_string().contains("Its headings: Top | Long"));
     }
 
     #[test]

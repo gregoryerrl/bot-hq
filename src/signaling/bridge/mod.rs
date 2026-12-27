@@ -92,7 +92,7 @@ pub use review_reads::TurnEnd;
 mod session_docs;
 pub(crate) use cl_facade::cl_index_page;
 pub(crate) use session_docs::{
-    add_doc_glimpse, doc_excerpt, doc_headings, doc_outline, doc_section, is_archive_slug, DOC_LIST_NOTE, DOC_REPLY_BUDGET_BYTES,
+    add_doc_glimpse, doc_outline, doc_part, is_archive_slug, DocPart, DocRoom, DOC_LIST_NOTE, DOC_REPLY_BUDGET_BYTES,
 };
 mod tray;
 mod turn_digest;

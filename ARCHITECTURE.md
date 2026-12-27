@@ -1961,7 +1961,7 @@ adds its address to a list that only grows (`Storage::note_account_address`, one
 (`keep_recorded_addresses`, also run by every write that clears or replaces
 one, which fails when it does), and an address that cannot be added is left out of
 the notices. The addresses are read again after a call; while they can't be, its
-answer is held back and only says whether the request went through. The pages of a halt, a document, a card and a history are cut from the masked
+answer is held back and only says whether the request went through. The pages of a halt, a document, a card and a history, and the parts of a document, are cut from the masked
 text, so their offsets and `total_bytes` are that text's. A history's bodies are
 read whole for it, their sizes first, up to 8 MiB in one answer; one beyond that is
 left out by name (`body_left_out`). `session_history`, a session's read of its own,
@@ -3937,7 +3937,11 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   (`Storage::set_user_action_done`). The MCP tools keep a long doc readable: a
   reply carries at most 48 KB of body (`DOC_REPLY_BUDGET_BYTES`), a doc past
   it is listed by its size and headings, and `session_doc_read` returns one
-  section (`heading`), a line range (`lines`) or the matching lines (`grep`).
+  section (`heading`), a line range (`lines`) or the matching lines (`grep`; of
+  a line over 600 bytes the parts around its matches, marked `cut`).
+  `app_control document` gives the same parts (`doc_part`), cut from the masked
+  text and counted as they are written in the reply (40,000 bytes); a line that
+  is too long for that is refused with the `offset_bytes` to read it from.
   `session_doc_search` carries bodies when it names a `phase` or asks with
   `bodies: true`; otherwise a row shows the doc's first headings and, for a
   `query`, the lines that match (`add_doc_glimpse`), and `bodies: false` lists
