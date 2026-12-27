@@ -1310,9 +1310,12 @@ describe("the Driver radio", () => {
     expect(await radio().findByText(mark)).toBeInTheDocument();
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
     expect(await radio().findByText(mark)).toBeInTheDocument();
-    slot = null;
+    let release = () => {};
+    slot = new Promise<null>((done) => (release = () => done(null)));
     act(() => fire("session:stage_delivered", { session_id: "s-drv", choice_ids: ["c-s-drv"] }));
-    await waitFor(() => expect(radio().queryByText(mark)).toBeNull());
+    expect(radio().queryByText(mark)).toBeNull();
+    await act(async () => release());
+    expect(radio().queryByText(mark)).toBeNull();
     expect(calls("stage_user_response")).toHaveLength(0);
     expect(calls("send_user_response")).toHaveLength(0);
   });

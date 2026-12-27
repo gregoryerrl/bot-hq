@@ -12,6 +12,7 @@ import { useTrayStaging } from "../stores/trayStaging";
  * Local tray picks and drafts are not evidence of a staged answer. Keep
  * known rows marked but withhold the subtotal if any read is uncertain. */
 export function useStagedCards(cards: readonly Card[]) {
+  const checking = useTrayStaging((s) => s.checking);
   const ids = [...new Set(cards.map((c) => c.session_id))];
   const slots = useQueries({
     queries: ids.map((sessionId) => ({
@@ -21,7 +22,7 @@ export function useStagedCards(cards: readonly Card[]) {
   });
   const picks = new Map<string, Set<string>>();
   slots.forEach((slot, i) => {
-    if (!slot.isSuccess || slot.fetchStatus !== "idle") return;
+    if (checking.has(ids[i]) || !slot.isSuccess || slot.fetchStatus !== "idle") return;
     if (slot.data !== null && !Array.isArray(slot.data?.picks)) return;
     picks.set(ids[i], new Set(slot.data?.picks.map((p) => p.choice_id)));
   });
@@ -47,6 +48,7 @@ export function useWorking(sessionId: string): boolean {
  */
 export function useStaged(sessionId: string) {
   const queryClient = useQueryClient();
+  const checking = useTrayStaging((s) => s.checking.has(sessionId));
   const read = useTauriQuery<StagedResponseView | null>("get_staged_response", { sessionId });
   const key = ["get_staged_response", { sessionId }];
   // Read again before each change: the session's own page can have filled the
@@ -75,10 +77,12 @@ export function useStaged(sessionId: string) {
   };
   // Each card and the message box has a hook of its own, over the one slot: two
   // changes asked for at the same moment go one after the other.
+  const known = !checking && read.isSuccess && read.fetchStatus === "idle";
   return {
-    staged: read.data ?? null,
-    /** Has the slot been read? Until then nothing is staged from here. */
-    known: read.isSuccess,
+    staged: known ? read.data : null,
+    known,
+    failed: !checking && read.isError && !read.isFetching,
+    retry: read.refetch,
     stage: (text: string, picks: StagedPick[]) =>
       inTurn(sessionId, async () => {
         // The session's own composer shows what is staged in its box, and its
@@ -106,7 +110,8 @@ export function useStaged(sessionId: string) {
         const now = await inSlot();
         const words = choiceId === null ? now?.text.trim() : now?.picks.find((p) => p.choice_id === choiceId)?.picked;
         // Delivered a moment ago, it must not come back as if it was not sent.
-        if (!now || !words) {
+        // A choice can have an empty option. Only a message must have text.
+        if (!now || words === undefined || (choiceId === null && !words)) {
           queryClient.setQueryData(key, now);
           throw new Error("it was delivered already");
         }

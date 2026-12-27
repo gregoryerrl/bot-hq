@@ -10,7 +10,8 @@ and in `docs/rebuild-archive/`.
 **Staged answers are marked in the Queue and at the station.** Cards
 and Standing show which answers will be delivered when the turn ends.
 The Queue includes a staged count when every relevant session has
-answered. Drafts do not count.
+answered. Drafts do not count. If the check fails, Relay holds sends
+and offers **Check again**. You can take back an empty option too.
 
 **Relay distinguishes a turn from a tool waiting for a result.** A
 timed halt stays visible while the session waits for a tool. When a

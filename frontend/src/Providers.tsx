@@ -69,6 +69,7 @@ export function StageDeliverySync() {
     const empty = known === null;
     // Answers alone took no words along: a draft beside them was not sent.
     const answersOnly = !!known && !known.text.trim();
+    const finishCheck = useTrayStaging.getState().beginCheck(sessionId);
     void inTurn(sessionId, async () => {
       const slot = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
       await client.cancelQueries({ queryKey: key });
@@ -91,8 +92,8 @@ export function StageDeliverySync() {
     }).catch(() => {
       // A failed delivery read authorizes no cleanup. Refresh visible slots
       // so a previously cached staged count is not shown as confirmed.
-      void client.invalidateQueries({ queryKey: key });
-    });
+      return client.invalidateQueries({ queryKey: key });
+    }).finally(finishCheck);
   };
   useTauriEvent<{ session_id: string; choice_ids: string[] }>("session:stage_delivered", (p) => refresh(p.session_id, p.choice_ids ?? []), [client]);
   useTauriEvent<{ session_id: string }>("session:stage_merged", (p) => refresh(p.session_id), [client]);

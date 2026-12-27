@@ -626,8 +626,8 @@
 .relay .rl-rscroll .rl-after { padding: 26px 19px; border-bottom: 1px solid var(--line); }
 .relay .rl-rcard small { display: block; font-size: 12px; color: var(--dim); }
 .relay .rl-rcard strong { font-weight: inherit; }
-.relay .rl-rcard .rl-staged,
-.relay .rl-inlist .rl-staged { color: var(--driver); font-weight: 600; }
+.relay .rl-rcard .rl-stagedmark,
+.relay .rl-inlist .rl-stagedmark { color: var(--driver); font-weight: 600; }
 .relay .rl-rcard span { display: block; margin-top: 6px; font-size: 12px; color: var(--mute); white-space: pre-line; overflow-wrap: anywhere; }
 /* The colour of what is being worked; what waits or rests does not wear it. */
 .relay .rl-rcard .rl-live { color: var(--driver); }

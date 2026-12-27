@@ -96,11 +96,11 @@ export function QueueCard({
   // lands mid-turn, it is staged for the turn's end. An answer to a question is
   // a send; a gate's answer is not (the gate holds the turn).
   const working = useWorking(card.session_id) && !gate;
-  const { staged, known, stage, takeBack } = useStaged(card.session_id);
+  const { staged, known, failed, retry, stage, takeBack } = useStaged(card.session_id);
   const mine = staged?.picks.find((p) => p.choice_id === card.choice_id);
   // This answer joins what is staged; what waits for its delivery after the
   // turn is not overtaken by a send.
-  const held = !gate && (working ? !known || !!mine : !!staged);
+  const held = !gate && (!known || (working ? !!mine : !!staged));
   // Each of these adds or takes a line, or puts other buttons in the place of
   // these, so what lies under a still mouse can be another answer by then.
   const aim = useAim(
@@ -108,6 +108,8 @@ export function QueueCard({
       beside,
       working,
       !!staged,
+      !gate && known,
+      !gate && failed,
       !!stale,
       discarding,
       !!error,
@@ -304,7 +306,7 @@ export function QueueCard({
               : gate && " It counts as not approved, so what it asks for does not run."}
           </p>
           <div className="rl-acts">
-            <button type="button" className="rl-solid" disabled={busy} onClick={byOwner(once(() => void discard()))}>
+            <button type="button" className="rl-solid" disabled={busy || (!gate && !known) || !!mine} onClick={byOwner(once(() => void discard()))}>
               {busy ? "Discarding…" : "Discard it"}
             </button>
             <button type="button" className="rl-soft" disabled={busy} onClick={() => setDiscarding(false)}>
@@ -361,7 +363,16 @@ export function QueueCard({
       ) : (
         <>
           {!gate &&
-            (mine ? (
+            (!known ? (
+              <p className="rl-claim" role="status">
+                {failed ? (
+                  <>
+                    Could not check staged answers.{" "}
+                    <button type="button" className="rl-soft" onClick={() => void retry()}>Check again</button>
+                  </>
+                ) : "Checking staged answers…"}
+              </p>
+            ) : mine ? (
               <StagedNote
                 staged={{ text: "", picks: [mine] }}
                 working={working}
@@ -446,7 +457,7 @@ export function QueueCard({
         {!discarding && (
           <button
             type="button"
-            disabled={busy || !!mine}
+            disabled={busy || (!gate && !known) || !!mine}
             title={mine ?"Take the staged answer back first" : undefined}
             onClick={() => setDiscarding(true)}
           >

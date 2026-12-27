@@ -496,6 +496,17 @@ describe("a question", () => {
     expect(screen.getByRole("button", { name: "Open · 1" })).toBeInTheDocument();
     expect(screen.queryByText(/Staged · delivered when the turn ends/)).toBeNull();
     expect(slot?.text).toBe("keep this");
+    expect(screen.queryByRole("button", { name: "Take it back" })).toBeNull();
+    expect(screen.queryByText("Answer: “Yes”")).toBeNull();
+    expect(screen.getByText(/Could not check staged answers/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Yes/ })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Your own answer"), { target: { value: "another" } });
+    expect(screen.getByRole("button", { name: "Send answer" })).toBeDisabled();
+    mockInvoke.mockImplementation(original);
+    slot = null;
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send answer" })).toBeEnabled());
+    expect(calls("send_user_response")).toHaveLength(0);
   });
 
   it("adds each card's answer to what is staged, shows a card its own only, and takes back only that", async () => {

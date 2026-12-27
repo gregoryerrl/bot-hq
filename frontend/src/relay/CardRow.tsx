@@ -36,7 +36,7 @@ export function CardWhat({ card }: { card: Card }) {
 }
 
 export function StagedMark() {
-  return <small className="rl-staged">Staged · delivered when the turn ends</small>;
+  return <small className="rl-stagedmark">Staged · delivered when the turn ends</small>;
 }
 
 /** One open card as a row of four lines at most; a double click opens it and no

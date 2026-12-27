@@ -22,6 +22,9 @@ import { create } from "zustand";
  * simply leaves the row pending in the tray, which is exactly where it was.
  */
 interface TrayStagingStore {
+  /** Delivery/merge events awaiting a backend read outside the query cache. */
+  checking: Map<string, number>;
+  beginCheck: (sessionId: string) => () => void;
   /** session_id -> choice_id -> picked option. */
   staged: Record<string, Record<string, string>>;
   /** session_id -> the picks on cards for the user alone (`user_only_reason`)
@@ -60,6 +63,18 @@ const without = (held: readonly string[] | undefined, ids: readonly string[]) =>
   (held ?? []).filter((id) => !ids.includes(id));
 
 export const useTrayStaging = create<TrayStagingStore>((set) => ({
+  checking: new Map(),
+  beginCheck: (id) => {
+    const change = (delta: number) => set((s) => {
+      const checking = new Map(s.checking);
+      const count = (checking.get(id) ?? 0) + delta;
+      if (count) checking.set(id, count);
+      else checking.delete(id);
+      return { checking };
+    });
+    change(1);
+    return () => change(-1);
+  },
   delivered: {},
   staging: {},
   setStaging: (id, pending) => set((s) => {

@@ -88,10 +88,10 @@ export function MessageBox({
   const { text, busy } = draft;
   const [error, setError] = useState<string | null>(null);
   const working = useWorking(sessionId);
-  const { staged, known, stage, takeBack } = useStaged(sessionId);
+  const { staged, known, failed, retry, stage, takeBack } = useStaged(sessionId);
   // A message joins the answers that are staged, never another message; and
   // what waits for its delivery after the turn is not overtaken by a send.
-  const held = working ? !known || !!staged?.text.trim() : !!staged;
+  const held = !known || (working ? !!staged?.text.trim() : !!staged);
   const promptcodes = usePromptcodes();
   const helpId = useId();
   // The field grows with its text, upwards, up to a height it then scrolls in.
@@ -148,6 +148,12 @@ export function MessageBox({
           Enter {working ? "stages" : "sends"}, Shift+Enter starts a new line; a /promptcode is sent as its prompt. Only a card&apos;s own
           controls answer a card; a message never does. Sending starts the session if it is not running. Drafts are lost on restart.
         </small>
+      )}
+      {failed && (
+        <p className="rl-alert" role="alert">
+          Could not check staged messages.{" "}
+          <button type="button" className="rl-soft" onClick={() => void retry()}>Check again</button>
+        </p>
       )}
       {staged && (
         <StagedNote

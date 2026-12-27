@@ -46,6 +46,13 @@ it("stages a message and an answer that come at the same moment, both", async ()
   expect(slots["s-1"]).toEqual({ text: "Stop that.", picks: [pick] });
 });
 
+it("takes back an empty option by its choice id", async () => {
+  slots["s-1"] = { text: "", picks: [{ choice_id: "c-1", picked: "" }] };
+  const { card } = await two();
+  await act(() => expect(card.current.takeBack("c-1")).resolves.toBe(""));
+  expect(slots["s-1"]).toBeNull();
+});
+
 it("takes a message back while an answer is staged, and keeps the answer", async () => {
   slots["s-1"] = { text: "Stop that.", picks: [] };
   const { box, card } = await two();
