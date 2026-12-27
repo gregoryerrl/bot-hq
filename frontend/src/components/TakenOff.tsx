@@ -9,10 +9,12 @@ import { byHand } from "../relay/byHand";
 import { relayDocPath } from "../relay/shellSetting";
 import { useAim } from "../relay/useAim";
 
+const SETTLED = "list_settled_documents";
+
 /** One shared read, independent of the open and Done pages. A window left
  * open across an expiry loses the line too. The host checks expiry again. */
 export function useSettlements() {
-  const read = useTauriQuery<SettledDocument[]>("list_settled_documents", {}, { refetchOnWindowFocus: "always" });
+  const read = useTauriQuery<SettledDocument[]>(SETTLED, {}, { refetchOnWindowFocus: "always" });
   const [, refresh] = useState(0);
   const now = Date.now();
   const rows = (read.data ?? []).filter((r) => Date.parse(r.expires_at) > now);
@@ -32,12 +34,16 @@ export function TakenOff({ rows, above, openDoc }: {
 }) {
   const [expanded, setExpanded] = useState(false);
   const client = useQueryClient();
+  // Observe the parent's shared read without issuing another. A failed
+  // refresh still has its previous rows, even when this station has none.
+  const { isLoadingError } = useTauriQuery<SettledDocument[]>(SETTLED, {}, { enabled: false });
   const put = useMutation({
     mutationFn: (row: SettledDocument) => invoke("put_document_back", { id: row.id, auditId: row.audit_id }),
-    onSettled: () => Promise.all(["list_settled_documents", "list_action_items", "session_doc_search"]
+    onSettled: () => Promise.all([SETTLED, "list_action_items", "session_doc_search"]
       .map((key) => client.invalidateQueries({ queryKey: [key] }))),
   });
   const aim = useAim([above, expanded, put.isError, ...rows.map((r) => r.audit_id)].join(" "), { afterClick: true });
+  if (isLoadingError) return <p role="alert">Could not read which documents were taken off your list.</p>;
   if (!rows.length && !put.isError) return null;
   return (
     <div className="max-h-48 min-w-0 shrink-0 overflow-y-auto overflow-x-hidden px-3 py-1 font-body-md text-body-md [overflow-wrap:anywhere]">

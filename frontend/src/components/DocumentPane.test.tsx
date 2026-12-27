@@ -637,6 +637,34 @@ describe("custom document tabs", () => {
     expect(await screen.findByText("first task")).toBeInTheDocument();
   });
 
+  it("reports an unreadable history and keeps known rows through a failed refresh", async () => {
+    let fail = true;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "session_doc_search") return docs;
+      if (cmd !== "list_settled_documents") return [];
+      if (fail) throw new Error("offline");
+      return [{ id: 2, session_id: "s1", slug: "tasks.md", audit_id: 7, source_slug: "lead", source_session: "alpha",
+        at: new Date().toISOString(), expires_at: new Date(Date.now() + 60000).toISOString(), why: "sent" }];
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <DocumentPane sessionId="s1" sessionPhase="apply" />
+      </QueryClientProvider>,
+    );
+    const warning = "Could not read which documents were taken off your list.";
+    expect(await screen.findByText(warning)).toBeInTheDocument();
+    const refresh = () => client.invalidateQueries({ queryKey: ["list_settled_documents"] });
+    fail = false;
+    await refresh();
+    fireEvent.click(await screen.findByRole("button", { name: "Taken off · 1" }));
+    fail = true;
+    await refresh();
+    await waitFor(() => expect(client.getQueryState(["list_settled_documents", {}])?.status).toBe("error"));
+    expect(screen.queryByText(warning)).toBeNull();
+    expect(screen.getByRole("button", { name: "Put it back: tasks.md" })).toBeInTheDocument();
+  });
+
   it("offers an untagged doc as its own tab, and not the archived versions", async () => {
     renderDocs();
     // The custom tab appears once the unfiltered search lands.
