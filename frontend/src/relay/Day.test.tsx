@@ -17,6 +17,9 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
 }));
 
 const mockInvoke = vi.mocked(invoke);
+let trusted = false;
+vi.mock("./byHand", () => ({ byHand: () => trusted }));
+let taken: unknown[];
 const handlers = new Map<string, ((payload: unknown) => void)[]>();
 const fire = (event: string, payload: unknown) => handlers.get(event)?.forEach((h) => h(payload));
 const session = (id: string, title: string) => ({
@@ -82,6 +85,8 @@ let tray: unknown[];
 let opened: unknown[];
 
 beforeEach(() => {
+  trusted = false;
+  taken = [];
   opened = [];
   tray = [question("s-drv", "c-drv", "Which slice next?")];
   doneIds = [];
@@ -94,6 +99,11 @@ beforeEach(() => {
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
     switch (command) {
+      case "list_settled_documents":
+        return taken;
+      case "put_document_back":
+        taken = [];
+        return null;
       case "list_sessions":
         return [session("s-drv", "alpha driver"), session("s-1", "fix the parser"), ...opened];
       case "list_closed_sessions":
@@ -207,6 +217,30 @@ const openJournal = async () =>
   fireEvent.click(await main().findByRole("button", { name: "Show what happened, row by row" }));
 
 describe("Day", () => {
+  it("keeps settlements apart from Done and requires an aimed human press to put one back", async () => {
+    const row = { ...doc(4, "posted"), audit_id: 37, source_session: "alpha", source_slug: "lead",
+      why: "already sent", at: new Date().toISOString(), expires_at: new Date(Date.now() + 60000).toISOString() };
+    taken = [row, { ...row, id: 6, slug: "old", expires_at: new Date(0).toISOString() }];
+    renderDay();
+    const fold = await main().findByRole("button", { name: "Taken off · 1" });
+    expect(fold).toHaveAttribute("aria-expanded", "false");
+    expect(main().getByRole("heading", { name: "For you · 2 open, the newest 1 shown" })).toBeInTheDocument();
+    fireEvent.click(fold);
+    expect(main().getByText(/Taken off by lead of alpha/)).toHaveTextContent("already sent");
+    const put = main().getByRole("button", { name: "Put it back: posted" });
+    fireEvent.click(put);
+    expect(mockInvoke).not.toHaveBeenCalledWith("put_document_back", expect.anything());
+    trusted = true;
+    fireEvent.click(put, { detail: 1, clientX: 300, clientY: 100 });
+    expect(main().getByText("Move the mouse first")).toBeInTheDocument();
+    expect(mockInvoke).not.toHaveBeenCalledWith("put_document_back", expect.anything());
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 120 });
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 150 });
+    fireEvent.click(put, { detail: 1, clientX: 300, clientY: 150 });
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("put_document_back", { id: 4, auditId: 37 }));
+    await waitFor(() => expect(fold).not.toBeInTheDocument());
+  });
+
   it("puts the Drivers' cards and his list before the journal, and reads no journal until it is opened", async () => {
     renderDay();
     await main().findByRole("listitem", { name: "Driver alpha driver" });

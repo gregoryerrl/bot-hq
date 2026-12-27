@@ -2,8 +2,8 @@
 //! the same Storage reads the controller's `app_control` uses — the FOR YOU
 //! documents (`action_items`), the user's last recorded words
 //! (`machine_state.last_user`) and the control-events journal (`events`, with
-//! `since`'s `since_at` mark). One derivation each. The one write is the
-//! user's own Done on a FOR YOU document (`set_action_item_done`).
+//! `since`'s `since_at` mark). The user can mark a document Done or
+//! put a settled one back on the list.
 
 use std::sync::Arc;
 
@@ -198,6 +198,26 @@ pub async fn list_action_items(
     action_items(&storage, before, done, limit).await.map_err(|e| AppError::DbError(e.to_string()))
 }
 
+/// Recent settlements across open sessions, separate from open and Done.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_settled_documents(
+    storage: tauri::State<'_, Arc<Storage>>,
+) -> Result<Vec<crate::storage::SettledDocument>, AppError> {
+    Ok(storage.settled_documents().await?)
+}
+
+/// Only the window can restore the exact settlement the user saw.
+#[tauri::command]
+#[specta::specta]
+pub async fn put_document_back(
+    bridge: tauri::State<'_, Arc<SignalingBridge>>,
+    id: i64,
+    audit_id: i64,
+) -> Result<(), AppError> {
+    Ok(bridge.put_document_back(id, audit_id).await?)
+}
+
 /// One FOR YOU document whole, by id; `None` when it is no longer one of an
 /// open session. Read only.
 #[tauri::command]
@@ -264,6 +284,19 @@ mod tests {
     use super::*;
     use crate::signaling::{SignalingEvent, UserActionChange};
     use crate::storage::{NewControlEvent, DOC_KIND_USER_ACTION};
+
+    #[test]
+    fn only_the_window_can_put_a_document_back() {
+        let tools = crate::signaling::protocol::tool_descriptors();
+        let control = tools.iter().find(|t| t.name == "app_control").unwrap();
+        let actions = control.input_schema["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(actions.iter().any(|a| a == "settle_document"));
+        for name in ["put_document_back", "list_settled_documents"] {
+            assert!(!crate::plugins::catalog::is_dispatchable(name));
+            assert!(!tools.iter().any(|t| t.name == name));
+            assert!(!actions.iter().any(|a| a == name));
+        }
+    }
 
     async fn storage() -> Storage {
         let db = Storage::memory().await.unwrap();

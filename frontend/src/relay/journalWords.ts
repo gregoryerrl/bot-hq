@@ -108,13 +108,14 @@ function nativeWords(detail: string): string {
     .replace(/^[a-z]/, (c) => c.toUpperCase());
 }
 
-/** What happened to a FOR YOU document (the `user_action` row's four
+/** What happened to a FOR YOU document (the `user_action` row's
  *  sentences), without the hint on how a controller reads it. */
 const DOC_CHANGE: Record<string, string> = {
   "was written": "document for you written",
   "was taken off the user's list": "document taken off your list",
   "was marked done": "document marked done",
   "was marked not done": "document marked not done",
+  "was put back": "document put back on your list",
 };
 
 /**
@@ -161,6 +162,9 @@ export function rowWords(
     case "phase_vote":
       return said(`voted to move to ${detail || "another phase"}`, null, true);
     case "user_action": {
+      if (e.source_session && detail.startsWith("Taken off by ")) {
+        return said("document taken off your list", [e.ref_id, detail].filter(Boolean).join(" · "));
+      }
       const change = Object.keys(DOC_CHANGE).find((c) => detail.includes(`\` ${c} by `));
       return change ? said(DOC_CHANGE[change]!, e.ref_id) : said(kindWords(e.kind), detail || null);
     }

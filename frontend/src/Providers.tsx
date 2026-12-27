@@ -116,7 +116,7 @@ const PHASE_KEYS = ["get_session_phase"] as const;
 // Relay's Day: the FOR YOU documents across the open sessions
 // (`list_action_items`) change when a document is written, and with a session
 // that closes or reopens (CLOSE_KEYS, SESSION_LIST_KEYS).
-const DOC_KEYS = ["session_doc_search", "list_action_items"] as const;
+const DOC_KEYS = ["session_doc_search", "list_action_items", "list_settled_documents"] as const;
 const CLOSE_KEYS = [
   "list_sessions",
   "list_closed_sessions",
@@ -127,6 +127,7 @@ const CLOSE_KEYS = [
   "list_session_drivers",
   "list_task_drivers",
   "list_action_items",
+  "list_settled_documents",
   // Relay: a close cancels the session's scheduled runs.
   "list_scheduled_gates",
 ] as const;
@@ -152,7 +153,7 @@ const CL_KEYS = [
 const PROJECT_KEYS = ["list_projects"] as const;
 // Relay's Driver reads ride session creation: a new session may hold control,
 // and one a Driver made is directed by it from the start.
-const SESSION_LIST_KEYS = ["list_sessions", "list_controller_sessions", "list_session_drivers", "list_action_items"] as const;
+const SESSION_LIST_KEYS = ["list_sessions", "list_controller_sessions", "list_session_drivers", "list_action_items", "list_settled_documents"] as const;
 // Saved-model registry (upsert/delete) — DB-only, watcher-invisible; the Dashboard
 // picker is a cross-view consumer so it needs an explicit event.
 // `list_account_marks` rides the same event: a mark is set by the pump (no

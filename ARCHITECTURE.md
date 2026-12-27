@@ -1423,7 +1423,14 @@ why. Asking again with `kind: "user_action"` puts it back.
 
 `action_items` omits settlements and gives their seven-day `settled_count`.
 Their receipt lives in the audit independently of journal retention.
-After seven days the item stays off the list and its session keeps it.
+Day, the station's Docs and the session document pane in both interfaces
+fold these rows under “Taken off”, outside both open and Done counts.
+`list_settled_documents` reads them separately, so the station's 200 open
+rows cannot crowd them out. A trusted press after the same wait for the
+mouse as Done calls `put_document_back` with the document and audit ids.
+The host checks both and the seven-day cutoff under the writer. Neither
+command is available to plugins or agents. After seven days the item stays
+off the list and its session keeps it.
 
 `answer` uses the existing core/bridge
 resolution path. Its claim holds a database writer transaction, rereads current

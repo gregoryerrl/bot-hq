@@ -574,6 +574,28 @@ async setActionItemDone(id: number, done: boolean, read: string | null) : Promis
 }
 },
 /**
+ * Recent settlements across open sessions, separate from open and Done.
+ */
+async listSettledDocuments() : Promise<Result<SettledDocument[], AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_settled_documents") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Only the window can restore the exact settlement the user saw.
+ */
+async putDocumentBack(id: number, auditId: number) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("put_document_back", { id, auditId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * The user's last recorded words across sessions (`None` when none are on
  * record) — the read behind `machine_state.last_user`. Read only.
  */
@@ -4796,6 +4818,7 @@ value: string | null;
  * Where the value resolved from, or "unset (default)".
  */
 source: string; inheritance: Inheritance }
+export type SettledDocument = { id: number; session_id: string; slug: string; audit_id: number; source_session: string; source_slug: string; why: string; at: string; expires_at: string }
 /**
  * The shell a command is written for.
  */

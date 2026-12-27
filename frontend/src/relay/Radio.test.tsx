@@ -95,6 +95,7 @@ let pending: unknown[];
 let slot: unknown;
 let tasks: unknown[] = [];
 let docs: unknown[] = [];
+let takenDocs: unknown[] = [];
 /** The documents of every session that is no Driver's, and its last words. */
 let workerDocs: unknown[] = [];
 let lastWords: unknown;
@@ -179,6 +180,7 @@ beforeEach(() => {
   tasks = [];
   pending = [tray("s-1", "approval", "Push the branch?"), tray("s-drv", "choice", "Which slice next?")];
   docs = [];
+  takenDocs = [];
   workerDocs = [];
   lastWords = { own: [], driver: null };
   docRead = null;
@@ -272,6 +274,8 @@ beforeEach(() => {
       case "list_stuck_drivers":
         if (stuckFail) throw { kind: "DbError", message: "unreadable" };
         return stuck;
+      case "list_settled_documents":
+        return takenDocs;
       case "list_action_items":
         if (forYouFail) throw { kind: "DbError", message: "unreadable" };
         return { items: forYou.filter((d) => !d.done), next: null, open_count: 0, done_count: 0 };
@@ -1443,6 +1447,21 @@ describe("the Driver radio", () => {
     act(() => fire("agent:messages:batch", [msg(1, "driver", "text", "x")]));
     await waitFor(() => expect(radio().queryByRole("region", { name: "No Driver" })).toBeNull(), { timeout: 4000 });
     expect(within(radio().getByRole("region", { name: "Driver of alpha" })).getByRole("button", { pressed: true })).toBeInTheDocument();
+  });
+
+  it("keeps Docs reachable with only a settlement and leaves Yours at zero", async () => {
+    cardless = true;
+    takenDocs = ["s-1", "s-b"].map((session_id, id) => ({
+      id, session_id, audit_id: id + 1, slug: session_id + "-draft", source_slug: "lead",
+      source_session: "alpha", why: "sent", at: new Date().toISOString(), expires_at: new Date(Date.now() + 60000).toISOString(),
+    }));
+    renderRelay();
+    const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
+    fireEvent.click(await alpha.findByRole("button", { name: "Yours 0" }));
+    fireEvent.click(await radio().findByRole("tab", { name: "Docs 0" }));
+    fireEvent.click(await radio().findByRole("button", { name: "Taken off · 1" }));
+    expect(radio().getByRole("button", { name: "Put it back: s-1-draft" })).toBeInTheDocument();
+    expect(radio().queryByText("s-b-draft")).toBeNull();
   });
 
   it("says once how many documents wait where nothing else does", async () => {

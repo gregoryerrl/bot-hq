@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { FileViewerDialog } from "../components/FileViewerDialog";
+import { TakenOff, useSettlements } from "../components/TakenOff";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionPause } from "../lib/bindings";
 import { cn } from "../lib/cn";
@@ -453,6 +454,7 @@ function Tuned({
   // The place can be as it last stood; the cards that are open are known.
   const open = card.all.filter((c) => place.yours.cards.some((y) => y.choice_id === c.choice_id));
   const mine = docsOf(place, docs.items ?? []);
+  const settled = docsOf(place, useSettlements());
   const pane = station || UNDRIVEN_PANES.includes(asked) ? asked : "standing";
   const tabs: [Pane, string][] = [
     ["chat", "Chat"],
@@ -466,7 +468,8 @@ function Tuned({
   // Without a document the pane is drawn only while the user is in it, or to
   // say that they could not be read.
   const drawn = (p: Pane) =>
-    (station || UNDRIVEN_PANES.includes(p)) && (p !== "docs" || mine.length > 0 || pane === "docs" || (docs.failed && !docs.items));
+    (station || UNDRIVEN_PANES.includes(p)) &&
+    (p !== "docs" || mine.length > 0 || settled.length > 0 || pane === "docs" || (docs.failed && !docs.items));
   return (
     <div className="rl-tuned">
       {named && (
@@ -508,6 +511,7 @@ function Tuned({
         <div className="rl-rscroll">
           {/* Afresh for each document asked for while the pane is drawn. */}
           <StationDocs key={link?.nth} docs={mine} read={docs} opened={link?.doc ?? null} above={card.above} />
+          <TakenOff key={place.sessionId} rows={settled} above={[card.above, ...mine.map((d) => d.id)].join(" ")} />
         </div>
       )}
       {station && pane === "chat" && <RadioChat station={station} />}

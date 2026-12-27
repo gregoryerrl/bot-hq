@@ -78,11 +78,13 @@ pub fn builder() -> Builder<tauri::Wry> {
         // Relay: a session's last words and its Driver's to it, whole.
         messages::read_session_last_words,
         // Relay slice 3: Day and Records — the FOR YOU documents, the user's
-        // last words and the control-events journal, read only but for the
-        // user's own Done on a FOR YOU document.
+        // last words and the control-events journal. Done and Put it back
+        // belong to the user.
         day::list_action_items,
         day::read_action_item,
         day::set_action_item_done,
+        day::list_settled_documents,
+        day::put_document_back,
         day::get_last_user_activity,
         day::list_control_events,
         watches::list_session_watches,

@@ -602,8 +602,9 @@ describe("custom document tabs", () => {
     },
   ];
 
-  function renderDocs() {
+  function renderDocs(taken: unknown[] = []) {
     mockInvoke.mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd === "list_settled_documents") return Promise.resolve(taken);
       if (cmd === "session_doc_search") {
         const phase = (args as { phase?: string } | undefined)?.phase;
         return Promise.resolve(
@@ -621,6 +622,20 @@ describe("custom document tabs", () => {
       </QueryClientProvider>,
     );
   }
+
+  it("keeps a settled document in its own classic tab without a badge, with a human-only return", async () => {
+    renderDocs(["s1", "s2"].map((session_id, id) => ({
+      id, session_id, slug: "tasks.md", audit_id: id + 2, source_slug: "lead", source_session: "alpha",
+      at: new Date().toISOString(), expires_at: new Date(Date.now() + 60000).toISOString(), why: "sent",
+    })));
+    const tab = await screen.findByRole("tab", { name: "tasks.md" });
+    expect(tab).not.toHaveTextContent("FOR YOU");
+    fireEvent.click(await screen.findByRole("button", { name: "Taken off · 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Put it back: tasks.md" }));
+    expect(mockInvoke).not.toHaveBeenCalledWith("put_document_back", expect.anything());
+    fireEvent.click(tab);
+    expect(await screen.findByText("first task")).toBeInTheDocument();
+  });
 
   it("offers an untagged doc as its own tab, and not the archived versions", async () => {
     renderDocs();

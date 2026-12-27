@@ -1,0 +1,69 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
+import type { SettledDocument } from "../lib/bindings";
+import { formatShort } from "../lib/time";
+import { byHand } from "../relay/byHand";
+import { relayDocPath } from "../relay/shellSetting";
+import { useAim } from "../relay/useAim";
+
+/** One shared read, independent of the open and Done pages. A window left
+ * open across an expiry loses the line too. The host checks expiry again. */
+export function useSettlements() {
+  const read = useTauriQuery<SettledDocument[]>("list_settled_documents", {}, { refetchOnWindowFocus: "always" });
+  const [, refresh] = useState(0);
+  const now = Date.now();
+  const rows = (read.data ?? []).filter((r) => Date.parse(r.expires_at) > now);
+  const next = rows.reduce((at, row) => Math.min(at, Date.parse(row.expires_at)), Infinity);
+  useEffect(() => {
+    if (!Number.isFinite(next)) return;
+    const timer = window.setTimeout(() => refresh((n) => n + 1), Math.max(1, next - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [next]);
+  return rows;
+}
+
+export function TakenOff({ rows, above, openDoc }: {
+  rows: SettledDocument[];
+  above: string;
+  openDoc?: (slug: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const client = useQueryClient();
+  const put = useMutation({
+    mutationFn: (row: SettledDocument) => invoke("put_document_back", { id: row.id, auditId: row.audit_id }),
+    onSettled: () => Promise.all(["list_settled_documents", "list_action_items", "session_doc_search"]
+      .map((key) => client.invalidateQueries({ queryKey: [key] }))),
+  });
+  const aim = useAim([above, expanded, put.isError, ...rows.map((r) => r.audit_id)].join(" "), { afterClick: true });
+  if (!rows.length && !put.isError) return null;
+  return (
+    <div className="max-h-48 shrink-0 overflow-y-auto px-3 py-1 text-sm [overflow-wrap:anywhere]">
+      {aim.hint}
+      {put.isError && <p role="alert">Could not put it back. {errorMessage(put.error)}</p>}
+      {rows.length > 0 && (
+        <button type="button" className="underline" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+          Taken off · {rows.length}
+        </button>
+      )}
+      {expanded && rows.map((r) => (
+        <div className="my-2 border-l-2 border-outline-variant pl-2" key={r.audit_id}>
+          {openDoc ? (
+            <button type="button" className="underline" onClick={() => openDoc(r.slug)}>{r.slug}</button>
+          ) : (
+            <Link to={relayDocPath(r.session_id, r.slug)} className="underline">{r.slug} · {r.session_id}</Link>
+          )}
+          <p>Taken off by {r.source_slug} of {r.source_session}: {r.why}</p>
+          <time dateTime={r.at} title={r.at}>{formatShort(r.at)}</time>{" "}
+          <button type="button" className="underline disabled:opacity-50" aria-label={`Put it back: ${r.slug}`}
+            disabled={put.isPending} onClickCapture={aim.onClickCapture}
+            onClick={(e) => { if (e.detail < 2 && byHand(e.nativeEvent)) put.mutate(r); }}>
+            Put it back
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}

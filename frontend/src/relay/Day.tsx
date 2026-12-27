@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { TakenOff, useSettlements } from "../components/TakenOff";
 import { Link, useNavigate } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { LastUserActivityView, SessionInfo } from "../lib/bindings";
@@ -116,6 +117,7 @@ function DayJournal({ titleOf }: { titleOf: (id: string) => string | undefined }
 /** The FOR YOU documents: the open ones, and the done ones behind their count.
  *  `above`: what is drawn over them. */
 function ForYou({ above }: { above: string }) {
+  const settled = useSettlements();
   const [showDone, setShowDone] = useState(false);
   const [doneCount, setDoneCount] = useState(0);
   const open = useDocPages(false);
@@ -131,6 +133,7 @@ function ForYou({ above }: { above: string }) {
       {showDone && doneCount > 0 && (
         <ForYouList done above={[above, ...openRows, open.hasNextPage, open.isFetchNextPageError].join(" ")} />
       )}
+      <TakenOff rows={settled} above={[above, ...openRows, showDone, doneCount].join(" ")} />
     </>
   );
 }

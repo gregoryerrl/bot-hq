@@ -105,6 +105,9 @@ describe("rowWords", () => {
       words("user_action", { ref_id: "deploy-command", detail: `session s-1: the FOR YOU document \`deploy-command\` ${what} by hands. app_control document` });
     expect(doc("was written")).toEqual({ what: "document for you written", text: "deploy-command", routine: false });
     expect(doc("was marked not done").what).toBe("document marked not done");
+    expect(doc("was put back").what).toBe("document put back on your list");
+    expect(words("user_action", { source_session: "alpha", ref_id: "draft", detail: "Taken off by lead of alpha: already sent" }))
+      .toMatchObject({ what: "document taken off your list", text: "draft · Taken off by lead of alpha: already sent" });
     expect(words("user_action", { detail: "something else" })).toMatchObject({ what: "document for you", text: "something else" });
   });
 

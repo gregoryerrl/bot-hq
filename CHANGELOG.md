@@ -7,6 +7,12 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A Driver can take a settled document off your list.** It can do this in
+its own session or one it directs, for the version it read. The document
+stays in its session. For seven days, open **Taken off** on Day, at the
+station or in the session to see who took it off and why. **Put it back**
+returns it to your list. Only you can mark it Done.
+
 **A Driver can send a pressing line during a turn.** One short direction per
 minute can reach a working participant with a tool call. It interrupts no
 command and stays in the next batch. The user’s input and session stops take

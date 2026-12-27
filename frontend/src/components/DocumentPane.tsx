@@ -6,6 +6,7 @@ import { PhasePillRow, type Phase } from "./PhasePill";
 import { docSlugsIn, docTabTarget } from "../lib/docLinks";
 import { downOf, headingOf, type DocPlace } from "../lib/docPlace";
 import { CardNotes } from "./CardNotes";
+import { TakenOff, useSettlements } from "./TakenOff";
 import { CardConfirm, OnlyYou } from "./OnlyYou";
 import { useOnlyYou } from "../relay/onlyYou";
 import { isTrayItem } from "./HaltBanner";
@@ -95,6 +96,7 @@ export const DocumentPane = memo(function DocumentPane({
   lastSaidAt = null,
 }: DocumentPaneProps) {
   const menu = documents === "menu";
+  const settled = useSettlements().filter((d) => d.session_id === sessionId);
   // `openNewest`: something on this pane was asked for by name, by the parent
   // or by the user, or chosen below. From then on the phase no longer moves it.
   const chosen = useRef(false);
@@ -370,6 +372,15 @@ export const DocumentPane = memo(function DocumentPane({
           </button>
         </div>
       </div>
+      <TakenOff
+        key={sessionId}
+        rows={settled}
+        above={customDocs.map((d) => d.id).join(" ")}
+        openDoc={(slug) => {
+          setShowTray(false);
+          setCustomSlug(slug);
+        }}
+      />
       {creating && (
         <form
           className="flex items-center gap-2 border-b border-outline-variant px-3 py-2"
