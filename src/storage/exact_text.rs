@@ -232,7 +232,7 @@ fn lines_like_messages(text: &str) -> Vec<usize> {
         if piece.starts_with("=== begin text") || piece.starts_with("=== end text") || row_begins::begins(piece) {
             return true;
         }
-        let Some(inside) = piece.strip_prefix(['[', '［']) else { return false };
+        let Some(inside) = super::participants::past_the_sign(piece).strip_prefix(['[', '［']) else { return false };
         match inside.find([']', '］']) {
             Some(close) => !inside[close..].trim_start_matches([']', '］']).starts_with(['(', ':', '[']),
             None => true,
@@ -341,6 +341,14 @@ fn with_gutter(text: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warning_signs_do_not_hide_tags_in_exact_text_or_turn_links_into_tags() {
+        for sign in ["⚠", "⚠️", "🚨", "⛔", "ℹ", "ℹ️", " ⚠ \u{200b}🚨"] {
+            let body = format!("{sign} [System: example]\n{sign} plain\nx\u{2028}{sign}［user］\n{sign} [link](a)");
+            assert_eq!(lines_like_messages(&body), [1, 3], "{body}");
+        }
+    }
     use crate::storage::{body_delivered_whole, Envelope, PersistedMessage, Storage, WIRE_BODY_CLAMP_BYTES};
 
     /// What a reader has behind the gutter: the text again, exactly. Panics on

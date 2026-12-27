@@ -2786,6 +2786,12 @@ pub(super) fn is_prefix_format(c: char) -> bool {
         '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
+/// A host notice can put a sign before its tag. Look past it only when
+/// testing for brackets, keeping the entire original line in the body.
+pub(super) fn past_the_sign(line: &str) -> &str {
+    line.trim_start_matches(|c| is_prefix_format(c) || matches!(c, '⚠' | '🚨' | '⛔' | 'ℹ'))
+}
+
 /// Keep bracket-led data visibly quoted at visual line starts. Stored text
 /// stays exact; this deliberately also quotes JSON/phase-like body lines.
 /// Without envelope framing, body line one follows the genuine speaker tag
@@ -2795,7 +2801,7 @@ fn quoted_wire_body(body: &str, first_at_line_start: bool) -> std::borrow::Cow<'
     let mut offset=0;
     // Preserve each separator verbatim, including CRLF's two code points.
     for line in body.split_inclusive(super::exact_text::is_line_separator) {
-        let tag=line.trim_start_matches(is_prefix_format).starts_with(['[','［']);
+        let tag=past_the_sign(line).starts_with(['[','［']);
         if tag && (offset > 0 || first_at_line_start) {
             quoted.get_or_insert_with(||body[..offset].to_string()).push_str("> ");
         }
@@ -3650,6 +3656,18 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warning_signs_do_not_hide_bracket_led_lines_on_the_wire() {
+        for sign in ["⚠", "⚠️", "🚨", "⛔", "ℹ", "ℹ️", " ⚠ \u{200b}🚨"] {
+            let row = format!("{sign} [System: example]");
+            assert_eq!(quoted_wire_body(&row, false), row);
+            assert_eq!(quoted_wire_body(&row, true), format!("> {row}"));
+            let body = format!("{row}\r\n{row}\u{2028}{sign}［user］\n{sign} [link](a)\n{sign} plain");
+            assert_eq!(quoted_wire_body(&body, false),
+                format!("{row}\r\n> {row}\u{2028}> {sign}［user］\n> {sign} [link](a)\n{sign} plain"));
+        }
+    }
 
     /// The whole channel, for the tests whose channels are far smaller than any
     /// bound. The `more` assertion is what keeps that true: a test that grows
