@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
 import type { WatchView } from "../lib/bindings";
+import { formatShort } from "../lib/time";
 import { useActivityStore } from "../stores/activity";
 import { CriticalStrip } from "./CriticalStrip";
 import { watchSentence } from "./RadioWatches";
@@ -597,6 +598,64 @@ describe("the Driver radio", () => {
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
     expect(await radio().findByRole("heading", { name: "At rest" })).toBeInTheDocument();
     expect(radio().queryByRole("heading", { name: /your move/ })).toBeNull();
+  });
+
+  describe("a Driver at rest that a watch of its own wakes", () => {
+    const inHours = (h: number) => new Date(Date.now() + h * 3_600_000).toISOString();
+    const timed = (id: string, hours: number, over: Record<string, unknown> = {}) =>
+      watch({ request_id: id, condition: JSON.stringify({ kind: "time", at: inHours(hours) }), ...over });
+    const resting = { session_id: "s-drv", declared_by: "system", reason: "a full lap", declared_at: "2026-12-21T10:00:00Z", wake_at: null, at_rest: true };
+    const line = async () => within(await radio().findByRole("region", { name: "Driver of alpha" })).getByRole("button", { pressed: true });
+    const today = /At rest since [^,—]+ — watching the queue/;
+    beforeEach(() => {
+      cardless = true;
+      halts = [resting];
+      runtime = [{ ...turnOf("s-drv", 1), activity: "idle", slot0_busy: false, busy_slots: [], busy_turns: [] }];
+      watches = [
+        timed("late", 90),
+        timed("soon", 50),
+        timed("quiet", 1, { wake: false }),
+        timed("over", 1, { ended: "met" }),
+        timed("due", -1),
+        watch({ request_id: "ci", condition: '{"kind":"ci_run","run_id":7}' }),
+      ];
+    });
+
+    it("says when, of the earliest that can", async () => {
+      renderRelay();
+      const at = formatShort(JSON.parse(String((watches[1] as { condition: string }).condition)).at, Date.now());
+      await waitFor(async () => expect(await line()).toHaveTextContent(`, wakes at ${at} — watching the queue`));
+    });
+
+    it.each([
+      ["paused", () => void (runtime = [{ ...(runtime[0] as object), activity: "paused", pause_detail: "at_rest" }])],
+      ["not running", () => void (runtime = [])],
+      ["held by its own Driver", () => void (halts = [{ ...resting, driver: { held: true, session_id: "s-b", slug: "driver", cannot_be_woken: null } }])],
+      [
+        "behind an open approval card",
+        () => {
+          cardless = false;
+          pending = [tray("s-drv", "approval", "Push the branch?")];
+        },
+      ],
+    ])("promises no wake that cannot come: %s", async (_, block) => {
+      block();
+      renderRelay();
+      expect(await line()).toHaveTextContent(/At rest since/);
+      // Its watches are not even asked for.
+      await act(async () => void (await new Promise((r) => setTimeout(r, 50))));
+      expect(calls("list_session_watches")).toEqual([]);
+      expect(await line()).toHaveTextContent(today);
+    });
+
+    it("says no time once the read fails, though an older answer had one", async () => {
+      renderRelay();
+      await waitFor(async () => expect(await line()).toHaveTextContent(/, wakes at /));
+      watchesFail = true;
+      fireEvent.click(radio().getByRole("tab", { name: "Watches" }));
+      expect(await radio().findByRole("alert")).toHaveTextContent(/Could not read its watches/);
+      expect(await line()).toHaveTextContent(today);
+    });
   });
 
   it("shows a paused Driver as paused, by whom, and says a message releases the Pause", async () => {

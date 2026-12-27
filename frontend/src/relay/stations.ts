@@ -61,7 +61,8 @@ export const wakesLater = (h: Pick<OpenSessionHalt, "wake_at">, now: number) =>
 /** What a station says: its open cards first, then a Pause, then its halt (as
  *  declared, with its wake time while it is ahead), then the Driver's own last
  *  words (`last`). A Driver whose ring stopped by itself says since when it is
- *  at rest and what it said last, never the ring's own words for stopping. */
+ *  at rest, when a watch of its own wakes it (`wakes`, where one is known) and
+ *  what it said last, never the ring's own words for stopping. */
 export function stationLine(
   halt: OpenSessionHalt | null,
   paused: boolean,
@@ -69,6 +70,7 @@ export function stationLine(
   now: number,
   openCards = 0,
   wakeWaits = paused,
+  wakes: string | null = null,
 ): { state: StationState; line: string } {
   const said = last ? plainLine(last) : "";
   const line = (...parts: (string | null)[]) => withCards(openCards, ...parts);
@@ -78,7 +80,7 @@ export function stationLine(
     : waking
       ? `H${wakingWords(halt.wake_at!, now, wakeWaits).slice(1)} — ${plainLine(halt.reason)}`
       : halt.at_rest
-        ? `At rest since ${formatShort(halt.declared_at, now)}${said ? ` — ${said}` : ""}`
+        ? `At rest since ${formatShort(halt.declared_at, now)}${wakes ? `, wakes at ${formatShort(wakes, now)}` : ""}${said ? ` — ${said}` : ""}`
         : `Halted — ${plainLine(halt.reason)}`;
   if (paused) return { state: "paused", line: line("Paused", halted) };
   if (halt) return { state: waking ? "waking" : halt.at_rest ? "resting" : "halted", line: line(halted) };
@@ -202,6 +204,8 @@ export function stations(input: {
   paused: (sessionId: string) => boolean;
   /** The starts of the turns that run in it ({@link newestOwn}). */
   turn: (sessionId: string) => TurnStarts;
+  /** When a watch of its own wakes a Driver at rest, where that is known. */
+  wakes?: Record<string, string | undefined>;
   /** Every item on the Desk. */
   items: WorkItem[];
   driverOf: DriverOf;
@@ -226,7 +230,15 @@ export function stations(input: {
           title: s.title,
           project,
           slugs: c.slugs,
-          ...stationLine(halt, paused(c.session_id), said?.text ?? null, now, yours.cards.length, needs[c.session_id]?.wakeWaits),
+          ...stationLine(
+            halt,
+            paused(c.session_id),
+            said?.text ?? null,
+            now,
+            yours.cards.length,
+            needs[c.session_id]?.wakeWaits,
+            input.wakes?.[c.session_id],
+          ),
           saidAt: said?.at ?? null,
           halt,
           haltWords: haltWords(needs[c.session_id], true, now),

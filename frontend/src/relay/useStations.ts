@@ -1,9 +1,14 @@
+import { useQueries } from "@tanstack/react-query";
+import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef } from "react";
-import type { OpenSessionHalt } from "../lib/bindings";
+import type { OpenSessionHalt, WatchView } from "../lib/bindings";
 import { useNow } from "../hooks/useNow";
+import { HALT_REFRESH_MS } from "../hooks/useSessionHalts";
+import { parseUtcMs } from "../lib/time";
 import { isLocked, useActivityStore } from "../stores/activity";
+import { parseCondition } from "./RadioWatches";
 import { noDriver, stations, type Station, type Undriven } from "./stations";
-import { readState, useSessionProjects, useStationDocs, type Desk } from "./useRelayData";
+import { readState, useRuntimes, useSessionProjects, useStationDocs, type Desk } from "./useRelayData";
 
 /** How many of a session's halts are kept once they are released. */
 const HALTS_KEPT = 20;
@@ -18,6 +23,35 @@ function note(standing: OpenSessionHalt[]) {
     const seen = (haltsSeen.get(h.session_id) ?? []).filter((s) => s.declared_at !== h.declared_at);
     haltsSeen.set(h.session_id, [...seen, h].slice(-HALTS_KEPT));
   }
+}
+
+/** The first set time ahead at which a watch wakes its Driver. */
+function nextWake(watches: WatchView[], now: number): string | undefined {
+  return watches
+    .flatMap((w) => {
+      const c = w.wake && !w.ended ? parseCondition(w) : null;
+      return c?.kind === "time" && typeof c.at === "string" && parseUtcMs(c.at) > now ? [c.at] : [];
+    })
+    .sort((a, b) => parseUtcMs(a) - parseUtcMs(b))[0];
+}
+
+/** When a watch wakes each of these sessions, on the Watches pane's own read.
+ *  No event tells that a watch changed, so it is read like the halts. A read
+ *  that failed names no time, whatever an older one said. */
+function useWakes(ids: string[], now: number): Record<string, string | undefined> {
+  const results = useQueries({
+    queries: ids.map((sessionId) => ({
+      queryKey: ["list_session_watches", { sessionId }],
+      queryFn: () => invoke<WatchView[]>("list_session_watches", { sessionId }),
+      refetchInterval: HALT_REFRESH_MS,
+    })),
+  });
+  return Object.fromEntries(
+    ids.map((id, i) => {
+      const read = results[i];
+      return [id, read?.data && !read.isError ? nextWake(read.data, now) : undefined];
+    }),
+  );
 }
 
 /**
@@ -39,6 +73,24 @@ export function useStations(desk: Desk) {
   // The message box's rule (`useWorking`): the one word for a session's state
   // can say that it waits while its turn still runs.
   const working = (id: string) => isLocked(activity[id], busyFlags[id]);
+  // A watch wakes a Driver at rest alone where nothing holds the wake back: a
+  // Pause, no runtime, a Driver's hold or an open approval card.
+  const runtime = useRuntimes().data;
+  const wakeable = desk.halts.filter((h) => {
+    const run = runtime?.find((r) => r.session_id === h.session_id);
+    return (
+      h.at_rest &&
+      !h.wake_at &&
+      !h.driver?.held &&
+      !!run &&
+      run.activity !== "paused" &&
+      activity[h.session_id] !== "paused" &&
+      !working(h.session_id) &&
+      !desk.needs[h.session_id]?.approvals &&
+      desk.controllers.some((c) => c.session_id === h.session_id)
+    );
+  });
+  const wakes = useWakes(wakeable.map((h) => h.session_id), now);
   const state = desk.reads.state !== "ready" ? desk.reads : readState(reads);
   useEffect(() => note(desk.halts), [desk.halts]);
   const stood = useRef<{ list: Station[]; rest: Undriven | null } | null>(null);
@@ -53,6 +105,7 @@ export function useStations(desk: Desk) {
       docs: docs.items ?? [],
       paused: (id) => activity[id] === "paused",
       turn: (id) => (working(id) && starts[id]) || {},
+      wakes,
       items: desk.items,
       driverOf: desk.driverOf,
       now,
