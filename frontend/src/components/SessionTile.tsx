@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { useNavigate } from "react-router-dom";
+import { useClassicNavigate } from "./ClassicLink";
 import { cn } from "../lib/cn";
 import { RelativeTime } from "./RelativeTime";
 import {
@@ -53,7 +53,7 @@ function SessionTileImpl({
   authorLabels = NO_LABELS,
   authorHues,
 }: SessionTileProps) {
-  const navigate = useNavigate();
+  const navigate = useClassicNavigate();
   const closed = session.closed_at !== null;
   const needsInput = needsYou(needs);
   // Feedback #52: an URGENT gate is the one state that paints the whole tile

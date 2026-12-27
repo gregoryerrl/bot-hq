@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { useSearchParams } from "react-router-dom";
+import { ClassicLink } from "../components/ClassicLink";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { PRIVACY_URL, type TelemetryStatus } from "../lib/telemetry";
@@ -484,7 +485,7 @@ function ArchivePanel() {
         <ul className="flex flex-col gap-2">
           {sessions.map((s) => (
             <li key={s.id}>
-              <Link
+              <ClassicLink
                 to={`/sessions/${s.id}`}
                 className="flex items-center justify-between gap-3 rounded-lg border border-outline-variant bg-surface-container px-4 py-3 transition-colors hover:border-primary hover:bg-surface-container-high"
               >
@@ -515,7 +516,7 @@ function ArchivePanel() {
                     {s.archived ? "Archived" : "Closed"}
                   </span>
                 </div>
-              </Link>
+              </ClassicLink>
             </li>
           ))}
         </ul>

@@ -1,6 +1,7 @@
 import { CheckoutTrust } from "../components/CheckoutTrust";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
+import { ClassicLink } from "../components/ClassicLink";
 import { invoke } from "@tauri-apps/api/core";
 import { errorMessage } from "../hooks/useInvoke";
 import { usePlannerAction, usePlannerHealth, useStampedQuery } from "../hooks/usePlanner";
@@ -506,13 +507,13 @@ function TaskPageOf({ header }: { header?: TaskPageHeader }) {
       ) : (
       <header className="mb-4">
         <p className="font-code-sm text-code-sm text-on-surface-variant">
-          <Link to="/projects" className="hover:underline">
+          <ClassicLink to="/projects" className="hover:underline">
             Projects
-          </Link>{" "}
+          </ClassicLink>{" "}
           /{" "}
-          <Link to={back} className="hover:underline">
+          <ClassicLink to={back} className="hover:underline">
             {itsProject}
-          </Link>
+          </ClassicLink>
         </p>
         {row && (
           <div className="mt-1 flex flex-wrap items-center gap-2">

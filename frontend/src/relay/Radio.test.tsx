@@ -10,6 +10,7 @@ import { useActivityStore } from "../stores/activity";
 import { CriticalStrip } from "./CriticalStrip";
 import { watchSentence } from "./RadioWatches";
 import RelayApp from "./RelayApp";
+import { useRadio } from "./Radio";
 import { haltsSeen } from "./useStations";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -160,6 +161,7 @@ const watch = (over: Record<string, unknown>) => ({
 });
 
 beforeEach(() => {
+  useRadio.setState(useRadio.getInitialState());
   handlers.clear();
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {}, startedBySession: {} });
   const last = { ...msg(1, "driver", "text", "watching the queue"), created_at: new Date(Date.now() - 20 * 60_000).toISOString() };
@@ -379,6 +381,29 @@ const radio = () => within(screen.getByRole("complementary", { name: "Project Dr
 const calls = (command: string) => mockInvoke.mock.calls.filter(([c]) => c === command);
 
 describe("the Driver radio", () => {
+  it("keeps the second station, open card and station list across remounts until another link tunes it", async () => {
+    controllers.push({ session_id: "s-b", slugs: ["driver"], last: [] });
+    pending.push(tray("s-b", "approval", "Stop the job?"));
+    renderRelay();
+    const beta = await radio().findByRole("region", { name: "Driver of beta" });
+    fireEvent.click(within(beta).getByRole("button", { name: /^beta/ }));
+    fireEvent.click(radio().getByRole("tab", { name: "Cards 1" }));
+    fireEvent.click(await radio().findByRole("button", { name: /Stop the job\?/ }));
+    await radio().findByLabelText("Rejection reason");
+    cleanup();
+    renderRelay();
+    fireEvent.click(await radio().findByRole("button", { name: /^Show the .* stations$/ }));
+    cleanup();
+    const router = renderRelay();
+    expect(await radio().findByLabelText("Rejection reason")).toBeInTheDocument();
+    expect(radio().getByRole("button", { name: /^beta/, pressed: true })).toBeInTheDocument();
+    await act(() => router.navigate("/relay?radio=s-drv&pane=log"));
+    expect(radio().getByRole("tab", { name: "Log", selected: true })).toBeInTheDocument();
+    expect(radio().getByRole("button", { name: /^alpha/, pressed: true })).toBeInTheDocument();
+    expect(calls("resolve_choice")).toHaveLength(0);
+    expect(calls("broadcast_message")).toHaveLength(0);
+  });
+
   it("tunes a station per Driver session with its project's counts, and names a project with no Driver", async () => {
     renderRelay();
     const station = await radio().findByRole("region", { name: "Driver of alpha" });

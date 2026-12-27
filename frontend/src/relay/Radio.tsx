@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
+import { create } from "zustand";
 import { useLocation, useNavigate } from "react-router-dom";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { TakenOff, useSettlements } from "../components/TakenOff";
@@ -33,6 +34,22 @@ import { RowReason, When } from "./When";
 import { WorkerDetail, type SessionMember } from "./WorkerDetail";
 
 type Pane = "chat" | "standing" | "cards" | "docs" | "log" | "watches" | "control";
+/** Keep the user's selection for the lifetime of the window. A refetch must
+ * never substitute another card, or another Driver for one a link asked for.
+ * Focus and measurements belong to the mounted radio. */
+export const useRadio = create<{
+  tuned: string | null;
+  pane: Pane;
+  requested: string | null;
+  cardId: string | null;
+  spread: boolean;
+  // A link awaits the read identifying its station. Consume it in the same
+  // update that tunes the station, so it cannot tune twice.
+  wanted: string | number | null;
+}>(() => ({ tuned: null, pane: "chat", requested: null, cardId: null, spread: false, wanted: null }));
+
+const showStations = () => useRadio.setState({ spread: true });
+
 const PANES: Pane[] = ["chat", "standing", "cards", "docs", "log", "watches", "control"];
 /** What stands under no open Driver has no chat, log or watches. */
 const UNDRIVEN_PANES: Pane[] = ["standing", "cards", "docs", "control"];
@@ -64,24 +81,11 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
   const desk = useDesk();
   const critical = useCritical(desk);
   const { state, stood, list, rest, docs, working, now } = useStations(desk);
-  const [tuned, setTuned] = useState<string | null>(null);
-  const [pane, setPane] = useState<Pane>("chat");
-  // A station asked for by a link: while it is set, the radio shows that
-  // station or says it is not there — never another Driver in its place.
-  const [requested, setRequested] = useState<string | null>(null);
-  // The card open in the Cards pane, by its id: a refetch never puts another
-  // in its place, and nothing opens but what the user picked.
-  const [cardId, setCardId] = useState<string | null>(null);
+  const { tuned, pane, requested, cardId, spread, wanted } = useRadio();
   // The document a tile's link asked for, open in the Docs pane.
   // `nth`: the same link opens it again after the user closed it.
   const [link, setLink] = useState<{ doc: number; nth: number } | null>(null);
-  // A card, or a document by its id, asked for by a link, until the station it
-  // stands under is known.
-  const [wanted, setWanted] = useState<string | number | null>(null);
   const [gone, setGone] = useState<"card" | "document" | null>(null);
-  // An open card has the radio's height: the stations are put away until it is
-  // closed, the last one here is answered, or they are asked for.
-  const [spread, setSpread] = useState(false);
   // The card the user picked a moment ago: opened, it takes the focus, once.
   const picked = useRef<string | null>(null);
 
@@ -90,22 +94,16 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
   const project = place?.project ?? null;
   useEffect(() => onTuned?.(project), [onTuned, project]);
   const tune = (id: string, to: Pane, card: string | null = null, doc: number | null = null) => {
-    setRequested(null);
+    useRadio.setState({ tuned: id, pane: to, requested: null, cardId: card, spread: false, wanted: null });
     setGone(null);
-    setTuned(id);
-    setPane(to);
-    setCardId(card);
     setLink((was) => (doc === null ? null : { doc, nth: (was?.nth ?? 0) + 1 }));
-    setSpread(false);
-    // What a link asked for before does not take the radio back.
-    setWanted(null);
   };
   const opened = pane === "cards" && !!cardId && !!place && tuned === place.sessionId;
   const answered = opened && place.yours.cards.length === 0;
   const folded = opened && !answered && !spread;
   // Back, they stay until the user opens a card: one that comes opens nothing.
   useEffect(() => {
-    if (answered) setSpread(true);
+    if (answered) showStations();
   }, [answered]);
   // Of more stations than there is room for, the tuned one stays in view, also
   // when they change places: they stand by project and title, a session can be
@@ -144,16 +142,20 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
     if (typeof wanted === "number") {
       // Not read yet, or unreadable, which Standing says: neither is "gone".
       if (!docs.items) return;
-      setWanted(null);
       const at = places.find((p) => p.yours.docs.some((d) => d.id === wanted));
       if (at) tune(at.sessionId, "docs", null, wanted);
-      else setGone("document");
+      else {
+        useRadio.setState({ wanted: null });
+        setGone("document");
+      }
       return;
     }
-    setWanted(null);
     const at = places.find((p) => p.yours.cards.some((c) => c.choice_id === wanted));
     if (at) tune(at.sessionId, "cards", wanted);
-    else setGone("card");
+    else {
+      useRadio.setState({ wanted: null });
+      setGone("card");
+    }
   });
   // A link elsewhere in Relay (Day's "Open its Log") tunes the radio with
   // `?radio=<session>&pane=<pane>`, a tile's card with `?open=<card>` and its
@@ -163,28 +165,25 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
     const params = new URLSearchParams(location.search);
     const card = params.get("open");
     if (card) {
-      setWanted(card);
+      useRadio.setState({ wanted: card });
       // Opened by a read that answers later, it is not what the user is at.
       picked.current = state.state === "ready" ? card : null;
     }
     // Only on the Desk: a session's page has a `?doc=` of its own, a slug.
-    if (location.pathname === RELAY_BASE && params.get("doc")) setWanted(Number(params.get("doc")));
+    if (location.pathname === RELAY_BASE && params.get("doc")) useRadio.setState({ wanted: Number(params.get("doc")) });
     const id = params.get("radio");
     if (!id) return;
     const to = params.get("pane") as Pane | null;
-    setRequested(id);
-    setTuned(id);
-    setPane(to && PANES.includes(to) ? to : "chat");
-    setCardId(null);
+    useRadio.setState({
+      requested: id, tuned: id, pane: to && PANES.includes(to) ? to : "chat", cardId: null, spread: false, wanted: null,
+    });
     setLink(null);
-    // An earlier link's card or document, still waited for, does not follow.
-    setWanted(null);
   }, [location.key, location.search]);
 
   const go = (step: CriticalStep) => {
     if (step.kind === "driver") return tune(step.id, "chat");
     picked.current = step.id;
-    setWanted(step.id);
+    useRadio.setState({ wanted: step.id });
   };
   return (
     <>
@@ -193,7 +192,7 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
         <h2 className="rl-radiotitle">
           <Icon name="signal" /> Driver radio
           {folded && (
-            <button type="button" className="rl-soft" onClick={() => setSpread(true)}>
+            <button type="button" className="rl-soft" onClick={showStations}>
               Show the {places.length === 1 ? "station" : `${places.length} stations`}
             </button>
           )}

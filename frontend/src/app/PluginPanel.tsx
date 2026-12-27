@@ -1,4 +1,5 @@
-import { Link, useParams } from "react-router-dom";
+import { useParams } from "react-router-dom";
+import { ClassicLink } from "../components/ClassicLink";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { Card, CardDescription, CardTitle } from "../components/ui/Card";
 import { PluginHost } from "./PluginHost";
@@ -29,9 +30,9 @@ export function PluginPanel() {
             {plugin
               ? "Enable it in the Plugins tab to open its panel."
               : `No installed plugin with id "${pluginId}".`}{" "}
-            <Link to="/plugins" className="text-tertiary underline">
+            <ClassicLink to="/plugins" className="text-tertiary underline">
               Open Plugins
-            </Link>
+            </ClassicLink>
           </CardDescription>
         </Card>
       </div>

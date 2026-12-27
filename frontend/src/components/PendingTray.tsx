@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { ClassicLink } from "./ClassicLink";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { cn } from "../lib/cn";
 import { BellIcon } from "./icons";
@@ -124,7 +124,7 @@ export function PendingTray() {
             </p>
           ) : (
             sessions.map(([sid, n]) => (
-              <Link
+              <ClassicLink
                 key={sid}
                 to={`/sessions/${sid}`}
                 onClick={() => setOpen(false)}
@@ -147,7 +147,7 @@ export function PendingTray() {
                     {n.halt.reason}
                   </p>
                 )}
-              </Link>
+              </ClassicLink>
             ))
           )}
         </div>

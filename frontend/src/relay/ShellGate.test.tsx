@@ -7,6 +7,7 @@ import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { appRoutes } from "./relayRoutes";
 import { RelayErrorBoundary } from "./RelayErrorBoundary";
 import { ShellChoice } from "./ShellChoice";
+import { Projects } from "../app/Projects";
 import { Providers } from "../Providers";
 import { PLAIN_CLASSIC_STATE } from "./shellSetting";
 
@@ -50,6 +51,8 @@ const classic: RouteObject[] = [
     ),
     children: [
       { index: true, element: <p>classic home</p> },
+      { path: "projects", element: <Projects /> },
+      { path: "projects/:project", element: <Where /> },
       {
         path: "settings",
         element: (
@@ -178,6 +181,22 @@ describe("under relay", () => {
     expect(router.state.location.pathname).toBe("/relay/classic/settings");
     expect(screen.getByTestId("where")).toHaveTextContent('/relay/classic/settings?tab=models#top|{"from":"x"}');
     expect(screen.queryByText("CLASSIC SHELL")).toBeNull();
+  });
+
+  it("opens a hosted project directly without remounting the radio", async () => {
+    setting = "relay";
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "native_health") return { standing: "ready" };
+      if (cmd === "native_projects") return [{ project: "pilot", tasks: 0, running: 0, archived: 0 }];
+      return answer(cmd, args as Record<string, unknown>);
+    });
+    renderAt({ pathname: "/relay/classic/projects" });
+    const link = await screen.findByRole("link", { name: "pilot" }, { timeout: 4000 });
+    const radio = screen.getByRole("complementary", { name: "Project Drivers" });
+    expect(link).toHaveAttribute("href", "/relay/classic/projects/pilot");
+    fireEvent.click(link);
+    expect(await screen.findByTestId("where")).toHaveTextContent("/relay/classic/projects/pilot");
+    expect(screen.getByRole("complementary", { name: "Project Drivers" })).toBe(radio);
   });
 
   it("follows a classic absolute link from a hosted page into its hosted twin, state included", async () => {

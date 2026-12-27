@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useClassicNavigate } from "../components/ClassicLink";
 import { useTauriQuery, useTauriMutation } from "../hooks/useInvoke";
 import { Button } from "../components/ui/Button";
 import { CloseIcon } from "../components/icons";
@@ -92,7 +92,7 @@ const BANNER_DISMISS_KEY = "preset_offer_banner_dismissed";
  * never stamps the keys — only the Settings cards resolve an offer.
  */
 export function PresetOfferBanner() {
-  const navigate = useNavigate();
+  const navigate = useClassicNavigate();
   const [dismissed, setDismissed] = useState(
     () => localStorage.getItem(BANNER_DISMISS_KEY) === "1",
   );

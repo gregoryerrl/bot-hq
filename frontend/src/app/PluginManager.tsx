@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ErrorBanner } from "../components/ErrorBanner";
-import { Link } from "react-router-dom";
+import { ClassicLink } from "../components/ClassicLink";
 import { useTauriQuery, useTauriMutation } from "../hooks/useInvoke";
 import { Button } from "../components/ui/Button";
 import { Card, CardDescription, CardTitle } from "../components/ui/Card";
@@ -695,12 +695,12 @@ export function PluginCard({
           Uninstall
         </Button>
         {panelSlot?.panel_route && enabled && (
-          <Link
+          <ClassicLink
             to={`/plugins/view/${plugin.id}`}
             className="ml-auto font-code-sm text-code-sm text-tertiary underline hover:text-tertiary"
           >
             Open panel →
-          </Link>
+          </ClassicLink>
         )}
       </div>
     </Card>

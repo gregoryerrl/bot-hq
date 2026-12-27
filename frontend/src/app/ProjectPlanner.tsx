@@ -1,6 +1,7 @@
 import { CheckoutTrust } from "../components/CheckoutTrust";
 import { useEffect, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
+import { ClassicLink, useClassicNavigate } from "../components/ClassicLink";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { usePlannerAction, usePlannerHealth } from "../hooks/usePlanner";
@@ -105,7 +106,7 @@ export function ProjectPlanner() {
 
 function ProjectPlannerOf() {
   const { project = "" } = useParams<{ project: string }>();
-  const navigate = useNavigate();
+  const navigate = useClassicNavigate();
   const [params, setParams] = useSearchParams();
   const shelf = shelfOf(params.get("view"));
   const showShelf = (to: Shelf) => setParams(to === "archived" ? { view: "archived" } : {}, { replace: true });
@@ -205,9 +206,9 @@ function ProjectPlannerOf() {
     <div className="mx-auto h-full max-w-4xl overflow-y-auto overflow-x-hidden px-6 py-6">
       <header className="mb-4">
         <p className="font-code-sm text-code-sm text-on-surface-variant">
-          <Link to="/projects" className="hover:underline">
+          <ClassicLink to="/projects" className="hover:underline">
             Projects
-          </Link>{" "}
+          </ClassicLink>{" "}
           / {project}
         </p>
         <div className="mt-1 flex flex-wrap items-center justify-between gap-3">
@@ -388,12 +389,12 @@ function ArchivedRow({ project, task, busy, onRestore }: { project: string; task
   return (
     <li className="rounded border border-outline-variant bg-surface px-3 py-2" data-testid={`archived-${task.number}`}>
       <div className="flex flex-wrap items-center gap-2">
-        <Link
+        <ClassicLink
           to={taskPath(project, task.id)}
           className="min-w-0 break-words font-body-md text-body-md font-semibold text-on-surface hover:underline"
         >
           <span className="text-on-surface-variant">#{task.number}</span> {task.title}
-        </Link>
+        </ClassicLink>
         {task.run && <SightChip run={task.run} />}
         {task.run?.attached && (
           <Chip tone="tertiary" title="Its terminal is open in a view: close it from the task's page" className="cursor-default">
@@ -410,9 +411,9 @@ function ArchivedRow({ project, task, busy, onRestore }: { project: string; task
         <Button size="sm" disabled={busy} onClick={onRestore}>
           Restore
         </Button>
-        <Link to={taskPath(project, task.id)} className="font-code-sm text-code-sm text-on-surface-variant hover:underline">
+        <ClassicLink to={taskPath(project, task.id)} className="font-code-sm text-code-sm text-on-surface-variant hover:underline">
           Its page and history
-        </Link>
+        </ClassicLink>
       </div>
     </li>
   );
@@ -444,12 +445,12 @@ function TaskRow({
   return (
     <li className="rounded border border-outline-variant bg-surface px-3 py-2" data-testid={`task-${task.number}`}>
       <div className="flex flex-wrap items-center gap-2">
-        <Link
+        <ClassicLink
           to={taskPath(project, task.id)}
           className="min-w-0 break-words font-body-md text-body-md font-semibold text-on-surface hover:underline"
         >
           <span className="text-on-surface-variant">#{task.number}</span> {task.title}
-        </Link>
+        </ClassicLink>
         {run && <SightChip run={run} />}
         {run?.attached && (
           <Chip tone="tertiary" title="Its terminal is open in a view: close it from the task's page" className="cursor-default">

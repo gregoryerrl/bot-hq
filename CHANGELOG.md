@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay keeps the radio tuned while you browse.** Opening a project,
+task or session keeps your station, pane, open card and choice to show
+the stations. A link to a particular station, card or document still
+takes you there.
+
 **A shorter wake notice.** Drivers see the first 200 characters of the
 halt being released and can read the full reason with `halt`.
 

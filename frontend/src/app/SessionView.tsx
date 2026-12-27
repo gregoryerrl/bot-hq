@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { useParams } from "react-router-dom";
+import { ClassicLink, useClassicNavigate } from "../components/ClassicLink";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTauriQuery, useTauriMutation, errorMessage } from "../hooks/useInvoke";
 import { pausedByLine } from "../lib/pause";
@@ -121,7 +122,7 @@ function normalizePhase(raw: string | null | undefined): Phase | null {
 
 export function SessionView() {
   const { sessionId = "" } = useParams<{ sessionId: string }>();
-  const navigate = useNavigate();
+  const navigate = useClassicNavigate();
 
   const {
     data: session,
@@ -470,9 +471,9 @@ export function SessionView() {
         ) : (
           <>Session not found.</>
         )}{" "}
-        <Link to="/" className="text-tertiary underline">
+        <ClassicLink to="/" className="text-tertiary underline">
           Back to dashboard
-        </Link>
+        </ClassicLink>
       </div>
     );
   }
@@ -486,13 +487,13 @@ export function SessionView() {
           state — and wraps BETWEEN chips, never inside one. */}
       <header className="border-b border-outline-variant px-4 py-2">
         <div className="flex min-w-0 items-center gap-3">
-          <Link
+          <ClassicLink
             to="/"
             className="inline-flex shrink-0 items-center gap-1 font-code-sm text-code-sm text-on-surface-variant hover:text-on-surface"
           >
             <ArrowLeftIcon className="size-3.5" />
             Dashboard
-          </Link>
+          </ClassicLink>
           <div className="min-w-0 flex-1">
             {editingTitle === null ? (
               <h2 className="group flex min-w-0 items-center gap-1 font-headline-md text-headline-md tracking-tight">

@@ -1,4 +1,4 @@
-import { Link } from "react-router-dom";
+import { ClassicLink } from "../components/ClassicLink";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { usePlannerAction, usePlannerHealth } from "../hooks/usePlanner";
@@ -170,9 +170,9 @@ export function Projects() {
           {enabled.data.map((project) => (
             <Card key={project.project} className="bg-surface">
               <CardTitle>
-                <Link to={`/projects/${encodeURIComponent(project.project)}`} className="text-primary hover:underline">
+                <ClassicLink to={`/projects/${encodeURIComponent(project.project)}`} className="text-primary hover:underline">
                   {project.project}
-                </Link>
+                </ClassicLink>
               </CardTitle>
               <p className="mt-1 font-code-sm text-code-sm text-on-surface-variant">{projectCounts(project)}</p>
               {pauseNote(project) && <NoteLines notes={[pauseNote(project)!]} className="mt-1" />}
