@@ -28,7 +28,7 @@ use super::client::{CodexClient, Incoming, RequestFailure};
 use super::events::{Translator, CODEX_MCP_SERVER_NAME};
 use super::home::{hooks_state_override, write_hooks_json, HookTrust, ListedHook, RenderedHook};
 use crate::agents::protocol::{ControlRequest, OutgoingUserMessage};
-use crate::agents::spawn::{AgentEvent, AgentHandle, AgentHealth, SpawnConfig, CHILD_PIDS};
+use crate::agents::spawn::{AgentEvent, AgentHandle, AgentHealth, SpawnConfig, StopCause, StopSender, CHILD_PIDS};
 
 /// What a Codex spawn needs beyond the shared [`SpawnConfig`]: resolved by
 /// `core::session::participant_spawn_config` for a `codex` row, `None` for a
@@ -379,7 +379,7 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
     let (event_tx, event_rx) = mpsc::channel::<AgentEvent>(256);
     let (input_tx, input_rx) = mpsc::channel::<OutgoingUserMessage>(64);
     let (control_tx, control_rx) = mpsc::channel::<ControlRequest>(8);
-    let (kill_tx, kill_rx) = oneshot::channel::<()>();
+    let (kill_tx, kill_rx) = oneshot::channel::<StopCause>();
     let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
 
     let mut cmd = build_codex_command(&cfg, &codex);
@@ -395,6 +395,8 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
         .spawn()
         .with_context(|| format!("spawning codex app-server for {}; bin={}", cfg.agent_name, codex.bin.as_deref().unwrap_or("codex")))?;
     let child_pid = child.id();
+    #[cfg(unix)]
+    let participant = child_pid.map(crate::agents::descendant_stop::Participant::register);
     if let Some(pid) = child_pid {
         CHILD_PIDS.lock().unwrap_or_else(|p| p.into_inner()).insert(pid);
     }
@@ -458,15 +460,24 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
     let agent_name = cfg.agent_name.clone();
     let lifecycle_effort = effort_control.clone();
     tokio::spawn(async move {
-        tokio::select! {
-            _ = driver.run(incoming, event_tx, input_rx, control_rx) => {}
-            _ = kill_rx => {
+        let _cause = tokio::select! {
+            biased;
+            cause = kill_rx => {
                 info!(agent = %agent_name, "kill signalled");
+                cause.ok()
             }
-        }
+            _ = driver.run(incoming, event_tx, input_rx, control_rx) => None,
+        };
         // The group AND the tree: a command Codex started in its own process
         // group is not in the group, but it is under the server's pid.
         if let Some(pid) = child_pid {
+            #[cfg(unix)]
+            if let (Some(StopCause::Permanent), Some(owner)) = (_cause, participant.as_ref()) {
+                owner.stop_children().await;
+            } else {
+                crate::process::kill_process_tree(pid);
+            }
+            #[cfg(not(unix))]
             crate::process::kill_process_tree(pid);
         }
         kill_group(child_pid);
@@ -475,12 +486,14 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
         if let Some(pid) = child_pid {
             CHILD_PIDS.lock().unwrap_or_else(|p| p.into_inner()).remove(&pid);
         }
+        #[cfg(unix)]
+        drop(participant);
         lifecycle_effort.disconnected().await;
         let _ = stopped_tx.send(Some(result));
         let _ = event_tx_for_lifecycle.send(AgentEvent::Exited("codex app-server ended".into())).await;
     });
 
-    let mut handle = AgentHandle::from_parts(cfg.agent_name, cfg.session_id, event_rx, input_tx, control_tx, kill_tx)
+    let mut handle = AgentHandle::from_channels(cfg.agent_name, cfg.session_id, event_rx, input_tx, control_tx, StopSender::Owned(kill_tx))
         .with_stop_observer(stopped_rx);
     handle.effort_control = effort_control;
     handle.hook_runtime = hook_runtime;

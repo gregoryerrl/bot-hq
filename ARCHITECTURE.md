@@ -676,7 +676,26 @@ a participant begins and no model call is made, whatever started the turn.
   before any participant had a conversation comes back without its
   orientation turn. Background processes a participant already started keep
   running (they are user code; their ending is itself a gated trigger); the
-  restart tool's stop still ends them with their process group.
+  orderly restart path below handles them separately.
+
+**Permanent participant stops on Unix (#312).** On close or replacement,
+the connector checks the descendants of its own unreaped child. For a
+supervised application restart the incumbent checks all registered
+participant roots together before the existing group reaper runs. It
+compares each root's PID and start with the identity taken at spawn,
+checks parent links and rechecks each descendant's PID and birth before
+each signal. One 250 ms grace follows SIGTERM, then SIGKILL for processes
+still present. A failed or timed-out inventory (200 ms) sends no additional
+signals. The panic reaper, Pause, interrupt and halt behavior is unchanged.
+Windows keeps its existing cleanup.
+
+The restart record can carry a `background-survivor` milestone per
+observed survivor (PID, kernel start identity and masked executable name)
+or `background-unconfirmed` when coverage is incomplete. Only the
+requester's wake notice includes those details. Recording is best effort.
+Processes already reparented before the inventory and children started
+after it can escape the walk. The first install of this change still uses
+the previous build's shutdown.
 
 **Legacy native-child messages are not the participant's.** Newly started
 participants have native delegation disabled, but an existing process may still

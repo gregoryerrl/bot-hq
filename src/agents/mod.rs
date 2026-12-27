@@ -21,6 +21,8 @@ pub mod prompts;
 pub mod runtime;
 pub mod protocol;
 pub mod spawn;
+#[cfg(unix)]
+pub(crate) mod descendant_stop;
 mod stop_state;
 pub mod turn_cut;
 pub mod turn_status;

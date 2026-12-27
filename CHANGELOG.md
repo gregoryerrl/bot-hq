@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Background commands on macOS and Linux.** When a session closes, a participant is replaced or bot-hq restarts, it also tries to stop that participant’s commands in separate process groups. The restart requester sees which processes were still running at shutdown or whether the check was incomplete. This takes effect on restarts initiated by the updated build.
+
 **The Driver log flags an uncertain configuration change.** If saving a policy or Tool Gate file succeeds but recording the change fails, the log says “outcome unknown.”
 
 **Long role names keep their handoff.** The 64-character limit exempts only the writer’s own handoff name. The masking check still applies.

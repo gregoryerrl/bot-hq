@@ -292,6 +292,14 @@ fn kept_build_only(outcome: &str, steps: &[super::record::Milestone], running: &
     }
 }
 
+fn background_notice(requester: bool, steps: &[super::record::Milestone]) -> String {
+    if !requester { return String::new(); }
+    steps.iter()
+        .filter(|s| matches!(s.step.as_str(), "background-survivor" | "background-unconfirmed"))
+        .map(|s| format!(" {}", s.detail))
+        .collect()
+}
+
 pub(crate) async fn post_once(
     storage: &crate::storage::Storage,
     record: &Record,
@@ -343,8 +351,9 @@ pub(crate) async fn post_once(
     } else {
         ""
     };
+    let background = background_notice(*to == request.requested_by, &steps);
     let body = format!(
-        "{key}Restart outcome {outcome} for commit {}.{kept} {source}{tools}{others}{failure}",
+        "{key}Restart outcome {outcome} for commit {}.{kept} {source}{tools}{others}{failure}{background}",
         request.revision.commit
     );
     let mut tx = storage.pool().begin_with("BEGIN IMMEDIATE").await?;
@@ -459,6 +468,14 @@ mod lock_tests {
 mod kept_build_tests {
     use super::*;
     use crate::restart::record::Milestone;
+
+    #[test]
+    fn background_details_go_only_to_the_restart_requester() {
+        let rows = ["background-survivor", "background-unconfirmed", "waiting-for-quiet"]
+            .map(|s| Milestone { step: s.into(), at: String::new(), detail: s.into() });
+        assert_eq!(background_notice(false, &rows), "");
+        assert_eq!(background_notice(true, &rows), " background-survivor background-unconfirmed");
+    }
 
     #[test]
     fn the_notice_says_whether_the_kept_build_was_late_or_runs_without_its_planner() {

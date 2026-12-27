@@ -249,7 +249,7 @@ impl SignalingBridge {
         said.extend(awaited.iter().filter_map(Awaited::line));
         for cut in self.restart_would_cut().await {
             said.push(match (cut["session"].as_str(), cut["participant"].as_str()) {
-                (Some(session), Some(slug)) => format!("the stop cuts what {slug} of {session} runs in the background ({})", cut["background_commands"]),
+                (Some(session), Some(slug)) => format!("the stop will try to end what {slug} of {session} runs in the background ({})", cut["background_commands"]),
                 _ => "what runs in the background is unknown".into(),
             });
         }

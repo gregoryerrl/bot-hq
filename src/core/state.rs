@@ -1823,7 +1823,7 @@ impl AppState {
         for edits in [false, true] {
             for agent in handle.agents_mut().filter(|a| a.edits_files() == edits && ticket.owns(a)) {
                 let end = agent.handle.stop_control();
-                end.kill();
+                end.end_for_pause();
                 ended.push((agent.slug.clone(), end));
             }
         }
@@ -4000,7 +4000,7 @@ impl AppState {
             if interrupt && agent.handle.interrupt_at("paused-stray-turn", epoch) {
                 return Some(true);
             }
-            agent.handle.kill();
+            agent.handle.stop_control().end_for_pause();
             handle.activity.fence_respawn();
             Some(false)
         };

@@ -235,7 +235,7 @@ impl Member {
     fn end(&mut self) {
         self.ending = true;
         match &self.end {
-            Some(end) => end.kill(),
+            Some(end) => end.end_for_pause(),
             None => {
                 signal_group(self.pid, GroupSignal::Kill);
             }
@@ -1434,7 +1434,7 @@ pub struct AgentHandle {
     /// path). Separate from `input_tx` so an interrupt preempts queued user
     /// messages, exactly as the binary's control protocol expects.
     pub control_tx: mpsc::Sender<ControlRequest>,
-    kill_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    kill_tx: Arc<Mutex<Option<StopSender>>>,
     /// The turn epoch that was live the last time bot-hq ITSELF interrupted this
     /// agent (`NO_INTERRUPT_EPOCH` = never). Shared with the agent's pump, which
     /// reads it when a turn completes `is_error:true`: claude-code reports an
@@ -1460,17 +1460,40 @@ pub const NO_INTERRUPT_EPOCH: u64 = u64::MAX;
 /// and child wait, independently of a possibly full event channel.
 pub(crate) type StopObserver = tokio::sync::watch::Receiver<Option<std::result::Result<(), String>>>;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StopCause {
+    Permanent,
+    Pause,
+}
+
+pub(crate) enum StopSender {
+    Plain(oneshot::Sender<()>),
+    Owned(oneshot::Sender<StopCause>),
+}
+
 #[derive(Clone)]
 pub(crate) struct StopControl {
     incarnation: Arc<crate::agents::incarnation::Incarnation>,
-    kill: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    kill: Arc<Mutex<Option<StopSender>>>,
     stopped: Option<StopObserver>,
 }
 
 impl StopControl {
     pub fn kill(&self) {
+        self.end(StopCause::Permanent);
+    }
+
+    pub(crate) fn end_for_pause(&self) {
+        self.end(StopCause::Pause);
+    }
+
+    fn end(&self, cause: StopCause) {
         self.incarnation.stop_commands("parent process stopped",None,true);
-        if let Some(tx) = self.kill.lock().unwrap_or_else(|p| p.into_inner()).take() { let _ = tx.send(()); }
+        match self.kill.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            Some(StopSender::Plain(tx)) => { let _ = tx.send(()); }
+            Some(StopSender::Owned(tx)) => { let _ = tx.send(cause); }
+            None => {}
+        }
     }
     /// Wait for the runtime's cleanup receipt, without asking it to stop.
     pub async fn wait_stopped(&self, timeout: Duration) -> std::result::Result<(), String> {
@@ -1558,6 +1581,17 @@ impl AgentHandle {
         input_tx: mpsc::Sender<OutgoingUserMessage>,
         control_tx: mpsc::Sender<ControlRequest>,
         kill_tx: oneshot::Sender<()>,
+    ) -> Self {
+        Self::from_channels(name, session_id, event_rx, input_tx, control_tx, StopSender::Plain(kill_tx))
+    }
+
+    pub(crate) fn from_channels(
+        name: String,
+        session_id: impl Into<Arc<str>>,
+        event_rx: mpsc::Receiver<AgentEvent>,
+        input_tx: mpsc::Sender<OutgoingUserMessage>,
+        control_tx: mpsc::Sender<ControlRequest>,
+        kill_tx: StopSender,
     ) -> Self {
         Self {
             name,
@@ -1648,7 +1682,7 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
     let (event_tx, event_rx) = mpsc::channel::<AgentEvent>(256);
     let (input_tx, input_rx) = mpsc::channel::<OutgoingUserMessage>(64);
     let (control_tx, control_rx) = mpsc::channel::<ControlRequest>(8);
-    let (kill_tx, kill_rx) = oneshot::channel::<()>();
+    let (kill_tx, kill_rx) = oneshot::channel::<StopCause>();
     let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
 
     cmd.stdin(Stdio::piped())
@@ -1683,7 +1717,7 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
     let child_pid = child.id();
     // The handle's kill and incarnation exist before the process registers,
     // so a Pause that must end it reaches it through its owner (#216).
-    let kill_tx = Arc::new(Mutex::new(Some(kill_tx)));
+    let kill_tx = Arc::new(Mutex::new(Some(StopSender::Owned(kill_tx))));
     let incarnation = crate::agents::incarnation::Incarnation::new();
     if let Some(pid) = child_pid {
         CHILD_PIDS
@@ -1714,10 +1748,16 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
     let event_tx_for_lifecycle = event_tx.clone();
     let agent_name = cfg.agent_name.clone();
     let group_session = cfg.session_id.clone();
+    #[cfg(unix)]
+    let participant = child_pid.map(super::descendant_stop::Participant::register);
     tokio::spawn(async move {
         let (result, message) = tokio::select! {
-            _ = kill_rx => {
+            _cause = kill_rx => {
                 info!(agent = %agent_name, "kill signalled");
+                #[cfg(unix)]
+                if let (Ok(StopCause::Permanent), Some(owner)) = (_cause, participant.as_ref()) {
+                    owner.stop_children().await;
+                }
                 // Reap the whole process group, not just the leader: tool
                 // children the agent spawned via Bash share its PGID and would
                 // otherwise reparent to init and keep running. SIGKILL the
@@ -1741,6 +1781,8 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
                 (res.map(|_| ()).map_err(|e| format!("waiting for child: {e}")), msg)
             }
         };
+        #[cfg(unix)]
+        drop(participant);
         if let Some(pid) = child_pid {
             CHILD_PIDS.lock().unwrap_or_else(|p| p.into_inner()).remove(&pid);
             unregister_group(&group_session, &agent_name, pid);
@@ -1817,7 +1859,7 @@ pub async fn spawn_supervised_agent(cfg: SpawnConfig, policy: RetryPolicy) -> Re
     let (out_event_tx, out_event_rx) = mpsc::channel::<AgentEvent>(256);
     let (out_input_tx, out_input_rx) = mpsc::channel::<OutgoingUserMessage>(64);
     let (out_control_tx, out_control_rx) = mpsc::channel::<ControlRequest>(8);
-    let (kill_tx, kill_rx) = oneshot::channel::<()>();
+    let (kill_tx, kill_rx) = oneshot::channel::<StopCause>();
     let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
 
     let name = cfg.agent_name.clone();
@@ -1872,10 +1914,16 @@ pub async fn spawn_supervised_agent(cfg: SpawnConfig, policy: RetryPolicy) -> Re
         event_rx: out_event_rx,
         input_tx: ParticipantInput::new(session_id, out_input_tx),
         control_tx: out_control_tx,
-        kill_tx: Arc::new(Mutex::new(Some(kill_tx))),
+        kill_tx: Arc::new(Mutex::new(Some(StopSender::Owned(kill_tx)))),
         interrupted_epoch: Arc::new(std::sync::atomic::AtomicU64::new(NO_INTERRUPT_EPOCH)),
         incarnation: crate::agents::incarnation::Incarnation::new(),
     })
+}
+
+async fn stop_current(agent: &mut AgentHandle, cause: Result<StopCause, oneshot::error::RecvError>) -> Result<(), String> {
+    let control = agent.stop_control();
+    control.end(cause.unwrap_or(StopCause::Permanent));
+    control.wait_stopped(Duration::from_secs(30)).await
 }
 
 /// Supervisor task body. Bridges one child incarnation at a time onto the
@@ -1889,7 +1937,7 @@ async fn supervise<S, Fut>(
     out_event_tx: mpsc::Sender<AgentEvent>,
     mut out_input_rx: mpsc::Receiver<OutgoingUserMessage>,
     mut out_control_rx: mpsc::Receiver<ControlRequest>,
-    mut kill_rx: oneshot::Receiver<()>,
+    mut kill_rx: oneshot::Receiver<StopCause>,
     mut spawn_next: S,
 ) -> std::result::Result<(), String> where
     S: FnMut(SpawnConfig) -> Fut + Send,
@@ -1911,7 +1959,7 @@ async fn supervise<S, Fut>(
         ($future:expr) => {
             tokio::select! {
                 biased;
-                _ = &mut kill_rx => return incarnation.stop_and_wait(Duration::from_secs(30)).await,
+                cause = &mut kill_rx => return stop_current(&mut incarnation, cause).await,
                 value = $future => value,
             }
         };
@@ -1941,9 +1989,7 @@ async fn supervise<S, Fut>(
         loop {
             tokio::select! {
                 biased;
-                _ = &mut kill_rx => {
-                    return incarnation.stop_and_wait(Duration::from_secs(30)).await;
-                }
+                cause = &mut kill_rx => return stop_current(&mut incarnation, cause).await,
                 ctl = out_control_rx.recv(), if control_open => {
                     match ctl {
                         // Relay the interrupt to the CURRENT incarnation's stdin
@@ -3767,6 +3813,81 @@ mod tests {
         assert_eq!(AgentHealth::Dead.as_str(), "dead");
     }
 
+    // A real process group under the fake participant, even on macOS,
+    // where the setsid utility is unavailable.
+    #[cfg(unix)]
+    #[test]
+    fn background_group_fixture() {
+        use std::os::unix::process::CommandExt;
+        if std::env::var_os("BHQ_GROUP_FIXTURE").is_none() { return; }
+        let mut child = crate::process::command("/bin/sh")
+            .args(["-c", "trap '' TERM; echo $$ > leaf; exec /bin/sleep 30"])
+            .process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permanent_stops_reach_background_groups_but_pause_does_not() {
+        use crate::restart::procs::observe;
+        // An isolated registry: the restart reaper must never see another
+        // test's participant, even under a parallel suite.
+        if std::env::var_os("BHQ_GROUP_HARNESS").is_none() {
+            let result = crate::process::command(std::env::current_exe().unwrap())
+                .args(["--exact", "agents::spawn::tests::permanent_stops_reach_background_groups_but_pause_does_not", "--nocapture"])
+                .env("BHQ_GROUP_HARNESS", "1").status().unwrap();
+            assert!(result.success());
+            return;
+        }
+        let mut missed = vec![];
+        for stop in ["close", "replacement", "pause escalation", "restart"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cmd = crate::process::tokio_command(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "agents::spawn::tests::background_group_fixture"])
+                .current_dir(dir.path()).env("BHQ_GROUP_FIXTURE", "1");
+            let mut config = cfg();
+            config.session_id = stop.to_string();
+            let mut handle = spawn_with_command(config, cmd).await.unwrap();
+            let pid = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(pid) = std::fs::read_to_string(dir.path().join("leaf")).ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok()) { break pid; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            let (leaf, parent) = observe(pid).unwrap().unwrap();
+            assert_eq!(groups_of(stop, "hands"), vec![parent]);
+            assert_eq!(unsafe { libc::getpgid(pid as i32) }, pid as i32);
+            let alive = || observe(pid).unwrap().is_some_and(|(p, _)| p.start == leaf.start);
+            assert_eq!(stop_group(stop, "hands"), GroupStop::Signalled);
+            assert!(await_stopped(stop, "hands").await);
+            assert!(alive());
+            assert_eq!(continue_groups(stop), (1, 0));
+            match stop {
+                "restart" => {
+                    crate::agents::descendant_stop::at_restart().await;
+                    reap_all_children();
+                }
+                "close" => handle.kill(),
+                "pause escalation" => handle.stop_control().end_for_pause(),
+                _ => handle.stop_control().retire_and_wait(Duration::from_secs(5)).await.unwrap(),
+            }
+            tokio::time::timeout(Duration::from_secs(5), handle.wait_stopped()).await.unwrap().unwrap();
+            for _ in 0..30 {
+                if !alive() { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let survives = alive();
+            if survives != (stop == "pause escalation") { missed.push(stop); }
+            if survives {
+                // SAFETY: our fixture's own child, checked again by birth.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL); }
+            }
+        }
+        assert!(missed.is_empty(), "unexpected separate group lifetime at {missed:?}");
+    }
+
     /// Batch 1 guarantee: killing an agent reaps its TOOL CHILDREN, not just the
     /// parent. We spawn a group leader that backgrounds a long-lived grandchild,
     /// group-kill via `kill_child(leader_pid)`, and assert the grandchild dies —
@@ -4284,7 +4405,7 @@ mod tests {
         let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(16);
         let (in_tx, in_rx) = mpsc::channel::<OutgoingUserMessage>(16);
         let (control_tx, _control_rx) = mpsc::channel::<ControlRequest>(8);
-        let (kill_tx, _kill_rx) = oneshot::channel::<()>();
+        let (kill_tx, _kill_rx) = oneshot::channel::<StopCause>();
         let handle = AgentHandle {
             name: "fake".into(),
             hook_runtime: new_hook_runtime(),
@@ -4294,7 +4415,7 @@ mod tests {
             event_rx: ev_rx,
             input_tx: ParticipantInput::new("test-session", in_tx),
             control_tx,
-            kill_tx: Arc::new(Mutex::new(Some(kill_tx))),
+            kill_tx: Arc::new(Mutex::new(Some(StopSender::Owned(kill_tx)))),
             interrupted_epoch: Arc::new(std::sync::atomic::AtomicU64::new(NO_INTERRUPT_EPOCH)),
             incarnation: crate::agents::incarnation::Incarnation::new(),
         };
@@ -4362,7 +4483,7 @@ mod tests {
     async fn supervisor_stop_crosses_a_full_event_queue_and_awaits_child_receipt() {
         let (mut child, events, _inputs) = fake_incarnation();
         let (child_stop, child_stopped) = oneshot::channel();
-        child.kill_tx = Arc::new(Mutex::new(Some(child_stop)));
+        child.kill_tx = Arc::new(Mutex::new(Some(StopSender::Owned(child_stop))));
         let (receipt, observer) = tokio::sync::watch::channel(None);
         child.stopped = Some(observer);
         let (out, _unread) = mpsc::channel(1);
@@ -4374,7 +4495,7 @@ mod tests {
             |_| async { anyhow::bail!("must not respawn") }));
         events.send(AgentEvent::Text("blocked forward".into())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
-        stop.send(()).unwrap();
+        stop.send(StopCause::Permanent).unwrap();
         tokio::time::timeout(Duration::from_secs(1), child_stopped).await.unwrap().unwrap();
         assert!(!task.is_finished(), "sending kill is not a shutdown receipt");
         receipt.send_replace(Some(Ok(())));
@@ -4413,7 +4534,7 @@ mod tests {
         let (out_ev_tx, mut out_ev_rx) = acknowledged_test_events();
         let (_out_in_tx, out_in_rx) = mpsc::channel::<OutgoingUserMessage>(16);
         let (_out_ctl_tx, out_ctl_rx) = mpsc::channel::<ControlRequest>(8);
-        let (_kill_tx, kill_rx) = oneshot::channel::<()>();
+        let (_kill_tx, kill_rx) = oneshot::channel::<StopCause>();
 
         let task = tokio::spawn(supervise(
             cfg(),
@@ -4494,7 +4615,7 @@ mod tests {
         let (out_ev_tx, _out_ev_rx) = mpsc::channel::<AgentEvent>(64);
         let (out_in_tx, out_in_rx) = mpsc::channel::<OutgoingUserMessage>(16);
         let (_out_ctl_tx, out_ctl_rx) = mpsc::channel::<ControlRequest>(8);
-        let (_kill_tx, kill_rx) = oneshot::channel::<()>();
+        let (_kill_tx, kill_rx) = oneshot::channel::<StopCause>();
 
         let task = tokio::spawn(supervise(
             cfg(),
@@ -4538,7 +4659,7 @@ mod tests {
         let (out_ev_tx, mut out_ev_rx) = mpsc::channel::<AgentEvent>(64);
         let (_out_in_tx, out_in_rx) = mpsc::channel::<OutgoingUserMessage>(16);
         let (_out_ctl_tx, out_ctl_rx) = mpsc::channel::<ControlRequest>(8);
-        let (_kill_tx, kill_rx) = oneshot::channel::<()>();
+        let (_kill_tx, kill_rx) = oneshot::channel::<StopCause>();
 
         let task = tokio::spawn(supervise(
             cfg(),
@@ -4601,7 +4722,7 @@ mod tests {
         let (out_ev_tx, mut out_ev_rx) = acknowledged_test_events();
         let (_out_in_tx, out_in_rx) = mpsc::channel::<OutgoingUserMessage>(16);
         let (_out_ctl_tx, out_ctl_rx) = mpsc::channel::<ControlRequest>(8);
-        let (_kill_tx, kill_rx) = oneshot::channel::<()>();
+        let (_kill_tx, kill_rx) = oneshot::channel::<StopCause>();
 
         let task = tokio::spawn(supervise(
             cfg(),

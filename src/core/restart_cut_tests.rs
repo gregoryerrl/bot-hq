@@ -225,11 +225,11 @@ async fn the_record_says_what_the_restart_waits_on_and_cuts() {
     h.room("w").await;
     assert_eq!(
         line().await,
-        "quiet; the stop cuts what hands of s1 runs in the background (1); \
+        "quiet; the stop will try to end what hands of s1 runs in the background (1); \
          your message w-brief to w is unread, behind no runtime: the session is dormant (it needs a start, then a resume)"
     );
     activity.set_busy_slug("hands", true);
-    assert!(line().await.starts_with("waits on s1: a participant is working; the stop cuts"));
+    assert!(line().await.starts_with("waits on s1: a participant is working; the stop will try to end"));
     for n in 0..30 {
         h.sent("w", &format!("another-message-{n}"), "read this").await;
     }

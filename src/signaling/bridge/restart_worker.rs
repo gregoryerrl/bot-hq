@@ -101,9 +101,14 @@ impl SignalingBridge {
                 let result = bridge.restart_job(&mut job).await;
                 match result {
                     Ok((attempt, helpers)) => {
-                        bridge
-                            .finish_restart_stop(job, attempt, helpers, shutdown())
-                            .await;
+                        let record = job.record.clone();
+                        let exit = shutdown();
+                        bridge.finish_restart_stop(job, attempt, helpers, async move {
+                            // The old executable still owns the participants.
+                            // One inventory and grace before its group reaper.
+                            crate::agents::descendant_stop::at_restart().await.record(&record);
+                            exit.await;
+                        }).await;
                     }
                     Err(error) => {
                         let word = if *job.cancel.borrow() {
