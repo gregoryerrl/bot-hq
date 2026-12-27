@@ -2171,6 +2171,7 @@ pub async fn pump_agent(
                 {
                     Ok(m) => {
                         if !text.trim().is_empty() {
+                            if let Some(activity) = &cfg.activity { activity.visible_work(&cfg.slug, turn_epoch); }
                             if let Some(liveness) = &cfg.liveness { liveness.visible(); }
                         }
                         cfg.notify_persisted(m.message_id());
@@ -2335,6 +2336,7 @@ pub async fn pump_agent(
                     .await
                 {
                     Ok(m) => {
+                        if let Some(activity) = &cfg.activity { activity.visible_work(&cfg.slug, turn_epoch); }
                         if let Some(liveness) = &cfg.liveness { liveness.visible(); }
                         cfg.notify_persisted(m.message_id());
                     }
@@ -2396,6 +2398,7 @@ pub async fn pump_agent(
                     .await
                 {
                     Ok(m) => {
+                        if let Some(activity) = &cfg.activity { activity.visible_work(&cfg.slug, turn_epoch); }
                         if let Some(liveness) = &cfg.liveness { liveness.visible(); }
                         cfg.notify_persisted(m.message_id());
                     }

@@ -312,6 +312,10 @@ impl ControlEventJournal {
                 self.forget_presence().await;
                 NewControlEvent { session_id: session_id.clone(), kind: "session_closed".into(), ..Default::default() }
             }
+            SignalingEvent::QuietTurn { session_id, agent } => NewControlEvent {
+                session_id: session_id.clone(), kind: "health".into(), agent: Some(agent.clone()),
+                detail: Some(crate::storage::QUIET_TURN.into()), ..Default::default()
+            },
             SignalingEvent::AgentHealth { session_id, agent, health } => NewControlEvent {
                 session_id: session_id.clone(),
                 kind: "health".into(),

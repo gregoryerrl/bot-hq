@@ -99,6 +99,7 @@ struct Inner {
     /// When each busy participant's turn was handed out (UTC, RFC 3339); no
     /// entry while it is not busy. What the turn's age is counted from.
     busy_since: HashMap<String, String>,
+    work: HashMap<String, TurnWork>,
     cancelling: bool,
     /// Self-started turns in flight (#216 A2): slug → the pump's number for
     /// that stray turn. Not "busy" (no ring turn is held, and D3 reads busy),
@@ -205,10 +206,89 @@ impl Drop for SaidLine {
         if let Some(account) = g.said.get_mut(&self.slug).filter(|a| a.serial == self.serial) {
             account.writing -= 1;
             match self.bytes {
-                Some(bytes) => account.bytes += bytes,
+                Some(bytes) => {
+                    account.bytes += bytes;
+                    if let Some(work) = g.work.get_mut(&self.slug) { work.visible(); }
+                }
                 None => account.lines -= 1,
             }
         }
+    }
+}
+
+// A separate clock from the supervisor's. Boot has no dealt epoch. A retry
+// or meter update is a runtime signal but does not advance visible work.
+struct TurnWork {
+    since: tokio::time::Instant,
+    reported: bool,
+    direct: usize,
+    census: u64,
+}
+
+impl TurnWork {
+    fn visible(&mut self) {
+        self.since = tokio::time::Instant::now();
+        self.reported = false;
+    }
+}
+
+/// Covers a direct command through teardown, even if the RPC went away.
+pub(crate) struct DirectWork {
+    tracker: Arc<ActivityTracker>,
+    slug: String,
+    epoch: u64,
+}
+
+impl Drop for DirectWork {
+    fn drop(&mut self) {
+        let mut g = self.tracker.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if g.busy_epochs.get(&self.slug) == Some(&self.epoch) {
+            if let Some(work) = g.work.get_mut(&self.slug) {
+                work.direct = work.direct.saturating_sub(1);
+            }
+        }
+    }
+}
+
+impl ActivityTracker {
+    pub(crate) fn direct_work(self: &Arc<Self>, slug: &str, epoch: u64) -> DirectWork {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if g.busy_epochs.get(slug) == Some(&epoch) {
+            if let Some(work) = g.work.get_mut(slug) {
+                work.direct += 1;
+                work.census += 1;
+            }
+        }
+        DirectWork { tracker: self.clone(), slug: slug.to_owned(), epoch }
+    }
+
+    pub(super) fn visible_work(&self, slug: &str, epoch: Option<u64>) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if epoch.is_some() && g.busy_epochs.get(slug).copied() == epoch {
+            if let Some(work) = g.work.get_mut(slug) { work.visible(); }
+        }
+    }
+
+    pub(super) fn quiet_since(&self, slug: &str) -> Option<(u64, tokio::time::Instant, u64)> {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let work = g.work.get(slug)?;
+        (!work.reported && work.direct == 0).then_some((*g.busy_epochs.get(slug)?, work.since, work.census))
+    }
+
+    /// Compare the exact turn and last work again after the command census.
+    pub(super) fn report_quiet(&self, slug: &str, epoch: u64, since: tokio::time::Instant, census: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if g.cancelling || self.is_paused() || self.is_work_held() || g.busy_epochs.get(slug) != Some(&epoch) { return; }
+        let Some(work) = g.work.get_mut(slug) else { return };
+        if work.census != census || work.since != since || work.reported || work.direct != 0 { return; }
+        work.reported = true;
+        self.bridge.notify_quiet_turn(&self.session_id, slug);
+    }
+
+    pub(crate) fn no_visible_work_ms(&self) -> Option<u64> {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if g.cancelling || self.is_paused() || self.is_work_held() { return None; }
+        g.work.values().filter(|w| w.reported && w.direct == 0).map(|w| w.since.elapsed().as_millis() as u64).max()
     }
 }
 
@@ -232,6 +312,11 @@ impl Inner {
         if !self.busy_of(slug) || self.busy_epochs.get(slug).copied() != epoch {
             self.busy_since.insert(slug.to_string(), crate::storage::now_utc());
             self.said.remove(slug);
+            if epoch.is_some() {
+                self.work.insert(slug.to_owned(), TurnWork { since: tokio::time::Instant::now(), reported: false, direct: 0, census: 0 });
+            } else {
+                self.work.remove(slug);
+            }
         }
         self.busy.insert(slug.to_string(), true);
         match epoch {
@@ -244,6 +329,7 @@ impl Inner {
         self.busy.insert(slug.to_string(), false);
         self.busy_epochs.remove(slug);
         self.busy_since.remove(slug);
+        self.work.remove(slug);
     }
 
     /// The turns in flight by turn slot, in slot order.
@@ -400,6 +486,10 @@ impl ActivityTracker {
     /// Record where `slug`'s background work is read; `None` once its runtime
     /// has ended (a dead process's number says nothing about the next one).
     pub fn set_background(&self, slug: &str, work: Option<BackgroundWork>) {
+        // A count read outside the lock no longer applies if the source
+        // changed, even if the new source later reports the same count.
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(turn) = g.work.get_mut(slug) { turn.census += 1; }
         let mut map = self.background.lock().unwrap_or_else(|p| p.into_inner());
         match work {
             Some(work) => map.insert(slug.to_string(), work),
@@ -421,6 +511,7 @@ impl ActivityTracker {
         g.busy.retain(|slug, _| slugs.contains(slug));
         g.busy_epochs.retain(|slug, _| slugs.contains(slug));
         g.busy_since.retain(|slug, _| slugs.contains(slug));
+        g.work.retain(|slug, _| slugs.contains(slug));
         g.said.retain(|slug, _| slugs.contains(slug));
         g.strays.retain(|slug, _| slugs.contains(slug));
         self.prompt_gate.retain(&slugs);
@@ -442,6 +533,7 @@ impl ActivityTracker {
                 busy: HashMap::new(),
                 busy_epochs: HashMap::new(),
                 busy_since: HashMap::new(),
+                work: HashMap::new(),
                 cancelling: false,
                 strays: HashMap::new(),
                 pause_stop_pending: false,

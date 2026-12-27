@@ -12,7 +12,7 @@ use serde::Serialize;
 
 /// The kinds a watch wakes on when it names none: the states that need a
 /// controller, not the running commentary. `health` is in the list for its
-/// terminal state only — see [`default_kind_matches`].
+/// terminal state and ten minutes without visible work — see [`default_kind_matches`].
 pub const ATTENTION_KINDS: &[&str] = &["decision_pending", "halt_declared", "gate_urgent", "health", "session_closed", "paused_usage", "provider_limit"];
 
 /// An answered card. A watch that names no kinds takes one only when its own
@@ -26,6 +26,7 @@ pub const ANSWERED_KIND: &str = "decision_resolved";
 /// event) and `retrying` is the supervisor's own recovery; none of them needs
 /// a controller's turn (feedback #144).
 pub const DEFAULT_HEALTH_WAKE_DETAIL: &str = "dead";
+pub const QUIET_TURN: &str = "no text and no tool call for 10 minutes";
 
 /// The detail journaled instead when a restart's stop ended the runtime: it
 /// did not fail. A default watch wakes for it all the same, because the
@@ -37,14 +38,14 @@ pub const ENDED_BY_RESTART: &str = "dead:restart";
 pub const PLANNED_RESTART: &str = " by a planned restart";
 
 /// Does an event of `kind` with `detail` match a watch that names NO kinds?
-/// The attention kinds, with `health` narrowed to [`DEFAULT_HEALTH_WAKE_DETAIL`].
+/// The attention kinds, with `health` limited to a death or ten quiet minutes.
 /// A watch that names `health` explicitly is matched by kind alone (every
 /// transition) — that is the caller's comparison, not this one.
 pub fn default_kind_matches(kind: &str, detail: Option<&str>) -> bool {
     if !ATTENTION_KINDS.contains(&kind) {
         return false;
     }
-    kind != "health" || detail.is_some_and(|d| d == DEFAULT_HEALTH_WAKE_DETAIL || d == ENDED_BY_RESTART)
+    kind != "health" || detail.is_some_and(|d| matches!(d, DEFAULT_HEALTH_WAKE_DETAIL | ENDED_BY_RESTART | QUIET_TURN))
 }
 /// Every kind the journal writes that a watch may name.
 pub const WATCHABLE_KINDS: &[&str] = &[

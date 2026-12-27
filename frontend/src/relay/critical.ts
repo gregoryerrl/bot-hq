@@ -12,10 +12,9 @@
  *
  * and, of bot-hq itself, a last restart that left it short of something. More
  * is named and not counted, because it is often nothing or is somebody else's:
- * a restart that failed and changed nothing (for a day), a runtime silent for
- * ten minutes, and a session that went idle and asked for nothing. A shorter
- * silence is a model that thinks, and one of unknown length may be: Agents
- * says those on the session's row, and nothing calls the user to them.
+ * a restart that failed and changed nothing (for a day), a turn with ten
+ * minutes of no visible work, and a session that went idle and asked for
+ * nothing. Agents separately shows the runtime's shorter silence.
  *
  * Not critical: a Pause, any other halt, a card that is not urgent, a session
  * or a Driver that is simply not running.
@@ -25,7 +24,6 @@ import type { RestartTroubleView, SessionInfo, StuckDriverView } from "../lib/bi
 import { parseUtcMs } from "../lib/time";
 import { anyHealth, type SessionRuntime } from "../stores/runtime";
 import type { Card } from "./cards";
-import { span } from "./silence";
 
 /** Where a row leads: its card, its Driver's chat (a message starts it
  *  again), or its session's page. */
@@ -46,17 +44,15 @@ export interface CriticalInput {
   sessions: Pick<SessionInfo, "id" | "title">[];
   /** Every open card, in the queue's order. */
   cards: Pick<Card, "choice_id" | "session_id" | "urgent_reason" | "user_only_reason">[];
-  runtime: Pick<SessionRuntime, "session_id" | "activity" | "slot0_health" | "slot1_health" | "rest_health" | "attention">[];
+  runtime: Pick<SessionRuntime, "session_id" | "activity" | "slot0_health" | "slot1_health" | "rest_health" | "attention" | "no_visible_work_ms">[];
   drivers: ReadonlySet<string>;
   stuck: StuckDriverView[];
   needs: Record<string, NeedsYou>;
   restart: RestartTroubleView | null;
-  /** Since when a session's runtime is silent, where that is known (`silence.ts`). */
-  silent: Record<string, number>;
   now: number;
 }
 
-/** How long a runtime is silent before it is named. */
+/** Same threshold as the watchdog. Runtime signals do not reset this clock. */
 const SILENT_MS = 10 * 60_000;
 
 /** How long a failed restart that changed nothing is named. */
@@ -79,9 +75,8 @@ function ofSession(id: string, title: string, input: CriticalInput): CriticalRow
   const run = input.runtime.find((r) => r.session_id === id);
   // A Pause ends the runtimes itself: a dead one says nothing under it.
   const paused = run?.activity === "paused";
-  const heard = (health: "dead" | "stalled") => !!run && !paused && anyHealth(run, health);
   const stuck = paused ? undefined : input.stuck.find((d) => d.session_id === id);
-  if (heard("dead") || stuck?.kind === "dead") return row("a participant stopped after errors");
+  if ((run && !paused && anyHealth(run, "dead")) || stuck?.kind === "dead") return row("a participant stopped after errors");
   if (stuck?.kind === "provider_limit") {
     const need = input.needs[id];
     const next = need?.wakesAt
@@ -93,8 +88,7 @@ function ofSession(id: string, title: string, input: CriticalInput): CriticalRow
   }
   if (stuck?.kind === "no_watch" && Object.values(input.needs).some((n) => n.halt?.driver?.session_id === id))
     return row("halted with nothing to wake it, and a session under it waits for it");
-  const silent = heard("stalled") ? input.now - (input.silent[id] ?? input.now) : 0;
-  if (silent >= SILENT_MS) return row(`silent for ${span(silent)}: thinking, or stuck`, false);
+  if (!paused && (run?.no_visible_work_ms ?? 0) >= SILENT_MS) return row("no text and no tool call for 10 minutes", false);
   if (run?.attention === ATTENTION_IDLE_UNFLAGGED) return row("went idle and asked for nothing", false);
   return null;
 }

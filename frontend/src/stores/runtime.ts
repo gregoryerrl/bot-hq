@@ -24,6 +24,8 @@ export interface SessionRuntime {
   slot1_health: string | null;
   /** Of every participant after those two, in turn order. */
   rest_health?: string[];
+  /** Set by the watchdog only after ten minutes of no visible work. */
+  no_visible_work_ms?: number | null;
   attention: string | null;
 }
 

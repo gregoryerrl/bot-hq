@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A Driver hears when a turn shows no work for ten minutes.** Runtime
+signals alone no longer hide that interval from a waking watch or Relay’s
+critical line. A tool or command still running defers the notice. A model
+that is thinking can also reach this threshold.
+
 **A Driver can hear about waiting work during its turn.** The next eligible
 tool call can carry a short summary of new work on its waking watches,
 at most once a minute. The inbox and the usual wake still work as before.

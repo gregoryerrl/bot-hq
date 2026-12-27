@@ -194,7 +194,9 @@ impl SignalingBridge {
             alive: alive.clone(),
             _closed: request,
         };
+        let work = context.activity.direct_work(&context.agent, context.expected_epoch);
         let job = tokio::spawn(async move {
+            let _work = work;
             #[cfg(test)]
             let barrier = context.bridge.direct_spawn_barrier.lock().unwrap().clone();
             let began = tokio::time::Instant::now();

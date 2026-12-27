@@ -74,6 +74,7 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
         // planner from the area itself.
         SignalingEvent::NativeTurnEnd { .. }
         | SignalingEvent::NativeApiAnswers { .. }
+        | SignalingEvent::QuietTurn { .. }
         | SignalingEvent::RingRecovered { .. }
         | SignalingEvent::PausedUsage { .. }
         | SignalingEvent::ProviderLimit { .. }

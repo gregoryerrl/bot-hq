@@ -4721,7 +4721,7 @@ rest_health: string[];
  * Seeds the "needs direction" chip on mount; live updates arrive via
  * `session:attention`.
  */
-attention: string | null }
+attention: string | null; no_visible_work_ms: number | null }
 /**
  * One durable `session_tray` row, projected for the session-view Tray tab.
  * Unlike the live in-memory pending view (`list_pending_choices`), this

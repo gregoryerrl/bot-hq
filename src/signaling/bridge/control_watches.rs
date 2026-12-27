@@ -43,7 +43,7 @@
 //! **Loop guards.** A watch never matches its own session; `targets: null`
 //! means every other session WITHOUT a controller (two controllers watching
 //! "everything" never see each other); `kinds: null` means the attention kinds
-//! (`decision_pending`, `halt_declared`, `gate_urgent`, `health` when a runtime is `dead`,
+//! (`decision_pending`, `halt_declared`, `gate_urgent`, `health` when a runtime is `dead` or a turn is quiet for ten minutes,
 //! `session_closed`) — `message` and `activity` wake only when named; a row the
 //! controller itself caused (`source_session`/`source_slug`) never arms its
 //! watch; a wake's own notice is `watch_wake` and arms nothing; and a watch
@@ -631,7 +631,7 @@ impl WatchEngine {
         // before a claim, or before an undelivered claim resumes** (feedback
         // #144, EYES `0d2d8ae5`). A persisted pending is what an earlier build
         // armed — and may have claimed: a default watch left on
-        // `health: stalled` must not wake now that the default is dead-only.
+        // `health: stalled` still must not wake a default watch.
         // An event the retention swept is judged by the kind kept on the
         // watch — a swept default `health` is stale by construction (its
         // detail is gone and it is old news). An unclaimed one is disarmed; an

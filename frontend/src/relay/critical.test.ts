@@ -26,7 +26,6 @@ const read = (over: Partial<CriticalInput> = {}) =>
     stuck: [],
     needs: {},
     restart: null,
-    silent: { d: NOW - 11 * 60_000, w: NOW - 11 * 60_000 },
     now: NOW,
     ...over,
   });
@@ -83,7 +82,7 @@ describe("what is critical", () => {
 
   it("hears of every participant, not only the first two", () => {
     expect(said({ runtime: [run("w", { rest_health: ["running", "dead"] })] })).toEqual([["w", true, "session"]]);
-    expect(said({ runtime: [run("w", { rest_health: ["stalled"] })] })).toEqual([["w", false, "session"]]);
+    expect(said({ runtime: [run("w", { rest_health: ["stalled"], no_visible_work_ms: 660_000 })] })).toEqual([["w", false, "session"]]);
   });
 
   it("says in one line how many, what is missing and the first, and always says something", () => {
@@ -103,7 +102,7 @@ describe("what is critical", () => {
 
   it("names a silent runtime and an idle session after the others, without counting them", () => {
     const rows = read({
-      runtime: [run("d", { slot0_health: "stalled" }), run("w", { attention: "idle_unflagged" })],
+      runtime: [run("d", { slot0_health: "stalled", no_visible_work_ms: 660_000 }), run("w", { attention: "idle_unflagged" })],
       cards: [{ choice_id: "c", session_id: "w", urgent_reason: "now", user_only_reason: null }],
     });
     expect(rows.map((r) => [r.key, r.counted])).toEqual([["w", true], ["d", false]]);
@@ -111,13 +110,15 @@ describe("what is critical", () => {
     expect(said({ runtime: [run("w", { attention: "idle_unflagged" })] })).toEqual([["w", false, "session"]]);
   });
 
-  it("calls nobody to a model that thinks: not before ten minutes of silence, and not for one of unknown length", () => {
-    const silent = (since: number | null, over: object = {}) =>
-      read({ runtime: [run("w", { activity: "busy", slot0_health: "stalled", ...over })], silent: since === null ? {} : { w: NOW - since } }).map((r) => r.what);
+  it("uses the watchdog's ten minutes without visible work even while the runtime signals", () => {
+    const silent = (no_visible_work_ms: number | null, over: object = {}) =>
+      read({ runtime: [run("w", { activity: "busy", no_visible_work_ms, ...over })] }).map((r) => r.what);
     expect(silent(90_000)).toEqual([]);
     expect(silent(10 * 60_000 - 1)).toEqual([]);
     expect(silent(null)).toEqual([]);
-    expect(silent(10 * 60_000)).toEqual(["silent for 10m: thinking, or stuck"]);
+    expect(silent(10 * 60_000)).toEqual(["no text and no tool call for 10 minutes"]);
+    expect(silent(10 * 60_000, { activity: "paused" })).toEqual([]);
+    expect(silent(null, { slot0_health: "stalled" })).toEqual([]);
     // A dead one is critical at once.
     expect(silent(0, { slot1_health: "dead" })).toEqual(["a participant stopped after errors"]);
   });

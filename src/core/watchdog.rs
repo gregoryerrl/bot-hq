@@ -20,6 +20,26 @@ use tracing::warn;
 /// it's flagged Stalled. Generous: tool execution is covered by `tools_in_flight`,
 /// so this only bounds model "thinking" / API latency between events.
 pub const STALL_THRESHOLD: Duration = Duration::from_secs(90);
+/// A dealt turn that produces no visible work can still send runtime signals.
+/// Check actual commands only once it reaches the threshold. A Codex census
+/// runs ps, so it must not block the runtime or run under the activity lock.
+async fn check_visible_work(activity: &ActivityTracker, slug: &str, live: &AgentLiveness) {
+    let Some((epoch, since, census)) = activity.quiet_since(slug) else { return };
+    if since.elapsed() < Duration::from_secs(600) || live.tools_in_flight() != 0 || activity.holds_wakes() {
+        return;
+    }
+    if let Some((_, work)) = activity.background().into_iter().find(|(name, _)| name == slug) {
+        let running = match work {
+            super::activity::BackgroundWork::Reported(n) => Some(n),
+            work => tokio::task::spawn_blocking(move || work.running()).await.ok().flatten(),
+        };
+        if running != Some(0) { return; }
+    }
+    if live.tools_in_flight() == 0 {
+        activity.report_quiet(slug, epoch, since, census);
+    }
+}
+
 /// How often the watchdog re-checks each agent.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a session may sit `Idle` after the first user prompt, with no tray
@@ -350,7 +370,7 @@ pub(super) async fn check_agent_stall(
 /// task. Emits health only on change via the bridge registry, and runs the
 /// idle-unflagged nudge (see [`IdleWatch`]).
 ///
-/// **It watches nothing else.** Until the round-3 audit this doc also claimed it
+/// The ten-minute visible-work check is separate from runtime health. Until the round-3 audit this doc also claimed it
 /// "watches the peer-forward router (`router`): a dead router while agents are
 /// live is an anomaly (forwarding is down) — warn + emit a router-health event
 /// once." `core/router.rs` was deleted by task 14 and there has never been a
@@ -409,6 +429,7 @@ pub(crate) async fn watch_session(
             };
             check_agent_stall(&bridge, &session_id, slug, &activity, &scope,
                 liveness.tools_in_flight(), liveness.idle_for()).await;
+            check_visible_work(&activity, slug, &liveness).await;
             // Feedback #44/#45: a turn this long reads, from the tray, like a
             // stopped session. Say so ONCE per turn — as a row, which lands in
             // the chat now and interrupts nothing.
@@ -679,6 +700,111 @@ async fn deliver_idle_nudge(session_id: &str, idle_watch: &IdleWatch, bridge: &S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_default_watch_takes_ten_minutes_without_visible_work() {
+        assert!(crate::storage::default_kind_matches("health", Some("no text and no tool call for 10 minutes")));
+        assert!(!crate::storage::default_kind_matches("health", Some("stalled")));
+    }
+
+    #[tokio::test]
+    async fn ten_minutes_without_visible_work_are_journaled_even_when_signals_arrive() {
+        let bridge = SignalingBridge::new();
+        let storage = Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        let mut events = bridge.subscribe();
+        let activity = ActivityTracker::new("w", Arc::new(false.into()), bridge.clone(), vec!["a".into()]);
+        let live = AgentLiveness::new();
+        let roster = empty_roster();
+        roster.lock().unwrap().agents.push(("a".into(), Arc::downgrade(&live)));
+        tokio::time::pause();
+        activity.mark_busy_for_epoch("a", 1);
+        let task = tokio::spawn(watch_session("w".into(), Arc::downgrade(&roster), activity.clone(), bridge.clone(),
+            Duration::from_secs(1), IDLE_GRACE));
+        tokio::task::yield_now().await;
+        for seconds in [599, 1, 10] {
+            live.signal();
+            live.touch();
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        tokio::time::resume();
+        let journal = bridge.control_event_journal_for_tests();
+        while let Ok(event) = events.try_recv() { journal.record(&event).await; }
+        let page = storage.control_events_page(0, None, None, 20).await.unwrap();
+        let quiet: Vec<_> = page.events.iter().filter(|e| e.kind == "health" &&
+            e.detail.as_deref() == Some("no text and no tool call for 10 minutes")).collect();
+        assert_eq!(quiet.len(), 1, "{page:?}");
+        assert_eq!(quiet[0].agent.as_deref(), Some("a"));
+        assert_eq!(bridge.current_agent_health("w", "a"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_turn_checks_epoch_tools_commands_and_later_visible_work() {
+        use crate::core::activity::BackgroundWork;
+        let bridge = SignalingBridge::new();
+        let tracker = ActivityTracker::new("w", Arc::new(false.into()), bridge, vec!["a".into(), "b".into()]);
+        let live = AgentLiveness::new();
+        let check = || check_visible_work(&tracker, "a", &live);
+        let wait = |secs| tokio::time::advance(Duration::from_secs(secs));
+        tracker.set_busy_slug("a", true); // orientation
+        wait(900).await;
+        check().await;
+        assert_eq!(tracker.no_visible_work_ms(), None);
+        tracker.mark_busy_for_epoch("a", 12);
+        wait(599).await;
+        check().await;
+        assert_eq!(tracker.no_visible_work_ms(), None);
+        wait(1).await;
+        live.tool_started("example");
+        check().await;
+        assert_eq!(tracker.no_visible_work_ms(), None);
+        live.tool_finished();
+        tracker.set_background("a", Some(BackgroundWork::Reported(1)));
+        check().await;
+        assert_eq!(tracker.no_visible_work_ms(), None);
+        tracker.set_background("a", None);
+        let (epoch, at, census) = tracker.quiet_since("a").unwrap();
+        tracker.set_background("a", Some(BackgroundWork::Reported(1)));
+        tracker.report_quiet("a", epoch, at, census); // a command started after the census began
+        assert_eq!(tracker.no_visible_work_ms(), None);
+        tracker.set_background("a", None);
+        let first = tracker.direct_work("a", 12);
+        let second = tracker.direct_work("a", 12);
+        drop(first);
+        check().await;
+        assert_eq!(tracker.no_visible_work_ms(), None);
+        drop(second);
+        tracker.set_paused(true);
+        check().await;
+        tracker.set_paused(false);
+        assert_eq!(tracker.no_visible_work_ms(), None);
+        tracker.visible_work("b", Some(12));
+        check().await;
+        assert_eq!(tracker.no_visible_work_ms(), Some(600_000));
+        tracker.visible_work("a", Some(11)); // stale completion
+        assert_eq!(tracker.no_visible_work_ms(), Some(600_000));
+        tracker.visible_work("a", Some(12));
+        assert_eq!(tracker.no_visible_work_ms(), None);
+        wait(600).await;
+        let (epoch, at, census) = tracker.quiet_since("a").unwrap();
+        tracker.take_line("a").unwrap().stored(4);
+        tracker.report_quiet("a", epoch, at, census); // late census
+        assert_eq!(tracker.no_visible_work_ms(), None);
+        wait(600).await;
+        check().await;
+        assert_eq!(tracker.no_visible_work_ms(), Some(600_000));
+        tracker.mark_busy_for_epoch("a", 13);
+        tracker.report_quiet("a", epoch, at, census);
+        check().await;
+        assert_eq!(tracker.no_visible_work_ms(), None);
+        wait(600).await;
+        check().await;
+        assert_eq!(tracker.no_visible_work_ms(), Some(600_000));
+        tracker.clear_busy_for_epoch("a", Some(13));
+        assert_eq!(tracker.no_visible_work_ms(), None);
+    }
 
     #[test]
     fn liveness_touch_and_tools() {

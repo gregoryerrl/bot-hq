@@ -33,7 +33,7 @@ change_participant {session_id, revision, request_id, request} — queue roster 
 cancel_participant_change {session_id, request_id} — cancel a queued change, get cancellation status.
 admin {request} — read or change models, roles, settings, policy or Tool Gate. +admin
 events {since_id?, sessions?, kinds?, limit?} — page journal forward. Continue with next_since_id. +events +event_kinds
-watch {request_id, sessions?, kinds?, wake?} — subscribe, get cursor and pending state. Defaults include cards, halts, urgent gates, lines for you, closed sessions and dead runtimes. A condition uses condition, deadline and optional every_secs instead of filters. +watch +conditions
+watch {request_id, sessions?, kinds?, wake?} — subscribe, get cursor and pending state. Defaults include cards, halts, urgent gates, lines for you, closed sessions, dead runtimes and ten minutes without visible work. A condition uses condition, deadline and optional every_secs instead of filters. +watch +conditions
 watches — list your subscriptions, cursors and pending events.
 unwatch {request_id} — remove one subscription and report whether it existed.
 inbox {sessions?, whole?, ack?} — read events, cards, counts and safe marks in 4 KiB. whole includes complete choices that fit in 16 KiB. ack:true acknowledges only the returned marks. +inbox
@@ -83,6 +83,11 @@ pub(super) fn help(topic: Option<&str>) -> anyhow::Result<Value> {
         for (_, part) in REFERENCE.iter().filter(|(key, _)| *key == topic) {
             text.push_str("\n\n");
             text.push_str(&part.replace('\n', " "));
+        }
+        // The reference is pinned to the text before help shipped. The
+        // current default includes one more health event.
+        if topic == "watch" {
+            text = text.replace("health only when a runtime is dead", "health when a runtime is dead or its turn has no text and no tool call for 10 minutes");
         }
         let extra = match topic {
             "rules" => RULES,

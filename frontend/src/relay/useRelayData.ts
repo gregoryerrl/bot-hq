@@ -133,7 +133,6 @@ export function useCritical(desk: Desk): Critical {
     stuck: stuck.data ?? [],
     needs: desk.needs,
     restart: restart.data ?? null,
-    silent: useSilences(),
     now,
   };
   return {

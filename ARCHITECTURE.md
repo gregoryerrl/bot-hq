@@ -1711,6 +1711,19 @@ the catch-up from landing twice; a lagged receiver writes a `journal_gap` row
 with the count; a reader sees the discontinuity. The chatty kinds (`message`, `activity`) are journaled only
 while some enabled participant of an open session holds `control_bot_hq`
 (re-read every 30 s and on roster/session changes); attention kinds always are.
+
+**Ten minutes without visible work** (#241). Each dealt turn has a clock
+from the deal or its latest stored text, `say` line, tool call or tool
+result. Runtime signals and retries leave that clock alone. At ten minutes
+the watchdog checks for tools, direct commands and reported background
+work. An unknown command count defers the check. If the same turn still
+qualifies, it emits one `health` event saying “no text and no tool call for
+10 minutes”. A default watch takes it. New visible work or a new turn
+starts the clock again. This can include a model that is thinking.
+The event changes no runtime status. Relay's critical line reads the
+watchdog's own measurement in the runtime snapshot. Agents still shows
+the shorter runtime silence from its health events.
+
 `watch` / `ack` / `unwatch` / `watches` (`control_watches`, 0113;
 `signaling::bridge::control_watches`) are a controller's standing
 subscriptions over that journal: `targets` (NULL = every other session that
@@ -1719,8 +1732,8 @@ other; the controller's own session is refused), `kinds` (NULL = the attention
 kinds `decision_pending`, `halt_declared`, `gate_urgent`, `health`,
 `session_closed`, `paused_usage`, `provider_limit`; `message`/`activity` wake
 only when named), `wake`, a
-`cursor` moved only by the explicit per-watch `ack` (forward, clamped to the
-journal's end; a read never acknowledges; a retry of `watch` keeps it, and one that
+`cursor` moved by `ack` or `inbox {ack: true}` (forward, clamped to the
+journal's end; a retry of `watch` keeps it, and one that
 changes nothing answers `unchanged` with where the watch stands), and a
 `pending_since` armed once with the first eligible unacknowledged match. The journal
 task hands every row it writes to the wake engine; a wake is

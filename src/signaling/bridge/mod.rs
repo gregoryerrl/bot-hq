@@ -450,6 +450,8 @@ pub enum SignalingEvent {
         agent: String,
         health: String,
     },
+    /// One journal event per quiet interval, never a runtime health change.
+    QuietTurn { session_id: String, agent: String },
     /// An agent finished a turn and claude-code reported how full its context
     /// window is. Drives the per-agent context meter in the session header so
     /// the user can decide when to wrap a session rather than discovering the
@@ -2907,6 +2909,10 @@ impl SignalingBridge {
     /// Subscribe to all signaling events. The UI layer uses this to paint.
     pub fn subscribe(&self) -> broadcast::Receiver<SignalingEvent> {
         self.event_tx.subscribe()
+    }
+
+    pub(crate) fn notify_quiet_turn(&self, session_id: &str, agent: &str) {
+        let _ = self.event_tx.send(SignalingEvent::QuietTurn { session_id: session_id.into(), agent: agent.into() });
     }
 
     /// Fire a `MessagePersisted` event. Called by the per-agent pumps + the
