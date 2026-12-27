@@ -744,6 +744,15 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
             }),
         },
         ToolDescriptor {
+            name: "session_doc_archive",
+            description: "Put away 1–50 custom documents you wrote last in this session. The tab goes away and its content remains readable at slug@version. Each result gives archived_as or a reason, in input order. For long names use the 1-based index and append suffix to the input. Excludes phase docs, handoffs, driver-log, -eyes, archives, user actions and items still restorable. A fresh write starts a new tab.",
+            input_schema: serde_json::json!({
+                "type":"object", "additionalProperties":false,
+                "properties":{"slugs":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50}},
+                "required":["slugs"]
+            }),
+        },
+        ToolDescriptor {
             name: "session_doc_edit",
             description: "Correct a passage of an EXISTING session document in place: replaces `expect_occurrences` (default 1) exact, non-overlapping occurrences of `old_string` with `new_string` — the same contract as an ordinary file-edit tool and as `cl_edit_file`, without re-emitting the doc and without the stale-claim-above-its-correction shape an append produces. Use it for a fix to something already written; `session_doc_write` replace is for a rewrite and append for a new slice. Refuses, changing nothing, when the count found differs from the count expected (the error names the count: widen old_string until it is unique, or pass expect_occurrences), when the doc does not exist (create it with session_doc_write), when old_string is empty or equal to new_string, or when the slug is an archived version. The doc keeps its phase tag; the body as it was is archived as `<slug>@<n>` like a replace (the reply names it); `new_string` is redacted like any write. A reviewer's edit of a phase doc's name edits ITS `<phase>-eyes` notes (and withdraws its own phase vote, like a write there); an executor cannot edit a `<phase>-eyes` doc; nobody edits another participant's `handoff-<slug>`. old_string and new_string are required, except with `kind: \"none\"` alone, which takes a FOR YOU doc of yours off the user's list.",
             input_schema: serde_json::json!({

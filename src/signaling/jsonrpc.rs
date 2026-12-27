@@ -1854,6 +1854,15 @@ async fn call_tool(
                 }
             }
         }
+        "session_doc_archive" => {
+            let invalid = || JsonRpcError::new(JsonRpcError::INVALID_PARAMS, "give only slugs, an array of 1 to 50 strings");
+            let items = args.get("slugs").and_then(Value::as_array)
+                .filter(|items| (1..=50).contains(&items.len()) && args.as_object().is_some_and(|o| o.len() == 1))
+                .ok_or_else(invalid)?;
+            let slugs = items.iter().map(Value::as_str).collect::<Option<Vec<_>>>().ok_or_else(invalid)?;
+            let reply = bridge.archive_documents(&caller.session_id, &caller.agent, &slugs).await.map_err(internal_err_no_prefix)?;
+            Ok(ToolCallResult::text(reply))
+        }
         "session_doc_edit" => {
             let slug = arg_required_str(&args, "slug")?;
             // `kind: "none"` takes the doc off the user's list (feedback #249),
@@ -6567,6 +6576,120 @@ mod tests {
         // A small doc is still returned whole, as before.
         tool(&bridge, caller(), "session_doc_write", json!({"slug": "notes", "body": "short"})).await.unwrap();
         assert_eq!(parsed(&tool(&bridge, caller(), "session_doc_read", json!({"slug": "notes"})).await.unwrap())["body"], json!("short"));
+    }
+
+    #[tokio::test]
+    async fn session_doc_archive_moves_only_eligible_documents_and_keeps_every_version() {
+        let (bridge, s) = two_role_session().await;
+        for slug in ["draft", "driver-log", "handoff-hands", "x-eyes", "ask", "notes@home", "plan"] {
+            s.write_session_document("s1", slug, "exact body\n", None, Some("hands")).await.unwrap();
+        }
+        s.write_session_document("s1", "custom", "phase", Some("plan"), Some("hands")).await.unwrap();
+        s.write_session_document("s1", "peer", "theirs", None, Some("eyes")).await.unwrap();
+        s.write_session_document("s1", "manual", "user", None, Some("user")).await.unwrap();
+        s.upsert_session_document("s1", "unknown", "unattributed", None).await.unwrap();
+        s.set_session_document_kind("s1", "ask", Some("user_action")).await.unwrap();
+        for n in 1..=10 {
+            s.upsert_session_document("s1", &format!("draft@{n}"), &format!("old {n}"), None).await.unwrap();
+        }
+        let mut events = bridge.subscribe();
+        let slugs = json!(["no-such-doc", "draft", "driver-log", "handoff-hands", "x-eyes", "ask",
+            "peer", "draft@1", "custom", "draft", "plan", "manual", "unknown", "notes@home"]);
+        let reply = tool(&bridge, caller(), "session_doc_archive", json!({"slugs":slugs})).await.unwrap();
+        let rows = parsed(&reply);
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), slugs.as_array().unwrap().len());
+        for (i,row) in rows.iter().enumerate() {
+            assert_eq!(row["slug"], slugs[i]);
+            if i != 1 && i != 13 { assert!(row["reason"].is_string(), "{row}"); }
+        }
+        assert_eq!(rows[1]["archived_as"], "draft@11");
+        assert_eq!(rows[13]["archived_as"], "notes@home@1");
+        assert!(rows[5]["reason"].as_str().unwrap().contains("kind: \"none\""));
+        let changed: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| match event {
+            crate::signaling::SignalingEvent::DocChanged { session_id, slug } if session_id == "s1" => slug,
+            _ => None,
+        }).collect();
+        assert_eq!(changed, ["draft", "notes@home"]);
+        for n in 1..=10 {
+            let old = s.session_document_by_slug("s1", &format!("draft@{n}")).await.unwrap().unwrap();
+            assert_eq!(old.body, format!("old {n}"));
+        }
+        assert!(s.session_document_by_slug("s1","draft").await.unwrap().is_none());
+        let list = tool(&bridge, caller(), "session_doc_search", json!({"bodies":false})).await.unwrap();
+        assert!(!list.contains("draft@") && !list.contains("\"draft\""));
+        let archived = tool(&bridge, caller(), "session_doc_read", json!({"slug":"draft@11"})).await.unwrap();
+        assert_eq!(parsed(&archived)["body"], "exact body\n");
+        let new = tool(&bridge, caller(), "session_doc_write", json!({"slug":"draft","body":"new"})).await.unwrap();
+        assert!(parsed(&new).get("previous_body").is_none());
+        assert_eq!(s.session_document_by_slug("s1","draft").await.unwrap().unwrap().body, "new");
+        let peer = tool(&bridge, eyes_caller(), "session_doc_archive", json!({"slugs":["peer"]})).await.unwrap();
+        assert_eq!(parsed(&peer)[0]["archived_as"], "peer@1");
+    }
+
+    #[tokio::test]
+    async fn session_doc_archive_preserves_the_settlement_restore_window() {
+        let (bridge, s) = two_role_session().await;
+        let participant = s.participant_by_slug("s1", "hands").await.unwrap().unwrap();
+        let actor = crate::storage::ControlActor { session_id:"s1".into(), participant_id:participant.id, slug: "hands".into() };
+        let id = s.write_session_document("s1", "draft", "text", None, Some("hands")).await.unwrap();
+        s.set_session_document_kind("s1", "draft", Some("user_action")).await.unwrap();
+        let doc = s.session_document_by_slug("s1", "draft").await.unwrap().unwrap();
+        let audit = s.start_control_audit(&actor, Some("s1"), "settle_document").await.unwrap();
+        let mut tx = s.pool().begin().await.unwrap();
+        crate::storage::Storage::settle_document_on(&mut tx, "s1", "draft", Some(id), &doc.updated_at, "done", audit).await.unwrap();
+        tx.commit().await.unwrap();
+        let ask = || tool(&bridge, caller(), "session_doc_archive", json!({"slugs":["draft"]}));
+        let result = parsed(&ask().await.unwrap());
+        assert!(result[0]["reason"].as_str().unwrap().contains("restore"));
+        s.restore_settled_document(id, audit).await.unwrap();
+        assert!(parsed(&ask().await.unwrap())[0]["reason"].as_str().unwrap().contains("kind"));
+        tool(&bridge, caller(), "session_doc_edit", json!({"slug":"draft","kind":"none"})).await.unwrap();
+        assert_eq!(parsed(&ask().await.unwrap())[0]["archived_as"], "draft@1");
+    }
+
+    #[tokio::test]
+    async fn session_doc_archive_checks_the_whole_request_and_bounds_escaped_receipts() {
+        let (bridge, s) = two_role_session().await;
+        s.write_session_document("s1", "keep", "body", None, Some("hands")).await.unwrap();
+        for bad in [json!({}), json!({"slugs":[]}), json!({"slugs":["keep",42]}),
+            json!({"slugs":vec!["keep";51]}), json!({"slugs":["keep"],"session_id":"another"})] {
+            assert!(tool(&bridge, caller(), "session_doc_archive", bad).await.is_err());
+        }
+        assert!(s.session_document_by_slug("s1","keep").await.unwrap().is_some());
+        let names: Vec<_> = (0..50).map(|i| format!("{}-{i}", "\"界\\".repeat(800))).collect();
+        for name in &names {
+            s.write_session_document("s1", name, "body", None, Some("hands")).await.unwrap();
+        }
+        let reply = tool(&bridge, caller(), "session_doc_archive", json!({"slugs":names})).await.unwrap();
+        assert!(reply.len() <= 48_000);
+        let rows = parsed(&reply);
+        assert_eq!(rows.as_array().unwrap().len(), 50);
+        for (i,name) in names.iter().enumerate() {
+            assert_eq!(rows[i]["version"], 1);
+            assert_eq!(rows[i]["slug_cut"], true);
+            assert!(s.session_document_by_slug("s1", &format!("{name}@1")).await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_doc_archive_refuses_an_intervening_change_and_keeps_going() {
+        let (bridge, s) = two_role_session().await;
+        for name in ["race","ok"] {
+            s.write_session_document("s1",name,"earlier",None,Some("hands")).await.unwrap();
+        }
+        let other = s.clone();
+        bridge.at("before document archive", move || {
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(
+                other.write_session_document("s1","race","later",None,Some("hands"))
+            )).unwrap();
+        });
+        let reply = tool(&bridge, caller(), "session_doc_archive", json!({"slugs":["race","ok"]})).await.unwrap();
+        let rows = parsed(&reply);
+        assert!(rows[0]["reason"].as_str().unwrap().contains("changed"));
+        assert_eq!(rows[1]["archived_as"], "ok@1");
+        assert_eq!(s.session_document_by_slug("s1","race").await.unwrap().unwrap().body,"later");
+        assert!(s.session_document_by_slug("s1","race@1").await.unwrap().is_none());
     }
 
     /// Feedback #58 / #77: a passage of an existing doc is corrected IN PLACE.

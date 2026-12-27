@@ -385,6 +385,7 @@ action-taking tools — that role boundary is enforced server-side, not by conve
 | `request_phase_advance(target, reason)` | Request a user-acknowledged phase advance before an irreversible step. |
 | `session_doc_write(slug, body \| content_path, phase?, mode?)` | Upsert a per-session scratch doc (replace or append); `phase` surfaces it in the IPAV tabs; `content_path` takes the body from a file. |
 | `session_doc_edit(slug, old_string, new_string, expect_occurrences?)` | Correct a passage of an existing session doc in place — exact old→new, the count asserted; the previous body is archived. |
+| `session_doc_archive(slugs)` | Put away 1–50 custom tabs you wrote last in this session. Each result names the readable archive or explains why the tab stayed open. |
 | `session_doc_search(query?, phase?, bodies?)` | List this session's scratch docs with their headings and the lines a query matches; with a `phase`, or `bodies: true`, their bodies within a 48 KB budget (a larger doc is listed with its size and headings). |
 | `session_doc_read(slug, heading?, lines?, grep?)` | Read a session doc by slug — whole, or one section, a line range, or the matching lines. |
 | `session_history(source?, record_id?, message_id?, before_id?, offset_bytes?, limit?)` | Read your own session's raw channel, the same without tool calls (`source: said`), or recorded human words under `read_channel`; bounded pages and long-body offsets, without advancing delivery cursors. |

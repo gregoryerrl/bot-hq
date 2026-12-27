@@ -7,6 +7,11 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Put away several document tabs at once.** A participant can archive up
+to 50 of its own custom documents in one call. Each result gives the
+archive name or explains why the tab stayed open. The text remains
+readable and a new document can reuse the original name.
+
 **Compaction snapshots show unfinished approved commands.** The snapshot
 distinguishes a scheduled command, a live run and an unconfirmed result.
 A worker's Pause and halt each show their own time.

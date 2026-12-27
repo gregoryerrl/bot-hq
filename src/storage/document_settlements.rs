@@ -88,6 +88,11 @@ impl Storage {
         Ok(())
     }
 
+    /// Renaming a document would break the user's restore receipt.
+    pub(super) async fn restorable_on(conn: &mut sqlx::SqliteConnection, id: i64) -> Result<bool> {
+        Ok(!receipts(conn, Some(&cutoff_days_ago(DAYS)), Some(id), None).await?.is_empty())
+    }
+
     /// The window's Put it back names the exact settlement it showed.
     pub(crate) async fn restore_settled_document(&self, id: i64, audit: i64) -> Result<(String, String)> {
         let mut tx = self.fenced_writer().await?;

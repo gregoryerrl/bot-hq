@@ -1539,6 +1539,55 @@ impl SignalingBridge {
             .await
     }
 
+    /// Each input has its own fenced transaction. A refusal or a write error
+    /// on one name leaves the following inputs eligible.
+    pub(crate) async fn archive_documents(&self, session: &str, writer: &str, slugs: &[&str]) -> Result<String> {
+        use serde_json::json;
+        let storage = self.storage.lock().await.clone().ok_or_else(|| anyhow::anyhow!("storage not configured"))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut rows = Vec::with_capacity(slugs.len());
+        for (index, &slug) in slugs.iter().enumerate() {
+            let result = if !seen.insert(slug) {
+                Err("duplicate slug in this request")
+            } else if is_archive_slug(slug) {
+                Err("already an archive")
+            } else if crate::storage::phase_doc_slug(slug).is_some() || slug.ends_with("-eyes")
+                || slug.starts_with("handoff-") || slug == "driver-log" {
+                Err("reserved document")
+            } else {
+                match storage.archive_candidate(session, slug).await {
+                    Err(_) => Err("document could not be read"),
+                    Ok(None) => Err("no such document in this session"),
+                    Ok(Some(doc)) if doc.phase.is_some() => Err("phase document"),
+                    Ok(Some(doc)) if writer.is_empty() || writer == USER_WRITER || doc.last_writer.as_deref() != Some(writer) =>
+                        Err("you were not the last writer"),
+                    Ok(Some(doc)) if doc.kind.as_deref() == Some(crate::storage::DOC_KIND_USER_ACTION) =>
+                        Err("still on the user's list, first use session_doc_edit with kind: \"none\""),
+                    Ok(Some(doc)) => {
+                        self.reached("before document archive");
+                        storage.archive_document_if_current(&doc, writer).await.unwrap_or(Err("archive write unconfirmed, read the document before retrying"))
+                    }
+                }
+            };
+            // Never shorten the lookup. For an oversized identifier, refer
+            // back to its position and give the exact suffix to append.
+            let mut row = json!({"index":index + 1});
+            let echo = serde_json::to_string(slug)?.len() <= 360;
+            if echo { row["slug"] = json!(slug); } else { row["slug_cut"] = json!(true); }
+            match result {
+                Ok(n) => {
+                    self.notify_doc_changed(session, Some(slug));
+                    row["version"] = json!(n);
+                    if echo { row["archived_as"] = json!(format!("{slug}@{n}")); }
+                    else { row["suffix"] = json!(format!("@{n}")); }
+                }
+                Err(reason) => row["reason"] = json!(reason),
+            }
+            rows.push(row.to_string());
+        }
+        Ok(format!("[{}]", rows.join(",\n")))
+    }
+
     /// Agent-callable: read one session doc by slug.
     pub async fn session_doc_read(
         &self,

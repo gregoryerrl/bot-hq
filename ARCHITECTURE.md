@@ -1379,7 +1379,7 @@ submodule tree). Surface:
   tools.
 - **Methods:** `initialize`, `ping`, `tools/list`, `tools/call`.
 
-**Internal tools (55)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
+**Internal tools (56)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
 for the documented list with descriptions): `ask_user_choice`,
 `mark_awaiting_user`, `peer_ack`, `pass_turn`, `say`, `halt`, `advance_phase` (a VOTE
 since D37 — see "The phase-advance vote"),
@@ -1387,7 +1387,7 @@ since D37 — see "The phase-advance vote"),
 `action_gate`, `read_gate` (group K: the reviewer's own path to a listed read), `prod_read` (group K: read-only Postgres SQL on the project's production database, parked with its SQL), `prod_read_configure` (Stage B: an agent proposes the `prod_read:` block's values, one approval card writes them), `gate_status`, `gate_history`, `check_commit_message`, `flag_finding` (alias `eyes_flag`),
 `disposition_finding`, `check_open_findings`, `get_finding`, `override_reviewer_block`,
 `approve_finding`, `close_session`, `list_my_pending_questions`, `withdraw_question`,
-`supersede_question`, `session_doc_write`, `session_doc_edit`, `session_doc_search`,
+`supersede_question`, `session_doc_write`, `session_doc_edit`, `session_doc_archive`, `session_doc_search`,
 `session_doc_read`, `session_history`, `tell_driver`, `app_control`, `send_session_message`, `session_message_status`, `cl_index_search`, `cl_retrieve`, `cl_stale_refs`,
 `cl_write_file`, `cl_edit_file`, `cl_register_read`, `cl_rescan`,
 `cl_folder_search`, `cl_register_folder_description`,
@@ -4156,6 +4156,15 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   `query`, the lines that match (`add_doc_glimpse`), and `bodies: false` lists
   the rows alone. A search without bodies counts as no read, and a replace names the archive it made (`previous_body`, feedback
   #246).
+  `session_doc_archive` accepts 1–50 slugs in the caller's session.
+  It renames each eligible custom document to its next numeric archive
+  under the writer lock, preserving prior versions even at the ordinary
+  replacement cap. A fresh write starts a new tab. A changed version,
+  a different or unknown last writer, a phase document or reserved name,
+  a FOR YOU mark or a settlement still restorable keeps the tab in place.
+  Each result gives the new name or a refusal in input order. Long names
+  use their 1-based input index and exact suffix. Successful moves emit
+  `doc_changed`.
   `session_doc_edit` corrects a passage in place with `cl_edit_file`'s
   contract (one shared `replace_exactly`). Agent edits and replacements
   check the row again inside the transaction that archives and writes it.

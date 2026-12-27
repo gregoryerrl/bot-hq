@@ -273,6 +273,45 @@ impl Storage {
             .rows_affected() > 0)
     }
 
+    /// Read the actual mark, including a settlement hidden from ordinary reads.
+    pub(crate) async fn archive_candidate(&self, session: &str, slug: &str) -> Result<Option<SessionDocument>> {
+        Ok(sqlx::query_as("SELECT * FROM session_documents WHERE session_id = ? AND slug = ?")
+            .bind(session).bind(slug).fetch_optional(self.pool()).await?)
+    }
+
+    /// Move the exact version inspected, leaving all prior versions alone.
+    /// This is an explicit archive, so even at the replacement cap do not
+    /// rotate an older version out to make room.
+    pub(crate) async fn archive_document_if_current(
+        &self, doc: &SessionDocument, writer: &str,
+    ) -> Result<std::result::Result<u64, &'static str>> {
+        let mut tx = self.fenced_writer().await?;
+        if doc.kind.as_deref().is_some_and(|k| k.starts_with("settled:"))
+            && Self::restorable_on(&mut tx, doc.id).await? {
+            return Ok(Err("the user can still restore this item for seven days"));
+        }
+        let prefix = format!("{}@", doc.slug);
+        let occupied: Vec<String> = sqlx::query_scalar(
+            "SELECT slug FROM session_documents WHERE session_id = ? AND instr(slug, ?) = 1"
+        ).bind(&doc.session_id).bind(&prefix).fetch_all(&mut *tx).await?;
+        let last = occupied.iter().filter_map(|s| {
+            let n = s.strip_prefix(&prefix)?;
+            (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse::<u64>().unwrap_or(u64::MAX))
+        }).max().unwrap_or(0);
+        let Some(next) = last.checked_add(1) else { return Ok(Err("archive version limit reached")); };
+        let changed = sqlx::query(
+            "UPDATE session_documents SET slug = ?, kind = NULL, dismissed_at = NULL \
+             WHERE id = ? AND session_id = ? AND slug = ? AND phase IS NULL AND last_writer = ? \
+             AND updated_at = ? AND body = ? AND kind IS ? AND (kind IS NULL OR kind GLOB 'settled:*')"
+        ).bind(format!("{prefix}{next}")).bind(doc.id).bind(&doc.session_id).bind(&doc.slug).bind(writer)
+            .bind(&doc.updated_at).bind(&doc.body).bind(doc.kind.as_deref()).execute(&mut *tx).await?;
+        if changed.rows_affected() != 1 {
+            return Ok(Err("document changed before archiving, read it again"));
+        }
+        tx.commit().await?;
+        Ok(Ok(next))
+    }
+
     /// Only replace the row the bridge checked. A concurrent append may
     /// change the body in the same millisecond without changing its author.
     /// Return None on conflict, before touching archives or action marks.
