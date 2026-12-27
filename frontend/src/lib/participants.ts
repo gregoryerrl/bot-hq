@@ -145,7 +145,7 @@ function participantRole(p: Pick<ParticipantView, "slug" | "role_display_name" |
 }
 
 /**
- * The `-N` a duplicate slug carries:`eyes-2` → `2`, `eyes` → `null`
+ * The `-N` a duplicate slug carries: `eyes-2` → `2`, `eyes` → `null`
  * (rc3 **D20**).
  *
  * **Two participants of one role rendered identically**, character for
