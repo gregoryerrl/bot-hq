@@ -1944,6 +1944,8 @@ impl Runner {
             if counted {
                 others.running += 1;
                 others.holders.push((other.task_number, sight.as_str()));
+            } else if !reconcile && sight == Sight::Gone {
+                others.gone.push(other.id);
             }
             if !in_a_place_of_its_own {
                 others.in_checkout.get_or_insert(other.task_number);

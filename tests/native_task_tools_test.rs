@@ -1032,6 +1032,10 @@ async fn the_task_list_counts_places_and_shortens_finished_gone_sessions() {
     assert_eq!(gone["places_taken"], 0, "{gone}");
     assert!(gone.get("running_now").is_none());
     assert_eq!(gone["tasks"][0], json!({"task":task,"number":1,"title":"Count this","status":"done","run":{"run":run}}));
+    sqlx::query("UPDATE runs SET attached = 1 WHERE id = ?").bind(run).execute(&db).await.unwrap();
+    let viewed = did(&w.tools, "tasks_list", json!({})).await;
+    assert_eq!(viewed["places_taken"], 0);
+    assert_eq!(viewed["tasks"], gone["tasks"], "an open view alone cannot start the finished run");
     assert_eq!(did(&w.tools, "task_read", json!({"task":task})).await["run"]["current"], true);
     sqlx::query("UPDATE runs SET set_going_at = 'unreadable' WHERE id = ?").bind(run).execute(&db).await.unwrap();
     assert_eq!(did(&w.tools, "tasks_list", json!({})).await["places_taken"], 1);
