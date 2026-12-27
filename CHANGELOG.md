@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Gates ask for absolute paths when a wrapper changes folders.** A file in the session folder can no longer stand in for a relative script or publication file used in the other folder. The check also applies to waiting cards.
+
 **SSH options no longer hide a remote push.** A port or jump host before a variable destination no longer prevents review of the literal command that follows.
 
 **Approval checks more script files for changes.** The reader follows input redirected to a group of commands and recognizes more interpreter options. It distinguishes an option value from the script that follows it.

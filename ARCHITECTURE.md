@@ -3906,8 +3906,12 @@ there (`outward_body::leading_folder`; a folder with `..` is not followed).
 Behind any other `cd` a relative body file is refused with the way out, for
 bot-hq would read a file of the same name in another folder. A `~/` path is known
 behind any `cd`, but not on a line that sets `HOME` (`sets_home`): the body file
-is refused, the script is not pinned. `source`, a function, an alias, `eval` and
-`env -C` are not seen.
+is refused, the script is not pinned. When `env -C`, `sudo -D` or their
+`--chdir` forms change the child's folder, a relative script or publication
+file requires an absolute path before parking or running a gate. An older
+card gets the same check before any file comparison. A subsequent command
+outside the wrapper keeps its own folder. A folder change hidden inside a
+sourced file, function, alias or dynamically assembled command can go unseen.
 
 ---
 

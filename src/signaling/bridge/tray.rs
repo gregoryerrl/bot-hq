@@ -2391,6 +2391,15 @@ impl SignalingBridge {
                 }
             });
         }
+        // A pre-existing approval cannot bind a same-named file in the
+        // session folder. Refuse before opening either bodies or scripts.
+        if let Some(reason) = super::outward_body::wrapper_path_refusal(command) {
+            self.refuse_approved_run(
+                session_id, choice_id, command, row.as_ref(), body, reason, reason,
+                "approved but NOT RUN: relative file under a directory-changing wrapper",
+            ).await;
+            return GateRunOutcome::Refused;
+        }
         // Feedback #22: the review covered the body FILES as they were when
         // this parked; an edit since then would publish content nobody read.
         // Re-hash and refuse on any change or a missing file (0084). A row

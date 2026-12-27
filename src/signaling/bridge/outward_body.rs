@@ -548,24 +548,104 @@ fn skips_to_command(words: &[Word]) -> usize {
         // (`time -p` and `command -p` are booleans; `sudo -p PROMPT` and
         // `exec -a NAME` take values) — one shared list would swallow the
         // command word as a flag value (EYES 7cc26d55).
-        let value_flags: Option<&[&str]> = match t {
-            "command" | "builtin" | "nohup" | "time" => Some(&[]),
-            "exec" => Some(&["-a"]),
-            "env" => Some(&["-u", "-C", "-S"]),
-            "sudo" => Some(&["-u", "-g", "-p", "-C", "-D", "-h", "-r", "-t", "-U", "-T"]),
-            _ => None,
-        };
-        if let Some(value_flags) = value_flags {
+        let tool = basename(t);
+        if matches!(tool, "command" | "builtin" | "nohup" | "time" | "exec" | "env" | "sudo") {
             i += 1;
             while i < own.len() && words[own[i]].text.starts_with('-') {
-                let takes_value = value_flags.contains(&words[own[i]].text.as_str());
-                i += if takes_value { 2 } else { 1 };
+                let option = &words[own[i]].text;
+                i += 1 + usize::from(wrapper_option(tool, option).0);
+                if option == "--" { break; }
             }
             continue;
         }
         break;
     }
     own.get(i).copied().unwrap_or(words.len())
+}
+
+/// Whether a wrapper option consumes another word and whether it changes
+/// the child's directory. Stop at the first letter that takes a value:
+/// later letters are data, even when they resemble another option.
+fn wrapper_option(tool: &str, option: &str) -> (bool, bool) {
+    if !matches!(tool, "env" | "sudo") {
+        return (tool == "exec" && option == "-a", false);
+    }
+    if let Some(long) = option.strip_prefix("--") {
+        let key = long.split('=').next().unwrap_or("");
+        let value = key == "chdir" || match tool {
+            "env" => matches!(key, "unset" | "argv0" | "split-string"),
+            _ => matches!(key, "user" | "group" | "prompt" | "close-from" | "host" | "role" | "type" | "other-user" | "command-timeout"),
+        };
+        return (value && !long.contains('='), key == "chdir");
+    }
+    let (values, directory) = if tool == "env" { ("uCSa", 'C') } else { ("ugpCDhrtUT", 'D') };
+    for (index, letter) in option.char_indices().skip(1) {
+        if values.contains(letter) {
+            return (index + 1 == option.len(), letter == directory);
+        }
+    }
+    (false, false)
+}
+
+/// Only inspect wrapper options before the program, never its arguments.
+fn changes_directory(prefix: &[String]) -> bool {
+    let mut at = 0;
+    while let Some(word) = prefix.get(at) {
+        at += 1;
+        let tool = basename(word);
+        if GATE_DATA_TOOLS.contains(&tool) || READ_ONLY_TOOLS.contains(&tool) { break; }
+        if !matches!(tool, "env" | "sudo" | "exec") { continue; }
+        while let Some(option) = prefix.get(at).filter(|s| s.starts_with('-')) {
+            let (value, changes) = wrapper_option(tool, option);
+            if changes { return true; }
+            at += 1 + usize::from(value);
+            if option == "--" { break; }
+        }
+    }
+    false
+}
+
+impl Cmd {
+    fn in_wrapper_directory(&self) -> bool {
+        changes_directory(&self.prefix) || self.around.iter().any(|outer| changes_directory(&outer.words))
+    }
+
+    fn scripts(&self) -> Vec<String> {
+        let mut files = Vec::new();
+        let tool = self.tool.as_str();
+        if SHELLS.contains(&tool) || SCRIPT_RUNNERS.contains(&tool) {
+            let args = own_words(&self.args);
+            files = script_files(tool, &args, &self.input);
+            if args.len() != self.words.len() {
+                files.extend(script_files(tool, &self.words, &self.input));
+            }
+        } else if matches!(tool, "source" | ".") {
+            if let Some(w) = self.words.first().filter(|w| !w.dynamic) {
+                files.push(w.text.clone());
+            }
+        }
+        // The top-level path scan sees the wrapper, not its child.
+        if self.behind.is_empty() && self.program.contains('/') && self.in_wrapper_directory() {
+            files.push(self.program.clone());
+        }
+        files
+    }
+}
+
+/// Refuse before consulting a same-named local file. A wrapper affects
+/// only its child, not a later independent command in the parent shell.
+pub(super) fn wrapper_path_refusal(command: &str) -> Option<&'static str> {
+    for c in simple_commands(command, 0) {
+        if !c.in_wrapper_directory() { continue; }
+        let mut bodies = OutwardBodies::default();
+        if matches!(c.tool.as_str(), "gh" | "curl") {
+            let _ = extract_one(&c.tool, &c.words, &mut bodies);
+        }
+        if bodies.files.iter().chain(c.scripts().iter()).any(|p| !is_fixed_path(p)) {
+            return Some("NOT RUN: a wrapper changes the working directory. Give the body file or script by its absolute path.");
+        }
+    }
+    None
 }
 
 /// The basename of a command word: `/opt/homebrew/bin/gh` → `gh`.
@@ -1236,7 +1316,8 @@ pub(crate) fn body_files_out_of_reach(command: &str) -> Vec<String> {
     for (index, c) in simple_commands(command.trim_start(), 0).iter().enumerate() {
         match c.tool.as_str() {
             "cd" | "pushd" => standing = standing.after_cd(index, leading),
-            "gh" | "curl" if standing == Standing::Unknown || !own_home => {
+            "gh" | "curl" if standing == Standing::Unknown || !own_home || c.in_wrapper_directory() => {
+                let standing = if c.in_wrapper_directory() { Standing::Unknown } else { standing };
                 // A form the extractor refuses is refused by its own caller.
                 let mut bodies = OutwardBodies::default();
                 let _ = extract_one(&c.tool, &c.words, &mut bodies);
@@ -1302,20 +1383,10 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
             standing = standing.after_cd(index, leading);
             continue;
         }
-        let args = own_words(&c.args);
-        let tool = c.tool.as_str();
-        if SHELLS.contains(&tool) || SCRIPT_RUNNERS.contains(&tool) {
-            let more = (args.len() != c.words.len()).then(|| script_files(tool, &c.words, &c.input));
-            for path in script_files(tool, &args, &c.input).into_iter().chain(more.into_iter().flatten()) {
-                if looks_like_file(&path) {
-                    note(standing, &path);
-                }
-            }
-        } else if tool == "source" || tool == "." {
-            if let Some(w) = c.words.first() {
-                if !w.dynamic && looks_like_file(&w.text) {
-                    note(standing, &w.text);
-                }
+        let child = if c.in_wrapper_directory() { Standing::Unknown } else { standing };
+        for path in c.scripts() {
+            if looks_like_file(&path) || child == Standing::Unknown && c.in_wrapper_directory() {
+                note(child, &path);
             }
         }
     }
@@ -2901,6 +2972,28 @@ pub(crate) fn replaces_a_body(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapper_directory_applies_only_to_its_child() {
+        for prefix in ["env -C sub", "env -Csub", "env --chdir=sub", "/usr/bin/env --chdir sub",
+            "sudo -D sub", "sudo -Dsub", "sudo --chdir=sub", "/usr/bin/sudo --chdir sub"] {
+            let publish = format!("{prefix} gh issue comment 5 --body-file note.md");
+            assert_eq!(body_files_out_of_reach(&publish), ["note.md"], "{prefix}");
+            for program in ["sh task.sh", "python3 task.sh", "./task.sh", "sh -c 'sh task.sh'"] {
+                let line = format!("{prefix} {program}");
+                let (pinned, unknown) = executed_scripts_split(&line);
+                assert!(!pinned.iter().any(|p| p.ends_with("task.sh")) && unknown.iter().any(|p| p.ends_with("task.sh")), "{line}: {pinned:?} {unknown:?}");
+            }
+            assert!(executed_scripts_split(&format!("{prefix} sh /fixed/task.sh")).0.contains(&"/fixed/task.sh".to_string()));
+            assert!(body_files_out_of_reach(&format!("{prefix} gh issue comment 5 --body-file /fixed/note.md")).is_empty());
+            assert!(executed_scripts_split(&format!("{prefix} true; sh task.sh")).0.contains(&"task.sh".to_string()));
+        }
+        assert_eq!(body_files_out_of_reach("env -C sub -S 'gh issue comment 5 --body-file note.md'"), ["note.md"]);
+        assert_eq!(executed_scripts_split("env -C sub -S 'bash task.sh'").1, ["task.sh"]);
+        for c in ["echo env -C sub; sh task.sh", "env -u NAME sh task.sh -C sub", "sudo -C 4 sh task.sh", "env -u '-C' sh task.sh"] {
+            assert_eq!(executed_scripts_split(c).0, ["task.sh"], "{c}");
+        }
+    }
 
     #[test]
     fn grouped_here_strings_match_direct_shell_input() {

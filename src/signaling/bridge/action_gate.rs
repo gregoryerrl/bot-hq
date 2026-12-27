@@ -338,6 +338,9 @@ impl SignalingBridge {
         approve_after: Option<&str>,
         run_timeout_secs: Option<u64>,
     ) -> Result<AutoPublishPreparation> {
+        if let Some(reason) = super::outward_body::wrapper_path_refusal(command) {
+            anyhow::bail!("{reason}");
+        }
         let roster_control = self.participant_control_lock(session_id).await;
         let _roster_control = roster_control.lock().await;
         let lock = self.gate_preparation_lock(session_id, command).await;
@@ -562,6 +565,9 @@ impl SignalingBridge {
         // parked gates answerable even if the issuer is no longer running.
         let direct = self.direct_command_context(&session_id,&agent,proof).await;
         let command = req.command.clone();
+        if let Some(reason) = super::outward_body::wrapper_path_refusal(&command) {
+            anyhow::bail!("{reason}");
+        }
         let approve_after = req.approve_after.clone();
         // A card for the user alone is one the asker wants approved.
         let require_approval = req.require_approval || req.user_only_reason.is_some();
@@ -1118,6 +1124,9 @@ impl SignalingBridge {
         &self, session_id: &str, agent: &str, command: &str, approve_after: Option<&str>,
         reviewer_read: bool, prod_read_card: Option<&str>, window: Option<&RunWindow>, intent: ReviewIntent,
     ) -> Result<ParkOutcome> {
+        if let Some(reason) = super::outward_body::wrapper_path_refusal(command) {
+            anyhow::bail!("{reason}");
+        }
         self.refuse_without_repo(session_id, command).await?;
         let explicit = intent != ReviewIntent::Routine;
         let named = self.reader_named(session_id, agent, command, approve_after).await?;
@@ -2038,7 +2047,13 @@ impl SignalingBridge {
     /// most.
     async fn read_body_files_until(&self, session_id: &str, command: &str, most: u64, ends: impl Fn(&std::result::Result<Vec<u8>, String>) -> bool) -> Vec<BodyFile> {
         let mut read = Vec::new();
+        // Pending cards can predate the wrapper check at park time.
+        let refusal = super::outward_body::wrapper_path_refusal(command);
         for path in super::outward_body::extract(command).unwrap_or_default().files {
+            if let Some(reason) = refusal {
+                read.push((path, Err(reason.into())));
+                break;
+            }
             let resolved = self.resolve_body_path(session_id, command, &path).await;
             let bytes = read_regular_file(&resolved, most);
             let last = ends(&bytes);
@@ -3026,6 +3041,9 @@ impl SignalingBridge {
         command: &str,
         named: Option<&str>,
     ) -> Result<OutwardReview> {
+        if let Some(reason) = super::outward_body::wrapper_path_refusal(command) {
+            return Ok(OutwardReview::Refuse(reason.into()));
+        }
         if !outward_command(command) {
             return Ok(OutwardReview::Proceed(None));
         }
@@ -5791,6 +5809,40 @@ mod tests {
         assert_eq!(recorded, Some(now.clone()));
         std::fs::write(elsewhere.path().join("note.md"), "Edited after the read.").unwrap();
         assert_ne!(bridge.body_files_digest("s1", &command).await.unwrap().unwrap(), now);
+    }
+
+    #[tokio::test]
+    async fn wrapper_directory_refuses_relative_inputs_before_parking_or_reading() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        std::fs::write(repo.path().join("note.md"), "decoy").unwrap();
+        std::fs::write(repo.path().join("task.sh"), "echo decoy").unwrap();
+        let publish = "env -C sub -S 'gh issue comment 5 --body-file note.md'";
+        for command in [publish, "sudo -D sub bash task.sh", "env -C sub ./task.sh"] {
+            let err = bridge.park_gated_command("s1", "hands", command).await.unwrap_err();
+            assert!(err.to_string().contains("absolute path"), "{command}: {err}");
+        }
+        assert!(storage.pending_gate_ids("s1").await.unwrap().is_empty());
+        assert!(matches!(bridge.body_files_snapshot("s1", publish).await, Some(Err(_))));
+        assert!(matches!(bridge.outward_review_check("s1", "hands", publish, None).await.unwrap(),
+            OutwardReview::Refuse(reason) if reason.contains("absolute path")));
+    }
+
+    #[tokio::test]
+    async fn wrapper_directory_refuses_an_old_script_card_at_approval() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        let command = "env -C sub sh task.sh";
+        std::fs::create_dir_all(repo.path().join("sub")).unwrap();
+        std::fs::write(repo.path().join("sub/task.sh"), "echo harmless").unwrap();
+        storage.insert_tray_entry("s1", "legacy", "hands", crate::storage::QuestionKind::Approval,
+            "fixture", Some(&["Approve".into(),"Reject".into()]), None, Some(command)).await.unwrap();
+        bridge.resolve_choice("legacy", "Approve".into()).await.unwrap();
+        let row = storage.get_tray_entry("legacy").await.unwrap().unwrap();
+        assert!(row.run_refusal.as_deref().is_some_and(|s| s.contains("absolute path")), "{:?}", row.run_refusal);
+        assert!(row.exit_code.is_none());
     }
 
     /// Behind any other `cd` a relative body file is refused with the way out,
