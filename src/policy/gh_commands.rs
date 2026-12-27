@@ -80,10 +80,37 @@ pub(crate) fn standalone_help(command: &str) -> bool {
     match words.as_slice() {
         ["gh", "help" | "--help"] => true,
         ["gh", "help", noun] | ["gh", noun, "--help"] => builtin(noun),
-        ["gh", "help", noun, verb] | ["gh", noun, verb, "--help"] => {
-            builtin(noun) && verb.starts_with(|c: char| c.is_ascii_lowercase())
-                && verb.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
-        }
+        // A two-word alias can begin with a built-in noun. Only known
+        // pairs qualify (https://cli.github.com/manual/gh_alias_set).
+        ["gh", "help", noun, verb] | ["gh", noun, verb, "--help"] => matches!((*noun, *verb),
+            ("pr", "checkout" | "checks" | "close" | "comment" | "create" | "diff" | "edit" | "list" | "lock"
+                | "merge" | "ready" | "reopen" | "revert" | "review" | "status" | "unlock" | "update-branch" | "view")
+            | ("issue", "close" | "comment" | "create" | "delete" | "develop" | "edit" | "list" | "lock" | "pin"
+                | "reopen" | "status" | "transfer" | "unlock" | "unpin" | "view")
+            | ("repo", "archive" | "clone" | "create" | "delete" | "edit" | "fork" | "list" | "rename" | "set-default"
+                | "sync" | "unarchive" | "view")
+            | ("release", "create" | "delete" | "delete-asset" | "download" | "edit" | "list" | "upload" | "view")
+            | ("workflow", "disable" | "enable" | "list" | "run" | "view")
+            | ("run", "cancel" | "delete" | "download" | "list" | "rerun" | "view" | "watch")
+            | ("search", "code" | "commits" | "issues" | "prs" | "repos")
+            | ("auth", "login" | "logout" | "refresh" | "setup-git" | "status" | "switch" | "token")
+            | ("alias", "delete" | "import" | "list" | "set")
+            | ("cache", "delete" | "list")
+            | ("config", "clear-cache" | "get" | "list" | "set")
+            | ("extension", "browse" | "create" | "exec" | "install" | "list" | "remove" | "search" | "upgrade")
+            | ("gist", "clone" | "create" | "delete" | "edit" | "list" | "rename" | "view")
+            | ("gpg-key" | "ssh-key", "add" | "delete" | "list")
+            | ("label", "clone" | "create" | "delete" | "edit" | "list")
+            | ("org", "list")
+            | ("ruleset", "check" | "list" | "view")
+            | ("secret" | "variable", "delete" | "list" | "set")
+            | ("variable", "get")
+            | ("codespace", "code" | "cp" | "create" | "delete" | "edit" | "jupyter" | "list" | "logs" | "ports"
+                | "rebuild" | "ssh" | "stop" | "view")
+            | ("project", "close" | "copy" | "create" | "delete" | "edit" | "field-create" | "field-delete"
+                | "field-list" | "item-add" | "item-archive" | "item-create" | "item-delete" | "item-edit"
+                | "item-list" | "link" | "list" | "mark-template" | "unlink" | "view")
+        ),
         _ => false,
     }
 }
@@ -259,6 +286,7 @@ mod tests {
             "gh pr create --help && gh pr ready 5", "echo text | gh help pr create",
             "gh pr ready --help >out", "gh help pr\ncreate", "gh pr ready --help; echo x",
             "gh extension-name --help", "gh pr $cmd --help", "xargs gh pr ready --help",
+            "gh issue mine --help", "gh help pr publish", "gh pr deploy --help",
         ] {
             assert!(is_outward(command), "{command}");
             assert_eq!(tool_gate::match_keyword("Bash", command, &[]), Some(GateMode::Gate), "{command}");
