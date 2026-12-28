@@ -960,6 +960,13 @@ async fn the_task_makes_a_damaged_file_again_and_follows() {
     f.row("s1", "participant", "text", "lion").await;
     f.doc("s1", "plan", "giraffe").await;
     assert!(found("lion").await && found("giraffe").await);
+    // Searches can see both rows before the indexer publishes Complete.
+    for _ in 0..400 {
+        if index.state() == State::Complete {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert_eq!(index.state(), State::Complete);
     task.abort();
 }
