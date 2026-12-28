@@ -217,6 +217,34 @@ const openJournal = async () =>
   fireEvent.click(await main().findByRole("button", { name: "Show what happened, row by row" }));
 
 describe("Day", () => {
+  it("releases Put Back after its own refresh while another session keeps writing", async () => {
+    const row = { ...doc(4, "posted"), audit_id: 37, source_slug: "lead", source_session: "sample",
+      at: new Date().toISOString(), expires_at: new Date(Date.now() + 60000).toISOString() };
+    const remaining = { ...row, id: 5, slug: "another", audit_id: 38 };
+    taken = [row, remaining];
+    renderDay();
+    fireEvent.click(await main().findByRole("button", { name: "Taken off · 2" }));
+    const original = mockInvoke.getMockImplementation()!;
+    let pass = 0;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd !== "list_settled_documents") return original(cmd, args);
+      if (++pass === 1) fire("session:doc_changed", { session_id: "elsewhere" });
+      else await pending;
+      return [remaining];
+    });
+    trusted = true;
+    fireEvent.click(main().getByRole("button", { name: "Put it back: posted" }));
+    try {
+      await waitFor(() => expect(pass).toBe(2));
+      await waitFor(() => expect(main().getByRole("button", { name: "Put it back: another" })).toBeEnabled(),
+        { timeout: 700 });
+    } finally {
+      release();
+    }
+  });
+
   it("keeps settlements apart from Done and requires an aimed human press to put one back", async () => {
     const row = { ...doc(4, "posted"), audit_id: 37, source_session: "s-drv", source_slug: "lead",
       why: "already sent.", at: new Date().toISOString(), expires_at: new Date(Date.now() + 60000).toISOString() };

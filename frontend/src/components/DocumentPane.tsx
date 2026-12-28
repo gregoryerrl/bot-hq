@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useSessionDocument, useSessionDocuments } from "../hooks/useSessionDocuments";
+import { refreshDocuments, useSessionDocument, useSessionDocuments } from "../hooks/useSessionDocuments";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery, errorMessage } from "../hooks/useInvoke";
 import { PhasePillRow, type Phase } from "./PhasePill";
@@ -186,8 +186,7 @@ export const DocumentPane = memo(function DocumentPane({
   // text is shown inline. The backend emits `session:doc_changed` on every
   // write, and the query is invalidated here too so the pane moves at once.
   const queryClient = useQueryClient();
-  const refreshDocs = () =>
-    queryClient.invalidateQueries({ queryKey: ["session_doc_list", { sessionId }] });
+  const refreshDocs = () => refreshDocuments(queryClient, sessionId);
   const [creating, setCreating] = useState(false);
   const [newSlug, setNewSlug] = useState("");
   const [docError, setDocError] = useState<string | null>(null);

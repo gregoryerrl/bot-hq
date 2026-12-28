@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import { refreshDocuments } from "../hooks/useSessionDocuments";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { SettledDocument } from "../lib/bindings";
 import { driverWords } from "../lib/cardNotes";
@@ -43,8 +44,7 @@ export function TakenOff({ rows, above, openDoc, titleOf, onLayout }: {
   const { isLoadingError } = useTauriQuery<SettledDocument[]>(SETTLED, {}, { enabled: false });
   const put = useMutation({
     mutationFn: (row: SettledDocument) => invoke("put_document_back", { id: row.id, auditId: row.audit_id }),
-    onSettled: () => Promise.all([SETTLED, "list_action_items", "session_doc_list"]
-      .map((key) => client.invalidateQueries({ queryKey: [key] }))),
+    onSettled: (_data, _error, row) => refreshDocuments(client, row.session_id),
   });
   const layout = JSON.stringify([expanded, isLoadingError, put.isError,
     ...rows.map((r) => [r.audit_id, titleOf?.(r.session_id), titleOf?.(r.source_session)])]);

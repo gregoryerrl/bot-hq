@@ -7,8 +7,11 @@ import { inTurn } from "./lib/staging";
 import { MemoryRouter } from "react-router-dom";
 import { MessageBox } from "./relay/MessageBox";
 import { Providers } from "./Providers";
+import { useSessionDocuments } from "./hooks/useSessionDocuments";
+import { useTauriQuery } from "./hooks/useInvoke";
 import { useSessionComposer } from "./hooks/useSessionComposer";
 import { ChatInput } from "./components/ChatInput";
+import { DocumentPane } from "./components/DocumentPane";
 import { useActivityStore } from "./stores/activity";
 import { useHealthStore } from "./stores/health";
 import { slotKey } from "./lib/participants";
@@ -92,6 +95,103 @@ describe("Providers — the slot-shaped runtime wire", () => {
       bySession: {},
       attentionBySession: {},
     });
+  });
+
+  it("combines the local Save and its event without refetching another session", async () => {
+    let doc = { id: 1, session_id: "sample", slug: "note", phase: null, kind: null, body: "first",
+      created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" };
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "session_doc_save") {
+        doc = { ...doc, body: "second" };
+        emit("session:doc_changed", { session_id: doc.session_id });
+        return null;
+      }
+      if (cmd === "session_doc_list" && (args as { sessionId: string }).sessionId === doc.session_id) {
+        const { body, ...meta } = doc;
+        return [{ ...meta, bytes: body.length }];
+      }
+      return cmd === "session_doc_read" ? doc : [];
+    });
+    function Other() { useSessionDocuments("other"); return null; }
+    const view = render(<Providers><Other /><DocumentPane sessionId="sample" openDoc="note" /></Providers>);
+    fireEvent.click(await view.findByRole("button", { name: "Edit" }));
+    fireEvent.change(view.getByRole("textbox"), { target: { value: "second" } });
+    mockInvoke.mockClear();
+    fireEvent.click(view.getByRole("button", { name: "Save" }));
+    await view.findByText("second", { selector: "p" });
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "session_doc_list")).toEqual([
+      ["session_doc_list", { sessionId: "sample" }],
+    ]);
+  });
+
+  it("coalesces document changes by session and refreshes both global lists once", async () => {
+    function Lists() {
+      useSessionDocuments("one");
+      useSessionDocuments("two");
+      useTauriQuery("list_action_items", { done: true });
+      useTauriQuery("list_settled_documents");
+      return null;
+    }
+    const view = render(<Providers><Lists /></Providers>);
+    await waitFor(() => expect(handlers.has("session:doc_changed")).toBe(true));
+    mockInvoke.mockClear();
+    for (let i = 0; i < 4; i++) emit("session:doc_changed", { session_id: "one" });
+    await waitFor(() => expect(mockInvoke.mock.calls.filter(([cmd]) =>
+      ["session_doc_list", "list_action_items", "list_settled_documents"].includes(cmd))).toHaveLength(3));
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "session_doc_list")).toEqual([
+      ["session_doc_list", { sessionId: "one" }],
+    ]);
+    for (const key of ["list_action_items", "list_settled_documents"]) {
+      expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === key)).toHaveLength(1);
+    }
+    mockInvoke.mockClear();
+    emit("session:doc_changed", { session_id: "two" });
+    view.unmount();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(mockInvoke).not.toHaveBeenCalledWith("session_doc_list", expect.anything());
+  });
+
+  it.each(["session:doc_changed", "session:resync"])("keeps a lone %s during the first document read", async (event) => {
+    let finish!: (rows: unknown[]) => void;
+    const earlier = new Promise<unknown[]>((resolve) => { finish = resolve; });
+    let calls = 0;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd !== "session_doc_list") return [];
+      return ++calls === 1 ? earlier : [{ slug: "current" }];
+    });
+    function List() {
+      return <p>{useSessionDocuments("sample").data?.[0]?.slug}</p>;
+    }
+    const view = render(<Providers><List /></Providers>);
+    await waitFor(() => expect(calls).toBe(1));
+    emit(event, { session_id: "sample" });
+    await waitFor(() => expect(calls).toBe(2), { timeout: 600 });
+    await act(async () => finish([{ slug: "stale" }]));
+    expect(await view.findByText("current")).toBeInTheDocument();
+    expect(calls).toBe(2);
+  });
+
+  it("queues one trailing list read when another burst arrives mid-refresh", async () => {
+    let finish!: (rows: unknown[]) => void;
+    const slow = new Promise<unknown[]>((resolve) => { finish = resolve; });
+    let calls = 0;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd !== "session_doc_list") return [];
+      return ++calls === 2 ? slow : [{ slug: String(calls) }];
+    });
+    function List() {
+      return <p>{useSessionDocuments("sample").data?.[0]?.slug}</p>;
+    }
+    const view = render(<Providers><List /></Providers>);
+    await view.findByText("1");
+    const change = () => emit("session:doc_changed", { session_id: "sample" });
+    change();
+    await waitFor(() => expect(calls).toBe(2));
+    change();
+    change();
+    await act(async () => finish([{ slug: "2" }]));
+    await waitFor(() => expect(calls).toBe(3), { timeout: 600 });
+    expect(await view.findByText("3")).toBeInTheDocument();
   });
 
   it("refreshes a changed roster and clears only the replaced agent's meter", async () => {

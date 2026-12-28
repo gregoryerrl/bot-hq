@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { clearDocumentRefreshes, refreshDocuments } from "./hooks/useSessionDocuments";
 import { useTauriEvent } from "./hooks/useTauriEvent";
 import { draftKeyFor, draftFilesKeyFor } from "./components/ChatInput";
 import { useHealthStore, type AgentHealth } from "./stores/health";
@@ -301,7 +302,10 @@ function GlobalEventSync() {
     invalidate([...TRAY_KEYS, ...FINDINGS_KEYS]);
   }, [invalidate]);
   const onPhase = useCallback(() => invalidate(PHASE_KEYS), [invalidate]);
-  const onDoc = useCallback(() => invalidate(DOC_KEYS), [invalidate]);
+  useEffect(() => () => clearDocumentRefreshes(queryClient), [queryClient]);
+  const onDoc = useCallback((p: { session_id: string }) => {
+    if (p.session_id) void refreshDocuments(queryClient, p.session_id);
+  }, [queryClient]);
   // #199: the session's Pause is now in its record; the bar may have read
   // "no row" when it heard the session pause (hooks/useStoredPause.ts).
   const onPauseStored = useCallback(
@@ -441,7 +445,8 @@ function GlobalEventSync() {
     // The lost broadcast may have replaced a runtime. There is no live-meter
     // readback endpoint: forget uncertain readings until the new pump reports.
     useContextStore.setState({ bySession: {} });
-    invalidate(RESYNC_KEYS.filter((key) => key !== "get_staged_response"));
+    void refreshDocuments(queryClient);
+    invalidate(RESYNC_KEYS.filter((key) => key !== "get_staged_response" && !DOC_KEYS.some((doc) => key === doc)));
     void queryClient.invalidateQueries({
       queryKey: ["get_staged_response"],
       predicate: (q) => {
