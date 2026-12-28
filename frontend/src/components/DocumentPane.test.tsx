@@ -905,6 +905,28 @@ describe("custom document tabs", () => {
     expect(button).toBeEnabled();
   });
 
+  it("keeps Delete enabled in place after a failed list refresh with matching cached rows", async () => {
+    const { qc } = renderDocs();
+    fireEvent.click(await screen.findByRole("tab", { name: "tasks.md" }));
+    const button = await screen.findByRole("button", { name: "Delete tasks.md" });
+    const key = ["session_doc_list", { sessionId: "s1" }];
+    const cached = qc.getQueryData(key);
+    expect(cached).toEqual(summaries(docs));
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "session_doc_list") throw new Error("List unavailable");
+      return reply(docs, cmd, args);
+    });
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: key });
+      // Let the pane observe the failed refresh before checking the control.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(qc.getQueryState(key)?.status).toBe("error");
+    expect(qc.getQueryData(key)).toBe(cached);
+    expect(screen.getByRole("button", { name: "Delete tasks.md" })).toBe(button);
+    expect(button).toBeEnabled();
+  });
+
   it("disables Delete in place during a text refresh, on failure and until the list catches up", async () => {
     const { qc } = renderDocs();
     fireEvent.click(await screen.findByRole("tab", { name: "tasks.md" }));

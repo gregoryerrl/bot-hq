@@ -519,7 +519,7 @@ export const DocumentPane = memo(function DocumentPane({
                 ? null : previous;
             })}
             onSave={(body) => saveDoc(customDoc.slug, body)}
-            onDelete={docsRead ? setDeleteTarget : undefined}
+            onDelete={setDeleteTarget}
           />
         ) : (
           <>
