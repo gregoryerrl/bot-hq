@@ -186,26 +186,37 @@ pub(crate) enum AppControlRequest {
 }
 
 impl AppControlRequest {
+    /// The MCP schema offers why on every action. Discard it only for
+    /// actions with no reason field, leaving typed payloads and every
+    /// other field to the same strict decoder.
+    pub(crate) fn from_arguments(mut args: Value) -> serde_json::Result<Self> {
+        if let Value::Object(fields) = &mut args {
+            if matches!(fields.get("action").and_then(Value::as_str),
+                Some("help" | "machine_state" | "sessions" | "session" | "action_items" | "history"
+                    | "document" | "halt" | "tray" | "choice" | "audit" | "message_status"
+                    | "cancel_participant_change" | "events" | "watch" | "watches" | "unwatch"
+                    | "inbox" | "ack" | "since" | "restart_status" | "restart_cancel"))
+                && fields.get("why").is_some_and(Value::is_string)
+            {
+                fields.remove("why");
+            }
+        }
+        serde_json::from_value(args)
+    }
+
     /// The target and excerpt come only from fields appropriate to the
     /// operation. In particular, terminal input never goes in a log.
-    fn reason(&self) -> Result<Option<(&str, &str, &str)>> {
+    fn reason(&self) -> Option<(&str, &str, &str)> {
         let (why, scope, text) = match self {
             Self::Create { why, title, .. } => (why, "", title.as_str()),
             Self::Send { why, text, .. } | Self::Note { why, text, .. } => (why, "", text.as_str()),
             Self::Hold { why, reason, .. } => (why, "", reason.as_str()),
             Self::Start { why, .. } | Self::Resume { why, .. } | Self::Pause { why, .. }
             | Self::Close { why, .. } | Self::Reopen { why, .. } | Self::ChangeParticipant { why, .. } => (why, "", ""),
-            Self::Restart(o) => {
-                anyhow::ensure!(o.why.is_none() || !o.dry_run, "why is for a restart, not a dry run");
-                (&o.why, "host", o.branch.as_str())
-            }
-            Self::Admin { why, request } => {
-                anyhow::ensure!(why.is_none() || request.identity().2, "why is for an admin change");
-                // The audit identifies the resource. Never excerpt configuration values.
-                (why, "configuration", "")
-            }
-            Self::Native { why, request } => {
-                anyhow::ensure!(why.is_none() || super::native_control::changes(request), "why is for a native change");
+            Self::Restart(o) if !o.dry_run => (&o.why, "host", o.branch.as_str()),
+            // The audit identifies the resource. Never excerpt configuration values.
+            Self::Admin { why, request } if request.identity().2 => (why, "configuration", ""),
+            Self::Native { why, request } if super::native_control::changes(request) => {
                 let text = match request["operation"].as_str() {
                     Some("task_follow_up") => request["text"].as_str(),
                     Some("task_write") => request["title"].as_str(),
@@ -213,9 +224,9 @@ impl AppControlRequest {
                 };
                 (why, request["project"].as_str().unwrap_or("planner"), text.unwrap_or_default())
             }
-            _ => return Ok(None),
+            _ => return None,
         };
-        Ok(why.as_deref().map(|why| (why, scope, text)))
+        why.as_deref().map(|why| (why, scope, text))
     }
 
     fn identity(&self) -> (&'static str, Option<&str>) {
@@ -569,7 +580,7 @@ impl SignalingBridge {
             sqlx::query_scalar::<_, i64>("SELECT id FROM session_documents WHERE session_id = ? AND slug = ?")
                 .bind(session_id).bind(slug).fetch_optional(storage.pool()).await?
         } else { None };
-        let reason = request.reason()?;
+        let reason = request.reason();
         let audit = storage
             .start_control_audit(&actor, target.as_deref(), operation)
             .await?;
@@ -1423,6 +1434,20 @@ impl SignalingBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_changes_record_a_native_or_restart_reason() {
+        for (mut args, field, change) in [
+            (json!({"action":"native","request":{"operation":"tasks_list","project":"bench"},"why":"ready"}), "/request/operation", json!("task_start")),
+            (json!({"action":"restart","commit":"abc","branch":"candidate","review":"ok","dry_run":true,"why":"ready"}), "/dry_run", json!(false)),
+        ] {
+            let read: AppControlRequest = serde_json::from_value(args.clone()).unwrap();
+            assert!(read.reason().is_none());
+            *args.pointer_mut(field).unwrap() = change;
+            let write: AppControlRequest = serde_json::from_value(args).unwrap();
+            assert_eq!(write.reason().unwrap().0, "ready");
+        }
+    }
 
     /// EYES `36985429`: every way the actor record can be missing or bad
     /// keeps the decider unknown; only a NULL actor read back from an

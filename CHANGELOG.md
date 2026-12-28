@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Drivers can include a reason on any request.** A top-level `why` no
+longer causes reads, watches or restart previews to fail. Actions that
+already record reasons still do. Other actions ignore them.
+
 **A CI watch can explicitly wait for the whole run to end.** With no job
 named, `until: ended` works like leaving `until` out, even on a retry.
 Only `until: started` needs a job.

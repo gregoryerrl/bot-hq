@@ -1015,6 +1015,17 @@ async fn driver_admin_log_is_uncertain_after_a_file_change_with_a_failed_record(
 }
 
 #[tokio::test]
+async fn driver_session_read_ignores_why() {
+    use serde_json::json;
+    let f = driver_fixture(false).await;
+    let read = json!({"action":"session","session_id":"s1","brief":true,"why":"check progress"});
+    let reply = driver_rpc(&f.state, read).await.unwrap();
+    assert!(reply["result"]["runtime"].is_object());
+    assert!(f.state.storage.session_document_by_slug("s1", "driver-log").await.unwrap().is_none());
+    f.end().await;
+}
+
+#[tokio::test]
 async fn driver_admin_logs_only_changes_with_a_reason_and_no_payload() {
     use serde_json::json;
     let f = driver_fixture(false).await;
@@ -1023,7 +1034,8 @@ async fn driver_admin_logs_only_changes_with_a_reason_and_no_payload() {
     let set = |why: &str| json!({"action":"admin", "why":why,
         "request":{"operation":"set_setting", "key":"promptcodes", "value":r#"["private payload"]"#}});
     let read = json!({"action":"admin","why":"reading","request":{"operation":"setting","key":"promptcodes"}});
-    assert!(driver_rpc(&f.state, read).await.unwrap_err().to_string().contains("why is for an admin change"));
+    let plain = admin_rpc(&f.state, read["request"].clone()).await.unwrap();
+    assert_eq!(driver_rpc(&f.state, read).await.unwrap()["result"], plain);
     let before = db.get_setting("promptcodes").await.unwrap();
     assert!(driver_rpc(&f.state, set("two\nlines")).await.is_err());
     assert_eq!(db.get_setting("promptcodes").await.unwrap(), before);

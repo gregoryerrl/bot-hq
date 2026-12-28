@@ -1637,7 +1637,9 @@ The window's `SessionTrayView.answer_why` gives the reason on answered cards.
 The same optional top-level `why` on send, note, create, start, resume,
 pause, hold, close, reopen, change_participant, a real restart, an admin
 change or a native change records the outcome after the act. The line belongs to the caller,
-including on a replay. Admin reads reject `why`. For changes the log names
+including on a replay. Every action accepts a top-level `why` string.
+Actions that do not use it ignore it, including admin and native reads
+and restart dry runs. It stays required on `settle_document`. For changes the log names
 the operation and session or configuration scope, without a request excerpt.
 After a policy or Tool Gate file is replaced, an error recording the hash or
 audit leaves the file in place. The Driver log reports `outcome unknown`.

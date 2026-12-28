@@ -946,7 +946,7 @@ async fn call_tool(
     match name {
         "app_control" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or_default().to_owned();
-            let request = match serde_json::from_value(args) {
+            let request = match super::bridge::application_control::AppControlRequest::from_arguments(args) {
                 Ok(request) => request,
                 // One line that names the field, as a tool's answer: as a
                 // protocol error a client wraps it in a stack trace.
@@ -2872,7 +2872,28 @@ mod tests {
             .iter().map(|action| action.as_str().unwrap()).collect();
         let sampled: BTreeSet<_> = samples.iter().map(|sample| sample["action"].as_str().unwrap()).collect();
         assert_eq!(sampled, rust_actions, "every Rust action needs a request sample");
+        // Exercise the real MCP parser for every action without executing any
+        // writes. Only static help can answer on a bridge without storage.
+        use crate::agents::{CapabilitySet, ResolvedCapabilities};
+        let mut driver = caller();
+        driver.capabilities = ResolvedCapabilities::Known(CapabilitySet::from_slugs(&["control_bot_hq"]));
         for sample in &samples {
+            let mut plain = sample.clone();
+            if plain["action"] != "settle_document" {
+                plain.as_object_mut().unwrap().remove("why");
+            }
+            let mut explained = plain.clone();
+            explained["why"] = json!("ready");
+            check(schema, &explained, "app_control");
+            let call = |args| tool(&bridge, driver.clone(), "app_control", args);
+            let before = call(plain).await.unwrap();
+            let after = call(explained).await.unwrap_or_else(|e| panic!("{sample}: {e:?}"));
+            if sample["action"] == "help" {
+                assert_eq!(parsed(&before)["result"], parsed(&after)["result"]);
+            } else {
+                assert!(before.contains("storage is unavailable"), "{sample}: {before}");
+                assert_eq!(before, after, "{sample}");
+            }
             serde_json::from_value::<AppControlRequest>(sample.clone()).unwrap_or_else(|e| panic!("{sample}: {e}"));
             check(schema, sample, "app_control");
             if matches!(sample["action"].as_str(), Some("send" | "note" | "create" | "start" | "resume" | "pause"
@@ -2884,6 +2905,15 @@ mod tests {
                 serde_json::from_value::<AppControlRequest>(logged.clone()).unwrap_or_else(|e| panic!("{logged}: {e}"));
             }
         }
+        for bad in [
+            json!({"action":"session","session_id":"target","why":"ready","typo":true}),
+            json!({"action":"watch","request_id":"w","why":12}),
+            json!({"action":"admin","request":{"operation":"models","why":"nested"}}),
+        ] {
+            assert!(tool(&bridge, driver.clone(), "app_control", bad.clone()).await.is_err(), "{bad}");
+        }
+        let missing = json!({"action":"settle_document","session_id":"target","slug":"draft","updated_at":"revision"});
+        assert!(tool(&bridge, driver, "app_control", missing).await.unwrap().contains("needs why"));
         assert_eq!(advertised, rust_actions, "advertise every Rust action, and no others");
         for cursor in ["since_id", "up_to"] {
             assert_eq!(schema["properties"][cursor]["minimum"], 0, "{cursor} must be nonnegative");
@@ -3195,7 +3225,7 @@ mod tests {
         assert!(start > 0, "starts at the journal's end: {watch}");
         assert_eq!((watch["pending_since"].is_null(), watch["wake"].as_bool(), watch["targets"].is_null(), watch["kinds"].is_null()), (true, Some(true), true, true));
         // A retry with narrower filters keeps the cursor; the id is the same watch.
-        let again = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"watch","request_id":"w1","sessions":["target"],"kinds":["decision_pending","health"],"wake":false})).await.unwrap());
+        let again = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"watch","request_id":"w1","sessions":["target"],"kinds":["decision_pending","health"],"wake":false,"why":"narrow the watch"})).await.unwrap());
         assert_eq!(again["result"]["watch"]["id"], watch["id"]);
         assert_eq!(again["result"]["watch"]["cursor"], start);
         assert_eq!(again["result"]["watch"]["kinds"], json!(["decision_pending", "health"]));
