@@ -508,7 +508,9 @@ impl SignalingBridge {
             Condition::CiRun { repo_path, run_id, job, until, after_attempt } => {
                 anyhow::ensure!(run_id > 0, "run_id must be a positive whole number");
                 anyhow::ensure!(after_attempt != Some(0), "after_attempt must be a positive whole number");
-                anyhow::ensure!(until.is_none() || job.is_some(), "until needs a job; without one the watch is met when the whole run has completed");
+                anyhow::ensure!(job.is_some() || !matches!(until, Some(CiUntil::Started)), "only until: started needs a job");
+                // A whole-run retry compares equal with or without explicit ended.
+                let until = until.filter(|_| job.is_some());
                 if let Some(job) = &job {
                     anyhow::ensure!(
                         !job.trim().is_empty() && job.chars().count() <= control_ci::MAX_JOB_CHARS && !job.chars().any(char::is_control),
@@ -1370,6 +1372,27 @@ pub(crate) mod tests {
         register(&r, "late", later, &ahead(&r, 3600), None, true).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn whole_run_ended_retries_as_the_same_ci_watch() {
+        let r = rig().await;
+        let deadline = ahead(&r, 3600);
+        let run = json!({"kind": "ci_run", "repo_path": r.repo, "run_id": 47});
+        let mut ended = run.clone();
+        ended["until"] = json!("ended");
+        let first = register(&r, "run", run.clone(), &deadline, None, true).await.unwrap();
+        assert_eq!(register(&r, "run", ended.clone(), &deadline, None, true).await.unwrap().id, first.id);
+
+        *r.probe.ci.lock().unwrap() = Some(ci_over(vec![]));
+        ended["after_attempt"] = json!(1);
+        let later = register(&r, "later", ended, &deadline, None, true).await.unwrap();
+        let mut next = run;
+        next["after_attempt"] = json!(1);
+        assert_eq!(register(&r, "later", next, &deadline, None, true).await.unwrap().id, later.id);
+        let saved = later.condition.unwrap();
+        assert!(saved.get("until").is_none());
+        assert_eq!(saved["after_attempt"], 1);
+    }
+
     /// The optional fields: what is not given is not stored, so that a watch
     /// an older build saved reads and retries as before; what cannot be meant
     /// is refused.
@@ -1383,7 +1406,7 @@ pub(crate) mod tests {
         let first = register(&r, "ci", old.clone(), &deadline, None, true).await.unwrap();
         assert_eq!(register(&r, "ci", old.clone(), &deadline, None, true).await.unwrap().id, first.id);
         for (field, value, why) in [
-            ("until", json!("ended"), "until needs a job"),
+            ("until", json!("started"), "only until: started needs a job"),
             ("until", json!("exists"), "unknown variant"),
             ("job", json!("  "), "part of a job's name"),
             ("job", json!("x".repeat(101)), "1–100 characters"),

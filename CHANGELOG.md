@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A CI watch can explicitly wait for the whole run to end.** With no job
+named, `until: ended` works like leaving `until` out, even on a retry.
+Only `until: started` needs a job.
+
 **Workers can send their Driver ten updates an hour.** The one-minute gap
 still applies. A worker that tries too soon hears when to combine its updates
 and send them, and keeps working in the meantime.

@@ -89,6 +89,12 @@ pub(super) fn help(topic: Option<&str>) -> anyhow::Result<Value> {
         if topic == "watch" {
             text = text.replace("health only when a runtime is dead", "health when a runtime is dead or its turn has no text and no tool call for 10 minutes");
         }
+        if topic == "conditions" {
+            text = text.replace(
+                "ci_run waits for the whole run; with job (a part of its name, any case) for that job, or all that match: until ended (default) or started (it has a runner, or ended without one);",
+                "ci_run waits until ended (default) for the run or all matches of job (part of a name, any case). Only until: started needs a job (running or ended). For jobs,",
+            );
+        }
         if topic == "ack" {
             text = text.replace(
                 "At most one wake per watch per 60 s; a deferred wake fires at the next scheduler tick.",
@@ -513,6 +519,7 @@ mod tests {
             if let Some(items) = schema.get("items") { fields(items, text); }
         }
         fields(&tool.input_schema, &full);
+        assert!(help(Some("conditions")).unwrap()["result"]["text"].as_str().unwrap().contains("Only until: started needs a job"));
         assert!(help(Some("not-a-topic")).is_err());
     }
 }

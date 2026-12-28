@@ -2130,7 +2130,9 @@ session owed only by conditions' endings starts through the same recheck
 an event watch's attention as before.
 
 **A CI watch on one job** (`signaling::bridge::control_ci`). A `ci_run` without
-`job` is met when the whole run is completed. With `job` (a part of a job's
+`job` is met when the whole run is completed. An explicit `until: ended`
+then stores and retries exactly like an omitted one. Only `until: started`
+requires a job. With `job` (a part of a job's
 name, any case) the other jobs do not matter: `until: ended`, the default, is
 met when it is completed, `until: started` when it has a runner or ended
 without one (only the job's `status` says so: GitHub fills `startedAt` while it
