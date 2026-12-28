@@ -59,7 +59,7 @@ beforeEach(() => {
     if (command === "read_record_around") return around(a["spot"] as RecordSpot);
     if (command === "list_session_tray") return tray;
     if (command === "list_session_participants") return roster;
-    if (command.startsWith("list_") || command === "session_doc_search" || command === "cl_index_search" || command === "get_session_messages") return [];
+    if (command.startsWith("list_") || command === "session_doc_list" || command === "session_doc_search" || command === "cl_index_search" || command === "get_session_messages") return [];
     return null;
   });
   vi.mocked(listen).mockReset();

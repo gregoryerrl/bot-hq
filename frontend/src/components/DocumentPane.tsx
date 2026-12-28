@@ -1,5 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { useSessionDocument, useSessionDocuments } from "../hooks/useSessionDocuments";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery, errorMessage } from "../hooks/useInvoke";
 import { PhasePillRow, type Phase } from "./PhasePill";
@@ -25,6 +26,7 @@ import { formatRelative, formatShort, formatTimestamp, parseUtcMs } from "../lib
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { Skeleton } from "./ui/Skeleton";
 import type {
+  SessionDocumentSummary,
   SessionDocumentView,
   SessionTrayView,
 } from "../lib/bindings";
@@ -56,15 +58,12 @@ interface DocumentPaneProps {
    * back to a phase as before.
    */
   openTraySignal?: number;
-  /** The slug of the custom document to show first: Relay's link to a FOR YOU
-   *  document names it. The user can click to any other tab as before. */
+  /** A live or archived document requested by name. */
   openDoc?: string | null;
   /** Which request `openDoc` is: another value shows the document again, also
    *  when it names the same one and the user has gone to another tab. */
   openDocAt?: string;
-  /** The part of `openDoc` to show, a phase's document included (Relay's Find
-   *  in record). Without it `openDoc` names a custom document and shows it from
-   *  its top. */
+  /** Where to land in a document opened from Find in record. */
   openDocPlace?: DocPlace | null;
   /** How the custom documents are offered: a tab each (the classic pane), or
    *  one menu beside phases named in full (Relay's session page, where a dozen
@@ -139,24 +138,18 @@ export const DocumentPane = memo(function DocumentPane({
     if (sessionPhase && !(openNewest && chosen.current)) setActivePhase(sessionPhase);
   }, [sessionPhase, openNewest]);
 
-  // ONE query for every document (round 12 — the phase-scoped one was a
-  // second IPC for a subset of this): the `session:doc_changed` invalidation
-  // (DOC_KEYS, prefix-matched) refreshes it. The phase tab filters it below;
-  // the custom tabs are the untagged docs that are not archived phase
-  // versions — a phase REPLACE parks the previous body as an untagged
-  // `<slug>@<n>` doc, which is history to read via `session_doc_search`, not
-  // a document to tab.
+  // Tabs need only live names and metadata. Each visible article reads its own text.
   const {
     data: allDocs = [],
     error: docsError,
     isLoading: docsLoading,
     isFetching: docsFetching,
     isSuccess: docsRead,
-  } = useTauriQuery<SessionDocumentView[]>("session_doc_search", { sessionId });
+  } = useSessionDocuments(sessionId);
   const liveCustomDocs = useMemo(
     () =>
       allDocs
-        .filter((d) => d.phase == null && !isArchivedVersion(d.slug))
+        .filter((d) => d.phase == null)
         .sort((a, b) => a.created_at.localeCompare(b.created_at)),
     [allDocs],
   );
@@ -169,6 +162,7 @@ export const DocumentPane = memo(function DocumentPane({
     if (!editingHere && dirtyDoc) setDirtyDoc(null);
   }, [editingHere, dirtyDoc]);
   const putAway = editingHere && !liveCustomDocs.some((d) => d.slug === customSlug);
+  const archive = customSlug && isArchivedVersion(customSlug) ? customSlug : null;
   const customDocs = useMemo(
     () => putAway && dirtyDoc ? [...liveCustomDocs, dirtyDoc] : liveCustomDocs,
     [liveCustomDocs, putAway, dirtyDoc],
@@ -193,16 +187,16 @@ export const DocumentPane = memo(function DocumentPane({
   // write, and the query is invalidated here too so the pane moves at once.
   const queryClient = useQueryClient();
   const refreshDocs = () =>
-    queryClient.invalidateQueries({ queryKey: ["session_doc_search"] });
+    queryClient.invalidateQueries({ queryKey: ["session_doc_list", { sessionId }] });
   const [creating, setCreating] = useState(false);
   const [newSlug, setNewSlug] = useState("");
   const [docError, setDocError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ sessionId: string; slug: string; text: string } | null>(null);
+  const [notice, setNotice] = useState<{ sessionId: string; slug: string; text: string; archive: string } | null>(null);
   const save = async (slug: string, body: string, base: SessionDocumentView | null) => {
     const opened = base && [base.id, base.updated_at, base.body];
     const kept = await invoke<[string, string | null, string] | null>("session_doc_save", { sessionId, slug, body, opened });
-    setNotice(kept?.length ? { sessionId, slug,
+    setNotice(kept?.length ? { sessionId, slug, archive: kept[0],
       text: `Written again${kept[1] ? " by " + kept[1] : ""} at ${formatShort(kept[2])}. That version is kept as ${kept[0]}.`,
     } : null);
   };
@@ -263,11 +257,11 @@ export const DocumentPane = memo(function DocumentPane({
 
   // `openNewest`: the one choice, when the read has answered. One that failed
   // says nothing of what there is.
-  const placed = useRef(false);
+  const [placed, setPlaced] = useState(false);
   const [landed, setLanded] = useState<number | null>(null);
   useEffect(() => {
-    if (!openNewest || placed.current || docsFetching || !docsRead) return;
-    placed.current = true;
+    if (!openNewest || placed || docsFetching || !docsRead) return;
+    setPlaced(true);
     if (chosen.current) return;
     const newest = newestDoc(allDocs);
     if (!newest) return;
@@ -275,31 +269,40 @@ export const DocumentPane = memo(function DocumentPane({
     setLanded(newest.id);
     if (newest.phase) setActivePhase(newest.phase as Phase);
     else setCustomSlug(newest.slug);
-  }, [openNewest, docsFetching, docsRead, allDocs]);
-  // `openDocPlace`: once for each request, when the document is there. First
-  // its tab, then, drawn, its part.
+  }, [openNewest, placed, docsFetching, docsRead, allDocs]);
   const scroller = useRef<HTMLDivElement>(null);
   const soughtAt = useRef<string | null>(null);
+  const request = JSON.stringify([sessionId, openDoc, openDocAt]);
+  const target = openDoc && customSlug === openDoc ? docTabTarget(openDoc, allDocs) : null;
+  const linkedPhase = target && "phase" in target ? target.phase as Phase : null;
   useLayoutEffect(() => {
-    const request = openDocAt ?? "";
-    if (!openDoc || !openDocPlace || soughtAt.current === request) return;
-    const target = docTabTarget(openDoc, allDocs);
-    if (!target) return;
-    const phase = "phase" in target ? (target.phase as Phase) : null;
-    const slug = "custom" in target ? target.custom : null;
-    if (showTray || customSlug !== slug || (phase && activePhase !== phase)) {
-      setShowTray(false);
-      setCustomSlug(slug);
-      if (phase) setActivePhase(phase);
+    if (linkedPhase) {
+      setCustomSlug(null);
+      setActivePhase(linkedPhase);
+    }
+  }, [linkedPhase, request]);
+
+  // Find can land before the body or the article above it. Once a sibling
+  // shows an error its layout is ready, too.
+  const placeHit = () => {
+    if (!openDoc || !openDocPlace || soughtAt.current === request || !scroller.current) return;
+    for (const slot of scroller.current.querySelectorAll<HTMLElement>("[data-doc-slot]")) {
+      if (slot.hasAttribute("data-waiting")) return;
+      if (slot.dataset.docSlot !== openDoc) continue;
+      const article = slot.querySelector("article");
+      if (!article) return;
+      toPlace(article, openDocPlace);
+      soughtAt.current = request;
       return;
     }
-    soughtAt.current = request;
-    const shown = phase ? activeDocs.findIndex((d) => d.slug === openDoc) : 0;
-    toPlace(scroller.current?.querySelectorAll<HTMLElement>("article")[shown], openDocPlace);
-  }, [openDoc, openDocAt, openDocPlace, allDocs, activeDocs, showTray, customSlug, activePhase]);
+  };
+  useLayoutEffect(placeHit);
+  // A second hit in this phase already has its articles and scroll position.
+  const choosing = (linkedPhase && linkedPhase !== activePhase)
+    || (openNewest && !placed && !chosen.current && !docsError && !openDoc);
 
   /** What an article gets under `openNewest`. */
-  const newestOf = (doc: SessionDocumentView) => (openNewest ? { land: doc.id === landed } : undefined);
+  const newestOf = (doc: { id: number }) => (openNewest ? { land: doc.id === landed } : undefined);
   // The document it opened on, while that is in view and the newest still, and
   // the session has gone on since it was written.
   const newest = landed === null ? null : newestDoc(allDocs);
@@ -342,7 +345,7 @@ export const DocumentPane = memo(function DocumentPane({
         />
         <span className="mx-1 h-4 w-px bg-outline-variant" aria-hidden />
         <PhasePillRow
-          selected={showTray || customDoc ? null : activePhase}
+          selected={showTray || customDoc || archive ? null : activePhase}
           onSelect={(p) => {
             setShowTray(false);
             setCustomSlug(null);
@@ -437,7 +440,17 @@ export const DocumentPane = memo(function DocumentPane({
         </form>
       )}
       {!showTray && notice?.sessionId === sessionId && notice.slug === customDoc?.slug && (
-        <p role="status" className="break-words px-4 py-2 text-on-surface">{notice.text}</p>
+        <p role="status" className="break-words px-4 py-2 text-on-surface">
+          {notice.text}{" "}
+          {!editingHere && (
+            <button type="button" className="underline" onClick={() => setCustomSlug(notice.archive)}>
+              Read archived version
+            </button>
+          )}
+        </p>
+      )}
+      {!showTray && customSlug && customSlug === openDoc && !archive && !customDoc && !target && docsRead && !docsFetching && (
+        <p role="status" className="break-words px-4 py-2">Document “{customSlug}” was not found.</p>
       )}
       {docError && (
         <div className="px-3 pt-2">
@@ -460,7 +473,7 @@ export const DocumentPane = memo(function DocumentPane({
           key: another tab starts at its own top, not as far down as the one
           left was read. */}
       <div
-        key={showTray ? "tray" : customDoc ? `doc:${customDoc.slug}` : activePhase}
+        key={showTray ? "tray" : archive ?? (customDoc ? `doc:${customDoc.slug}` : activePhase)}
         ref={scroller}
         data-doc-scroller
         className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3"
@@ -470,7 +483,7 @@ export const DocumentPane = memo(function DocumentPane({
             sessionId={sessionId}
             // Feedback #79: a question that names a session doc in backticks
             // links to that doc's tab — a phase doc's or a custom one's.
-            docSlugs={allDocs.filter((d) => !isArchivedVersion(d.slug)).map((d) => d.slug)}
+            docSlugs={allDocs.map((d) => d.slug)}
             onOpenDoc={(slug) => {
               // A phase-tagged doc (the phase doc or the reviewer's notes)
               // lives in its phase's tab; only an untagged one is a custom tab
@@ -486,14 +499,20 @@ export const DocumentPane = memo(function DocumentPane({
               }
             }}
           />
-        ) : customDoc ? (
-          <DocArticle
+        ) : archive ? (
+          <ReadArticle key={request + archive} sessionId={sessionId} slug={archive} onLayout={placeHit} />
+        ) : choosing ? null : customDoc ? (
+          <ReadArticle
             key={JSON.stringify([sessionId, customDoc.slug])}
-            doc={customDoc}
+            sessionId={sessionId}
+            slug={customDoc.slug}
+            summary={"bytes" in customDoc ? customDoc : undefined}
+            base={editingHere ? dirtyDoc : null}
+            onLayout={placeHit}
             newest={newestOf(customDoc)}
             putAway={putAway}
             onDirty={(dirty) => setDirtyDoc((previous) => {
-              if (dirty) return customDoc;
+              if (dirty) return dirty;
               return previous?.session_id === sessionId && previous.slug === customDoc.slug
                 ? null : previous;
             })}
@@ -519,7 +538,8 @@ export const DocumentPane = memo(function DocumentPane({
               )
             ) : (
               activeDocs.map((doc) => (
-                <DocArticle key={doc.id} doc={doc} newest={newestOf(doc)} />
+                <ReadArticle key={doc.slug} sessionId={sessionId} slug={doc.slug} summary={doc}
+                  onLayout={placeHit} newest={newestOf(doc)} />
               ))
             )}
           </>
@@ -554,10 +574,10 @@ export function isArchivedVersion(slug: string): boolean {
 
 /** The document written last. A participant's handoff is its note to itself, and
  *  often the newest: it is passed over. */
-function newestDoc(docs: SessionDocumentView[]): SessionDocumentView | null {
+function newestDoc(docs: SessionDocumentSummary[]): SessionDocumentSummary | null {
   return docs
-    .filter((d) => !isArchivedVersion(d.slug) && !d.slug.startsWith("handoff-"))
-    .reduce<SessionDocumentView | null>((a, d) => (a && a.updated_at >= d.updated_at ? a : d), null);
+    .filter((d) => !d.slug.startsWith("handoff-"))
+    .reduce<SessionDocumentSummary | null>((a, d) => (a && a.updated_at >= d.updated_at ? a : d), null);
 }
 
 /** Scrolls the pane so that `el` stands at its top. */
@@ -580,6 +600,30 @@ function toPlace(article: HTMLElement | undefined, place: DocPlace) {
   if (found === null && pane) pane.scrollTop += downOf(place) * height;
 }
 
+function ReadArticle({
+  sessionId, slug, summary, base, onLayout, ...props
+}: Omit<React.ComponentProps<typeof DocArticle>, "doc"> & {
+  sessionId: string;
+  slug: string;
+  summary?: SessionDocumentSummary;
+  base?: SessionDocumentView | null;
+  onLayout: () => void;
+}) {
+  const read = useSessionDocument(sessionId, props.putAway ? null : slug, summary);
+  const doc = read.doc ?? base;
+  useLayoutEffect(onLayout);
+  return (
+    <div data-doc-slot={slug} data-waiting={read.pending ? "" : undefined}>
+      {read.error && (
+        <p role="alert" className="break-words">
+          {read.error} <button type="button" className="underline" onClick={read.retry}>Try again</button>
+        </p>
+      )}
+      {doc ? <DocArticle doc={doc} {...props} /> : read.pending ? <p>Reading document…</p> : null}
+    </div>
+  );
+}
+
 /** One document — a phase doc under its phase, or a custom doc under its own
  *  tab — with its last-write time. */
 function DocArticle({
@@ -592,7 +636,7 @@ function DocArticle({
 }: {
   doc: SessionDocumentView;
   putAway?: boolean;
-  onDirty?: (dirty: boolean) => void;
+  onDirty?: (dirty: SessionDocumentView | null) => void;
   /** Under `openNewest` alone: the part appended last is drawn apart, with a
    *  button that leads to it. `land`: the pane opened on this document, and
    *  shows that part, or else the document, from its top. */
@@ -603,7 +647,7 @@ function DocArticle({
   onDelete?: () => void;
 }) {
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(doc.body);
+  const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const editable = !!onSave;
   const apart = newest ? appendedPart(doc.body) : null;
@@ -637,7 +681,7 @@ function DocArticle({
               size="sm"
               onClick={() => {
                 setDraft(doc.body);
-                onDirty?.(true);
+                onDirty?.(doc);
                 setEditing(true);
               }}
               title="Edit this document"
@@ -690,7 +734,8 @@ function DocArticle({
                 void onSave(draft).then((ok) => {
                   setSaving(false);
                   if (ok) {
-                    onDirty?.(false);
+                    setDraft("");
+                    onDirty?.(null);
                     setEditing(false);
                   }
                 });
@@ -704,8 +749,8 @@ function DocArticle({
               variant="ghost"
               disabled={saving}
               onClick={() => {
-                setDraft(doc.body);
-                onDirty?.(false);
+                setDraft("");
+                onDirty?.(null);
                 setEditing(false);
               }}
             >
@@ -776,14 +821,14 @@ function CustomDocMenu({
   selected,
   onSelect,
 }: {
-  docs: SessionDocumentView[];
+  docs: Pick<SessionDocumentSummary, "id" | "slug" | "kind">[];
   selected: string | null;
   onSelect: (slug: string) => void;
 }) {
   if (docs.length === 0) return null;
   const yours = docs.filter((d) => d.kind === "user_action");
   const others = docs.filter((d) => d.kind !== "user_action");
-  const options = (list: SessionDocumentView[]) =>
+  const options = (list: typeof docs) =>
     list.map((d) => (
       <option key={d.id} value={d.slug}>
         {d.slug}

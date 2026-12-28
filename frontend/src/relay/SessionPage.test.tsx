@@ -42,7 +42,7 @@ let trayRead: "ok" | "pending" | "fail";
 let staleOnce: boolean;
 let phaseRefusal: string | null;
 let phaseNow: string;
-let docs: unknown[];
+let docs: import("../lib/bindings").SessionDocumentView[];
 let findings: unknown[];
 let halts: unknown[];
 const BODY_FILE_GATE = "gh issue comment 5 --body-file /tmp/x.md";
@@ -93,6 +93,10 @@ beforeEach(() => {
           { id: 1, slug: "hands", role_display_name: "HANDS", model_display_name: "Model A", turn_position: 0, participation_mode: "active", enabled: true, color: null, label: null },
           { id: 2, slug: "eyes", role_display_name: "EYES", model_display_name: "Model B", turn_position: 1, participation_mode: "on_mention", enabled: true, color: null, label: null },
         ];
+      case "session_doc_list":
+        return docs.filter((d) => !/@\d+$/.test(d.slug)).map(({ body, ...d }) => ({ ...d, bytes: body.length }));
+      case "session_doc_read":
+        return docs.find((d) => d.slug === a["slug"]) ?? null;
       case "session_doc_search":
         return docs;
       case "list_session_findings":

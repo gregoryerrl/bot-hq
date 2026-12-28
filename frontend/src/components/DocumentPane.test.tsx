@@ -1,4 +1,4 @@
-import { cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
@@ -9,6 +9,17 @@ import type { SessionTrayView } from "../lib/bindings";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 const mockInvoke = vi.mocked(invoke);
+
+type Fixture = { slug: string; body: string };
+function summaries(rows: Fixture[]) {
+  return rows.filter((d) => !/@\d+$/.test(d.slug))
+    .map(({ body, ...row }) => ({ ...row, bytes: new TextEncoder().encode(body).length }));
+}
+function reply(rows: Fixture[], cmd: string, args?: unknown) {
+  if (cmd === "session_doc_list") return summaries(rows);
+  if (cmd === "session_doc_read") return rows.find((d) => d.slug === (args as { slug: string }).slug) ?? null;
+  return [];
+}
 
 function trayRow(over: Partial<SessionTrayView> = {}): SessionTrayView {
   return {
@@ -48,7 +59,7 @@ function renderTray(rows: SessionTrayView[], participants: unknown[] = []) {
     if (cmd === "list_session_tray") return Promise.resolve(rows);
     if (cmd === "discard_choice") return Promise.resolve(true);
     if (cmd === "list_session_participants") return Promise.resolve(participants);
-    // session_doc_search and friends are list-shaped; the pane filters them.
+    // session_doc_list and friends are list-shaped; the pane filters them.
     return Promise.resolve([]);
   });
   const qc = new QueryClient({
@@ -115,11 +126,9 @@ describe("a document asked for by its slug (Relay's FOR YOU links)", () => {
     updated_at: "2026-07-29T00:00:00Z",
   });
   const renderPane = (openDoc?: string | null) => {
-    mockInvoke.mockImplementation((cmd: string) =>
-      Promise.resolve(
-        cmd === "session_doc_search" ? [doc("apply", "the changelog", "apply"), doc("deploy-command", "run this")] : [],
-      ),
-    );
+    mockInvoke.mockReset();
+    const rows = [doc("apply", "the changelog", "apply"), doc("deploy-command", "run this"), doc("apply@1", "previous")];
+    mockInvoke.mockImplementation(async (cmd, args) => reply(rows, cmd, args));
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={qc}>
@@ -127,6 +136,16 @@ describe("a document asked for by its slug (Relay's FOR YOU links)", () => {
       </QueryClientProvider>,
     );
   };
+
+  it("reads an archive only by name, outside editable tabs", async () => {
+    renderPane("apply@1");
+    expect(await screen.findByText("previous")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "apply@1" })).toBeNull();
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "session_doc_read")).toEqual([
+      ["session_doc_read", { sessionId: "s1", slug: "apply@1" }],
+    ]);
+  });
 
   it("shows that document first, and another tab on a click", async () => {
     renderPane("deploy-command");
@@ -158,9 +177,9 @@ describe("a document opened at the part that matched (openDocPlace)", () => {
     doc("plan", "plan", "the plan", 3),
     doc("notes", null, "# Notes\n\nthree\n\n## Last\n\nfour", 5),
   ];
-  const open = (props: Props, docs: unknown[] = DOCS) => {
+  const open = (props: Props, docs: Fixture[] = DOCS) => {
     mockInvoke.mockReset();
-    mockInvoke.mockImplementation((cmd: string) => Promise.resolve(cmd === "session_doc_search" ? docs : []));
+    mockInvoke.mockImplementation(async (cmd, args) => reply(docs, cmd, args));
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const ui = (p: Props) => (
       <QueryClientProvider client={qc}>
@@ -183,6 +202,37 @@ describe("a document opened at the part that matched (openDocPlace)", () => {
     return () => vi.restoreAllMocks();
   });
 
+  it("places a second Find hit in the open phase without rereading either article", async () => {
+    const rows = [...DOCS, doc("apply-eyes", "apply", "review", 10)];
+    const hit = (key: string, heading: string): Props => ({
+      openDoc: "apply", openDocAt: key, openDocPlace: { heading, part: 1, parts: 2 },
+    });
+    const pane = open(hit("first", "Changes"), rows);
+    const text = await screen.findByText("two");
+    await screen.findByText("review");
+    const scroller = paneOf(text);
+    scroller.scrollTop = 7;
+    pane.set(hit("second", "The `gate`"));
+    await act(async () => {});
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "session_doc_read")).toHaveLength(2);
+    expect(screen.getByText("two")).toBe(text);
+    expect(scroller.scrollTop).toBe(600);
+  });
+
+  it("places the exact hit after an earlier sibling fails", async () => {
+    let reject!: (error: Error) => void;
+    const earlier = new Promise((_, fail) => { reject = fail; });
+    const rows = [doc("apply-eyes", "apply", "review", 10), ...DOCS];
+    open({ openDoc: "apply", openDocAt: "hit", openDocPlace: { heading: "The `gate`", part: 1, parts: 2 } }, rows);
+    mockInvoke.mockImplementation(async (cmd, args) =>
+      cmd === "session_doc_read" && (args as { slug: string }).slug === "apply-eyes" ? earlier : reply(rows, cmd, args));
+    const pane = paneOf(await screen.findByText("two"));
+    expect(pane.scrollTop).toBe(0);
+    await act(async () => reject(new Error("read failed")));
+    expect(pane.scrollTop).toBe(600);
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "session_doc_read")).toHaveLength(2);
+  });
+
   it("opens a phase's document at the heading the part stands under", async () => {
     // Beside `openNewest`, which would show the newest from its top.
     open({ openDoc: "apply", openDocAt: "a", openDocPlace: { heading: "The `gate`", part: 1, parts: 2 } }, [...DOCS, doc("newer", null, "newer", 20)]);
@@ -201,7 +251,7 @@ describe("a document opened at the part that matched (openDocPlace)", () => {
     const scroller = paneOf(await screen.findByText("four"));
     expect(scroller.scrollTop).toBe(600);
     scroller.scrollTop = 5;
-    pane.qc.setQueryData(["session_doc_search", { sessionId: "s1" }], [...DOCS, doc("later", null, "later", 12)]);
+    pane.qc.setQueryData(["session_doc_list", { sessionId: "s1" }], summaries([...DOCS, doc("later", null, "later", 12)]));
     await screen.findByRole("tab", { name: "later" });
     pane.set(at("a"));
     expect(paneOf(screen.getByText("four")).scrollTop).toBe(5);
@@ -229,11 +279,9 @@ describe("opening on the newest document (openNewest)", () => {
     updated_at: `2026-07-${String(day).padStart(2, "0")}T00:00:00Z`,
   });
   type Props = Partial<Parameters<typeof DocumentPane>[0]>;
-  const open = (docs: unknown[], tray: SessionTrayView[] = [], first: Props = {}) => {
+  const open = (docs: Fixture[], tray: SessionTrayView[] = [], first: Props = {}) => {
     mockInvoke.mockReset();
-    mockInvoke.mockImplementation((cmd: string) =>
-      Promise.resolve(cmd === "session_doc_search" ? docs : cmd === "list_session_tray" ? tray : []),
-    );
+    mockInvoke.mockImplementation(async (cmd, args) => cmd === "list_session_tray" ? tray : reply(docs, cmd, args));
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const ui = (props: Props) => (
       <QueryClientProvider client={qc}>
@@ -248,10 +296,13 @@ describe("opening on the newest document (openNewest)", () => {
   it("shows the newest one whatever its phase, and stays there", async () => {
     const pane = open(DOCS);
     expect(await screen.findByText("body of plan")).toBeInTheDocument();
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "session_doc_read")).toEqual([
+      ["session_doc_read", { sessionId: "s1", slug: "plan" }],
+    ]);
     // The session's phase read lands after the documents, and moves later.
     pane.set({ sessionPhase: "investigate" });
     pane.set({ sessionPhase: "verify" });
-    pane.qc.setQueryData(["session_doc_search", { sessionId: "s1" }], [...DOCS, doc("newer", null, 20)]);
+    pane.qc.setQueryData(["session_doc_list", { sessionId: "s1" }], summaries([...DOCS, doc("newer", null, 20)]));
     pane.qc.setQueryData(["list_session_tray", { sessionId: "s1" }], [trayRow()]);
     await waitFor(() => expect(screen.getByRole("tab", { name: "newer" })).toBeInTheDocument());
     expect(screen.getByText("body of plan")).toBeInTheDocument();
@@ -274,7 +325,8 @@ describe("opening on the newest document (openNewest)", () => {
       // More is appended while it is read: nothing moves by itself.
       scroller.scrollTop = 20;
       const more = { ...long, body: `${long.body}\n\n---\n_appended 2026-07-10T00:00:00Z_\n\nAnd more.` };
-      pane.qc.setQueryData(["session_doc_search", { sessionId: "s1" }], [doc("plan", "plan", 3), more]);
+      mockInvoke.mockImplementation(async (cmd, args) => reply([doc("plan", "plan", 3), more], cmd, args));
+      pane.qc.setQueryData(["session_doc_list", { sessionId: "s1" }], summaries([doc("plan", "plan", 3), more]));
       const appended = await screen.findByText("And more.");
       expect(scroller.scrollTop).toBe(20);
       // Nor does a browser that keeps its place by the nodes: these are new.
@@ -282,7 +334,7 @@ describe("opening on the newest document (openNewest)", () => {
       fireEvent.click(screen.getByRole("button", { name: "Newest part" }));
       expect(scroller.scrollTop).toBe(700);
       // A newer document comes: this one is not called the newest any longer.
-      pane.qc.setQueryData(["session_doc_search", { sessionId: "s1" }], [doc("plan", "plan", 3), more, doc("newer", null, 12)]);
+      pane.qc.setQueryData(["session_doc_list", { sessionId: "s1" }], summaries([doc("plan", "plan", 3), more, doc("newer", null, 12)]));
       await waitFor(() => expect(screen.queryByText(/the session has gone on/)).toBeNull());
       expect(screen.getByText("And more.")).toBeInTheDocument();
       // One the user picks opens from its top.
@@ -319,15 +371,15 @@ describe("opening on the newest document (openNewest)", () => {
     const pane = open(DOCS);
     const answer = mockInvoke.getMockImplementation()!;
     let fails = true;
-    mockInvoke.mockImplementation((cmd: string) =>
-      cmd === "session_doc_search" && fails ? Promise.reject({ kind: "DbError", message: "unreadable" }) : answer(cmd),
+    mockInvoke.mockImplementation((cmd, args) =>
+      cmd === "session_doc_list" && fails ? Promise.reject({ kind: "DbError", message: "unreadable" }) : answer(cmd, args),
     );
     cleanup();
     pane.qc.clear();
     pane.again();
     expect(await screen.findByText(/unreadable/)).toBeInTheDocument();
     fails = false;
-    await pane.qc.invalidateQueries({ queryKey: ["session_doc_search"] });
+    await pane.qc.invalidateQueries({ queryKey: ["session_doc_list"] });
     expect(await screen.findByText("body of plan")).toBeInTheDocument();
   });
 
@@ -579,7 +631,7 @@ describe("tray staging (rc3 D34)", () => {
 // docs' archived versions (`<slug>@<n>`) are untagged too and must NOT become
 // tabs.
 describe("custom document tabs", () => {
-  beforeEach(() => mockInvoke.mockReset());
+  beforeEach(() => { mockInvoke.mockReset(); });
 
   const docs = [
     {
@@ -614,13 +666,7 @@ describe("custom document tabs", () => {
   function renderDocs(taken: unknown[] = [], documents: "tabs" | "menu" = "tabs") {
     mockInvoke.mockImplementation((cmd: string, args?: unknown) => {
       if (cmd === "list_settled_documents") return Promise.resolve(taken);
-      if (cmd === "session_doc_search") {
-        const phase = (args as { phase?: string } | undefined)?.phase;
-        return Promise.resolve(
-          phase ? docs.filter((d) => d.phase === phase) : docs,
-        );
-      }
-      return Promise.resolve([]);
+      return Promise.resolve(reply(docs, cmd, args));
     });
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -634,51 +680,80 @@ describe("custom document tabs", () => {
   }
 
   const opened = [2, docs[1].updated_at, docs[1].body];
+  it("saves the displayed body while a newer list revision is loading", async () => {
+    const { qc } = renderDocs();
+    fireEvent.click(await screen.findByRole("tab", { name: "tasks.md" }));
+    await screen.findByText("first task");
+    const long = { ...docs[1], body: "start\n\n" + "a".repeat(270_000) + "\n\nend" };
+    mockInvoke.mockImplementation(async (cmd, args) => reply([long], cmd, args));
+    qc.setQueryData(["session_doc_list", { sessionId: "s1" }], summaries([long]));
+    await screen.findByText("end");
+    let finish!: (row: unknown) => void;
+    const delayed = new Promise((resolve) => { finish = resolve; });
+    const newer = { ...docs[1], updated_at: docs[2].updated_at, body: "written meanwhile" };
+    mockInvoke.mockImplementation(async (cmd, args) => cmd === "session_doc_read" ? delayed : reply([newer], cmd, args));
+    mockInvoke.mockClear();
+    qc.setQueryData(["session_doc_list", { sessionId: "s1" }], summaries([newer]));
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("session_doc_read", { sessionId: "s1", slug: "tasks.md" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    await act(async () => finish(newer));
+    const editor = screen.getByRole("textbox", { name: "Edit tasks.md" });
+    expect(editor).toHaveValue(long.body);
+    fireEvent.change(editor, { target: { value: "mine" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(mockInvoke).toHaveBeenCalledWith("session_doc_save", {
+      sessionId: "s1", slug: "tasks.md", body: "mine", opened: [long.id, long.updated_at, long.body],
+    });
+  });
+
   it("keeps the Edit version through a refresh before typing and names the archive", async () => {
     const { qc } = renderDocs();
     fireEvent.click(await screen.findByRole("tab", { name: "tasks.md" }));
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
     const changed = docs.map(d => d.id === 2 ? { ...d, id: 4, body: "agent", updated_at: docs[2].updated_at } : d);
-    qc.setQueryData(["session_doc_search", { sessionId: "s1" }], changed);
+    mockInvoke.mockImplementation(async (cmd, args) => reply(changed, cmd, args));
+    qc.setQueryData(["session_doc_list", { sessionId: "s1" }], summaries(changed));
     await screen.findByTitle(formatTimestamp(docs[2].updated_at));
-    mockInvoke.mockImplementation(async cmd => cmd === "session_doc_save" ? ["tasks.md@2", "hands", docs[2].updated_at] : changed);
+    mockInvoke.mockImplementation(async (cmd, args) => cmd === "session_doc_save" ? ["tasks.md@2", "hands", docs[2].updated_at] : reply(changed, cmd, args));
     fireEvent.change(screen.getByRole("textbox", { name: "Edit tasks.md" }), { target: { value: "mine" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(mockInvoke).toHaveBeenCalledWith("session_doc_save", { sessionId: "s1", slug: "tasks.md", body: "mine", opened });
     expect(await screen.findByText(/hands.*tasks.md@2/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Read archived version" }));
+    expect(await screen.findByText(/tasks.md@2.*not found/)).toBeInTheDocument();
   });
 
   it.each(["Cancel", "Save"])("ends the draft hold after same-name recreation and %s", async (finish) => {
     const { qc } = renderDocs();
-    const key = ["session_doc_search", { sessionId: "s1" }];
+    const key = ["session_doc_list", { sessionId: "s1" }];
     fireEvent.click(await screen.findByRole("tab", { name: "tasks.md" }));
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Edit tasks.md" }), { target: { value: "mine" } });
     const archived = docs.map(d => d.id === 2 ? { ...d, slug: "tasks.md@1" } : d);
-    qc.setQueryData(key, archived);
+    qc.setQueryData(key, summaries(archived));
     await screen.findByText(/put away while you were editing/i);
     const recreated = [...archived, { ...docs[1], id: 4, body: "new" }];
-    mockInvoke.mockImplementation(async (cmd) => cmd === "session_doc_search" ? recreated : []);
-    qc.setQueryData(key, recreated);
+    mockInvoke.mockImplementation(async (cmd, args) => reply(recreated, cmd, args));
+    qc.setQueryData(key, summaries(recreated));
     await waitFor(() => expect(screen.queryByText(/put away while you were editing/i)).toBeNull());
     fireEvent.click(screen.getByRole("button", { name: finish }));
     await screen.findByRole("button", { name: "Edit" });
-    qc.setQueryData(key, archived);
+    qc.setQueryData(key, summaries(archived));
     await waitFor(() => expect(screen.queryByRole("tab", { name: "tasks.md" })).toBeNull());
   });
 
   it.each(["tabs", "menu"] as const)("keeps unsaved words when an open document is put away (%s)", async (mode) => {
     const { qc } = renderDocs([], mode);
-    const key = ["session_doc_search", { sessionId: "s1" }];
+    const key = ["session_doc_list", { sessionId: "s1" }];
     await screen.findByText("apply doc");
     if (mode === "tabs") fireEvent.click(screen.getByRole("tab", { name: "tasks.md" }));
     else fireEvent.change(screen.getByRole("combobox"), { target: { value: "tasks.md" } });
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
     const editor = screen.getByRole("textbox", { name: "Edit tasks.md" });
     fireEvent.change(editor, { target: { value: "my unsaved answer" } });
-    qc.setQueryData(key, docs.map(d => d.id === 2 ? { ...d, body: "another version" } : d));
+    qc.setQueryData(key, summaries(docs.map(d => d.id === 2 ? { ...d, body: "another version" } : d)));
     await waitFor(() => expect(editor).toHaveValue("my unsaved answer"));
-    qc.setQueryData(key, docs.map(d => d.id === 2 ? { ...d, slug: "tasks.md@1" } : d));
+    qc.setQueryData(key, summaries(docs.map(d => d.id === 2 ? { ...d, slug: "tasks.md@1" } : d)));
     expect(await screen.findByText(/put away while you were editing/i)).toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "Edit tasks.md" })).toHaveValue("my unsaved answer");
     if (mode === "tabs") {
@@ -714,8 +789,8 @@ describe("custom document tabs", () => {
 
   it("reports an unreadable history and keeps known rows through a failed refresh", async () => {
     let fail = true;
-    mockInvoke.mockImplementation(async (cmd) => {
-      if (cmd === "session_doc_search") return docs;
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd.startsWith("session_doc_")) return reply(docs, cmd, args);
       if (cmd !== "list_settled_documents") return [];
       if (fail) throw new Error("offline");
       return [{ id: 2, session_id: "s1", slug: "tasks.md", audit_id: 7, source_slug: "lead", source_session: "alpha",
@@ -742,7 +817,7 @@ describe("custom document tabs", () => {
 
   it("offers an untagged doc as its own tab, and not the archived versions", async () => {
     renderDocs();
-    // The custom tab appears once the unfiltered search lands.
+    // The custom tab appears once the live list lands.
     const tab = await screen.findByRole("tab", { name: "tasks.md" });
     expect(tab).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "plan@1" })).toBeNull();
@@ -774,10 +849,7 @@ describe("custom document tabs", () => {
       created_at: "2026-08-18T10:03:00Z",
       updated_at: "2026-08-18T10:03:00Z",
     };
-    mockInvoke.mockImplementation((cmd: string) => {
-      if (cmd === "session_doc_search") return Promise.resolve([...docs, eod]);
-      return Promise.resolve([]);
-    });
+    mockInvoke.mockImplementation(async (cmd, args) => reply([...docs, eod], cmd, args));
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={qc}>
@@ -847,10 +919,10 @@ describe("custom document tabs", () => {
 
   it("shows the backend's refusal instead of a silent no-op", async () => {
     renderDocs();
-    mockInvoke.mockImplementation((cmd: string) => {
+    mockInvoke.mockImplementation((cmd, args) => {
       if (cmd === "session_doc_save")
         return Promise.reject(new Error("`plan` is a phase name — the I/P/A/V documents are the participants'"));
-      if (cmd === "session_doc_search") return Promise.resolve(docs);
+      if (cmd.startsWith("session_doc_")) return Promise.resolve(reply(docs, cmd, args));
       return Promise.resolve([]);
     });
     fireEvent.click(await screen.findByRole("button", { name: "New custom document" }));
