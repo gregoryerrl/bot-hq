@@ -1206,21 +1206,15 @@ impl SignalingBridge {
     /// The USER's delete of a CUSTOM document (round 12). A phase doc is
     /// refused with a reason; an unknown slug is a no-op `false`. Emits
     /// `DocChanged` when a row went.
-    pub async fn session_doc_delete_custom(&self, session_id: &str, slug: &str) -> Result<bool> {
+    pub async fn session_doc_delete_custom(
+        &self, session_id: &str, slug: &str, opened: (i64, String, String),
+    ) -> Result<bool> {
         anyhow::ensure!(!is_archive_slug(slug), "an archived version is read-only");
         let deleted = {
             let Some(storage) = self.storage.lock().await.clone() else {
                 return Err(anyhow::anyhow!("storage not configured"));
             };
-            if let Some(existing) = storage.session_document_by_slug(session_id, slug).await? {
-                if existing.phase.is_some() {
-                    anyhow::bail!(
-                        "`{slug}` is a phase document ({}); phase documents cannot be deleted",
-                        existing.phase.as_deref().unwrap_or("?")
-                    );
-                }
-            }
-            storage.delete_session_document(session_id, slug).await?
+            storage.delete_session_document(session_id, slug, opened).await?
         };
         if deleted {
             let _ = self.event_tx.send(SignalingEvent::DocChanged {
@@ -2094,7 +2088,8 @@ mod tests {
         }
         assert_eq!(s.session_document_archive_slots("s1","apply").await.unwrap(), (2..=51).collect::<Vec<_>>());
         assert_eq!(b.session_doc_read("s1","apply@2").await.unwrap().unwrap().body, "v2");
-        assert!(b.session_doc_delete_custom("s1", "apply@51").await.is_err());
+        let old = b.session_doc_read("s1", "apply@51").await.unwrap().unwrap();
+        assert!(b.session_doc_delete_custom("s1", "apply@51", (old.id, old.updated_at, old.body)).await.is_err());
         for append in [false, true] {
             assert!(b.session_doc_write("s1", "apply@51", "other", None, append).await.is_err());
         }
@@ -2317,13 +2312,14 @@ mod tests {
         let doc = storage.session_document_by_slug("s1", "checklist").await.unwrap().unwrap();
         assert_eq!(doc.body, "- [x] a");
         assert!(doc.phase.is_none(), "a custom doc stays untagged");
-        assert!(bridge.session_doc_delete_custom("s1", "checklist").await.unwrap());
+        let opened = (doc.id, doc.updated_at, doc.body);
+        assert!(bridge.session_doc_delete_custom("s1", "checklist", opened.clone()).await.unwrap());
         assert!(matches!(sub.try_recv(), Ok(SignalingEvent::DocChanged { .. })));
         assert!(storage.session_document_by_slug("s1", "checklist").await.unwrap().is_none());
         // Deleting again: no-op, no event. Deleting a phase doc: refused.
-        assert!(!bridge.session_doc_delete_custom("s1", "checklist").await.unwrap());
+        assert!(!bridge.session_doc_delete_custom("s1", "checklist", opened.clone()).await.unwrap());
         assert!(!matches!(sub.try_recv(), Ok(SignalingEvent::DocChanged { .. })));
-        assert!(bridge.session_doc_delete_custom("s1", "plan").await.is_err());
+        assert!(bridge.session_doc_delete_custom("s1", "plan", opened).await.is_err());
         assert!(storage.session_document_by_slug("s1", "plan").await.unwrap().is_some());
     }
 

@@ -2194,12 +2194,12 @@ async sessionDocSave(sessionId: string, slug: string, body: string, opened: [num
 }
 },
 /**
- * The user's delete of a CUSTOM session document (round 12). `true` when a
- * row went; a phase document is refused.
+ * Delete the custom document shown when the user pressed Delete.
+ * A changed document is refused. A missing one returns false.
  */
-async sessionDocDelete(sessionId: string, slug: string) : Promise<Result<boolean, AppError>> {
+async sessionDocDelete(sessionId: string, slug: string, opened: [number, string, string]) : Promise<Result<boolean, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("session_doc_delete", { sessionId, slug }) };
+    return { status: "ok", data: await TAURI_INVOKE("session_doc_delete", { sessionId, slug, opened }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

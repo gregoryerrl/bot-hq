@@ -887,6 +887,52 @@ describe("custom document tabs", () => {
     );
   });
 
+  it("withholds Delete during a refresh, on failure and until the list catches up", async () => {
+    const { qc } = renderDocs();
+    fireEvent.click(await screen.findByRole("tab", { name: "tasks.md" }));
+    const button = { name: "Delete tasks.md" };
+    await screen.findByRole("button", button);
+    const key = ["session_doc_list", { sessionId: "s1" }];
+    const listed = { ...docs[1], body: "changed" };
+    const ahead = { ...listed, id: 7, body: "current" };
+    let fail!: () => void;
+    const pending = new Promise((_, reject) => { fail = () => reject(new Error("Read failed")); });
+    mockInvoke.mockClear();
+    mockInvoke.mockImplementation(async (cmd) => cmd === "session_doc_read" ? pending : []);
+    qc.setQueryData(key, summaries([listed]));
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("session_doc_read", expect.anything()));
+    expect(screen.getByText("first task")).toBeInTheDocument();
+    expect(screen.queryByRole("button", button)).toBeNull();
+    await act(async () => fail());
+    await screen.findByText(/Read failed/);
+    expect(screen.queryByRole("button", button)).toBeNull();
+    mockInvoke.mockResolvedValueOnce(ahead);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByText("current");
+    expect(screen.queryByRole("button", button)).toBeNull();
+    qc.setQueryData(key, summaries([ahead]));
+    expect(await screen.findByRole("button", button)).toBeEnabled();
+  });
+
+  it("sends the snapshot from Delete even if the name is reused before confirmation", async () => {
+    const { qc } = renderDocs();
+    fireEvent.click(await screen.findByRole("tab", { name: "tasks.md" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete tasks.md" }));
+    const replacement = { ...docs[1], id: 9, body: "replacement" };
+    mockInvoke.mockClear();
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "session_doc_delete") throw { message: "Written again. Reopen it." };
+      return reply([replacement], cmd, args);
+    });
+    qc.setQueryData(["session_doc_list", { sessionId: "s1" }], summaries([replacement]));
+    await screen.findByText("replacement");
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await screen.findByText(/Written again\. Reopen/);
+    expect(mockInvoke).toHaveBeenCalledWith("session_doc_delete", { sessionId: "s1", slug: "tasks.md", opened });
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("session_doc_list", { sessionId: "s1" }));
+    expect(screen.getByText("replacement")).toBeInTheDocument();
+  });
+
   it("deletes a custom document only after the confirm", async () => {
     renderDocs();
     fireEvent.click(await screen.findByRole("tab", { name: "tasks.md" }));
@@ -898,6 +944,7 @@ describe("custom document tabs", () => {
       expect(mockInvoke).toHaveBeenCalledWith("session_doc_delete", {
         sessionId: "s1",
         slug: "tasks.md",
+        opened,
       }),
     );
   });

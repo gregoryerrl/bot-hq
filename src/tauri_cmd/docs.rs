@@ -95,16 +95,23 @@ pub async fn session_doc_save(
     Ok(bridge.save_custom_from(&session_id, &slug, &body, opened).await?)
 }
 
-/// The user's delete of a CUSTOM session document (round 12). `true` when a
-/// row went; a phase document is refused.
+/// Delete the custom document shown when the user pressed Delete.
+/// A changed document is refused. A missing one returns false.
 #[tauri::command]
 #[specta::specta]
 pub async fn session_doc_delete(
     bridge: tauri::State<'_, Arc<SignalingBridge>>,
     session_id: String,
     slug: String,
+    opened: (i64, String, String),
 ) -> Result<bool, AppError> {
-    Ok(bridge.session_doc_delete_custom(&session_id, &slug).await?)
+    delete_document(&bridge, &session_id, &slug, opened).await
+}
+
+async fn delete_document(
+    bridge: &SignalingBridge, session_id: &str, slug: &str, opened: (i64, String, String),
+) -> Result<bool, AppError> {
+    Ok(bridge.session_doc_delete_custom(session_id, slug, opened).await?)
 }
 
 /// One classified line of a unified `git diff`. `kind` is one of
@@ -583,6 +590,27 @@ mod tests {
         assert_eq!(kept, Some(("draft@1".into(), Some("writer".into()), opened.updated_at)));
         assert_eq!(read_document(&bridge, session, "draft@1").await.unwrap().unwrap().body, "next");
         assert_eq!(read_document(&bridge, session, "draft").await.unwrap().unwrap().body, "mine");
+    }
+
+    #[tokio::test]
+    async fn delete_command_uses_the_row_opened_before_confirmation() {
+        let bridge = SignalingBridge::new();
+        let db = Storage::memory().await.unwrap();
+        bridge.set_storage(db.clone()).await;
+        let session = "sample";
+        db.create_session(session, "test", None).await.unwrap();
+        db.upsert_session_document(session, "note", "first", None).await.unwrap();
+        let first = read_document(&bridge, session, "note").await.unwrap().unwrap();
+        let opened = (first.id, first.updated_at, first.body);
+        let mut events = bridge.subscribe();
+        assert!(delete_document(&bridge, session, "note", opened.clone()).await.unwrap());
+        assert!(events.try_recv().is_ok());
+        assert!(!delete_document(&bridge, session, "note", opened.clone()).await.unwrap());
+        db.upsert_session_document(session, "note", "second", None).await.unwrap();
+        let err = delete_document(&bridge, session, "note", opened).await.unwrap_err();
+        assert!(err.to_string().contains("Reopen"));
+        assert!(events.try_recv().is_err());
+        assert_eq!(read_document(&bridge, session, "note").await.unwrap().unwrap().body, "second");
     }
 
     #[tokio::test]

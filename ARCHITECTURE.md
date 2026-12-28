@@ -1317,6 +1317,16 @@ millisecond with the same byte count can leave the earlier text on screen
 until a later change or reopen. Edit takes the ID, time and full body from
 the displayed snapshot. Save checks all three under the writer lock.
 
+Delete is available for a custom document only when both reads have
+succeeded and the displayed snapshot matches the live list. Pressing Delete
+captures that session, name, ID, update time and full text. Confirmation
+passes the original snapshot as the required `opened` tuple to
+`session_doc_delete`. A single DELETE checks all five fields and the absence
+of a phase. A missing row returns false. A different version stays in place
+and the window refreshes the list and asks the user to reopen the document.
+The full-text check also covers same-size changes within a millisecond.
+Archive names are refused before deletion.
+
 `session:doc_changed` names the session. The window combines nearby changes
 and local mutations over 50 ms for that session's list and the shared FOR YOU
 and settled lists. A change during a refresh schedules another pass. Each

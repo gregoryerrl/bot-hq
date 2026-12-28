@@ -1070,8 +1070,10 @@ mod tests {
         bridge.session_doc_write_eyes("t", "plan", "notes", "eyes", false).await.unwrap();
         bridge.session_doc_save_custom("t", "list", "his words").await.unwrap();
         bridge.session_doc_edit("t", "hands", "list", "words", "lines", 1).await.unwrap();
-        bridge.session_doc_delete_custom("t", "list").await.unwrap();
-        bridge.session_doc_delete_custom("t", "list").await.unwrap();
+        let doc = bridge.session_doc_read("t", "list").await.unwrap().unwrap();
+        let opened = (doc.id, doc.updated_at, doc.body);
+        bridge.session_doc_delete_custom("t", "list", opened.clone()).await.unwrap();
+        bridge.session_doc_delete_custom("t", "list", opened).await.unwrap();
         // The marks of a FOR YOU document.
         let (todo, _) = bridge.session_doc_write_as("t", "hands", "todo", "run this", None, false).await.unwrap();
         storage.set_session_document_kind("t", "todo", Some(crate::storage::DOC_KIND_USER_ACTION)).await.unwrap();

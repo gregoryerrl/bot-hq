@@ -13,6 +13,10 @@ screen. Updates in one session leave other sessions' document lists alone.
 If someone else edits a document while you work, Save now gives you a link
 to read the version it set aside.
 
+**Delete checks the version you read.** If the document changes while you
+decide, the new version stays in place. Reopen it and read it before trying
+again. Delete is unavailable while the text refreshes or if the read fails.
+
 **Review follows nested environment commands after assignments.** Script checks also recognize an interpreter launched through another program and redirected input files without extensions.
 
 **Redirected scripts keep the opening shell’s folder.** When a wrapper changes folders, approval still checks the file the shell opened for input. A script passed as a filename follows the wrapper.

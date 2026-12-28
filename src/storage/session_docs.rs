@@ -867,22 +867,38 @@ impl Storage {
         Ok(doc)
     }
 
-    /// Delete a CUSTOM (untagged) document by (session_id, slug). Returns
-    /// whether a row went. A phase-tagged doc never matches — the I/P/A/V docs
-    /// are the agents' and the UI's delete button exists for custom documents
-    /// only (round 12, the user's `ideas.md` entry); the `phase IS NULL` in the
-    /// WHERE is that rule in SQL, so no caller can delete a phase doc by
-    /// mistake.
-    pub async fn delete_session_document(&self, session_id: &str, slug: &str) -> Result<bool> {
+    /// Delete only the custom document the user saw. ID catches a reused
+    /// name, text catches writes that share a timestamp. A missing row
+    /// returns false. A different version or phase document is refused.
+    pub async fn delete_session_document(
+        &self, session_id: &str, slug: &str, opened: (i64, String, String),
+    ) -> Result<bool> {
+        let mut tx = self.fenced_writer().await?;
         let res = sqlx::query(
-            "DELETE FROM session_documents WHERE session_id = ? AND slug = ? AND phase IS NULL",
+            "DELETE FROM session_documents WHERE session_id = ? AND slug = ? AND phase IS NULL \
+             AND id = ? AND updated_at = ? AND body = ?",
         )
         .bind(session_id)
         .bind(slug)
-        .execute(&self.pool)
+        .bind(opened.0)
+        .bind(opened.1)
+        .bind(opened.2)
+        .execute(&mut *tx)
         .await
         .with_context(|| format!("delete session_documents session={session_id} slug={slug}"))?;
         let deleted = res.rows_affected() > 0;
+        if !deleted {
+            // Classify the miss under the same writer lock, without reading the text again.
+            let remaining: Option<(Option<String>,)> = sqlx::query_as(
+                "SELECT phase FROM session_documents WHERE session_id = ? AND slug = ?",
+            ).bind(session_id).bind(slug).fetch_optional(&mut *tx).await?;
+            match remaining {
+                Some((Some(phase),)) => anyhow::bail!("`{slug}` is a phase document ({phase}) and cannot be deleted"),
+                Some((None,)) => anyhow::bail!("This document was written again. Reopen it and read it before deleting it."),
+                None => {}
+            }
+        }
+        tx.commit().await?;
         if deleted {
             self.sync_handoff_file(session_id, slug).await;
         }
@@ -1056,23 +1072,43 @@ mod session_doc_tests {
         }
     }
 
-    /// Round 12: the delete reaches custom (untagged) docs only. A phase doc
-    /// asked for by slug is left alone and the call says so (`false`).
+    #[tokio::test]
+    async fn delete_session_document_checks_id_time_and_whole_text() {
+        let db = Storage::memory().await.unwrap();
+        let session = "sample";
+        db.create_session(session, "test", None).await.unwrap();
+        db.upsert_session_document(session, "note", "new", None).await.unwrap();
+        let row = db.session_document_by_slug(session, "note").await.unwrap().unwrap();
+        for (id, at, text) in [
+            (row.id + 1, row.updated_at.as_str(), "new"),
+            (row.id, "earlier", "new"),
+            (row.id, row.updated_at.as_str(), "old"),
+        ] {
+            let err = db.delete_session_document(session, "note", (id, at.into(), text.into())).await.unwrap_err();
+            assert!(err.to_string().contains("written again"));
+            assert_eq!(db.session_document_by_slug(session, "note").await.unwrap().unwrap().body, "new");
+        }
+    }
+
+    /// A phase document stays in place. A missing custom document returns false.
     #[tokio::test]
     async fn delete_session_document_removes_custom_docs_and_never_phase_docs() {
         let s = Storage::memory().await.unwrap();
         s.create_session("s1", "t", None).await.unwrap();
         s.upsert_session_document("s1", "checklist", "- [ ] a", None).await.unwrap();
         s.upsert_session_document("s1", "plan", "the plan", Some("plan")).await.unwrap();
-        assert!(s.delete_session_document("s1", "checklist").await.unwrap());
+        let doc = s.session_document_by_slug("s1", "checklist").await.unwrap().unwrap();
+        let opened = (doc.id, doc.updated_at, doc.body);
+        assert!(s.delete_session_document("s1", "checklist", opened.clone()).await.unwrap());
         assert!(s.session_document_by_slug("s1", "checklist").await.unwrap().is_none());
-        assert!(!s.delete_session_document("s1", "plan").await.unwrap(), "phase docs are not deletable");
+        let plan = s.session_document_by_slug("s1", "plan").await.unwrap().unwrap();
+        assert!(s.delete_session_document("s1", "plan", (plan.id, plan.updated_at, plan.body)).await.is_err());
         assert!(s.session_document_by_slug("s1", "plan").await.unwrap().is_some());
-        assert!(!s.delete_session_document("s1", "checklist").await.unwrap(), "gone is gone");
+        assert!(!s.delete_session_document("s1", "checklist", opened.clone()).await.unwrap(), "gone is gone");
         // Scoped to the session.
         s.create_session("s2", "t", None).await.unwrap();
         s.upsert_session_document("s2", "checklist", "other", None).await.unwrap();
-        assert!(!s.delete_session_document("s1", "checklist").await.unwrap());
+        assert!(!s.delete_session_document("s1", "checklist", opened).await.unwrap());
         assert!(s.session_document_by_slug("s2", "checklist").await.unwrap().is_some());
     }
 
@@ -1108,7 +1144,8 @@ mod session_doc_tests {
         assert!(!read().contains("gate every read"), "a stale handoff must not be put back");
 
         // The user deleting the doc takes the file back to the no-doc text.
-        assert!(s.delete_session_document("s1", "handoff-hands").await.unwrap());
+        let d = s.session_document_by_slug("s1", "handoff-hands").await.unwrap().unwrap();
+        assert!(s.delete_session_document("s1", "handoff-hands", (d.id, d.updated_at, d.body)).await.unwrap());
         assert_eq!(crate::agents::handoff::injected_doc(&read()), Some(false));
 
         // Not handoff docs: nothing is written for them.

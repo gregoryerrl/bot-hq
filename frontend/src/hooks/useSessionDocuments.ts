@@ -102,6 +102,7 @@ export function useSessionDocument(sessionId: string, slug: string | null, revis
   const [attempt, setAttempt] = useState(0);
   const { id, updated_at, bytes } = revision ?? {};
   const shown = read?.sessionId === sessionId && read.slug === slug ? read : undefined;
+  const matches = !!shown?.doc && shown.doc.id === id && shown.doc.updated_at === updated_at && shown.bytes === bytes;
 
   useLayoutEffect(() => {
     if (slug === null) {
@@ -109,7 +110,7 @@ export function useSessionDocument(sessionId: string, slug: string | null, revis
       return;
     }
     // A named read can already have returned the revision just listed.
-    if (shown?.doc && shown.doc.id === id && shown.doc.updated_at === updated_at && shown.bytes === bytes) {
+    if (matches) {
       if (shown.pending || shown.error) setRead({ ...shown, pending: false, error: undefined });
       return;
     }
@@ -121,6 +122,7 @@ export function useSessionDocument(sessionId: string, slug: string | null, revis
 
   return {
     doc: shown?.doc,
+    current: matches && !shown.pending && !shown.error,
     error: shown?.error,
     pending: slug !== null && (shown?.pending ?? true),
     retry: () => setAttempt((n) => n + 1),

@@ -190,7 +190,8 @@ export const DocumentPane = memo(function DocumentPane({
   const [creating, setCreating] = useState(false);
   const [newSlug, setNewSlug] = useState("");
   const [docError, setDocError] = useState<string | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<SessionDocumentView | null>(null);
+  useEffect(() => setDeleteTarget(null), [sessionId]);
   const [notice, setNotice] = useState<{ sessionId: string; slug: string; text: string; archive: string } | null>(null);
   const save = async (slug: string, body: string, base: SessionDocumentView | null) => {
     const opened = base && [base.id, base.updated_at, base.body];
@@ -225,15 +226,17 @@ export const DocumentPane = memo(function DocumentPane({
       return false;
     }
   };
-  const deleteDoc = async (slug: string) => {
+  const deleteDoc = async (doc: SessionDocumentView) => {
+    const { slug } = doc;
     setDeleteTarget(null);
     setDocError(null);
     try {
-      await invoke("session_doc_delete", { sessionId, slug });
-      if (customSlug === slug) setCustomSlug(null);
-      void refreshDocs();
+      await invoke("session_doc_delete", { sessionId: doc.session_id, slug, opened: [doc.id, doc.updated_at, doc.body] });
+      setCustomSlug((selected) => selected === slug ? null : selected);
     } catch (e) {
       setDocError(errorMessage(e));
+    } finally {
+      void refreshDocuments(queryClient, doc.session_id);
     }
   };
 
@@ -516,7 +519,7 @@ export const DocumentPane = memo(function DocumentPane({
                 ? null : previous;
             })}
             onSave={(body) => saveDoc(customDoc.slug, body)}
-            onDelete={() => setDeleteTarget(customDoc.slug)}
+            onDelete={docsRead && !docsFetching ? setDeleteTarget : undefined}
           />
         ) : (
           <>
@@ -545,18 +548,18 @@ export const DocumentPane = memo(function DocumentPane({
         )}
       </div>
       <ConfirmDialog
-        open={deleteTarget !== null}
+        open={deleteTarget?.session_id === sessionId}
         title="Delete this document?"
         message={
           <>
-            <span className="font-semibold">{deleteTarget}</span> is a custom
+            <span className="font-semibold">{deleteTarget?.slug}</span> is a custom
             document of this session. Deleting it cannot be undone.
           </>
         }
         confirmLabel="Delete"
         confirmVariant="danger"
         onConfirm={() => {
-          if (deleteTarget) void deleteDoc(deleteTarget);
+          if (deleteTarget?.session_id === sessionId) void deleteDoc(deleteTarget);
         }}
         onCancel={() => setDeleteTarget(null)}
       />
@@ -618,7 +621,9 @@ function ReadArticle({
           {read.error} <button type="button" className="underline" onClick={read.retry}>Try again</button>
         </p>
       )}
-      {doc ? <DocArticle doc={doc} {...props} /> : read.pending ? <p>Reading document…</p> : null}
+      {doc ? (
+        <DocArticle doc={doc} {...props} onDelete={read.current && doc.phase == null ? props.onDelete : undefined} />
+      ) : read.pending ? <p>Reading document…</p> : null}
     </div>
   );
 }
@@ -643,7 +648,7 @@ function DocArticle({
   /** Present for a CUSTOM document only (round 12): the user may edit it. */
   onSave?: (body: string) => Promise<boolean>;
   /** Present for a CUSTOM document only (round 12): the user may delete it. */
-  onDelete?: () => void;
+  onDelete?: (doc: SessionDocumentView) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
@@ -692,7 +697,7 @@ function DocArticle({
             <Button
               variant="secondary"
               size="icon"
-              onClick={onDelete}
+              onClick={() => onDelete(doc)}
               title="Delete this document"
               aria-label={`Delete ${doc.slug}`}
               className="hover:text-on-error-container"

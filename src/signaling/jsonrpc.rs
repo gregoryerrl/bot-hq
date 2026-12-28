@@ -7817,7 +7817,8 @@ mod tests {
         assert_eq!((after.body, after.last_writer), (before.body, before.last_writer));
         storage.set_setting("doc_writers:s1", &kept).await.unwrap();
         // Deleted, and made anew by the user.
-        assert!(bridge.session_doc_delete_custom("s1", "again").await.unwrap());
+        let doc = bridge.session_doc_read("s1", "again").await.unwrap().unwrap();
+        assert!(bridge.session_doc_delete_custom("s1", "again", (doc.id, doc.updated_at, doc.body)).await.unwrap());
         bridge.session_doc_save_custom("s1", "again", "my own").await.unwrap();
         tool(&bridge, caller(), "session_doc_edit", retire("again")).await.unwrap();
     }
