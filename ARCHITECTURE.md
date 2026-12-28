@@ -1317,8 +1317,11 @@ millisecond with the same byte count can leave the earlier text on screen
 until a later change or reopen. Edit takes the ID, time and full body from
 the displayed snapshot. Save checks all three under the writer lock.
 
-Delete is available for a custom document only when both reads have
-succeeded and the displayed snapshot matches the live list. Pressing Delete
+The Delete button stays in place during refreshes. It remains enabled
+during a background list read if the displayed custom document still
+matches the last successful list. While its text is loading, after a failed
+read or when the revisions differ, the disabled button explains why in its
+title. Pressing Delete
 captures that session, name, ID, update time and full text. Confirmation
 passes the original snapshot as the required `opened` tuple to
 `session_doc_delete`. A single DELETE checks all five fields and the absence

@@ -887,11 +887,36 @@ describe("custom document tabs", () => {
     );
   });
 
-  it("withholds Delete during a refresh, on failure and until the list catches up", async () => {
+  it("keeps Delete enabled in place during a background list refresh", async () => {
+    const { qc } = renderDocs();
+    fireEvent.click(await screen.findByRole("tab", { name: "tasks.md" }));
+    const button = await screen.findByRole("button", { name: "Delete tasks.md" });
+    let finish!: (rows: unknown[]) => void;
+    const pending = new Promise((resolve) => { finish = resolve; });
+    mockInvoke.mockImplementation(async (cmd, args) => cmd === "session_doc_list" ? pending : reply(docs, cmd, args));
+    const key = ["session_doc_list", { sessionId: "s1" }];
+    const refresh = qc.invalidateQueries({ queryKey: key });
+    // Let the query observer publish its fetching state before inspecting the button.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(qc.getQueryState(key)?.fetchStatus).toBe("fetching");
+    expect(screen.getByRole("button", { name: "Delete tasks.md" })).toBe(button);
+    expect(button).toBeEnabled();
+    await act(async () => { finish(summaries(docs)); await refresh; });
+    expect(button).toBeEnabled();
+  });
+
+  it("disables Delete in place during a text refresh, on failure and until the list catches up", async () => {
     const { qc } = renderDocs();
     fireEvent.click(await screen.findByRole("tab", { name: "tasks.md" }));
     const button = { name: "Delete tasks.md" };
-    await screen.findByRole("button", button);
+    const original = await screen.findByRole("button", button);
+    const checkDisabled = () => {
+      expect(screen.getByRole("button", button)).toBe(original);
+      expect(original).toBeDisabled();
+      expect(original.title).toMatch(/displayed text/i);
+      fireEvent.click(original);
+      expect(screen.queryByRole("dialog")).toBeNull();
+    };
     const key = ["session_doc_list", { sessionId: "s1" }];
     const listed = { ...docs[1], body: "changed" };
     const ahead = { ...listed, id: 7, body: "current" };
@@ -902,16 +927,17 @@ describe("custom document tabs", () => {
     qc.setQueryData(key, summaries([listed]));
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("session_doc_read", expect.anything()));
     expect(screen.getByText("first task")).toBeInTheDocument();
-    expect(screen.queryByRole("button", button)).toBeNull();
+    checkDisabled();
     await act(async () => fail());
     await screen.findByText(/Read failed/);
-    expect(screen.queryByRole("button", button)).toBeNull();
+    checkDisabled();
     mockInvoke.mockResolvedValueOnce(ahead);
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await screen.findByText("current");
-    expect(screen.queryByRole("button", button)).toBeNull();
+    checkDisabled();
     qc.setQueryData(key, summaries([ahead]));
-    expect(await screen.findByRole("button", button)).toBeEnabled();
+    await waitFor(() => expect(original).toBeEnabled());
+    expect(screen.getByRole("button", button)).toBe(original);
   });
 
   it("sends the snapshot from Delete even if the name is reused before confirmation", async () => {

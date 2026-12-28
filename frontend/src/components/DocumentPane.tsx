@@ -519,7 +519,7 @@ export const DocumentPane = memo(function DocumentPane({
                 ? null : previous;
             })}
             onSave={(body) => saveDoc(customDoc.slug, body)}
-            onDelete={docsRead && !docsFetching ? setDeleteTarget : undefined}
+            onDelete={docsRead ? setDeleteTarget : undefined}
           />
         ) : (
           <>
@@ -647,7 +647,7 @@ function DocArticle({
   newest?: { land: boolean };
   /** Present for a CUSTOM document only (round 12): the user may edit it. */
   onSave?: (body: string) => Promise<boolean>;
-  /** Present for a CUSTOM document only (round 12): the user may delete it. */
+  /** Available only while the displayed custom text matches the list. */
   onDelete?: (doc: SessionDocumentView) => void;
 }) {
   const [editing, setEditing] = useState(false);
@@ -693,12 +693,13 @@ function DocArticle({
               Edit
             </Button>
           )}
-          {onDelete && !editing && (
+          {editable && !editing && (
             <Button
               variant="secondary"
               size="icon"
-              onClick={() => onDelete(doc)}
-              title="Delete this document"
+              disabled={!onDelete}
+              onClick={() => onDelete?.(doc)}
+              title={onDelete ? "Delete this document" : "Delete is disabled until the displayed text matches the latest document list."}
               aria-label={`Delete ${doc.slug}`}
               className="hover:text-on-error-container"
             >
