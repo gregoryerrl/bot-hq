@@ -2054,7 +2054,10 @@ and halts nothing. The caller names no target: it is the open session that
 holds control and last instructed this one (`session_drivers_open`), with no
 fallback to the project's Driver. `Storage::insert_line_for_driver` reads who
 that is and counts the session's lines in the same transaction that writes one
-(one a minute, four in any hour), behind the commit fence of a Pause. The reply
+(one a minute, ten in any hour), behind the commit fence of a Pause. A refusal
+names the limit that sets the later retry time and gives that time. After a
+minute refusal the worker keeps working and combines updates when it retries.
+At the hourly limit it can put urgent news in a halt reason. The reply
 says that the line wakes the Driver (`wakes_it`) only when a waking watch of
 its waits on this very line; a watch that waits on an earlier event does not. A watch takes the line only when
 it was written for that watch's own session, whether it names the kind or no

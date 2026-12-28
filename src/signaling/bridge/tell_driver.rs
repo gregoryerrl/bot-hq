@@ -37,8 +37,11 @@ impl SignalingBridge {
             Told::NoDriver => anyhow::bail!(
                 "no Driver directs this session now: no open session that holds control has instructed it. Nothing was sent. What the user should read belongs in your turn's text."
             ),
-            Told::NotBefore(at) => anyhow::bail!(
-                "Nothing was sent (one line a minute, four an hour). The next line is taken from {at}. Do not wait. Put the rest in your halt reason, which reaches the Driver at once."
+            Told::MinuteLimit(at) => anyhow::bail!(
+                "Nothing was sent (one line a minute). The next line is taken from {at}. Go on working without halting. Send this update then together with anything new."
+            ),
+            Told::HourLimit(at) => anyhow::bail!(
+                "Nothing was sent (ten lines an hour). The next line is taken from {at}. Do not wait. Put anything the Driver must know now in your halt reason, which reaches the Driver at once."
             ),
         };
         let driver = event.ref_id.clone().context("a line for the Driver names it")?;
@@ -232,7 +235,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_says_one_line_a_minute_and_four_an_hour() {
+    async fn a_session_says_one_line_a_minute() {
         let r = directed().await;
         for bad in ["", "  \n", &"x".repeat(FOR_DRIVER_BYTES + 1)] {
             assert!(tell(&r, bad).await.is_err());
@@ -241,15 +244,28 @@ mod tests {
         // Another participant's line counts as well.
         let refused = r.bridge.tell_driver("t", "eyes", "again").await.unwrap_err().to_string();
         assert!(refused.contains("one line a minute") && refused.contains("taken from 20"), "{refused}");
-        assert!(refused.contains("Do not wait") && refused.contains("halt reason") && refused.contains("at once"), "{refused}");
-        for _ in 0..3 {
+        assert!(refused.contains("Go on working") && refused.contains("together") && !refused.contains("halt reason"), "{refused}");
+        later(&r, 61).await;
+        tell(&r, "next").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_says_ten_lines_in_any_hour() {
+        let r = directed().await;
+        tell(&r, "first").await.unwrap();
+        for _ in 1..10 {
             later(&r, 61).await;
             tell(&r, "next").await.unwrap();
         }
-        later(&r, 61).await;
-        assert!(tell(&r, "a fifth").await.is_err());
-        // The first of the four is an hour old.
-        later(&r, 3600 - 4 * 61 + 1).await;
-        tell(&r, "a fifth").await.unwrap();
+        // Both limits apply. The first line leaving the hour is the later deadline.
+        let oldest: String = sqlx::query_scalar("SELECT min(at) FROM control_events WHERE kind = 'for_driver'")
+            .fetch_one(r.storage.pool()).await.unwrap();
+        let opens = chrono::DateTime::parse_from_rfc3339(&oldest).unwrap() + chrono::Duration::hours(1);
+        let at = opens.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let refused = tell(&r, "eleventh").await.unwrap_err().to_string();
+        assert!(refused.contains("ten lines an hour") && refused.contains(&format!("taken from {at}")), "{refused}");
+        assert!(refused.contains("halt reason") && refused.contains("at once"), "{refused}");
+        later(&r, 3600 - 9 * 61 + 1).await;
+        tell(&r, "eleventh").await.unwrap();
     }
 }

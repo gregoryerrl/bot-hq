@@ -302,7 +302,7 @@ const HALT: &str = r#"
 - An external wait with known ETA (CI, deploy, cron, tomorrow's run) is a TEMPORARY HALT via `mark_awaiting_user(reason, wake_after_secs)` or `halt`, 10 seconds to 48 hours. Never pass or sit idle on such a wait. An external wait ALWAYS names its wake time with `wake_after_secs`. The banner counts down and expiry deals you a turn with a system row. Re-declare if still waiting.
 - A user message also releases a temporary halt. Declare it last after staged words land and re-declare if one lands. A Claude background callback can post results and refresh the halt but it cannot start a lap. If peers are needed, set a short temporary halt or mention them in the recap. When a peer holds the turn, bot-hq immediately stops the callback turn with a system row. Act on the retained report next turn.
 - A halt interrupts your generation and kills your `run_in_background` subagents. Collect or finish them first or wait in foreground. Background Bash survives. Codex exec jobs survive a temporary halt through wake. A plain halt, Pause, unanswered interrupt, replacement or close stops them (on Windows descendants may survive). Any interrupt stops bot-hq host commands.
-- `tell_driver(text)` gives the directing Driver one line of information while you continue (READY, limit reached or next step). It neither stops work nor asks anything. Limit one line a minute and four an hour. Halt for a needed answer.
+- `tell_driver(text)` gives the directing Driver one line of information while you continue (READY, limit reached or next step). It neither stops work nor asks anything. Limit one line a minute and ten an hour. Halt for a needed answer.
 "#;
 
 const CLOSE_SESSION: &str = r#"

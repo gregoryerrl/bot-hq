@@ -42,16 +42,17 @@ pub const EVENT_DETAIL_BYTES: usize = 200;
 pub const FOR_DRIVER_KIND: &str = "for_driver";
 /// The most such a line may have.
 pub const FOR_DRIVER_BYTES: usize = 1000;
-/// One a minute, and four in any hour, for a session with all in it.
+/// One a minute, and ten in any hour, for a session with all in it.
 const FOR_DRIVER_GAP: chrono::Duration = chrono::Duration::seconds(60);
-const FOR_DRIVER_AN_HOUR: usize = 4;
+const FOR_DRIVER_AN_HOUR: usize = 10;
 
 /// What became of a line for the Driver.
 #[derive(Debug)]
 pub enum Told {
     Written(ControlEvent),
     /// The session has said its share; the next is taken from this time on.
-    NotBefore(String),
+    MinuteLimit(String),
+    HourLimit(String),
     /// No open session that holds control has instructed this one.
     NoDriver,
 }
@@ -266,9 +267,11 @@ impl Storage {
             let Some(at) = said.get(nth) else { return Ok(None) };
             Ok(Some(chrono::DateTime::parse_from_rfc3339(at).context("a journal row's time cannot be read")?.with_timezone(&chrono::Utc) + wait))
         };
-        let opens = after(0, FOR_DRIVER_GAP)?.max(after(FOR_DRIVER_AN_HOUR - 1, hour)?);
-        if let Some(at) = opens.filter(|at| *at > now) {
-            return Ok(Told::NotBefore(stamp(at)));
+        let minute_opens = after(0, FOR_DRIVER_GAP)?;
+        let hour_opens = after(FOR_DRIVER_AN_HOUR - 1, hour)?;
+        // Report the limit that sets the retry time. The hour wins a tie.
+        if let Some(at) = minute_opens.max(hour_opens).filter(|at| *at > now) {
+            return Ok(if hour_opens == Some(at) { Told::HourLimit(stamp(at)) } else { Told::MinuteLimit(stamp(at)) });
         }
         let written: ControlEvent = sqlx::query_as(
             "INSERT INTO control_events (at, session_id, kind, agent, ref_id, detail) VALUES (?, ?, ?, ?, ?, ?) \

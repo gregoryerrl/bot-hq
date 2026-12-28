@@ -928,7 +928,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
         },
         ToolDescriptor {
             name: "tell_driver",
-            description: gated_by("tell_driver", "Say one line to the Driver that directs this session, and go on working: a slice is READY, a limit was met, what you do next. It stops nothing and answers nothing: no turn is dealt, no halt or gate changes, and your peers do not read it (say it in your turn's text for them). The Driver is the controller that last instructed this session; you name no target, and without one the call is refused. At most 1000 bytes: name a session document for more. One line a minute and four in any hour for the whole session; a refusal says when the next is taken. It reads the line as information, never as a request it has to answer: when you need an answer before you can go on, halt."),
+            description: gated_by("tell_driver", "Say one line to the Driver that directs this session, and go on working: a slice is READY, a limit was met, what you do next. It stops nothing and answers nothing: no turn is dealt, no halt or gate changes, and your peers do not read it (say it in your turn's text for them). The Driver is the controller that last instructed this session; you name no target, and without one the call is refused. At most 1000 bytes: name a session document for more. One line a minute and ten in any hour for the whole session; a refusal says when the next is taken. It reads the line as information, never as a request it has to answer: when you need an answer before you can go on, halt."),
             input_schema: serde_json::json!({
                 "type":"object", "additionalProperties":false,
                 "required":["text"],

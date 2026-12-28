@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Workers can send their Driver ten updates an hour.** The one-minute gap
+still applies. A worker that tries too soon hears when to combine its updates
+and send them, and keeps working in the meantime.
+
 **Opening sessions with many documents takes less work.** Both interfaces
 load the list of current documents and fetch text only for the ones on
 screen. Updates in one session leave other sessions' document lists alone.
