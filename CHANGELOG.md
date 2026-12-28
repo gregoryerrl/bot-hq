@@ -7,6 +7,12 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Opening sessions with many documents takes less work.** Both interfaces
+load the list of current documents and fetch text only for the ones on
+screen. Updates in one session leave other sessions' document lists alone.
+If someone else edits a document while you work, Save now gives you a link
+to read the version it set aside.
+
 **Review follows nested environment commands after assignments.** Script checks also recognize an interpreter launched through another program and redirected input files without extensions.
 
 **Redirected scripts keep the opening shell’s folder.** When a wrapper changes folders, approval still checks the file the shell opened for input. A script passed as a filename follows the wrapper.

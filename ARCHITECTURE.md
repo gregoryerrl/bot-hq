@@ -1279,8 +1279,7 @@ tab; a declared halt renders as the banner above the input.
 
 **DocumentPane:** a **Tray** tab (pending questions, approvals and gated
 commands for this session — the single answer surface) followed by the IPAV
-tabs (I/P/A/V chips), which drive `session_doc_search(session_id,
-phase=<x>)`, followed by one tab per **custom document** — an untagged
+tabs (I/P/A/V chips), followed by one tab per **custom document** — an untagged
 `session_documents` row the session wrote (a task checklist, an issue
 write-up; round 11, the user's ideas.md), named by its slug; the phase docs'
 archived versions (`<slug>@<n>`) are not tabs. A custom doc written with
@@ -1302,6 +1301,27 @@ with the custom documents not in the Context Library. Each IPAV tab renders matc
 colour-coded `git diff` was removed 2026-12; a plugin granted
 `compute_apply_diff` can still read a session's diff,
 `tauri_cmd/docs.rs::compute_apply_diff_inner`.)
+
+Both shells use the Tauri command `session_doc_list` for live document
+metadata, including size in UTF-8 bytes. The composer, handoff links and
+document menus need only this list. Find resolves a document's ID to its
+current name with a fresh list. Each visible article, including a reviewer's
+notes beside the phase document, uses `session_doc_read` for one whole
+snapshot. A direct link can also open an archived version read-only.
+
+A mounted reader keeps its text while loading a replacement. A change to
+the listed ID, update time or byte count triggers a read unless the snapshot
+already matches. The named read can be ahead of the list. A superseded
+request cannot replace a newer response. Two writes to the same row in one
+millisecond with the same byte count can leave the earlier text on screen
+until a later change or reopen. Edit takes the ID, time and full body from
+the displayed snapshot. Save checks all three under the writer lock.
+
+`session:doc_changed` names the session. The window combines nearby changes
+and local mutations over 50 ms for that session's list and the shared FOR YOU
+and settled lists. A change during a refresh schedules another pass. Each
+caller waits only for the pass covering its change. A lost-event resync
+refreshes all cached session lists.
 
 **Context Library tab:** two Settings-style subtabs — **Library Tree** |
 **Context Manager** — whose pill row is the page header (no panel repeats
@@ -4348,7 +4368,11 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   `app_control document` gives the same parts (`doc_part`), cut from the masked
   text and counted as they are written in the reply (40,000 bytes for plain ranges and sections); a line that
   is too long for that is refused with the `offset_bytes` to read it from.
-  `session_doc_search` carries bodies when it names a `phase` or asks with
+  The agent's `session_doc_search` excludes archived versions in SQL unless
+  `include_archives` is true or the query contains `@`. Like the window's
+  list, the default search checks names in the unique session and slug
+  index before visiting table rows. The plugin command keeps its inclusive
+  search and full bodies. The agent receives bodies when it names a `phase` or asks with
   `bodies: true`; otherwise a row shows the doc's first headings and, for a
   `query`, the lines that match (`add_doc_glimpse`), and `bodies: false` lists
   the rows alone. A search without bodies counts as no read, and a replace names the archive it made (`previous_body`, feedback

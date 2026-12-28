@@ -835,6 +835,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatch_document_search_keeps_full_rows_and_archives() {
+        let tmp = TempDir::new().unwrap();
+        let db = Storage::memory().await.unwrap();
+        let bridge = test_bridge(&tmp, &db).await;
+        let session = "sample";
+        db.create_session(session, "test", None).await.unwrap();
+        let text = "whole document\n".repeat(4096);
+        db.upsert_session_document(session, "draft@1", &text, None).await.unwrap();
+        db.upsert_session_document(session, "draft", "replacement", None).await.unwrap();
+        db.upsert_session_document(session, "plan", "whole plan", Some("plan")).await.unwrap();
+        for (query, phase, count) in [
+            (None, None, 3), (Some("WHOLE"), None, 2), (None, Some("plan"), 1),
+            (Some("replacement"), Some("plan"), 0),
+        ] {
+            let args = serde_json::json!({"session_id": session, "query": query, "phase": phase});
+            let out = dispatch(&db, &bridge, None, "deck", "session_doc_search", &args).await.unwrap();
+            let rows = db.session_documents_for(session, query, phase).await.unwrap();
+            assert_eq!(rows.len(), count);
+            let expected: Vec<_> = rows.iter().map(|d| serde_json::json!({
+                "id": d.id, "session_id": session, "slug": d.slug, "body": d.body,
+                "created_at": d.created_at, "updated_at": d.updated_at, "phase": d.phase, "kind": d.kind
+            })).collect();
+            let actual: Vec<Value> = serde_json::from_str(&out).unwrap();
+            assert_eq!(actual.len(), count);
+            assert!(actual == expected, "plugin fields, text or order changed");
+        }
+    }
+
+    #[tokio::test]
     async fn dispatch_list_sessions_returns_json_array() {
         let tmp = TempDir::new().unwrap();
         let storage = Storage::memory().await.unwrap();
