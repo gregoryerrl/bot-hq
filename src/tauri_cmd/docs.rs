@@ -50,6 +50,24 @@ pub async fn session_doc_list(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn session_doc_read(
+    bridge: tauri::State<'_, Arc<SignalingBridge>>,
+    session_id: String,
+    slug: String,
+) -> Result<Option<SessionDocumentView>, AppError> {
+    read_document(&bridge, &session_id, &slug).await
+}
+
+async fn read_document(
+    bridge: &SignalingBridge,
+    session: &str,
+    slug: &str,
+) -> Result<Option<SessionDocumentView>, AppError> {
+    Ok(bridge.session_doc_read(session, slug).await?.map(Into::into))
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn session_doc_search(
     bridge: tauri::State<'_, Arc<SignalingBridge>>,
     session_id: String,
@@ -521,6 +539,50 @@ mod tests {
         assert!(!api.ok && api.message.contains("API usage"), "{}", api.message);
         let dead = codex_probe_verdict(&CodexProbe { auth: AuthProbe::Unreadable("no codex".into()), hooks: Vec::new(), version: String::new(), models: Vec::new() }, "/h", "x");
         assert!(!dead.ok && dead.message.contains("no codex"), "{}", dead.message);
+    }
+
+    #[tokio::test]
+    async fn named_document_read_returns_one_whole_snapshot_or_a_citation_error() {
+        let bridge = SignalingBridge::new();
+        let db = Storage::memory().await.unwrap();
+        bridge.set_storage(db.clone()).await;
+        let session = "sample";
+        db.create_session(session, "test", None).await.unwrap();
+        db.create_session("other", "test", None).await.unwrap();
+        let text = "a long line\n".repeat(32 * 1024);
+        let id = db.upsert_session_document(session, "draft", &text, None).await.unwrap();
+        db.upsert_session_document(session, "draft@2", "kept", None).await.unwrap();
+        let doc = read_document(&bridge, session, "draft").await.unwrap().unwrap();
+        assert_eq!(doc.id, id);
+        assert_eq!(doc.body.len(), text.len());
+        assert_eq!(doc.body, text);
+        assert!(read_document(&bridge, "other", "draft").await.unwrap().is_none());
+        assert_eq!(read_document(&bridge, session, "draft@2").await.unwrap().unwrap().body, "kept");
+        assert!(read_document(&bridge, session, "draft@3").await.unwrap().is_none());
+        let error = read_document(&bridge, session, "draft@1").await.unwrap_err();
+        assert!(error.to_string().contains("oldest kept is draft@2"));
+    }
+
+    #[tokio::test]
+    async fn named_document_save_preserves_an_equal_stamp_and_size_edit() {
+        let bridge = SignalingBridge::new();
+        let db = Storage::memory().await.unwrap();
+        bridge.set_storage(db.clone()).await;
+        let session = "sample";
+        db.create_session(session, "test", None).await.unwrap();
+        db.write_session_document(session, "draft", "seen", None, Some("writer")).await.unwrap();
+        let opened = read_document(&bridge, session, "draft").await.unwrap().unwrap();
+        // Simulate a second write within the very same millisecond.
+        sqlx::query("UPDATE session_documents SET body = 'next' WHERE id = ?")
+            .bind(opened.id).execute(db.pool()).await.unwrap();
+        let current = bridge.session_doc_list(session).await.unwrap().pop().unwrap();
+        assert_eq!((current.id, current.updated_at, current.bytes),
+            (opened.id, opened.updated_at.clone(), opened.body.len() as i64));
+        let base = (opened.id, opened.updated_at.clone(), opened.body);
+        let kept = bridge.save_custom_from(session, "draft", "mine", Some(base)).await.unwrap();
+        assert_eq!(kept, Some(("draft@1".into(), Some("writer".into()), opened.updated_at)));
+        assert_eq!(read_document(&bridge, session, "draft@1").await.unwrap().unwrap().body, "next");
+        assert_eq!(read_document(&bridge, session, "draft").await.unwrap().unwrap().body, "mine");
     }
 
     #[tokio::test]

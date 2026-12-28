@@ -234,6 +234,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         findings::list_session_findings,
         // Session documents
         docs::session_doc_list,
+        docs::session_doc_read,
         docs::session_doc_search,
         docs::session_doc_save,
         docs::session_doc_delete,

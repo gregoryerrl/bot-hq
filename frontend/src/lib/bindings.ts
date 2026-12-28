@@ -2164,6 +2164,14 @@ async sessionDocList(sessionId: string) : Promise<Result<SessionDocumentSummary[
     else return { status: "error", error: e  as any };
 }
 },
+async sessionDocRead(sessionId: string, slug: string) : Promise<Result<SessionDocumentView | null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("session_doc_read", { sessionId, slug }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async sessionDocSearch(sessionId: string, query: string | null, phase: string | null) : Promise<Result<SessionDocumentView[], AppError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("session_doc_search", { sessionId, query, phase }) };
