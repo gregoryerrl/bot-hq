@@ -5,8 +5,9 @@ import { Link } from "react-router-dom";
 import { ContextMeter } from "../components/ContextMeter";
 import { ScheduledRuns } from "../components/ScheduledRuns";
 import { useTauriQuery } from "../hooks/useInvoke";
+import { useSessionDocument, useSessionDocuments } from "../hooks/useSessionDocuments";
 import { HALT_REFRESH_MS } from "../hooks/useSessionHalts";
-import type { ContextReadingView, SessionDocumentView, SessionTrayView } from "../lib/bindings";
+import type { ContextReadingView, SessionTrayView } from "../lib/bindings";
 import { authorLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
 import { useResized } from "../hooks/useResized";
 import { useContextStore, type AgentContext } from "../stores/context";
@@ -25,24 +26,26 @@ export const DRIVER_LOG_SLUG = "driver-log";
 
 const sessionPath = relaySessionPath;
 
-/** The session's documents, on the classic document pane's own query key (so
- *  `doc_changed` refreshes both). */
-export function useDocs(sessionId: string) {
-  return useTauriQuery<SessionDocumentView[]>("session_doc_search", { sessionId });
-}
-
 /** A document's body, its Markdown drawn; of a long one the newest part, with
  *  the way to all of it. */
-export function DocBody({ doc, sessionId }: { doc: SessionDocumentView; sessionId: string }) {
-  const { text, cut } = useMemo(() => newestPart(doc.body), [doc.body]);
+export function DocBody({ read }: { read: ReturnType<typeof useSessionDocument> }) {
+  const { doc, error, retry } = read;
+  const { text, cut } = useMemo(() => newestPart(doc?.body ?? ""), [doc?.body]);
+  const problem = error && (
+    <p role="alert" className="rl-alert">
+      {error} <button type="button" onClick={retry}>Try again</button>
+    </p>
+  );
+  if (!doc) return problem || <p className="rl-empty">Reading document…</p>;
   return (
     <section className="rl-doc" aria-label={doc.slug}>
+      {problem}
       <small>
         {doc.slug} · updated <When at={doc.updated_at} />
       </small>
       {cut && (
         <p className="rl-earlier">
-          Its newest part. Earlier entries are in <Link to={relayDocPath(sessionId, doc.slug)}>the whole document</Link>.
+          Its newest part. Earlier entries are in <Link to={relayDocPath(doc.session_id, doc.slug)}>the whole document</Link>.
         </p>
       )}
       <RelayMarkdown text={text} />
@@ -55,14 +58,19 @@ export function DocBody({ doc, sessionId }: { doc: SessionDocumentView; sessionI
  *  Only the opening is placed: a later refresh leaves the user's scroll be.
  *  How old it is stands over the pane, in view at either end. */
 export function RadioLog({ station }: { station: Station }) {
-  const docs = useDocs(station.sessionId);
+  const docs = useSessionDocuments(station.sessionId);
   const log = docs.data?.find((d) => d.slug === DRIVER_LOG_SLUG);
   const pane = useRef<HTMLDivElement>(null);
   const placed = useRef<string | null>(null);
-  const hasLog = log !== undefined;
+  const read = useSessionDocument(station.sessionId, log?.slug ?? null, log);
+  const hasLog = !!read.doc;
   useLayoutEffect(() => {
     const el = pane.current;
-    if (!el || !hasLog || placed.current === station.sessionId) return;
+    if (!hasLog) {
+      placed.current = null;
+      return;
+    }
+    if (!el || placed.current === station.sessionId) return;
     placed.current = station.sessionId;
     el.scrollTop = el.scrollHeight;
   }, [hasLog, station.sessionId]);
@@ -70,7 +78,7 @@ export function RadioLog({ station }: { station: Station }) {
     <>
       {log && (
         <p className="rl-logage">
-          Last written <When at={log.updated_at} age />
+          Last written <When at={read.doc?.updated_at ?? log.updated_at} age />
         </p>
       )}
       <div className="rl-rscroll" ref={pane} data-testid="radio-log">
@@ -80,15 +88,12 @@ export function RadioLog({ station }: { station: Station }) {
           </p>
         )}
         {docs.isPending && <p className="rl-empty">Reading its documents…</p>}
-        {docs.isSuccess &&
-          (log ? (
-            <DocBody doc={log} sessionId={station.sessionId} />
-          ) : (
-            <p className="rl-empty">
-              This Driver keeps no <code>{DRIVER_LOG_SLUG}</code> document.{" "}
-              <Link to={sessionPath(station.sessionId)}>Open the session</Link>
-            </p>
-          ))}
+        {log ? <DocBody read={read} /> : docs.isSuccess && (
+          <p className="rl-empty">
+            This Driver keeps no <code>{DRIVER_LOG_SLUG}</code> document.{" "}
+            <Link to={sessionPath(station.sessionId)}>Open the session</Link>
+          </p>
+        )}
       </div>
     </>
   );
@@ -245,7 +250,7 @@ export function RadioControl({ station, above }: { station: Station; above: stri
   const sessionId = station.sessionId;
   const { participants, labels } = useParticipantLabels(sessionId);
   const context = useContextStore((s) => s.bySession[sessionId]);
-  const docs = useDocs(sessionId);
+  const docs = useSessionDocuments(sessionId);
   const drivers = participants.filter((p) => station.slugs.includes(p.slug));
   const handoffs = (docs.data ?? []).filter((d) => station.slugs.some((s) => d.slug === `handoff-${s}`));
 

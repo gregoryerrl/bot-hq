@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { isArchivedVersion } from "../components/DocumentPane";
+import { useSessionDocument, useSessionDocuments } from "../hooks/useSessionDocuments";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { AgentMessage, LastWordsView, OpenSessionHalt } from "../lib/bindings";
 import { haltAuthor, heldBy } from "../lib/heldBy";
@@ -10,7 +10,7 @@ import { AGENT_STATE_LABEL, agentRow, runtimeWords, type AgentRow } from "./agen
 import { rowToTop } from "./inView";
 import type { Member } from "./model";
 import { once } from "./once";
-import { DocBody, useDocs } from "./RadioControl";
+import { DocBody } from "./RadioControl";
 import { NEWEST_CHARS, RelayMarkdown } from "./RelayMarkdown";
 import { relaySessionPath } from "./shellSetting";
 import { ownRows, saysSomething, withHalt } from "./stations";
@@ -174,9 +174,11 @@ function Documents({
   openSlug: string | null;
   onOpen: (slug: string | null) => void;
 }) {
-  const read = useDocs(sessionId);
+  const read = useSessionDocuments(sessionId);
   const [all, setAll] = useState(false);
-  const docs = (read.data ?? []).filter((d) => !isArchivedVersion(d.slug)).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  const docs = [...(read.data ?? [])].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  const selected = docs.find((d) => d.slug === openSlug);
+  const body = useSessionDocument(sessionId, selected?.slug ?? null, selected);
   // The one that is open stays listed when others are written after it.
   const listed = all ? docs : docs.filter((d, i) => i < DOCS_LISTED || d.slug === openSlug);
   if (read.isPending) return null;
@@ -202,7 +204,7 @@ function Documents({
                 <When at={d.updated_at} age />
               </small>
             </button>
-            {d.slug === openSlug && <DocBody doc={d} sessionId={sessionId} />}
+            {d.slug === openSlug && <DocBody read={body} />}
           </li>
         ))}
       </ul>

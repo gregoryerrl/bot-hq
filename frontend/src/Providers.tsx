@@ -161,12 +161,12 @@ const TRAY_KEYS = [
   "list_scheduled_gates",
 ] as const;
 // A phase advance changes only the chip, not doc data (docs refresh via DOC_KEYS
-// on a `doc_changed` event) — so `session_doc_search` belongs only in DOC_KEYS.
+// on a `doc_changed` event) — so `session_doc_list` belongs only in DOC_KEYS.
 const PHASE_KEYS = ["get_session_phase"] as const;
 // Relay's Day: the FOR YOU documents across the open sessions
 // (`list_action_items`) change when a document is written, and with a session
 // that closes or reopens (CLOSE_KEYS, SESSION_LIST_KEYS).
-const DOC_KEYS = ["session_doc_list", "session_doc_search", "list_action_items", "list_settled_documents"] as const;
+const DOC_KEYS = ["session_doc_list", "list_action_items", "list_settled_documents"] as const;
 const CLOSE_KEYS = [
   "list_sessions",
   "list_closed_sessions",

@@ -4,7 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useFocusTrap } from "../hooks/useFocusTrap";
-import type { ClIndexEntryView, FindHit, FindSource, ProjectView, SessionDocumentView, SessionTrayView } from "../lib/bindings";
+import type { ClIndexEntryView, FindHit, FindSource, ProjectView, SessionDocumentSummary, SessionTrayView } from "../lib/bindings";
 import { byHand } from "./byHand";
 import { cardId, countWords, KINDS, LIBRARY_ROOT, momentPath, recordPath, sessionTitle, stateWords, WHOSE, type Filters } from "./findModel";
 import { FindReader, Marked, SourceLine } from "./FindReader";
@@ -48,7 +48,7 @@ async function placeOf({ row, session, project, at, place }: FindSource): Promis
   if (place.kind === "message") return [recordPath(session.id, row)];
   if (place.kind === "document") {
     const { document, heading, part, parts } = place;
-    const documents = await invoke<SessionDocumentView[]>("session_doc_search", { sessionId: session.id });
+    const documents = await invoke<SessionDocumentSummary[]>("session_doc_list", { sessionId: session.id });
     const slug = documents.find((d) => d.id === document)?.slug;
     if (slug === undefined) throw new Error("This document is no longer in its session. Search again.");
     return [relayDocPath(session.id, slug), { docPlace: { heading, part, parts } }];

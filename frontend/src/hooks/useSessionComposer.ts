@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery } from "./useInvoke";
+import { useSessionDocuments } from "./useSessionDocuments";
 import { usePromptcodes } from "./usePromptcodes";
 import { draftKeyFor } from "../components/ChatInput";
 import { isApproval, isTrayItem, type TrayRow } from "../components/HaltBanner";
@@ -38,9 +39,7 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
   // the Context Library's agent-visible files. Picking inserts the reference
   // at pick time: a `(session doc: slug)` the agent resolves with
   // `session_doc_read`, or a CL file's absolute path the agent Reads verbatim.
-  const { data: sessionDocs = [] } = useTauriQuery<
-    { slug: string; phase: string | null }[]
-  >("session_doc_search", { sessionId });
+  const { data: sessionDocs = [] } = useSessionDocuments(sessionId);
   const { data: clRows = [] } = useTauriQuery<
     {
       project_id: string;

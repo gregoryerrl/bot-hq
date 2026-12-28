@@ -43,7 +43,7 @@ export function TakenOff({ rows, above, openDoc, titleOf, onLayout }: {
   const { isLoadingError } = useTauriQuery<SettledDocument[]>(SETTLED, {}, { enabled: false });
   const put = useMutation({
     mutationFn: (row: SettledDocument) => invoke("put_document_back", { id: row.id, auditId: row.audit_id }),
-    onSettled: () => Promise.all([SETTLED, "list_action_items", "session_doc_search"]
+    onSettled: () => Promise.all([SETTLED, "list_action_items", "session_doc_list"]
       .map((key) => client.invalidateQueries({ queryKey: [key] }))),
   });
   const layout = JSON.stringify([expanded, isLoadingError, put.isError,

@@ -97,10 +97,10 @@ let pending: unknown[];
 /** What is staged, as the backend holds it. */
 let slot: unknown;
 let tasks: unknown[] = [];
-let docs: unknown[] = [];
+let docs: ReturnType<typeof doc>[] = [];
 let takenDocs: unknown[] = [];
 /** The documents of every session that is no Driver's, and its last words. */
-let workerDocs: unknown[] = [];
+let workerDocs: ReturnType<typeof doc>[] = [];
 let lastWords: unknown;
 /** What the read of a FOR YOU document waits for. */
 let docRead: Promise<void> | null;
@@ -268,8 +268,12 @@ beforeEach(() => {
         return tasks.length > 0 ? [{ project: "alpha" }] : [];
       case "native_tasks":
         return { project: { project: "alpha" }, tasks };
-      case "session_doc_search":
-        return a["sessionId"] === "s-drv" ? docs : workerDocs;
+      case "session_doc_list":
+        return (a["sessionId"] === "s-drv" ? docs : workerDocs)
+          .filter((d) => !/@\d+$/.test(d.slug))
+          .map(({ body, ...d }) => ({ ...d, bytes: new TextEncoder().encode(body).length }));
+      case "session_doc_read":
+        return (a["sessionId"] === "s-drv" ? docs : workerDocs).find((d) => d.slug === a["slug"]) ?? null;
       case "read_session_last_words":
         return lastWords;
       case "list_session_participants":
@@ -2428,7 +2432,10 @@ describe("the Driver radio", () => {
       ]);
       expect(docsOfIt.getByText("Documents · 2")).toBeInTheDocument();
       fireEvent.click(docsOfIt.getByRole("button", { name: /^plan/ }));
-      expect(docsOfIt.getByText("the text of plan")).toBeInTheDocument();
+      expect(await docsOfIt.findByText("the text of plan")).toBeInTheDocument();
+      expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "session_doc_read")).toEqual([
+        ["session_doc_read", { sessionId: "s-b", slug: "plan" }],
+      ]);
       expect(radio().getByRole("link", { name: "Open the session" })).toHaveAttribute("href", "/relay/sessions/s-b");
       // Nothing is sent from here, and he is still at the station.
       expect(radio().queryByRole("textbox", { name: /beta chore/ })).toBeNull();
@@ -2721,6 +2728,24 @@ const paused = () => [
 ];
 
 describe("the radio's Log and Control", () => {
+  it("reads just the log for the selected station even with identical list revisions", async () => {
+    controllers.push({ session_id: "s-b", slugs: ["driver"], last: [] });
+    docs = [doc("driver-log", "first"), doc("plan", "never open")];
+    workerDocs = [{ ...doc("driver-log", "other"), session_id: "s-b" }];
+    renderRelay();
+    const beta = await radio().findByRole("region", { name: "Driver of beta" });
+    fireEvent.click(radio().getByRole("tab", { name: "Log" }));
+    await radio().findByText("first");
+    fireEvent.click(within(beta).getByRole("button", { name: /^beta/ }));
+    fireEvent.click(radio().getByRole("tab", { name: "Log" }));
+    expect(radio().queryByText("first")).toBeNull();
+    await radio().findByText("other");
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "session_doc_read")).toEqual([
+      ["session_doc_read", { sessionId: "s-drv", slug: "driver-log" }],
+      ["session_doc_read", { sessionId: "s-b", slug: "driver-log" }],
+    ]);
+  });
+
   it("shows the Driver's driver-log document with its Markdown drawn, and no other document", async () => {
     docs = [doc("driver-log", "## Day 2\n- 02:10 **started** slice 2\n- 02:20 plan written"), doc("plan", "not the log")];
     renderRelay();
@@ -3109,6 +3134,7 @@ describe("the radio's Log and Control", () => {
       "/relay/sessions/s-drv?doc=handoff-driver",
     );
     expect(radio().queryByText("standing: slice 2")).not.toBeInTheDocument();
+    expect(mockInvoke).not.toHaveBeenCalledWith("session_doc_read", expect.anything());
     expect(radio().queryByRole("link", { name: "handoff-eyes" })).not.toBeInTheDocument();
     const ctx = await radio().findByRole("region", { name: "Context" });
     await waitFor(() => expect(within(ctx).getByText(/no reading yet: one is taken when a turn ends/)).toBeInTheDocument());

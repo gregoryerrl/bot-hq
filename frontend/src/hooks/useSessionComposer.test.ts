@@ -46,7 +46,7 @@ beforeEach(() => {
   useRelayDrafts.setState(useRelayDrafts.getInitialState());
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (cmd: string) => {
-    if (cmd === "session_doc_search" || cmd === "cl_index_search") return [];
+    if (cmd === "session_doc_list" || cmd === "cl_index_search") return [];
     return null;
   });
   mockListen.mockReset();
@@ -55,6 +55,18 @@ beforeEach(() => {
 });
 
 describe("useSessionComposer", () => {
+  it("builds the picker from names alone", async () => {
+    const other = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd, args) => cmd === "session_doc_list" ? [{ slug: "plan", phase: "plan" }] : other(cmd, args));
+    const { result } = renderHook(() => useSessionComposer("sample", []), { wrapper });
+    await waitFor(() => expect(result.current.inputProps.docMentionables).toEqual([
+      { key: "doc/plan", label: "doc/plan (plan)", insert: "(session doc: plan)" },
+    ]));
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd.startsWith("session_doc_"))).toEqual([
+      ["session_doc_list", { sessionId: "sample" }],
+    ]);
+  });
+
   it("sends a message with no staged picks through broadcast_message", async () => {
     const { result } = renderHook(() => useSessionComposer("s-one", [row("c-q", "question")]), {
       wrapper,
@@ -104,7 +116,7 @@ describe("useSessionComposer", () => {
     let slot: typeof held | null = null;
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "stage_user_response") slot = held;
-      return cmd === "get_staged_response" ? slot : cmd.endsWith("_search") ? [] : null;
+      return cmd === "get_staged_response" ? slot : cmd === "session_doc_list" || cmd.endsWith("_search") ? [] : null;
     });
     const { result } = renderHook(() => useSessionComposer("s-one", []), { wrapper });
     await act(async () => {
@@ -133,7 +145,7 @@ describe("useSessionComposer", () => {
     const both = async () => {
       mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         const { text, picks, read } = args as StagedResponseView & { read?: StagedRead };
-        if (cmd === "session_doc_search" || cmd === "cl_index_search") return [];
+        if (cmd === "session_doc_list" || cmd === "cl_index_search") return [];
         const change = cmd === "stage_user_response" || cmd === "unstage_user_response";
         // Every call takes a while, and the backend compares as it writes.
         await new Promise((r) => setTimeout(r, 3));
@@ -383,7 +395,7 @@ describe("useSessionComposer", () => {
         const name = (): StagedResponseView | null => slot && { ...slot, id: `r-${named}` };
         mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
           const { text, picks, read } = (args ?? {}) as StagedResponseView & { read?: StagedRead };
-          if (cmd.endsWith("_search")) return [];
+          if (cmd === "session_doc_list" || cmd.endsWith("_search")) return [];
           await new Promise((r) => setTimeout(r, 3));
           if (cmd === "get_staged_response") return name();
           if (cmd !== "stage_user_response" && cmd !== "unstage_user_response") return null;

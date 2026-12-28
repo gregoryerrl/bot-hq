@@ -87,7 +87,7 @@ beforeEach(() => {
       }
       case "list_session_tray":
         return tray;
-      case "session_doc_search":
+      case "session_doc_list":
         return documents[a["sessionId"] as string] ?? [];
       case "cl_index_search":
         return files.filter((f) => f.project_id === a["project"]);

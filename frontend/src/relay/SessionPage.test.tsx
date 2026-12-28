@@ -97,8 +97,6 @@ beforeEach(() => {
         return docs.filter((d) => !/@\d+$/.test(d.slug)).map(({ body, ...d }) => ({ ...d, bytes: body.length }));
       case "session_doc_read":
         return docs.find((d) => d.slug === a["slug"]) ?? null;
-      case "session_doc_search":
-        return docs;
       case "list_session_findings":
         return findings;
       case "get_session_halt":

@@ -156,7 +156,7 @@ beforeEach(() => {
         return tray;
       case "native_projects":
         return [];
-      case "session_doc_search":
+      case "session_doc_list":
         return [];
     }
     if (command.startsWith("list_")) return [];

@@ -86,7 +86,7 @@ beforeEach(() => {
     if (command === "resolve_choice") return resolveReply();
     if (command === "discard_choice") return true;
     if (command === "list_session_tray") return tray;
-    if (command.startsWith("list_") || ["session_doc_list", "session_doc_search", "cl_index_search"].includes(command)) return [];
+    if (command.startsWith("list_") || ["session_doc_list", "cl_index_search"].includes(command)) return [];
     return null;
   });
 });
