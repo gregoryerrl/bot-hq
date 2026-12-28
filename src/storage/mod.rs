@@ -117,7 +117,7 @@ pub use findings::{FindingUidResolution, OPEN_BLOCKING_FOR_SESSION};
 pub use row_types::{
     AgentConfig, AgentFeedback, CancelEvent, ClFolder, ClIndexEntry, ClRead,
     Finding, FindingSeverity, FindingStatus, Message, MessageKind, Model, Plugin, Project,
-    QuestionKind, RetrievalStats, Session, SessionDocument, SessionDocumentChange, SessionTrayEntry,
+    QuestionKind, RetrievalStats, Session, SessionDocument, SessionDocumentChange, SessionDocumentSummary, SessionTrayEntry,
     SessionWithPreview,
 };
 pub(crate) use time::{cutoff_days_ago, now_utc};

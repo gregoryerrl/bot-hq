@@ -2156,6 +2156,14 @@ async listSessionFindings(sessionId: string) : Promise<Result<FindingView[], App
     else return { status: "error", error: e  as any };
 }
 },
+async sessionDocList(sessionId: string) : Promise<Result<SessionDocumentSummary[], AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("session_doc_list", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async sessionDocSearch(sessionId: string, query: string | null, phase: string | null) : Promise<Result<SessionDocumentView[], AppError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("session_doc_search", { sessionId, query, phase }) };
@@ -4588,6 +4596,10 @@ export type SessionDirty = { has_repo: boolean; dirty_count: number;
  * `None`: no worktree of its own, so a close deletes nothing.
  */
 worktree: WorktreePreview | null }
+/**
+ * A live tab or link in the window. Only opening one needs its text.
+ */
+export type SessionDocumentSummary = { id: number; session_id: string; slug: string; phase: string | null; kind: string | null; created_at: string; updated_at: string; last_writer: string | null; bytes: number }
 export type SessionDocumentView = { id: number; session_id: string; slug: string; body: string; created_at: string; updated_at: string; phase: string | null; 
 /**
  * `user_action` for one of the user's action items (feedback #89): the

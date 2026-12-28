@@ -1511,6 +1511,13 @@ impl SignalingBridge {
         })
     }
 
+    pub async fn session_doc_list(&self, session: &str) -> Result<Vec<crate::storage::SessionDocumentSummary>> {
+        let Some(storage) = self.storage.lock().await.clone() else {
+            return Ok(Vec::new());
+        };
+        storage.session_document_list(session).await
+    }
+
     /// Agent-callable: search this session's docs (slug + body substring).
     /// Optional `phase` restricts results to docs tagged with that IPAV phase.
     pub async fn session_doc_search(

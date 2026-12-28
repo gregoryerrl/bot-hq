@@ -39,6 +39,15 @@ const DOCUMENT_COLUMNS: &str =
     "id, session_id, slug, body, created_at, updated_at, phase, last_writer, promoted_to, promoted_at, \
      CASE WHEN kind GLOB 'settled:*' THEN NULL ELSE kind END AS kind";
 
+// Force the UNIQUE(session_id, slug) index from 0006. Checking the slug
+// there avoids visiting archived table rows, where even updated_at lies
+// behind the text. Match is_archive_slug exactly, including embedded NULs:
+// trimming ASCII digits must shorten the name and leave a final '@' byte.
+const LIVE_DOCUMENTS: &str =
+    "INDEXED BY sqlite_autoindex_session_documents_1 WHERE session_id = ? AND NOT (\
+     substr(CAST(rtrim(slug, '0123456789') AS BLOB), -1) = x'40' AND \
+     octet_length(slug) > octet_length(rtrim(slug, '0123456789')))";
+
 /// The `app_settings` row that keeps, for the documents of a session that the
 /// user has saved, the participant that wrote each last.
 fn participant_writers_key(session_id: &str) -> String {
@@ -717,6 +726,19 @@ impl Storage {
         }
     }
 
+    fn document_list_sql() -> String {
+        format!(
+            "SELECT id, session_id, slug, phase, created_at, updated_at, last_writer, \
+             CASE WHEN kind GLOB 'settled:*' THEN NULL ELSE kind END AS kind, \
+             octet_length(body) AS bytes FROM session_documents {LIVE_DOCUMENTS} \
+             ORDER BY updated_at DESC, phase, id"
+        )
+    }
+
+    pub async fn session_document_list(&self, session: &str) -> Result<Vec<SessionDocumentSummary>> {
+        Ok(sqlx::query_as(&Self::document_list_sql()).bind(session).fetch_all(&self.pool).await?)
+    }
+
     /// Search a session's documents. Optional `query` is a case-insensitive
     /// substring filter across slug + body. Optional `phase` filters to a
     /// specific IPAV phase tag. Ordered newest-first.
@@ -873,6 +895,119 @@ impl Storage {
 #[cfg(test)]
 mod session_doc_tests {
     use super::*;
+
+    async fn assert_index_filter(s: &Storage, sql: &str) {
+        use sqlx::Row;
+        let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}")).fetch_all(s.pool()).await.unwrap();
+        let details: Vec<_> = plan.iter().map(|r| r.get::<String, _>(3)).collect();
+        eprintln!("{details:?}");
+        assert!(details.iter().any(|d| d.contains("USING INDEX sqlite_autoindex_session_documents_1")));
+
+        // DeferredSeek doesn't visit the table until the first table Column.
+        // The index supplies slug (column 1) and can skip straight to Next.
+        let program = sqlx::query(&format!("EXPLAIN {sql}")).fetch_all(s.pool()).await.unwrap();
+        let op = |i: usize| program[i].get::<&str, _>("opcode");
+        let arg = |i: usize, name: &str| program[i].get::<i64, _>(name);
+        let seek = (0..program.len()).find(|&i| op(i) == "DeferredSeek").unwrap();
+        let index = arg(seek, "p1");
+        let table = arg(seek, "p3");
+        let read = (0..program.len()).find(|&i| op(i) == "Column" && arg(i, "p1") == table).unwrap();
+        assert!((seek..read).any(|i| op(i) == "Column" && arg(i, "p1") == index && arg(i, "p2") == 1));
+        assert!((seek..read).any(|i| {
+            let dest = arg(i, "p2") as usize;
+            op(i) == "Gt" && dest > read && op(dest) == "Next" && arg(dest, "p1") == index
+        }));
+    }
+
+    #[tokio::test]
+    async fn document_list_rejects_archives_in_the_index() {
+        let s = Storage::memory().await.unwrap();
+        assert_index_filter(&s, &Storage::document_list_sql()).await;
+    }
+
+    #[tokio::test]
+    async fn document_list_matches_live_names_and_metadata() {
+        let s = Storage::memory().await.unwrap();
+        let session = "sample";
+        s.create_session(session, "test", None).await.unwrap();
+        s.create_session("other", "test", None).await.unwrap();
+        s.upsert_session_document("other", "outside", "text", None).await.unwrap();
+        let names = ["phase", "draft", "a@1", "a@", "a@1b", "a@1@02", "@0", "a@９", "a\0@1",
+            "a@1\0", "a@1@b", "a@000000000000000000000000000000001"];
+        for (i, slug) in names.iter().enumerate() {
+            sqlx::query("INSERT INTO session_documents \
+                (session_id,slug,body,created_at,updated_at,phase,kind,last_writer) VALUES (?,?,?,?,?,?,?,?)")
+                .bind(session).bind(slug).bind("猫\0a").bind("start").bind(format!("{i:02}"))
+                .bind((i == 0).then_some("plan")).bind(if i == 1 { "user_action" } else { "settled:1" })
+                .bind("writer").execute(s.pool()).await.unwrap();
+        }
+        let list = s.session_document_list(session).await.unwrap();
+        let expected: Vec<_> = names.into_iter().rev().filter(|n| !crate::signaling::is_archive_slug(n)).collect();
+        assert_eq!(list.iter().map(|d| d.slug.as_str()).collect::<Vec<_>>(), expected);
+        for d in list {
+            let row = s.session_document_by_slug(session, &d.slug).await.unwrap().unwrap();
+            assert_eq!(serde_json::to_value(&d).unwrap(), serde_json::json!({
+                "id": row.id, "session_id": session, "slug": d.slug,
+                "phase": (d.slug == "phase").then_some("plan"), "kind": (d.slug == "draft").then_some("user_action"),
+                "created_at": "start", "updated_at": d.updated_at, "last_writer": "writer", "bytes": 5
+            }));
+        }
+    }
+
+    /// Run explicitly with --ignored --nocapture. Compare command payloads
+    /// on the same migrated file without putting a timing threshold on CI.
+    #[tokio::test]
+    #[ignore = "large document read measurement"]
+    async fn document_list_measurement() {
+        use crate::tauri_cmd::docs::SessionDocumentView;
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::file_for_test(dir.path()).await;
+        let session = "sample";
+        s.create_session(session, "test", None).await.unwrap();
+        let mut tx = s.pool().begin().await.unwrap();
+        let small = "x".repeat(30 * 1024);
+        let log = "y".repeat(4 * 1024 * 1024);
+        for i in 0..1900 {
+            let name = if i < 10 { "driver-log".to_owned() } else { format!("doc-{}", i / 10) };
+            let slug = if i % 10 == 0 { name } else { format!("{name}@{}", i % 10) };
+            sqlx::query("INSERT INTO session_documents (session_id,slug,body,created_at,updated_at,last_writer) \
+                VALUES (?,?,?,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z','writer')")
+                .bind(session).bind(slug).bind(if i == 0 { &log } else { &small })
+                .execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut times = [Vec::new(), Vec::new()];
+        let mut bytes = [0; 2];
+        for run in 0..=5 {
+            for path in [run % 2, 1 - run % 2] {
+                let start = Instant::now();
+                let (elapsed, size) = if path == 0 {
+                    let rows = s.session_documents_for(session, None, None).await.unwrap();
+                    let elapsed = start.elapsed();
+                    assert_eq!(rows.len(), 1900);
+                    let views: Vec<_> = rows.into_iter().map(SessionDocumentView::from).collect();
+                    (elapsed, serde_json::to_vec(&views).unwrap().len())
+                } else {
+                    let rows = s.session_document_list(session).await.unwrap();
+                    let elapsed = start.elapsed();
+                    assert_eq!(rows.len(), 190);
+                    (elapsed, serde_json::to_vec(&rows).unwrap().len())
+                };
+                if run > 0 { times[path].push(elapsed); }
+                bytes[path] = size;
+            }
+        }
+        for t in &mut times { t.sort(); }
+        eprintln!("body bytes {}, median full {:?}, list {:?}, JSON bytes full {}, list {}",
+            log.len() + 1899 * small.len(), times[0][2], times[1][2], bytes[0], bytes[1]);
+        assert!(bytes[1] < bytes[0] / 100);
+        for name in ["doc-1", "driver-log"] {
+            let row = s.document_for_read(session, name).await.unwrap().unwrap();
+            let one = serde_json::to_vec(&SessionDocumentView::from(row)).unwrap().len();
+            eprintln!("list + {name}: {} bytes", bytes[1] + one);
+        }
+    }
 
     /// Round 12: the delete reaches custom (untagged) docs only. A phase doc
     /// asked for by slug is left alone and the call says so (`false`).

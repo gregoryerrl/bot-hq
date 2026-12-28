@@ -41,6 +41,15 @@ impl From<SessionDocument> for SessionDocumentView {
 
 #[tauri::command]
 #[specta::specta]
+pub async fn session_doc_list(
+    bridge: tauri::State<'_, Arc<SignalingBridge>>,
+    session_id: String,
+) -> Result<Vec<crate::storage::SessionDocumentSummary>, AppError> {
+    Ok(bridge.session_doc_list(&session_id).await?)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn session_doc_search(
     bridge: tauri::State<'_, Arc<SignalingBridge>>,
     session_id: String,

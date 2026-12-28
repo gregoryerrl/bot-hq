@@ -233,6 +233,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         // Findings (EYES-sign-off gate)
         findings::list_session_findings,
         // Session documents
+        docs::session_doc_list,
         docs::session_doc_search,
         docs::session_doc_save,
         docs::session_doc_delete,

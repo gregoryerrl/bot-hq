@@ -736,6 +736,20 @@ pub struct ClRead {
     pub read_at: String,
 }
 
+/// A live tab or link in the window. Only opening one needs its text.
+#[derive(Debug, Clone, FromRow, Serialize, specta::Type)]
+pub struct SessionDocumentSummary {
+    pub id: i64,
+    pub session_id: String,
+    pub slug: String,
+    pub phase: Option<String>,
+    pub kind: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_writer: Option<String>,
+    pub bytes: i64,
+}
+
 /// Per-session free-form document. Agents use this for plans, investigation
 /// findings, and scratch notes that should NOT pollute the CL. Isolated per
 /// session; archived with the session row on close. `slug` is the agent-
