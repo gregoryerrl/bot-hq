@@ -1518,20 +1518,23 @@ impl SignalingBridge {
         storage.session_document_list(session).await
     }
 
-    /// Agent-callable: search this session's docs (slug + body substring).
-    /// Optional `phase` restricts results to docs tagged with that IPAV phase.
+    /// Window compatibility command and plugins include archived versions.
     pub async fn session_doc_search(
         &self,
         session_id: &str,
         query: Option<&str>,
         phase: Option<&str>,
     ) -> Result<Vec<crate::storage::SessionDocument>> {
+        self.search_session_documents(session_id, query, phase, true).await
+    }
+
+    pub(crate) async fn search_session_documents(
+        &self, session_id: &str, query: Option<&str>, phase: Option<&str>, include_archives: bool,
+    ) -> Result<Vec<crate::storage::SessionDocument>> {
         let Some(storage) = self.storage.lock().await.clone() else {
             return Ok(Vec::new());
         };
-        storage
-            .session_documents_for(session_id, query, phase)
-            .await
+        storage.search_session_documents(session_id, query, phase, include_archives).await
     }
 
     /// Each input has its own fenced transaction. A refusal or a write error

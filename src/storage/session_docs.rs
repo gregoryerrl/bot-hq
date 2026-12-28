@@ -748,18 +748,33 @@ impl Storage {
         query: Option<&str>,
         phase: Option<&str>,
     ) -> Result<Vec<SessionDocument>> {
-        let like = query.map(crate::storage::like_pattern);
-        let mut sql = format!(
-            "SELECT {DOCUMENT_COLUMNS} FROM session_documents WHERE session_id = ?"
-        );
-        if like.is_some() {
+        self.search_session_documents(session_id, query, phase, true).await
+    }
+
+    fn document_search_sql(query: bool, phase: bool, include_archives: bool) -> String {
+        let source = if include_archives { "WHERE session_id = ?" } else { LIVE_DOCUMENTS };
+        let mut sql = format!("SELECT {DOCUMENT_COLUMNS} FROM session_documents {source}");
+        if query {
             sql.push_str(" AND (LOWER(slug) LIKE ? ESCAPE '\\' OR LOWER(body) LIKE ? ESCAPE '\\')");
         }
-        if phase.is_some() {
+        if phase {
             sql.push_str(" AND phase = ?");
         }
         sql.push_str(" ORDER BY updated_at DESC");
+        if !include_archives {
+            // The inclusive read visits (session_id, phase, rowid) in that
+            // order. Preserve its ties when changing indexes: order decides
+            // which bodies fit in an agent's reply.
+            sql.push_str(", phase, id");
+        }
+        sql
+    }
 
+    pub(crate) async fn search_session_documents(
+        &self, session_id: &str, query: Option<&str>, phase: Option<&str>, include_archives: bool,
+    ) -> Result<Vec<SessionDocument>> {
+        let like = query.map(crate::storage::like_pattern);
+        let sql = Self::document_search_sql(like.is_some(), phase.is_some(), include_archives);
         let mut q = sqlx::query_as::<_, SessionDocument>(&sql).bind(session_id);
         if let Some(l) = like.as_deref() {
             q = q.bind(l).bind(l);
@@ -917,6 +932,38 @@ mod session_doc_tests {
             let dest = arg(i, "p2") as usize;
             op(i) == "Gt" && dest > read && op(dest) == "Next" && arg(dest, "p1") == index
         }));
+    }
+
+    #[tokio::test]
+    async fn document_search_rejects_archives_in_the_index() {
+        let s = Storage::memory().await.unwrap();
+        for (query, phase) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_index_filter(&s, &Storage::document_search_sql(query, phase, false)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn document_search_matches_the_inclusive_read_filtered_in_memory() {
+        let s = Storage::memory().await.unwrap();
+        let session = "sample";
+        s.create_session(session, "test", None).await.unwrap();
+        for (slug, phase) in [
+            ("plan", Some("plan")), ("z", None), ("a", None), ("apply", Some("apply")),
+            ("plan@1", None), ("plan@2", Some("plan")), ("a@1@2", None), ("a@1x", None),
+            ("a@１", None), ("a@1\0", None), ("a\0@1", None), ("plan-eyes", Some("plan")),
+        ] {
+            let text = if slug == "z" { "skipped" } else { "Needle %_" };
+            s.upsert_session_document(session, slug, text, phase).await.unwrap();
+        }
+        sqlx::query("UPDATE session_documents SET updated_at = 'same'").execute(s.pool()).await.unwrap();
+        for query in [None, Some("NEEDLE"), Some("%_"), Some("plan"), Some("missing")] {
+            for phase in [None, Some("plan")] {
+                let mut expected = s.session_documents_for(session, query, phase).await.unwrap();
+                expected.retain(|d| !crate::signaling::is_archive_slug(&d.slug));
+                let actual = s.search_session_documents(session, query, phase, false).await.unwrap();
+                assert_eq!(serde_json::to_value(actual).unwrap(), serde_json::to_value(expected).unwrap());
+            }
+        }
     }
 
     #[tokio::test]

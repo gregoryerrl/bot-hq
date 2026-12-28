@@ -2020,7 +2020,7 @@ async fn call_tool(
             let include_archives = args.get("include_archives").and_then(Value::as_bool).unwrap_or(false)
                 || query.is_some_and(|q| q.contains('@'));
             let rows = bridge
-                .session_doc_search(&caller.session_id, query, phase.as_deref())
+                .search_session_documents(&caller.session_id, query, phase.as_deref(), include_archives)
                 .await
                 .map_err(internal_err_no_prefix)?;
             // **Bodies, within a budget** (feedback #75). The rows are newest
@@ -2041,7 +2041,6 @@ async fn call_tool(
             let mut seen_whole: Vec<crate::storage::SessionDocument> = Vec::new();
             let mut trimmed: Vec<Value> = rows
                 .into_iter()
-                .filter(|d| include_archives || !crate::signaling::bridge::is_archive_slug(&d.slug))
                 .map(|d| {
                     let bytes = d.body.len();
                     let mut row = json!({
@@ -6064,6 +6063,28 @@ mod tests {
         r.id = None;
         let out = dispatch(r, &caller(), &bridge).await.unwrap();
         assert!(out.is_none());
+    }
+
+    #[tokio::test]
+    async fn document_search_preserves_reply_bytes_and_budget_on_tied_times() {
+        let (bridge, db) = two_role_session().await;
+        let session = caller().session_id;
+        let large = "a".repeat(crate::signaling::bridge::DOC_REPLY_BUDGET_BYTES / 2 + 1);
+        for (slug, phase) in [("plan", Some("plan")), ("z", None), ("a", None), ("apply", Some("apply"))] {
+            db.upsert_session_document(&session, slug, &large, phase).await.unwrap();
+        }
+        sqlx::query("UPDATE session_documents SET updated_at = 'same'").execute(db.pool()).await.unwrap();
+        let args = [json!({}), json!({"bodies": true}), json!({"phase": "plan"}), json!({"query": "a", "bodies": false})];
+        let mut replies = Vec::new();
+        for mut request in args.clone() {
+            request["include_archives"] = json!(true);
+            replies.push(tool(&bridge, caller(), "session_doc_search", request).await.unwrap());
+        }
+        db.upsert_session_document(&session, "a@1", "archived", None).await.unwrap();
+        for (request, expected) in args.into_iter().zip(replies) {
+            let actual = tool(&bridge, caller(), "session_doc_search", request).await.unwrap();
+            assert!(actual == expected, "archive filtering changed the serialized reply");
+        }
     }
 
     /// Feedback #37: a bare `session_doc_search` hides archived versions; the
