@@ -664,6 +664,13 @@ struct CloseGateState {
     advisories_nudged: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct ReleasedHalt {
+    woken: i64,
+    halt: crate::storage::HaltSnapshot,
+    first_ending: Option<crate::core::sequencer::TurnEnding>,
+}
+
 /// Shared signaling state.
 pub struct SignalingBridge {
     lines: pressing_line::Lines,
@@ -938,10 +945,8 @@ pub struct SignalingBridge {
     /// the ring takes the `HostWake` (`take_watch_handoff`) and ends it after
     /// its deal — other watches defer through it.
     pub(crate) watch_handoffs: std::sync::Mutex<HashMap<(String, i64, i64), u64>>,
-    /// The halt a watch's wake released, by session, with the participant the
-    /// wake is for: put back when the turns it led to were only passes
-    /// (`restore_released_halt`), forgotten once anything took its place.
-    pub(crate) released_halts: std::sync::Mutex<HashMap<String, (i64, crate::storage::HaltSnapshot)>>,
+    /// Restored on an all-pass lap unless something took its place.
+    pub(crate) released_halts: std::sync::Mutex<HashMap<String, ReleasedHalt>>,
     /// Plan Batch 6: the least time between two relays from one participant
     /// to one target session, in seconds (default 60); a test shortens it.
     pub(crate) relay_min_gap_secs: std::sync::atomic::AtomicU64,

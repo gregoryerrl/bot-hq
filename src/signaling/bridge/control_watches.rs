@@ -834,7 +834,7 @@ impl WatchEngine {
                 bridge.end_halt_handoff(&watch.session_id, token);
             }
         };
-        // Kept for the case that everyone only passes on this wake. Not one
+        // Kept for a lap of passes after this wake. Not one
         // that says a participant cannot work: a completed turn disproves it.
         let released = storage.session_halt_snapshot(&watch.session_id).await.ok().flatten();
         let released = released.filter(|h| {
@@ -869,7 +869,7 @@ impl WatchEngine {
         self.barrier_step(BarrierPoint::AfterClear).await;
         if cleared {
             if let Some(released) = released {
-                bridge.released_halts.lock().unwrap_or_else(|p| p.into_inner()).insert(watch.session_id.clone(), (watch.participant_id, released));
+                bridge.remember_released_halt(&watch.session_id, watch.participant_id, released);
             }
             bridge.notify_halts_cleared(watch.session_id.clone());
         }
@@ -2156,7 +2156,7 @@ mod tests {
         assert!(r.storage.session_halt("c").await.unwrap().is_none(), "the controller's halt is released");
         assert!(r.storage.session_halt_id("c").await.unwrap().is_none());
         let kept = r.bridge.released_halts.lock().unwrap().get("c").cloned().expect("kept, should the wake lead to nothing");
-        assert_eq!((kept.0, kept.1.halt_id, kept.1.by.as_str(), kept.1.reason.as_str()), (r.hands, Some(halt_id), "hands", "waiting for events"));
+        assert_eq!((kept.woken, kept.halt.halt_id, kept.halt.by.as_str(), kept.halt.reason.as_str()), (r.hands, Some(halt_id), "hands", "waiting for events"));
         let wakes = pump(&r.bridge, "c", &mut r.rx).await;
         assert_eq!(wakes, vec![(r.hands, w.id, pending)], "a HostWake for the controller, never a UserMessage");
         let w = r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap();

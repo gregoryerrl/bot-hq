@@ -834,13 +834,15 @@ the round cap ends it.
    interrupt wind-down deadline: an answer does not interrupt ongoing work.
 
    **On a watch's wake the released halt stands again.** The wake clears the
-   controller's halt; if every participant then only passes, the ring puts that
-   halt back (`SignalingBridge::restore_released_halt`) in place of the generic
-   notice and halt, with its text, its declarer and its wake time while that is
-   still ahead, and says so in the channel. The halt is kept in memory
-   (`released_halts`, written by `deliver_wake`) until something takes its
-   place: a turn of the woken participant that was not a pass, any newer halt, or
-   the user's message, answer or Resume. A peer's words do not. The ring latches
+   controller's halt. On a full lap of passes the ring puts the saved halt
+   back (`SignalingBridge::restore_released_halt`) with its text, declarer and
+   any future wake time, which the channel notice includes. A future timer
+   also survives speech in the woken participant's first turn, including a
+   pass overridden by the combined length of a `say` line and closing text.
+   Another substantive turn by that participant supersedes the timer. For
+   a plain halt the participant must pass. Peer speech replaces neither. Any newer
+   halt, user message, answer or Resume replaces the in-memory record
+   (`released_halts`, written by `deliver_wake`). The ring latches
    on it as on any declared halt, so a relay deals nothing under it. A `hold_for`
    is not put back, nor a halt saying that its declarer cannot work
    (`close_learnings::says_unwell`); an app restart in between leaves the generic

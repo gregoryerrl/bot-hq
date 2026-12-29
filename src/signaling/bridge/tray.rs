@@ -3221,7 +3221,7 @@ impl SignalingBridge {
                 None => true,
             }
         };
-        self.forget_released_halt(&session_id, None);
+        self.forget_released_halt(&session_id);
         if !recorded {
             // No row says this halt stands, so its flag says it alone
             // ([`Self::clear_awaiting_unless_raised`]).
@@ -3527,11 +3527,25 @@ impl SignalingBridge {
         self.watch_handoffs.lock().unwrap_or_else(|p| p.into_inner()).remove(&(session_id.to_string(), watch_id, pending))
     }
 
-    /// Something took the released halt's place. `by` limits it to the
-    /// participant the wake was for: what a peer says replaces nothing.
-    pub(crate) fn forget_released_halt(&self, session_id: &str, by: Option<i64>) {
+    pub(crate) fn remember_released_halt(&self, session_id: &str, woken: i64, halt: crate::storage::HaltSnapshot) {
+        self.released_halts.lock().unwrap_or_else(|p| p.into_inner())
+            .insert(session_id.into(), ReleasedHalt { woken, halt, first_ending: None });
+    }
+
+    pub(crate) fn forget_released_halt(&self, session_id: &str) {
+        self.released_halts.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
+    }
+
+    /// A status line and closing text together can override a pass. Keep
+    /// the timer through that first turn. Only the woken participant's
+    /// own turns can replace the halt.
+    pub(crate) fn watch_turn_ended(&self, session_id: &str, by: i64, ending: crate::core::sequencer::TurnEnding) {
+        use crate::core::sequencer::TurnEnding::{Passed, Spoke};
         let mut released = self.released_halts.lock().unwrap_or_else(|p| p.into_inner());
-        if by.is_none_or(|by| released.get(session_id).is_some_and(|(woken, _)| *woken == by)) {
+        let Some(saved) = released.get_mut(session_id).filter(|saved| saved.woken == by) else { return };
+        let first = saved.first_ending.is_none();
+        saved.first_ending.get_or_insert(ending);
+        if ending != Passed && !(first && ending == Spoke && saved.halt.wake_at.is_some()) {
             released.remove(session_id);
         }
     }
@@ -3543,12 +3557,18 @@ impl SignalingBridge {
     /// the ring then latches on; `None` when there is none, or it could not be
     /// recorded, and the ring says its own halt.
     pub(crate) async fn restore_released_halt(self: &Arc<Self>, session_id: &str) -> Option<String> {
-        let (_, halt) = self.released_halts.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id)?;
+        let ReleasedHalt { halt, first_ending, .. } = self.released_halts.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id)?;
         let ahead = |at: &String| chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| at > chrono::Utc::now());
         let wake_at = halt.wake_at.filter(ahead);
+        if first_ending == Some(crate::core::sequencer::TurnEnding::Spoke) && wake_at.is_none() {
+            return None;
+        }
         let id = self.emit_halt_row(session_id.to_string(), halt.by.clone(), halt.reason, false, wake_at.clone()).await?;
         if let Some(storage) = self.storage_handle().await {
-            let text = "[System: nobody had anything to add after the watch's wake; the halt it released stands again.]";
+            let text = match &wake_at {
+                Some(at) => format!("[System: After the watch's wake, the halt it released stands again. The session wakes at {at}.]"),
+                None => "[System: nobody had anything to add after the watch's wake; the halt it released stands again.]".to_string(),
+            };
             crate::core::post_system_notice(&storage, Some(self), session_id, crate::storage::MessageKind::SystemNotice, text, None).await;
         }
         if let Some(at) = wake_at {

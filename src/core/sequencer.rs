@@ -1980,13 +1980,11 @@ impl RingState {
                 if !matches!(ending, TurnEnding::Passed) {
                     self.spoke_this_lap = true;
                     self.passed_this_lap.remove(&participant_id);
-                    // What the woken controller said stands in the place of
-                    // the halt its watch released.
-                    if let Some(bridge) = &deps.bridge {
-                        bridge.forget_released_halt(&deps.session_id, Some(participant_id));
-                    }
                 } else {
                     self.passed_this_lap.insert(participant_id);
+                }
+                if let Some(bridge) = &deps.bridge {
+                    bridge.watch_turn_ended(&deps.session_id, participant_id, ending);
                 }
                 if self.pause_releases_pending != 0 || self.pending_answer.is_some() || self.unread_release.is_some() {
                     record_turn_ending(deps, participant_id, ending).await;
@@ -2444,7 +2442,7 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
         // The user spoke, answered or resumed: a halt a watch released before
         // that is not put back (`restore_released_halt`).
         if let (SequencerCommand::UserMessage { .. } | SequencerCommand::PauseReleased { .. }, Some(bridge)) = (&cmd, &deps.bridge) {
-            bridge.forget_released_halt(&deps.session_id, None);
+            bridge.forget_released_halt(&deps.session_id);
         }
         #[cfg(unix)]
         if let SequencerCommand::RestartWake {participant_id,notice,halt,asker} = cmd {
@@ -4398,9 +4396,7 @@ async fn advance_turn(
                     }
                     passed_this_lap.clear();
                     halt(deps, holder, epoch).await;
-                    // A watch's wake that led to nothing: the halt it released,
-                    // a question to the user perhaps, stands again in place of
-                    // the generic one.
+                    // A watch's wake may have interrupted a countdown.
                     if let Some(bridge) = deps.bridge.as_ref() {
                         if let Some(by) = bridge.restore_released_halt(&deps.session_id).await {
                             // Latched as when it was declared, so a relay or a
@@ -8228,7 +8224,7 @@ mod tests {
         };
         // The engine's release (`deliver_wake`): the halt kept, then cleared.
         let halt = storage.session_halt_snapshot("s1").await.unwrap().unwrap();
-        bridge.released_halts.lock().unwrap().insert("s1".into(), (b, halt));
+        bridge.remember_released_halt("s1", b, halt);
         storage.clear_session_halt("s1").await.unwrap();
         let (tx, rx) = mpsc::channel(8);
         let task = tokio::spawn(run_sequencer(deps, rx));
@@ -8246,6 +8242,70 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the ring yielded without a halt");
+    }
+
+    #[tokio::test]
+    async fn a_watch_waking_a_dormant_controller_keeps_a_future_timer_after_say_and_pass() {
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        for wake_at in [Some(future.as_str()), None] {
+            let (mut deps, storage, mut seats) = ring(&[("a", "active")]).await;
+            let id = seats[0].id;
+            sqlx::query("UPDATE roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'hands'").execute(storage.pool()).await.unwrap();
+            sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]', role_id = (SELECT id FROM roles WHERE slug = 'hands') WHERE id = ?").bind(id).execute(storage.pool()).await.unwrap();
+            let actor = storage.controller_actor("s1", "a").await.unwrap();
+            storage.upsert_control_watch("s1", id, "a", "w", None, None, true, 0).await.unwrap();
+            match wake_at {
+                Some(at) => storage.declare_temporary_session_halt_stamped("s1", "a", "Check again", at).await.unwrap(),
+                None => storage.declare_session_halt_stamped("s1", "a", "Check again").await.unwrap(),
+            };
+            for agent in ["one", "two"] {
+                storage.insert_control_event(&crate::storage::NewControlEvent {
+                    session_id: "t".into(), kind: "health".into(), agent: Some(agent.into()),
+                    detail: Some(crate::storage::ENDED_BY_RESTART.into()), ..Default::default()
+                }).await.unwrap();
+            }
+
+            let bridge = crate::signaling::SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            let activity = crate::core::ActivityTracker::new(
+                "s1".to_string(), Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["a".to_string()],
+            );
+            bridge.register_session_activity("s1".into(), Arc::downgrade(&activity)).await;
+            deps.activity = Some(activity.clone());
+            deps.bridge = Some(Arc::clone(&bridge));
+            bridge.retry_all_watches().await;
+            assert_eq!(storage.sessions_with_pending_attention_watch().await.unwrap(), ["s1"]);
+            let (tx, rx) = mpsc::channel(8);
+            let task = tokio::spawn(run_sequencer(deps, rx));
+            bridge.register_session_sequencer("s1".into(), tx.clone()).await;
+            send(&tx, SequencerCommand::BootEnded).await;
+            assert!(seats[0].expect(1).await[0].contains("watch w woke a"));
+            assert!(storage.session_halt("s1").await.unwrap().is_none());
+            bridge.register_mcp_token("s1", "a", "fixture");
+            let proof = bridge.mcp_token_proof("s1", "a", Some("fixture"));
+            bridge.say("s1", "a", &"x".repeat(100), proof.as_ref()).await.unwrap();
+            let inbox = bridge.control_inbox(&storage, &actor, None, false).await.unwrap();
+            bridge.control_watch_ack(&storage, &actor, "w", inbox["marks"]["w"].as_i64().unwrap()).await.unwrap();
+            // Neither part alone would override the pass. Together they do.
+            // The following empty page then yields a full lap of passes.
+            let body = "y".repeat(109);
+            post(&storage, "participant", Some("a"), &body).await;
+            let ending = turn_ending(false, false, true, &body, activity.end_said("a", Some(1)));
+            assert_eq!(ending, SPOKE);
+            send(&tx, SequencerCommand::TurnComplete { participant_id: id, epoch: 1, ending }).await;
+            let halt = halt_after_the_yield(&storage).await;
+            bridge.unregister_session("s1").await;
+            drop(tx);
+            assert!(exited(task).await);
+            let said = notices(&storage).await;
+            if let Some(at) = wake_at {
+                assert_eq!((halt.reason.as_str(), halt.by.as_str(), halt.wake_at.as_deref()), ("Check again", "a", Some(at)));
+                assert!(said.iter().any(|n| n.contains("the halt it released stands again") && n.contains(at)), "{said:?}");
+            } else {
+                assert_eq!(halt.by, "system");
+                assert!(said.iter().any(|n| n.contains("Every participant passed")), "{said:?}");
+            }
+        }
     }
 
     /// Everyone only passes on a watch's wake: the halt the wake released
@@ -8309,25 +8369,30 @@ mod tests {
         assert!(exited(task).await);
 
         // It passes and the peer speaks: the peer's words replace nothing.
-        let (bridge, storage, mut seats, tx, task) = woken_out_of_a_halt(None).await;
-        send(&tx, SequencerCommand::TurnComplete { participant_id: seats[1].id, epoch: 1, ending: PASSED }).await;
-        seats[0].expect(1).await;
-        post(&storage, "participant", Some("a"), "nothing from me either").await;
-        send(&tx, SequencerCommand::TurnComplete { participant_id: seats[0].id, epoch: 2, ending: SPOKE }).await;
-        seats[1].expect(1).await;
-        assert!(!bridge.released_halts.lock().unwrap().is_empty(), "a peer's words leave it");
-        // The lap it spoke in ends, and the next one is only passes.
-        for (epoch, (holder, next)) in [(1, 0), (0, 1), (1, 0), (0, 1)].into_iter().enumerate() {
-            assert!(storage.session_halt("s1").await.unwrap().is_none(), "not before a lap of passes");
-            post(&storage, "system", None, "a line to deal").await;
-            send(&tx, SequencerCommand::TurnComplete { participant_id: seats[holder].id, epoch: epoch as u64 + 3, ending: PASSED }).await;
-            if seats[next].extra_wire().await.is_none() {
-                break;
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        for wake_at in [None, Some(future.as_str())] {
+            let (bridge, storage, mut seats, tx, task) = woken_out_of_a_halt(wake_at).await;
+            send(&tx, SequencerCommand::TurnComplete { participant_id: seats[1].id, epoch: 1, ending: PASSED }).await;
+            seats[0].expect(1).await;
+            post(&storage, "participant", Some("a"), "nothing from me either").await;
+            send(&tx, SequencerCommand::TurnComplete { participant_id: seats[0].id, epoch: 2, ending: SPOKE }).await;
+            seats[1].expect(1).await;
+            assert!(!bridge.released_halts.lock().unwrap().is_empty(), "a peer's words leave it");
+            // The lap it spoke in ends, and the next one is only passes.
+            for (epoch, (holder, next)) in [(1, 0), (0, 1), (1, 0), (0, 1)].into_iter().enumerate() {
+                assert!(storage.session_halt("s1").await.unwrap().is_none(), "not before a lap of passes");
+                post(&storage, "system", None, "a line to deal").await;
+                send(&tx, SequencerCommand::TurnComplete { participant_id: seats[holder].id, epoch: epoch as u64 + 3, ending: PASSED }).await;
+                if seats[next].extra_wire().await.is_none() {
+                    break;
+                }
             }
+            let halt = halt_after_the_yield(&storage).await;
+            assert_eq!(halt.reason, "Which colour?");
+            assert_eq!(halt.wake_at.as_deref(), wake_at);
+            drop(tx);
+            assert!(exited(task).await);
         }
-        assert_eq!(halt_after_the_yield(&storage).await.reason, "Which colour?");
-        drop(tx);
-        assert!(exited(task).await);
 
         // The user speaks before the lap ends.
         let (bridge, storage, mut seats, tx, task) = woken_out_of_a_halt(None).await;
