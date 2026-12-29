@@ -40,7 +40,7 @@ pub(crate) use bridge::restart_worker::QuietWait;
 pub(crate) use bridge::ApprovalContext;
 #[cfg(test)]
 pub(crate) use bridge::executed_scripts_split;
-pub(crate) use bridge::{commands_run, gate_surface, gh_api_read, is_gh_api_read, is_outward, GateSurface, GhApiGet, RunCommand, ShellKind, Word};
+pub(crate) use bridge::{commands_run, gate_surface, gh_api_read, help_pipe, is_gh_api_read, is_outward, GateSurface, GhApiGet, RunCommand, ShellKind, Word};
 mod jsonrpc;
 pub use jsonrpc::PROMPT_GATE_METHOD;
 pub(crate) use jsonrpc::requests_temporary_halt;

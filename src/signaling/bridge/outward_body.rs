@@ -2706,6 +2706,20 @@ fn single_read_command_in(command: &str, agent_shell: bool) -> Result<(), String
         return Err("more than one line".to_string());
     }
     let segs = segments(command);
+    check_read_segments(&segs, agent_shell, READ_FILTERS)
+}
+
+/// The caller matched the literal help command and a single pipe operator.
+/// Use the GET reader's argument rules, with exactly one of these filters.
+pub(crate) fn help_pipe(command: &str) -> bool {
+    if command.contains('\n') || !quotes_balance(command) {
+        return false;
+    }
+    let segs = segments(command);
+    segs.len() == 2 && check_read_segments(&segs, false, &["grep", "head", "tail", "wc", "cut"]).is_ok()
+}
+
+fn check_read_segments(segs: &[Segment], agent_shell: bool, filters: &[&str]) -> Result<(), String> {
     let Some(first) = segs.first() else {
         return Err("no command".to_string());
     };
@@ -2732,7 +2746,7 @@ fn single_read_command_in(command: &str, agent_shell: bool) -> Result<(), String
             let Some(program) = filter_words.first() else {
                 return Err("a command wrapper without a filter".into());
             };
-            let Some(tool) = read_program_name(&program.text).filter(|tool| READ_FILTERS.contains(tool)) else {
+            let Some(tool) = read_program_name(&program.text).filter(|tool| filters.contains(tool)) else {
                 return Err(format!(
                     "a pipe into `{}`, which is not a supported read-only filter (head, tail, \
                      jq, grep, rg --no-config, wc, cut; bare name or Unix /bin or /usr/bin path)", program.text

@@ -71,10 +71,19 @@ impl GhChange {
     }
 }
 
-/// A literal help request must occupy the entire line. Match the original
-/// text so wrappers, redirects, expansions and option values cannot vanish
-/// in tokenization. Leave explicit gate keywords to the normal matcher.
+/// Only a literal built-in help request may precede the optional pipe.
+/// Match the original text so wrappers and option values cannot vanish in
+/// tokenization. Leave explicit gate keywords to the normal matcher.
 pub(crate) fn standalone_help(command: &str) -> bool {
+    match command.split_once('|') {
+        None => literal_help(command),
+        Some((help, filter)) => literal_help(help)
+            && !filter.starts_with(['|', '&'])
+            && crate::signaling::help_pipe(command),
+    }
+}
+
+fn literal_help(command: &str) -> bool {
     let words: Vec<_> = command.split([' ', '\t']).filter(|w| !w.is_empty()).take(5).collect();
     let builtin = |noun: &str| NOUNS.contains(&noun) || READ_NOUNS.contains(&noun) || noun == "api";
     match words.as_slice() {
@@ -267,6 +276,42 @@ fn basename(word: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_in_help_accepts_one_filter_reading_only_the_pipe() {
+        use crate::policy::{read_only_rules, tool_gate, GateMode, GatedKeyword};
+        use crate::signaling::is_outward;
+        for command in [
+            "gh pr review --help | grep commit",
+            "gh pr review --help|head -n 2",
+            "gh help pr review | command tail -5",
+            "gh help | wc -l",
+            "gh --help | cut -c 1-20",
+            "gh pr ready --help | grep -E 'one|two'",
+        ] {
+            assert!(standalone_help(command), "{command}");
+            assert!(changes(command).is_empty(), "{command}");
+            assert!(!is_outward(command), "{command}");
+            assert!(read_only_rules::command_denial(command).is_none(), "{command}");
+            assert_eq!(tool_gate::match_keyword("Bash", command, &[]), None, "{command}");
+        }
+        for suffix in [
+            "| grep -f patterns", "| grep x file", "| grep --file=patterns", "| grep -e x other",
+            "| head -2 file", "| tail file", "| wc file", "| cut -c1 file",
+            "| grep $pattern", "| grep $(echo x)", "| grep *", "| grep x >out", "| grep x <in",
+            "| grep x; echo more", "| grep x && echo more", "| grep x | head", "| grep x;",
+            "|& grep x", "|| grep x", "| grep x &", "| grep x\n", "| /other/grep x",
+            "| jq .", "| rg --no-config x", "| cat", "| sh -c 'grep x'", "| grep 'x",
+        ] {
+            let command = format!("gh pr review --help {suffix}");
+            assert!(!standalone_help(&command), "{command}");
+            assert!(is_outward(&command), "{command}");
+            assert_eq!(tool_gate::match_keyword("Bash", &command, &[]), Some(GateMode::Gate), "{command}");
+        }
+        assert!(!standalone_help("gh pr review --body --help | grep commit"));
+        let explicit = GatedKeyword { keyword: "gh pr review".into(), mode: GateMode::Gate };
+        assert_eq!(tool_gate::match_keyword("Bash", "gh pr review --help | grep commit", &[explicit]), Some(GateMode::Gate));
+    }
 
     #[test]
     fn only_standalone_builtin_help_is_exempt_from_publish_review() {

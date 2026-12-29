@@ -87,7 +87,7 @@ mod gate_lines;
 mod outward_body;
 #[cfg(test)]
 pub(crate) use outward_body::executed_scripts_split;
-pub(crate) use outward_body::{commands_run, gate_surface, gh_api_read, is_gh_api_read, is_outward, GateSurface, GhApiGet, RunCommand, ShellKind, Word};
+pub(crate) use outward_body::{commands_run, gate_surface, gh_api_read, help_pipe, is_gh_api_read, is_outward, GateSurface, GhApiGet, RunCommand, ShellKind, Word};
 mod prod_read;
 mod prompt_gate;
 pub(crate) mod hook_answers;

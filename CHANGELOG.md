@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**GitHub CLI help can go through one filter.** A built-in help lookup can feed `grep`, `head`, `tail`, `wc` or `cut` when the filter reads only the pipe. Explicit approval keywords still apply.
+
 **A watch update can keep its countdown.** If the woken participant gives an update and the ring then passes a full lap, the session restores the interrupted timer and shows when it will wake. A new halt, a user response or another update by that participant still replaces it.
 
 **A Driver who cannot answer an “only you” card now sees how to relay your request.** Only the asking session can withdraw the card and ask again without the mark.
