@@ -3973,7 +3973,8 @@ is refused, the script is not pinned. When `env -C`, `sudo -D` or their
 `--chdir` forms change the child's folder, a relative script or publication
 file requires an absolute path before parking or running a gate. This check
 also follows the script reader through a launcher such as `timeout` or
-`xargs` before the wrapper. A script
+`xargs` before the wrapper. It covers both a script passed to an interpreter
+and an executable path opened directly by the wrapper. A script
 supplied through a redirect is checked in the folder of the shell that
 opens it, before the immediate wrapper starts. An older
 card gets the same check before any file comparison. A subsequent command

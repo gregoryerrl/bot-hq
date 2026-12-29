@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Directly launched scripts keep their folder checks.** When a launcher such as `timeout` runs `env -C sub ./task.sh`, the approval requires an absolute script path and checks that file for changes.
+
 **GitHub CLI help can go through one filter.** A built-in help lookup can feed `grep`, `head`, `tail`, `wc` or `cut` when the filter reads only the pipe. Explicit approval keywords still apply.
 
 **A watch update can keep its countdown.** If the woken participant gives an update and the ring then passes a full lap, the session restores the interrupted timer and shows when it will wake. A new halt, a user response or another update by that participant still replaces it.

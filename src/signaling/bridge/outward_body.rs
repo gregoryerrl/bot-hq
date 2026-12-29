@@ -700,7 +700,7 @@ impl Cmd {
             }
         }
         // The top-level path scan sees the wrapper, not its child.
-        if self.behind.is_empty() && self.program.contains('/') && (self.wrapper_folder() != Standing::Known
+        if (self.behind.is_empty() || self.wrapper_child) && self.program.contains('/') && (self.wrapper_folder() != Standing::Known
             || self.prefix.iter().any(|word| basename(word) == "env") && !self.program.contains(['$', '`'])) {
             files.push(ScriptFile::Operand(self.program.clone()));
         }
@@ -769,6 +769,8 @@ const MAX_NESTING: usize = 4;
 struct Cmd {
     tool: String,
     program: String,
+    /// Selected by the launcher walk, even when another program precedes it.
+    wrapper_child: bool,
     // Keep the shorter reading too. What looks like the next program
     // may actually be an option value of this one.
     args: Vec<Word>,
@@ -920,11 +922,16 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
         if primary < words.len() {
             starts.push(primary);
         }
+        // Keep the launcher's selections distinct from shell and outward
+        // names found by the conservative scan below. The cursor advances
+        // in word order, so the selected indices are already sorted.
+        let mut children = Vec::new();
         let argument_boundary = if walk.pin_scripts {
-            script_boundary(words, primary, &mut starts)
+            script_boundary(words, primary, &mut children)
         } else {
             words.len()
         };
+        starts.extend_from_slice(&children);
         // Every word, not only those after `primary`: a mis-read wrapper flag
         // must not hide the command word it swallowed (EYES 7cc26d55).
         for (k, w) in words[..argument_boundary].iter().enumerate() {
@@ -1027,6 +1034,7 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
             out.push(Cmd {
                 tool,
                 program: words[k].text.clone(),
+                wrapper_child: children.binary_search(&k).is_ok(),
                 args,
                 all_targets: texts_and_targets(&words[k + 1..]),
                 opaque,
@@ -3408,6 +3416,22 @@ mod tests {
         ] {
             assert!(wrapper_path_refusal(line).is_some(), "{line}");
         }
+    }
+
+    #[test]
+    fn launchers_keep_directly_executed_paths_behind_wrappers() {
+        let refusal = wrapper_path_refusal("env -C sub ./task.sh").expect("a relative executable needs its folder");
+        assert!(refusal.contains("absolute path"));
+        for launcher in ["timeout 3", "nice", "nohup", "xargs", "command timeout 3"] {
+            let relative = format!("{launcher} env -C sub ./task.sh");
+            assert_eq!(wrapper_path_refusal(&relative), Some(refusal), "{relative}");
+            assert_eq!(executed_scripts_split(&relative).1, ["./task.sh"], "{relative}");
+            let absolute = format!("{launcher} env -C sub /work/task.sh");
+            assert_eq!(wrapper_path_refusal(&absolute), None, "{absolute}");
+            assert_eq!(executed_scripts_split(&absolute), (vec!["/work/task.sh".into()], vec![]), "{absolute}");
+        }
+        assert!(wrapper_path_refusal("timeout 3 sudo -R root /work/task.sh").is_some());
+        assert_eq!(executed_scripts_split("timeout 3 env -C sub echo ./task.sh"), (vec![], vec![]));
     }
 
     #[test]
