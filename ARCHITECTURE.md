@@ -3709,8 +3709,10 @@ commands. The interpreter tables distinguish separate option values,
 preloads, inline programs and standard input. The reader follows input
 redirects after parenthesized groups and brace groups to their possible
 consumers. A redirect identifies a file even without a slash or extension.
-The pin check also follows an interpreter launched by `env` behind another
-launcher. This extra start is specific to selecting scripts.
+The pin check follows an interpreter through stacked launchers and wrappers.
+Once the interpreter selects a script, later words are arguments to that
+script. Shell substitutions and redirects still belong to the invoking shell.
+The ordinary outward-command scan keeps its conservative reading.
 The reader does not interpret script contents or attempt to resolve
 every runtime option, module search path or shell file descriptor.
 

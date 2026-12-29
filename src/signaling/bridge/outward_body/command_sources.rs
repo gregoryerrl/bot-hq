@@ -31,7 +31,7 @@ pub(super) fn wrapper(words: &[Word], primary: usize, name: &str) -> Option<usiz
 /// env inserts split words into its own argument list. Preserve redirect
 /// tokens on the original segment, including a redirect between -S and its
 /// value. Return the wrapper index for a split that must be treated as opaque.
-pub(super) fn expand_env(seg: &mut std::borrow::Cow<'_, Segment>) -> Option<usize> {
+pub(super) fn expand_env(seg: &mut std::borrow::Cow<'_, Segment>, pin_scripts: bool) -> Option<usize> {
     if !seg.words.iter().any(|w| basename(&w.text) == "env") {
         return None;
     }
@@ -55,6 +55,18 @@ pub(super) fn expand_env(seg: &mut std::borrow::Cow<'_, Segment>) -> Option<usiz
             if !text.starts_with('-') {
                 if super::is_assignment(text) || basename(text) == "env" {
                     continue;
+                }
+                // An outer env may launch e.g. timeout before the env that
+                // actually splits the script command. Keep the ordinary
+                // outward scan unchanged.
+                if pin_scripts && !super::SCRIPT_RUNNERS.contains(&basename(text)) && !SHELLS.contains(&basename(text)) {
+                    let next = positions.by_ref().find(|&i| {
+                        let name = basename(&words[i].text);
+                        name == "env" || super::SCRIPT_RUNNERS.contains(&name) || SHELLS.contains(&name)
+                    });
+                    if next.is_some_and(|i| basename(&words[i].text) == "env") {
+                        continue;
+                    }
                 }
                 return uncertain;
             }

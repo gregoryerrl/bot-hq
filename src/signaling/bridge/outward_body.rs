@@ -526,6 +526,10 @@ fn substitution_bodies(text: &str) -> Vec<String> {
 fn skips_to_command(words: &[Word]) -> usize {
     // `> out gh …` is legal shell, and so is `env -C > out folder gh …`.
     let own = own_positions(words);
+    own.get(command_position(words, &own)).copied().unwrap_or(words.len())
+}
+
+fn command_position(words: &[Word], own: &[usize]) -> usize {
     let mut i = 0;
     while i < own.len() {
         let t = words[own[i]].text.as_str();
@@ -557,7 +561,53 @@ fn skips_to_command(words: &[Word]) -> usize {
         }
         break;
     }
-    own.get(i).copied().unwrap_or(words.len())
+    i
+}
+
+/// Look past launchers without scanning the same wrapper suffix twice.
+/// Stop at an actual interpreter, even if its arguments name more wrappers.
+fn script_boundary(words: &[Word], primary: usize, starts: &mut Vec<usize>) -> usize {
+    let own = own_positions(words);
+    let mut i = own.partition_point(|&at| at < primary);
+    let mut program = primary;
+    let mut argv = None;
+    while let Some(&at) = own.get(i) {
+        let tool = basename(&words[at].text);
+        if at == program && (GATE_DATA_TOOLS.contains(&tool) || READ_ONLY_TOOLS.contains(&tool)) {
+            break;
+        }
+        if at == program && (SCRIPT_RUNNERS.contains(&tool) || SHELLS.contains(&tool)) {
+            if at != primary {
+                starts.push(at);
+            }
+            if script_args::has_script(tool, &own_words(&words[at + 1..])) {
+                return at;
+            }
+            // Inline code and modules keep the conservative suffix scan.
+            if at != primary { break; }
+        }
+        if at == program && matches!(tool, "timeout" | "nice" | "watch" | "doas" | "xargs") {
+            // Use the same option values and timeout duration as the read
+            // rules. Reuse one argv for a stack of launchers.
+            let args = argv.get_or_insert_with(|| own_texts(words));
+            if let Some((_, rest)) = crate::policy::read_only_rules::unwrap_wrapper(tool, &args[i + 1..]) {
+                i = own.len() - rest.len() - 1;
+                program = own[i];
+                continue;
+            }
+        }
+        if matches!(tool, "env" | "sudo" | "exec" | "time" | "command" | "builtin" | "nohup") {
+            i += command_position(words, &own[i..]);
+            let Some(&child) = own.get(i) else { break };
+            program = child;
+            if words[child].text.contains('/') && !words[child].dynamic {
+                starts.push(child);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    words.len()
 }
 
 fn is_assignment(word: &str) -> bool {
@@ -839,7 +889,7 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
             .chain(read_without_both_outputs(seg).into_iter().map(move |rest| (idx, std::borrow::Cow::Owned(rest))))
     });
     for (idx, mut seg) in readings {
-        let unresolved = command_sources::expand_env(&mut seg);
+        let unresolved = command_sources::expand_env(&mut seg, walk.pin_scripts);
         let seg = seg.as_ref();
         let words = &seg.words;
         // Behind `||` a command may be skipped, and what follows its `&&` runs
@@ -870,21 +920,14 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
         if primary < words.len() {
             starts.push(primary);
         }
-        if walk.pin_scripts {
-            // Another launcher may be primary. Find the program after a
-            // directory-changing wrapper, including any expanded split words.
-            for name in ["env", "sudo"] {
-                let Some(wrapper) = command_sources::wrapper(words, primary, name) else { continue };
-                let child = wrapper + skips_to_command(&words[wrapper..]);
-                if words.get(child).is_some_and(|w| SCRIPT_RUNNERS.contains(&basename(&w.text))
-                    || w.text.contains('/') && !w.dynamic) {
-                    starts.push(child);
-                }
-            }
-        }
+        let argument_boundary = if walk.pin_scripts {
+            script_boundary(words, primary, &mut starts)
+        } else {
+            words.len()
+        };
         // Every word, not only those after `primary`: a mis-read wrapper flag
         // must not hide the command word it swallowed (EYES 7cc26d55).
-        for (k, w) in words.iter().enumerate() {
+        for (k, w) in words[..argument_boundary].iter().enumerate() {
             if w.op || k == primary || (k > 0 && words[k - 1].op && words[k - 1].operator_width() > 1) {
                 continue;
             }
@@ -898,6 +941,7 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
         if starts.is_empty() { starts.extend(unresolved); }
         for name in ["parallel", "xargs"] {
             let Some(k) = command_sources::wrapper(words, primary, name) else { continue };
+            if k > argument_boundary { continue; }
             let args = &words[k + 1..];
             let prefix = own_texts(&words[..=k]);
             let (scripts, opaque) = match name {
@@ -3314,6 +3358,41 @@ mod tests {
             assert!(extract(&line).is_err(), "{line}");
             let clear = format!("gh {lead}issue comment 5 -R sh --body-file note.md");
             assert_eq!(ok(&clear).files, ["note.md"]);
+        }
+    }
+
+    #[test]
+    fn script_arguments_do_not_launch_more_scripts() {
+        for line in [
+            "python3 driver.py env python3 task.py",
+            "timeout 3 python3 driver.py env python3 task.py",
+            "timeout -k 2 3 nice -n 5 python3 driver.py env python3 task.py",
+            "env X=y timeout 3 python3 driver.py env -C sub python3 task.py",
+            "xargs -n 1 python3 driver.py env python3 task.py",
+            "python3 -W ignore driver.py <input.txt env -C sub python3 task.py",
+            "env python3 driver.py sh task.sh",
+            "python3 driver.py env -S 'python3 task.py'",
+            "python3 driver.py sh -c 'python3 task.py'",
+        ] {
+            assert_eq!(executed_scripts_split(line), (vec!["driver.py".into()], vec![]), "{line}");
+            assert_eq!(wrapper_path_refusal(line), None, "{line}");
+        }
+        assert_eq!(executed_scripts_split("node -r setup.js main.js env python3 task.py").0, ["setup.js", "main.js"]);
+        assert_eq!(executed_scripts_split("python3 driver.py $(python3 task.py)").0, ["task.py", "driver.py"]);
+        assert_eq!(executed_scripts_split("sh -c 'env python3 task.py'").0, ["task.py"]);
+        assert_eq!(executed_scripts_split("xargs env python3 task.py").0, ["task.py"]);
+        assert!(is_outward("python3 driver.py gh pr ready 1"));
+        assert!(executed_scripts_split("timeout 3 echo python3 driver.py env python3 task.py").0.is_empty());
+    }
+
+    #[test]
+    fn stacked_launchers_keep_the_inner_directory_change() {
+        for line in [
+            "env MODE=test timeout 3 env -C sub python3 task.py",
+            "env MODE=test timeout 3 env -S '-C sub python3' task.py",
+            "timeout 3 env MODE=test timeout 2 env -C sub python3 task.py",
+        ] {
+            assert!(wrapper_path_refusal(line).is_some(), "{line}");
         }
     }
 

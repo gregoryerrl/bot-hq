@@ -201,6 +201,16 @@ impl Selection {
 }
 
 pub(super) fn script_files(tool: &str, args: &[Word], input: &[Word]) -> Vec<ScriptFile> {
+    select(tool, args, input).0
+}
+
+/// Only the main script makes the remaining words its arguments. A
+/// preload or startup file alone says nothing about the program.
+pub(super) fn has_script(tool: &str, args: &[Word]) -> bool {
+    select(tool, args, &[]).1
+}
+
+fn select(tool: &str, args: &[Word], input: &[Word]) -> (Vec<ScriptFile>, bool) {
     let mut selected = Selection::default();
     if SHELLS.contains(&tool) {
         let mut startup = Vec::new();
@@ -213,12 +223,13 @@ pub(super) fn script_files(tool: &str, args: &[Word], input: &[Word]) -> Vec<Scr
         );
         match program {
             Program::File(word) if !word.dynamic => {
-                selected.files.push(ScriptFile::Operand(word.text.clone()))
+                selected.files.push(ScriptFile::Operand(word.text.clone()));
+                return (selected.files, true);
             }
             Program::Input => selected.stdin(input),
             _ => {}
         }
-        return selected.files;
+        return (selected.files, false);
     }
 
     let mut at = 0;
@@ -257,8 +268,9 @@ pub(super) fn script_files(tool: &str, args: &[Word], input: &[Word]) -> Vec<Scr
         match kind {
             OptionKind::Switch => {}
             OptionKind::Value => at += usize::from(attached.is_none()),
-            OptionKind::Inline => return selected.files,
+            OptionKind::Inline => return (selected.files, false),
             OptionKind::Preload | OptionKind::Script | OptionKind::Directory => {
+                let before = selected.files.len();
                 if let Some(value) = attached {
                     selected.operand(kind, value, word.is_literal(), input);
                 } else if let Some(value) = args.get(at) {
@@ -266,15 +278,17 @@ pub(super) fn script_files(tool: &str, args: &[Word], input: &[Word]) -> Vec<Scr
                     at += 1;
                 }
                 if matches!(kind, OptionKind::Script) {
-                    return selected.files;
+                    let main = selected.files.len() > before;
+                    return (selected.files, main);
                 }
             }
         }
     }
     if let Some(word) = args.get(at) {
         selected.operand(OptionKind::Script, &word.text, !word.dynamic, input);
+        return (selected.files, !word.dynamic && !reads_input(&word.text));
     } else {
         selected.stdin(input);
     }
-    selected.files
+    (selected.files, false)
 }

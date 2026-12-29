@@ -549,7 +549,7 @@ const WRAPPER_VALUE_FLAGS: &[(&str, &[&str])] = &[
 
 /// `(wrapped tool, its args)` when `tool` is a wrapper that runs its
 /// remaining words as a command.
-pub(super) fn unwrap_wrapper<'a>(tool: &str, args: &'a [String]) -> Option<(String, &'a [String])> {
+pub(crate) fn unwrap_wrapper<'a>(tool: &str, args: &'a [String]) -> Option<(String, &'a [String])> {
     let known = matches!(
         tool,
         "xargs" | "nohup" | "timeout" | "nice" | "time" | "command" | "exec" | "builtin" | "sudo"
