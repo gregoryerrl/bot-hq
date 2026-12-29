@@ -734,7 +734,7 @@ pub(super) fn wrapper_path_refusal(command: &str) -> Option<&'static str> {
             let _ = extract_one(&c.tool, &c.words, &mut bodies);
         }
         relative |= bodies.files.iter().any(|path| !is_fixed_path(path))
-            || c.scripts().any(|(path, folder)| folder != Standing::Known && !is_fixed_path(&path));
+            || (!c.shell_argument && c.scripts().any(|(path, folder)| folder != Standing::Known && !is_fixed_path(&path)));
     }
     relative.then_some("NOT RUN: a wrapper changes the working directory. Give the body file or script by its absolute path.")
 }
@@ -771,6 +771,9 @@ struct Cmd {
     program: String,
     /// Selected by the launcher walk, even when another program precedes it.
     wrapper_child: bool,
+    /// The broad scan still examines a shell name in a script's arguments
+    /// for outward commands. It supplies no additional script path there.
+    shell_argument: bool,
     // Keep the shorter reading too. What looks like the next program
     // may actually be an option value of this one.
     args: Vec<Word>,
@@ -1031,10 +1034,15 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
                     _ => {}
                 }
             }
+            let shell_argument = !walk.pin_scripts && k > primary && SHELLS.contains(&tool.as_str())
+                && SCRIPT_RUNNERS.contains(&basename(&words[primary].text))
+                && words[primary..k].iter().all(Word::is_literal)
+                && script_args::has_script(basename(&words[primary].text), &own_words(&words[primary + 1..k]));
             out.push(Cmd {
                 tool,
                 program: words[k].text.clone(),
                 wrapper_child: children.binary_search(&k).is_ok(),
+                shell_argument,
                 args,
                 all_targets: texts_and_targets(&words[k + 1..]),
                 opaque,
@@ -3432,6 +3440,25 @@ mod tests {
         }
         assert!(wrapper_path_refusal("timeout 3 sudo -R root /work/task.sh").is_some());
         assert_eq!(executed_scripts_split("timeout 3 env -C sub echo ./task.sh"), (vec![], vec![]));
+    }
+
+    #[test]
+    fn script_arguments_do_not_change_the_shell_folder() {
+        for line in [
+            "python3 driver.py; env -C sub sh task.sh",
+            "python3 driver.py && env -C sub sh task.sh",
+            "python3 driver.py $(env -C sub sh task.sh)",
+            "sh -c 'env -C sub sh task.sh'",
+            "python3 driver.py env -C sub gh issue comment 5 --body-file note.md",
+            "python3 driver.py sudo -R root sh /work/task.sh",
+            "python3 -c 'pass' env -C sub sh task.sh",
+            "node -r setup.js -e code env -C sub sh task.sh",
+        ] {
+            assert!(wrapper_path_refusal(line).is_some(), "{line}");
+        }
+        let line = "python3 driver.py env -C sub sh task.sh";
+        assert_eq!(wrapper_path_refusal(line), None, "{line}");
+        assert_eq!(executed_scripts_split(line), (vec!["driver.py".into()], vec![]));
     }
 
     #[test]

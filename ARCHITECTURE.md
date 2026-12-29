@@ -3719,7 +3719,9 @@ consumers. A redirect identifies a file even without a slash or extension.
 The pin check follows an interpreter through stacked launchers and wrappers.
 Once the interpreter selects a script, later words are arguments to that
 script. Shell substitutions and redirects still belong to the invoking shell.
-The ordinary outward-command scan keeps its conservative reading.
+The ordinary outward-command scan keeps its conservative reading. A shell
+name it finds after a literal interpreter script adds no script path to
+the folder check. Body-file and changed-root checks still apply.
 The reader does not interpret script contents or attempt to resolve
 every runtime option, module search path or shell file descriptor.
 

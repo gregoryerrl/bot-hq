@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A shell name passed to a script no longer causes a folder warning.** In `python3 driver.py env -C sub sh task.sh`, the reader checks `driver.py`. It still checks real shell commands in substitutions and separate commands on the same line.
+
 **Directly launched scripts keep their folder checks.** When a launcher such as `timeout` runs `env -C sub ./task.sh`, the approval requires an absolute script path and checks that file for changes.
 
 **GitHub CLI help can go through one filter.** A built-in help lookup can feed `grep`, `head`, `tail`, `wc` or `cut` when the filter reads only the pipe. Explicit approval keywords still apply.
