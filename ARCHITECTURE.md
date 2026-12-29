@@ -1664,7 +1664,9 @@ cannot renew a queued ticket. Migration0109 records its actor in the same update
 as the answer; target delivery is system-attributed and excluded from human words.
 A card with a `user_only_reason` refuses it in that transaction
 (`bridge/user_only.rs`, `refuse_controller`), and the card's reads, `inbox` and the
-wake row say so before a controller tries; `note` works on it as on any card.
+wake row say so before a controller tries. A controller may leave a `note`.
+The refusal explains how to relay the user's words to the asking session,
+which alone can withdraw the card and ask again without the mark.
 The production shared AppState constructor binds a weak facade reference, also
 used by HTTP integration fixtures. `send` persists a redacted, system-attributed
 message with a source-scoped retry key (0110), then queues existing ring summons.

@@ -217,7 +217,8 @@ async fn a_card_for_the_user_alone_refuses_a_controllers_answer_and_keeps_its_no
     assert!(read.contains("user_only_reason") && read.contains("it moves money"), "{read}");
     let refused = refused.unwrap_err().to_string();
     assert!(
-        refused.contains("This card is the user's alone (\"it moves money\"): a controller's answer is refused. You can leave a `note` beside it."),
+        refused.contains("This card is the user's alone (\"it moves money\"): a controller's answer is refused. You can leave a `note` beside it. \
+            If the user told you to answer this card, pass their exact words to the asking session, which alone can withdraw it and ask again without `user_only_reason`."),
         "{refused}"
     );
     let card = s.get_tray_entry("alone").await.unwrap().unwrap();

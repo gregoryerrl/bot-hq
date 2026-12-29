@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A Driver who cannot answer an “only you” card now sees how to relay your request.** Only the asking session can withdraw the card and ask again without the mark.
+
 **Script arguments no longer add spurious file checks.** In `python3 driver.py env python3 task.py`, only `driver.py` runs. Stacked launchers still trigger the folder check when an inner wrapper changes directories.
 
 **A launcher keeps the folder check for scripts.** A command such as `timeout 3 env -C sub python3 task.py` now asks for an absolute script path, just as it would without `timeout`.

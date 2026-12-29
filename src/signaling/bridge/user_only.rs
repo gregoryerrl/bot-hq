@@ -59,7 +59,8 @@ pub(super) fn refuse_controller(card: &SessionTrayEntry) -> Result<()> {
     if let Some(reason) = &card.user_only_reason {
         // Quoted: these are the asker's words inside a sentence of bot-hq's.
         let reason = serde_json::json!(reason);
-        anyhow::bail!("This card is the user's alone ({reason}): a controller's answer is refused. You can leave a `note` beside it.");
+        anyhow::bail!("This card is the user's alone ({reason}): a controller's answer is refused. You can leave a `note` beside it. \
+            If the user told you to answer this card, pass their exact words to the asking session, which alone can withdraw it and ask again without `user_only_reason`.");
     }
     Ok(())
 }
