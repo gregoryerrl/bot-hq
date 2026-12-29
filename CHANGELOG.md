@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A launcher keeps the folder check for scripts.** A command such as `timeout 3 env -C sub python3 task.py` now asks for an absolute script path, just as it would without `timeout`.
+
 **Push approvals stay separate for different remotes.** Retrying a push replaces the waiting card for that branch and destination, even when the preview changes.
 
 **Drivers can include a reason on any request.** A top-level `why` no

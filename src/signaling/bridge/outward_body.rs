@@ -671,7 +671,9 @@ impl Cmd {
 /// only its child, not a later independent command in the parent shell.
 pub(super) fn wrapper_path_refusal(command: &str) -> Option<&'static str> {
     let mut relative = false;
-    for c in simple_commands(command, 0) {
+    // Keep the original body boundaries. Extra interpreter candidates can
+    // split an outward tool's arguments, so check script paths as well.
+    for c in simple_commands(command, 0).into_iter().chain(script_commands(command)) {
         match c.wrapper_folder() {
             Standing::Known => continue,
             Standing::ChangedRoot => return Some("NOT RUN: the command changes its filesystem root. Even absolute paths can name different files. Issue it without the wrapper."),
@@ -778,6 +780,10 @@ fn simple_commands(command: &str, depth: usize) -> Vec<Cmd> {
     chained_commands(command, depth, &mut Walk::default(), &[])
 }
 
+fn script_commands(command: &str) -> Vec<Cmd> {
+    chained_commands(command, 0, &mut Walk { pin_scripts: true, ..Walk::default() }, &[])
+}
+
 /// What one walk over a line and the scripts in it counts and collects.
 #[derive(Default)]
 struct Walk {
@@ -865,11 +871,13 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
             starts.push(primary);
         }
         if walk.pin_scripts {
-            // Another launcher may be primary. Find env's program after
-            // expanding any split words without adding a new gate decision.
-            if let Some(env) = command_sources::wrapper(words, primary, "env") {
-                let child = env + skips_to_command(&words[env..]);
-                if words.get(child).is_some_and(|w| SCRIPT_RUNNERS.contains(&basename(&w.text))) {
+            // Another launcher may be primary. Find the program after a
+            // directory-changing wrapper, including any expanded split words.
+            for name in ["env", "sudo"] {
+                let Some(wrapper) = command_sources::wrapper(words, primary, name) else { continue };
+                let child = wrapper + skips_to_command(&words[wrapper..]);
+                if words.get(child).is_some_and(|w| SCRIPT_RUNNERS.contains(&basename(&w.text))
+                    || w.text.contains('/') && !w.dynamic) {
                     starts.push(child);
                 }
             }
@@ -1436,8 +1444,7 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
         }
     };
     let mut standing = Standing::Known;
-    let mut walk = Walk { pin_scripts: true, ..Walk::default() };
-    for (index, c) in chained_commands(command, 0, &mut walk, &[]).into_iter().enumerate() {
+    for (index, c) in script_commands(command).into_iter().enumerate() {
         if c.tool == "cd" || c.tool == "pushd" {
             standing = standing.after_cd(index, leading);
             continue;
@@ -3058,6 +3065,23 @@ mod tests {
         let both = executed_scripts_split("env -C sub bash --rcfile task.sh <task.sh");
         assert_eq!(both, (vec!["task.sh".into()], vec!["task.sh".into()]));
         assert_eq!(executed_scripts_split("cd other && env -C sub sh <task.sh").1, ["task.sh"]);
+    }
+
+    #[test]
+    fn launchers_keep_the_inner_wrappers_folder_check() {
+        for wrapper in ["env -C sub", "sudo -D sub", "env -S '-C sub python3'"] {
+            let runner = if wrapper.ends_with("sub") { " python3" } else { "" };
+            let direct = format!("{wrapper}{runner} task.py");
+            let refusal = wrapper_path_refusal(&direct).expect("relative script requires an absolute path");
+            for launcher in ["timeout 3", "nice", "nohup", "xargs", "command timeout 3"] {
+                let line = format!("{launcher} {direct}");
+                assert_eq!(wrapper_path_refusal(&line), Some(refusal), "{line}");
+                let absolute = format!("{launcher} {wrapper}{runner} /work/task.py");
+                assert_eq!(wrapper_path_refusal(&absolute), None, "{absolute}");
+                assert_eq!(executed_scripts_split(&absolute).0, ["/work/task.py"], "{absolute}");
+            }
+        }
+        assert!(wrapper_path_refusal("timeout 3 sudo -R root python3 /work/task.py").is_some());
     }
 
     #[test]
