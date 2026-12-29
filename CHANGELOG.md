@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Push approvals stay separate for different remotes.** Retrying a push replaces the waiting card for that branch and destination, even when the preview changes.
+
 **Drivers can include a reason on any request.** A top-level `why` no
 longer causes reads, watches or restart previews to fail. Actions that
 already record reasons still do. Other actions ignore them.

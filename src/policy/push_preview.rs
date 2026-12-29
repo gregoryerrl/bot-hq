@@ -114,6 +114,35 @@ pub(crate) async fn preview(repo: &Path, remote: Option<&str>, updates: &[PushRe
     json!({"non_ff":non_ff, "lines":lines})
 }
 
+fn named_remote(remote: &str) -> bool {
+    !remote.is_empty()
+        && remote.len() <= 128
+        && !remote.starts_with('-')
+        && remote.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// Put the destination on the stable first line even if the preview timed
+/// out. Older requests can supply just the preview's leading remote name.
+/// Git can also pass a path or URL, which may contain credentials.
+pub(crate) fn remote_label(remote: Option<&str>, preview: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let name = remote.or_else(|| {
+        let line = preview["lines"].get(0)?.as_str()?;
+        let (name, _) = line.strip_prefix("Remote ")?.split_once(" · ")?;
+        named_remote(name).then_some(name)
+    });
+    match name {
+        None => String::new(),
+        Some(name) if named_remote(name) && super::secret_scan::redact(name) == name => {
+            format!(" via remote `{name}`")
+        }
+        Some(other) => {
+            let digest = format!("{:x}", Sha256::digest(other));
+            format!(" via destination #{:.32}", digest)
+        }
+    }
+}
+
 async fn details(
     repo: &Path,
     remote: Option<&str>,
@@ -122,15 +151,7 @@ async fn details(
 ) -> Result<Vec<String>> {
     ensure!((1..=8).contains(&updates.len()), "ref count");
     let remote = remote.context("missing remote")?;
-    ensure!(
-        !remote.is_empty()
-            && remote.len() <= 128
-            && !remote.starts_with('-')
-            && remote
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-        "unnamed remote"
-    );
+    ensure!(named_remote(remote), "unnamed remote");
     let oid = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
     let mut ranges = Vec::new();
     let mut created = Vec::new();

@@ -465,9 +465,10 @@ pub(crate) async fn pre_push_reply_for(
         return reply(StatusCode::LOCKED, crate::signaling::bridge::PAUSED_ACTION_REFUSAL);
     };
     let action = crate::policy::push_gate_action(branch.as_deref());
+    let destination = crate::policy::push_preview::remote_label(remote, &v["preview"]);
     let mut question = match &branch {
-        Some(b) => format!("Allow `git push` to `{b}` in this session's repo?"),
-        None => "Allow `git push` in this session's repo?".to_string(),
+        Some(b) => format!("Allow `git push` to `{b}` in this session's repo{destination}?"),
+        None => format!("Allow `git push` in this session's repo{destination}?"),
     };
     crate::policy::push_preview::add_to(&mut question, &v["preview"]);
     // The command the app runs if this hook dies before the answer —
@@ -1020,6 +1021,15 @@ mod tests {
 
     #[tokio::test]
     async fn pre_push_route_replaces_a_changed_preview_and_releases_only_its_latch() {
+        check_push_retries(false).await;
+    }
+
+    #[tokio::test]
+    async fn pre_push_route_keeps_separate_cards_for_each_remote() {
+        check_push_retries(true).await;
+    }
+
+    async fn check_push_retries(different_remotes: bool) {
         use crate::core::sequencer::SequencerCommand::{GateOpened, GateResolved};
         use crate::signaling::SignalingEvent;
         let data = tempfile::tempdir().unwrap();
@@ -1032,12 +1042,12 @@ mod tests {
         bridge.register_session_sequencer("s1".into(), tx).await;
         let server = start_signaling_server(Arc::clone(&bridge)).await.unwrap();
         let url = format!("http://{}/hooks/pre-push", server.local_addr);
-        let post = |branch: &str, preview: serde_json::Value| {
+        let post = |branch: &str, remote: Option<&str>, preview: serde_json::Value| {
             let mut events = bridge.subscribe();
             let request = reqwest::Client::new().post(&url)
                 .header(HOOK_TOKEN_HEADER, HOOK_SECRET)
                 .header("content-type", "application/json")
-                .body(json!({"session_id":"s1","agent":"hands","branch":branch,"preview":preview}).to_string());
+                .body(json!({"session_id":"s1","agent":"hands","branch":branch,"remote":remote,"preview":preview}).to_string());
             async move {
                 let call = tokio::spawn(async move {
                     let reply = request.send().await.unwrap().text().await.unwrap();
@@ -1053,13 +1063,34 @@ mod tests {
                 (id, call)
             }
         };
-        let (first, old) = post("x", json!({"non_ff":true,"lines":["1 commit","1. first"]})).await;
-        assert!(matches!(rx.try_recv(), Ok(GateOpened { choice_id }) if choice_id == first));
-        let retry = json!({"lines":["Push details unavailable from local Git."]});
-        let (second, new) = post("x", retry.clone()).await;
         let pending = || async {
             storage.tray_entries_for_session("s1").await.unwrap().into_iter().filter(|r| r.status == "pending").count()
         };
+        if different_remotes {
+            let unavailable = json!({"lines":["Push details unavailable from local Git."]});
+            let (first, old) = post("x", Some("origin"), unavailable.clone()).await;
+            let (other, live) = post("x", Some("mirror"), unavailable.clone()).await;
+            assert_eq!(pending().await, 2);
+            let (retry, new) = post("x", None, json!({"lines":["Remote origin · example.invalid/project", "2 commits"]})).await;
+            assert_eq!(pending().await, 2);
+            assert_eq!(storage.get_tray_entry(&first).await.unwrap().unwrap().status, "superseded");
+            assert_eq!(old.await.unwrap()["approved"], false);
+            let (url, url_call) = post("x", Some("https://example.invalid/project"), unavailable.clone()).await;
+            let (path, path_call) = post("x", Some("../project"), unavailable).await;
+            assert_eq!(pending().await, 4);
+            for (id, call) in [(other, live), (retry, new), (url, url_call), (path, path_call)] {
+                let row = storage.get_tray_entry(&id).await.unwrap().unwrap();
+                assert_eq!(row.status, "pending");
+                assert!(!row.prompt.contains("https://") && !row.prompt.contains("../project"));
+                bridge.resolve_choice(&id, "Reject".into()).await.unwrap();
+                assert_eq!(call.await.unwrap()["approved"], false);
+            }
+            return;
+        }
+        let (first, old) = post("x", None, json!({"non_ff":true,"lines":["1 commit","1. first"]})).await;
+        assert!(matches!(rx.try_recv(), Ok(GateOpened { choice_id }) if choice_id == first));
+        let retry = json!({"lines":["Push details unavailable from local Git."]});
+        let (second, new) = post("x", None, retry.clone()).await;
         assert_eq!(pending().await, 1);
         assert_eq!(storage.get_tray_entry(&first).await.unwrap().unwrap().status, "superseded");
         assert!(matches!(rx.try_recv(), Ok(GateResolved { choice_id, .. }) if choice_id == first));
@@ -1070,8 +1101,8 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(GateResolved { choice_id, resume: true }) if choice_id == second));
         assert_eq!(pending().await, 0);
 
-        let (x, call_x) = post("x", retry.clone()).await;
-        let (y, call_y) = post("y", retry).await;
+        let (x, call_x) = post("x", None, retry.clone()).await;
+        let (y, call_y) = post("y", None, retry).await;
         assert_eq!(pending().await, 2);
         for (id, call) in [(x, call_x), (y, call_y)] {
             bridge.resolve_choice(&id, "Reject".into()).await.unwrap();

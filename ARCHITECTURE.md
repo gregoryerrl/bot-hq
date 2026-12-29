@@ -2707,6 +2707,10 @@ so it does not warn) but parses into nothing and is not enforced.
   It counts paths in existing tip diffs and paths touched in new history once.
   Subjects are masked before shortening, numbered and kept on one line each.
   It removes login details, query and fragment from the destination address.
+  The first line distinguishes retries by branch and remote. It uses the
+  hook's remote, falling back to the preview's remote name, then branch alone.
+  Paths and URLs appear there as a digest prefix. The rest of the preview
+  and the late approval warning can change without creating a second card.
   A missing preview changes no approval decision. The Bash gate for another
   repository has no pre-push input, so it keeps its own question.
   An Approve after the hook has gone runs the push
