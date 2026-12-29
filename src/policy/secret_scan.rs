@@ -728,7 +728,7 @@ mod tests {
             ("native/tools.rs", 3),
             ("native/transcript.rs", 1),
             ("policy/hooks.rs", 2),
-            ("policy/push_preview.rs", 1),
+            ("policy/push_preview.rs", 2),
             ("policy/violations.rs", 2),
             ("restart/failure.rs", 1),
             ("restart/preflight.rs", 1),

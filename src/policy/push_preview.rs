@@ -332,6 +332,20 @@ pub(crate) fn add_to(question: &mut String, preview: &Value) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn remote_label_hides_a_secret_shaped_remote_name() {
+        use sha2::{Digest, Sha256};
+
+        let name = format!("ghp_{}", "x".repeat(36));
+        assert!(named_remote(&name));
+        let digest = format!("{:x}", Sha256::digest(name.as_bytes()));
+        assert_eq!(
+            remote_label(Some(&name), &Value::Null),
+            format!(" via destination #{}", &digest[..32])
+        );
+        assert_eq!(remote_label(Some("origin"), &Value::Null), " via remote `origin`");
+    }
+
     fn git(dir: &Path, args: &[&str]) -> String {
         let output = crate::process::command("git")
             .current_dir(dir)
