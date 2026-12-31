@@ -103,8 +103,8 @@ pub(super) fn help(topic: Option<&str>) -> anyhow::Result<Value> {
         }
         let extra = match topic {
             "rules" => RULES,
-            "choice" => "On a replaced or withdrawn question, explained.decision.late_answer records the latest late pick delivered as the user's words (at, picked, message_id), never an approval, with a note on the nearest replacement.",
-            "answer" => "Optional why is one line up to 600 characters for the answered card and your driver-log. It is visible in the record but never sent as part of the answer. Keep a rejection reason in picked.",
+            "choice" => "On a replaced or withdrawn question, explained.decision.late_answer records the latest late pick delivered as the user's words (at, picked, message_id), never an approval, with a note on the nearest replacement. On an answered command card, explained.decision.run gives its status, start and bound while running, exit, duration and message id when finished, or why it did not run.",
+            "answer" => "Optional why is one line up to 600 characters for the answered card and your driver-log. It is visible in the record but never sent as part of the answer. Keep a rejection reason in picked. Waits up to 30 seconds. With running, the command continues under its own bound even if your turn ends. The asker receives the result in its session. With resolving, the decision or delivery is still being processed. Read choice for the outcome before acting again.",
             "create" => "Each participant needs roleId. Optional modelId selects a saved model, effort and ultracode set thinking, color and label set its appearance.",
             "history" => "query selects source (channel, said without tools, or human_words), before_id, limit (1–10), message_id, record_id and offset_bytes.",
             "document" => "heading selects a section and lines a 1-based range. grep shows the newest matches in document order within 8 KiB. For earlier matches use next_lines as lines with the same grep and omit heading. Leave offset_bytes out for a part.",

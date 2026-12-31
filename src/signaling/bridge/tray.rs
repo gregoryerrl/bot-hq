@@ -112,7 +112,7 @@ const PUSH_RERUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6
 
 /// The runner and the overdue diagnosis must agree on the bound. Only a
 /// push hook's own card gets the longer push replay timeout.
-fn gate_run_plan(command: &str, row: Option<&crate::storage::SessionTrayEntry>) -> (Option<Vec<String>>, std::time::Duration) {
+pub(super) fn gate_run_plan(command: &str, row: Option<&crate::storage::SessionTrayEntry>) -> (Option<Vec<String>>, std::time::Duration) {
     let push = crate::policy::push_rerun_refspecs(command)
         .filter(|_| row.is_none_or(|r| r.prompt.starts_with("Allow `git push`")));
     let limit = if push.is_some() {

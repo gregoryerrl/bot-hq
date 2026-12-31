@@ -2277,6 +2277,19 @@ card retired it. A different command by itself does not withdraw another
 card. A late controller answer reports the withdrawal, replacement or
 earlier answer and its decider where known. Older rows can lack these facts.
 
+**Delegated answers** (#186, #315). The controller waits up to 30 seconds for
+the app to resolve the card. An owned task holds restart admission from before
+spawn through result delivery and the asking session's wake. Ending the
+controller's call leaves that task running. The usual decision checks and
+one run claim still apply. A running reply requires this call's committed
+decision and a live gate guard. Without that evidence a timeout says
+`resolving`. A returned status completes the call's audit. A disconnect
+before audit completion can leave it at `started`. The optional driver-log
+line commits with the decision. On answered command cards,
+`choice.explained.decision.run` reports the stored outcome, including the
+result message id when available. A waiting hook can act on a decision
+without a host run. Direct commands retain their caller's lifetime.
+
 **A card read with `choice`** is the row without its fields that are null; an
 absent field holds nothing. `total_bytes` and the offsets are of that text, and
 `sha256` is of the row as it is, which an answer names.

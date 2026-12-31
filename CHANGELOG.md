@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Approved commands survive a Driver’s turn ending.** When a Driver approves a parked command, the app finishes the run and delivers its result even if the call disconnects. After 30 seconds the Driver can move on and check the card for the outcome. The command keeps its own time limit.
+
 **GitHub CLI help skips Tool Gate keywords.** A built-in lookup such as `gh pr review --help` can run alone or feed one `grep`, `head`, `tail`, `wc` or `cut` that reads only the pipe. Adding another command restores the usual keyword checks. An explicit request for approval still opens a card.
 
 **A watch update can keep its countdown.** If the woken participant gives an update and the ring then passes a full lap, the session restores the interrupted timer and shows when it will wake. A new halt, a user response or another update by that participant still replaces it.

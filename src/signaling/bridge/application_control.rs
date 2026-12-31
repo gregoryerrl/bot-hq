@@ -1345,6 +1345,11 @@ impl SignalingBridge {
             None => Err("storage is not connected".to_string()),
         };
         let mut decision = decision_explained(&row.status, row.picked_option.as_deref(), row.answered_at.as_deref(), actor);
+        if row.status == "answered" {
+            if let Some(command) = row.command_text.as_deref() {
+                decision["run"] = command_outcome(row, command);
+            }
+        }
         if let Some(receipt) = row.withdrawal() {
             decision["withdrawal"] = json!(receipt);
         }
@@ -1395,6 +1400,28 @@ fn decision_explained(status: &str, picked: Option<&str>, answered_at: Option<&s
     }
 }
 
+/// The same stored row as the card body and hash. A refusal can carry
+/// timing from preparation, and only an interruption retains the start.
+fn command_outcome(row: &crate::storage::SessionTrayEntry, command: &str) -> Value {
+    if let Some(reason) = &row.run_refusal {
+        let status = if row.run_started_at.is_some() { "interrupted" } else { "refused" };
+        json!({"status":status,"reason":reason,"run_started_at":row.run_started_at})
+    } else if row.ran_ms.is_some() || row.result_row_id.is_some() || row.exit_code.is_some() {
+        json!({"status":"finished","exit_code":row.exit_code,"ran_ms":row.ran_ms,"message_id":row.result_row_id})
+    } else if let Some(start) = &row.run_started_at {
+        let bound = super::tray::gate_run_plan(command, Some(row)).1;
+        json!({"status":"running","run_started_at":start,"bound_secs":bound.as_secs()})
+    } else if !matches!(super::util::gate_verdict(row.picked_option.as_deref().unwrap_or("")), crate::policy::ViolationOutcome::Approved) {
+        json!({"status":"rejected","reason":"The answer did not approve the command."})
+    } else if super::tray::is_scheduled(row) {
+        json!({"status":"scheduled","run_not_before":row.run_not_before,"run_not_after":row.run_not_after})
+    } else {
+        json!({"status":"unclaimed","note":"No host run is recorded. A waiting hook can receive the decision directly."})
+    }
+}
+
+const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl SignalingBridge {
     async fn control_answer(
         &self,
@@ -1412,9 +1439,36 @@ impl SignalingBridge {
             .get()
             .and_then(Weak::upgrade)
             .context("application control is not connected to the runtime")?;
-        let outcome = core
-            .resolve_controlled_choice(choice_id, picked, confirm_stale, claim)
-            .await?;
+        // Own admission before spawning. The caller can disappear before the
+        // task's first poll or while the ring is being released after the run.
+        let admission = self.restart_barrier.admit()?;
+        let id = choice_id.to_owned();
+        let mut ticket = claim.clone();
+        let committed = Arc::new(AtomicBool::new(false));
+        ticket.answer_committed = Some(committed.clone());
+        let task = tokio::spawn(async move {
+            let _admission = admission;
+            core.resolve_controlled_choice(&id, picked, confirm_stale, &ticket).await
+        });
+        // A dropped JoinHandle detaches the task. Never time out the operation
+        // itself, or wait on another database read to establish progress.
+        let outcome = match tokio::time::timeout(ANSWER_WAIT, task).await {
+            Ok(joined) => joined.context("answer task stopped")??,
+            Err(_) => {
+                let session_id = claim.target();
+                if committed.load(Ordering::Acquire) {
+                    if let Some(run) = self.gate_run_info(session_id, choice_id) {
+                        return Ok(json!({"status":"running","choice_id":choice_id,"session_id":session_id,
+                            "run_started_at":run.started_at,"bound_secs":run.limit.as_secs(),
+                            "note":"The command is still running. Ending your turn does not stop it. Read choice or the session record for its result. The asker gets its turn then, subject to existing holds."}));
+                    }
+                }
+                // A slow decision, a closed session or final delivery can all
+                // lack a run guard. Never attribute another answer's run to us.
+                return Ok(json!({"status":"resolving","choice_id":choice_id,"session_id":session_id,
+                    "note":"The answer is still being processed. Read choice for the decision and any command result before acting."}));
+            }
+        };
         Ok(match outcome {
             ResolveOutcome::Delivered => json!({"status":"delivered", "choice_id":choice_id}),
             ResolveOutcome::DeliveredOutOfBand {
@@ -1596,6 +1650,199 @@ mod tests {
     async fn asked(r: &super::super::control_conditions::tests::Rig, request: Value) -> Result<Value> {
         let request: AppControlRequest = serde_json::from_value(request).unwrap();
         r.bridge.app_control("c", "hands", request, r.proof.as_ref()).await.map(|reply| reply["result"].clone())
+    }
+
+    #[cfg(unix)]
+    mod answer_tests {
+        use super::*;
+        use crate::core::sequencer::SequencerCommand;
+        use crate::signaling::bridge::control_conditions::tests::{rig, Rig};
+        use tokio::time::{sleep, timeout, Duration};
+
+        struct Gate {
+            r: Rig,
+            dir: tempfile::TempDir,
+            core: Arc<crate::core::AppState>,
+            rx: tokio::sync::mpsc::Receiver<SequencerCommand>,
+            answer: Value,
+        }
+
+        impl Gate {
+            async fn new(command: Option<&str>) -> Self {
+                let r = rig().await;
+                let dir = tempfile::tempdir().unwrap();
+                let server = crate::signaling::start_signaling_server(r.bridge.clone()).await.unwrap();
+                let core = crate::core::AppState::new_shared(
+                    crate::paths::Paths::for_data_dir(dir.path().to_owned()), r.storage.clone(), server,
+                ).await;
+                sqlx::query("UPDATE sessions SET working_repo_path = ? WHERE id = 't'")
+                    .bind(dir.path().to_str().unwrap()).execute(r.storage.pool()).await.unwrap();
+                let (tx, rx) = tokio::sync::mpsc::channel(16);
+                r.bridge.register_session_sequencer("t".into(), tx).await;
+                r.storage.insert_tray_entry("t", "gate", "hands", crate::storage::QuestionKind::Approval,
+                    "Run?", Some(&["Approve".into(), "Reject".into()]), None, command).await.unwrap();
+                r.storage.set_tray_run_timeout_secs("gate", 90).await.unwrap();
+                let card = asked(&r, json!({"action":"choice","choice_id":"gate"})).await.unwrap();
+                let answer = json!({"action":"answer","choice_id":"gate","picked":"Approve","confirm_stale":true,
+                    "expected_choice_sha256":card["sha256"],"why":"run the test"});
+                Self { r, dir, core, rx, answer }
+            }
+
+            async fn launched(&self) {
+                timeout(Duration::from_secs(10), async {
+                    while !self.dir.path().join("starts").exists() {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.expect("command never signalled readiness");
+            }
+
+            async fn finish(&mut self) {
+                assert!(!self.r.bridge.restart_barrier.try_close("probe").unwrap());
+                let quiet = json!(self.r.bridge.restart_quiet(&self.r.storage).await.unwrap());
+                assert_eq!(quiet["running_gates"], 1);
+                assert_eq!(quiet["active_commands"], 1);
+                // Hold finish_choice_resolution after the bridge has sent the
+                // wake and dropped its own inputs. The task still owns one.
+                let sessions = self.core.sessions.lock().await;
+                std::fs::write(self.dir.path().join("release"), []).unwrap();
+                timeout(Duration::from_secs(10), async {
+                    while self.rx.is_empty() {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+                assert!(!self.r.bridge.restart_barrier.try_close("probe").unwrap());
+                drop(sessions);
+                timeout(Duration::from_secs(10), async {
+                    while !self.r.bridge.restart_barrier.try_close("probe").unwrap() {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+                assert!(self.r.bridge.restart_barrier.open("probe"));
+                let row = self.r.storage.get_tray_entry("gate").await.unwrap().unwrap();
+                let messages = self.r.storage.messages_for_session("t", None).await.unwrap();
+                let mut wakes = 0;
+                while let Ok(cmd) = self.rx.try_recv() {
+                    match cmd {
+                        SequencerCommand::GateResolved { resume: true, .. } => wakes += 1,
+                        SequencerCommand::UserMessage { .. } => panic!("duplicate release"),
+                        _ => {}
+                    }
+                }
+                assert!(row.run_started_at.is_some());
+                assert_eq!((row.exit_code, row.result_row_id.is_some(), messages.len(), wakes),
+                    (Some(7), true, 1, 1), "approved command lost its exit, result message or wake");
+                let message = self.r.storage.message_content(row.result_row_id.unwrap()).await.unwrap().unwrap();
+                assert!(message.contains("Output:"), "{message}");
+                assert_eq!(std::fs::read_to_string(self.dir.path().join("starts")).unwrap(), "x");
+                assert!(!self.r.bridge.is_gate_running("t", "gate"));
+            }
+        }
+
+        const WAIT: &str = "printf x >> starts; while [ ! -f release ]; do sleep 0.02; done; exit 7";
+
+        #[tokio::test]
+        async fn dropped_answer_preserves_command_result_and_wake() {
+            let mut gate = Gate::new(Some(WAIT)).await;
+            tokio::select! {
+                reply = asked(&gate.r, gate.answer.clone()) => panic!("premature reply {reply:?}"),
+                _ = gate.launched() => {}
+            }
+            gate.finish().await;
+            gate.audit("started").await;
+        }
+
+        impl Gate {
+            async fn run(&self) -> Value {
+                asked(&self.r, json!({"action":"choice","choice_id":"gate"})).await.unwrap()
+                    ["explained"]["decision"]["run"].clone()
+            }
+
+            async fn audit(&self, expected: &str) {
+                let outcome: String = sqlx::query_scalar("SELECT outcome FROM application_control_audit WHERE operation='answer' ORDER BY id LIMIT 1")
+                    .fetch_one(self.r.storage.pool()).await.unwrap();
+                assert_eq!(outcome, expected);
+                let log: String = sqlx::query_scalar("SELECT body FROM session_documents WHERE session_id='c' AND slug='driver-log'")
+                    .fetch_one(self.r.storage.pool()).await.unwrap();
+                assert_eq!(log.matches("run the test").count(), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn answer_wait_expires_before_the_command() {
+            let mut gate = Gate::new(Some(WAIT)).await;
+            let mut answer = Box::pin(asked(&gate.r, gate.answer.clone()));
+            tokio::select! {
+                reply = &mut answer => panic!("premature reply {reply:?}"),
+                _ = gate.launched() => {}
+            }
+            // Advance the wait clock only after the child signalled. The
+            // command's own 90 s bound remains well ahead of the deadline.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::time::resume();
+            let reply = timeout(Duration::from_secs(3), answer).await.expect("answer held the turn").unwrap();
+            assert_eq!(reply["status"], "running", "{reply}");
+            assert_eq!(reply["choice_id"], "gate");
+            assert_eq!(reply["session_id"], "t");
+            assert!(reply["run_started_at"].is_string());
+            assert_eq!(reply["bound_secs"], 90);
+            let run = gate.run().await;
+            assert_eq!(run["status"], "running");
+            assert_eq!(run["bound_secs"], 90);
+            assert!(run["run_started_at"].is_string());
+            assert!(asked(&gate.r, gate.answer.clone()).await.unwrap_err().to_string().contains("answered"));
+            gate.finish().await;
+            let done = gate.run().await;
+            assert_eq!(done["status"], "finished");
+            assert_eq!(done["exit_code"], 7);
+            assert!(done["ran_ms"].is_number() && done["message_id"].is_number());
+            assert!(asked(&gate.r, gate.answer.clone()).await.unwrap_err().to_string().contains("answered"));
+            gate.core.resolve_choice("gate", "Approve".into(), true).await.unwrap();
+            assert_eq!(gate.run().await, done);
+            assert_eq!(std::fs::read_to_string(gate.dir.path().join("starts")).unwrap(), "x");
+            gate.audit("ok").await;
+        }
+
+        #[tokio::test]
+        async fn short_answer_rejection_and_choice_without_command() {
+            let gate = Gate::new(Some("exit 0")).await;
+            let reply = asked(&gate.r, gate.answer.clone()).await.unwrap();
+            assert_eq!(reply["status"], "recorded");
+            let run = gate.run().await;
+            assert_eq!(run["exit_code"], 0);
+            assert_eq!(run["message_id"], reply["message_id"]);
+
+            let mut gate = Gate::new(Some("touch unwanted")).await;
+            gate.answer["picked"] = json!("Reject — wait");
+            let reply = asked(&gate.r, gate.answer.clone()).await.unwrap();
+            assert_eq!(reply["status"], "recorded");
+            assert_eq!(gate.run().await["status"], "rejected");
+            assert!(!gate.dir.path().join("unwanted").exists());
+
+            let gate = Gate::new(None).await;
+            assert_eq!(asked(&gate.r, gate.answer.clone()).await.unwrap()["status"], "recorded");
+            let card = asked(&gate.r, json!({"action":"choice","choice_id":"gate"})).await.unwrap();
+            assert!(card["explained"]["decision"].get("run").is_none());
+        }
+
+        #[tokio::test]
+        async fn choice_distinguishes_refusal_and_interruption() {
+            for interrupted in [false, true] {
+                let gate = Gate::new(Some("true")).await;
+                let s = &gate.r.storage;
+                s.answer_tray_entry("gate", "Approve").await.unwrap();
+                assert!(s.claim_gate_run("gate").await.unwrap());
+                if interrupted {
+                    s.set_tray_run_interrupted("gate", "cut off").await.unwrap();
+                } else {
+                    s.set_tray_run_refusal("gate", "expired").await.unwrap();
+                    s.set_tray_run_result("gate", None, None, 10).await.unwrap();
+                }
+                let run = gate.run().await;
+                assert_eq!(run["status"], if interrupted { "interrupted" } else { "refused" });
+                assert_eq!(run["reason"], if interrupted { "cut off" } else { "expired" });
+            }
+        }
     }
 
     /// Another controller's condition is not in the reply, and it takes no

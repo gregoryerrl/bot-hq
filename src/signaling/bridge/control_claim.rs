@@ -21,6 +21,8 @@ pub(crate) struct ControlClaim {
     expected_choice_sha: Option<String>,
     allow_target_paused: bool,
     pub(super) log: Option<Arc<super::driver_log::DriverLog>>,
+    /// Per-call progress, including answers without a logged reason.
+    pub(super) answer_committed: Option<Arc<AtomicBool>>,
 }
 
 /// A runtime at one of its Pauses: another tracker, or the same one paused
@@ -278,6 +280,7 @@ impl SignalingBridge {
             expected_choice_sha,
             allow_target_paused,
             log: None,
+            answer_committed: None,
         };
         drop(trackers);
         claim.check(self)?;
@@ -459,6 +462,9 @@ impl SignalingBridge {
         // A Pause during the database write rolls this tentative answer back.
         claim.check(self)?;
         tx.commit().await?;
+        if let (Some(_), Some(committed)) = (&halted_by, &claim.answer_committed) {
+            committed.store(true, Ordering::Release);
+        }
         if log.is_some() {
             self.notify_doc_changed(&claim.actor.session_id, Some("driver-log"));
         }
