@@ -88,6 +88,7 @@ describe("a card on one line", () => {
   });
 
   it("says in a row that opens it how much more there is", () => {
+    expect(cardRow(card({ options: ["First"] })).what).toBe("Question · 1 option");
     expect(cardRow(card())).toEqual({ what: "Question · 2 options", line: "Which one?" });
     expect(cardRow(card({ options: [], prompt: "**Which one?**\n\n1. this\n2. that" }))).toEqual({ what: "Question", line: "Which one? …" });
     const gate = { kind: "approval", options: ["Approve", "Reject"], prompt: "Push the branch?\n`git push`" };

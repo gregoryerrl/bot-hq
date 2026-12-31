@@ -115,7 +115,8 @@ export function cardLine(c: Pick<Card, "prompt" | "command_text" | "kind" | "opt
  *  offers, and its line, ending in "…" when the card says more. */
 export function cardRow(c: Card): { what: string; line: string } {
   const kind = cardKind(c);
-  const offered = kind === "question" && c.options.length > 0 ? ` · ${c.options.length} options` : "";
+  const count = c.options.length;
+  const offered = kind === "question" && count > 0 ? ` · ${count} option${count === 1 ? "" : "s"}` : "";
   const said = gateQuestion(c).split("\n").filter((l) => plainLine(l)).length;
   const more = said > 1 || /\n\s*\S/.test(c.command_text?.trim() ?? "");
   return { what: KIND_LABEL[kind] + offered, line: cardLine(c) + (more ? " …" : "") };

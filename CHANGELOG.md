@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+Relay now labels a question with a single option “Question · 1 option” in the Queue and at a Driver’s station.
+
 **Halt banners give clearer directions in both interfaces.** With no question open, a halt waiting on you asks for a message. A timed halt explains that it wakes by itself and a message resumes it sooner.
 
 **Drivers can check the Mac’s power before a long wait.** Both machine views show the power source, battery percentage when available, and idle sleep setting. A warning explains that sessions, host commands and timed halts stop while the Mac sleeps. This read leaves sleep settings alone and never keeps the Mac awake. Power information is unavailable on Linux and Windows.
