@@ -337,7 +337,11 @@ pub fn match_keyword(
     // spent approvals on reads while the writes it sits beside still gate
     // (`gh api … -f title=x`, `graphql`, `-X PATCH`, `… | sh`, `… && gh issue
     // comment` all still match).
-    if tool_name == "Bash" && crate::signaling::is_gh_api_read(command) {
+    // The same applies to built-in help, alone or with one approved filter,
+    // even when a keyword occurs in the filter (2026-12-30, card 45f47bfc).
+    if tool_name == "Bash"
+        && (crate::signaling::is_gh_api_read(command) || gh_commands::standalone_help(command))
+    {
         return None;
     }
     let line = Line::new(tool_name, command);

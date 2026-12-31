@@ -3326,7 +3326,10 @@ three stays refused, and so does every form the check does not know.
   `tail`, `wc` or `cut` reading only the pipe under the GET filter rules.
   Option values masquerading as help, wrappers on the lookup, redirections,
   expansions and additional commands stay outside this exception.
-  Explicit keyword gates still apply.
+  For Bash, `match_keyword` returns before checking any keyword for a
+  standalone help lookup (including its filter arguments) or a pure
+  `gh api` GET. Other reads still face keyword checks. Listed data reads
+  and forced approval requests are handled separately.
   That is a list of reads, not of writes, so a verb
   nobody thought of waits. An `auto_allow` keyword lets a command through only
   when it names it from its beginning in whole words (`gh`, `gh pr`, `gh pr

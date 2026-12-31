@@ -470,7 +470,9 @@ git hooks + a per-agent PreToolUse hook are the mechanical backstop that fires
 whether or not the agent remembered. `Policy` = resolved rules (forbidden commit
 words, push/force-push gates, per-action approvals; general → project → session
 snapshot, REPLACE not merge). The Tool Gate = a global keyword→gate/auto-allow
-substring matcher over Bash calls.
+matcher over Bash calls. `tool_gate::match_keyword` skips the list for
+`is_gh_api_read` and `gh_commands::standalone_help` on Bash. Listed reads
+and forced approvals have separate checks.
 
 | path | role | size |
 |---|---|---|

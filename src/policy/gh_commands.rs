@@ -73,7 +73,7 @@ impl GhChange {
 
 /// Only a literal built-in help request may precede the optional pipe.
 /// Match the original text so wrappers and option values cannot vanish in
-/// tokenization. Leave explicit gate keywords to the normal matcher.
+/// tokenization. For Bash this exempts the whole line from keyword checks.
 pub(crate) fn standalone_help(command: &str) -> bool {
     match command.split_once('|') {
         None => literal_help(command),
@@ -276,10 +276,66 @@ fn basename(word: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::{tool_gate, GateMode, GatedKeyword};
+
+    fn help_keywords() -> [GatedKeyword; 4] {
+        ["gh", "gh pr", "gh pr review", "git push"]
+            .map(|word| GatedKeyword { keyword: word.into(), mode: GateMode::Gate })
+    }
+
+    #[test]
+    fn bash_help_precedes_even_a_keyword_in_the_filter() {
+        let keywords = help_keywords();
+        let commands = [
+            "gh pr review --help",
+            "gh help pr review",
+            "gh --help",
+            "gh pr review --help | grep commit",
+            "gh pr review --help | head -n 2",
+            "gh pr review --help | command tail -5",
+            "gh pr review --help | wc -l",
+            "gh pr review --help | cut -c 1-20",
+            "gh pr merge --help | grep 'git push'",
+        ];
+        for command in commands {
+            assert_eq!(tool_gate::match_keyword("Other", command, &keywords), Some(GateMode::Gate), "{command}");
+        }
+        let held: Vec<_> = commands.into_iter()
+            .filter(|command| tool_gate::match_keyword("Bash", command, &keywords).is_some())
+            .collect();
+        assert!(held.is_empty(), "{held:?}");
+    }
+
+    #[test]
+    fn help_filter_data_alone_does_not_trigger_a_keyword() {
+        let push = GatedKeyword { keyword: "git push".into(), mode: GateMode::Gate };
+        assert_eq!(tool_gate::match_keyword("Bash", "gh pr merge --help | grep 'git push'", &[push]), None);
+    }
+
+    #[test]
+    fn help_in_a_larger_command_keeps_keyword_gates() {
+        let keywords = help_keywords();
+        for command in [
+            "gh pr review --help && gh pr review 5 --approve",
+            "gh pr review --help; git push",
+            "gh pr review --help | sh",
+            "gh pr review --help | grep \"$(git push)\"",
+            "gh pr review 5 --help",
+            "gh pr review -h",
+            "env gh pr review --help",
+            "command gh pr review --help",
+            "FOO=1 gh pr review --help",
+            "git push; gh pr review --help",
+            "echo before\ngh pr review --help",
+            "gh pr review --help | grep commit && gh pr view 5",
+        ] {
+            assert_eq!(tool_gate::match_keyword("Bash", command, &keywords), Some(GateMode::Gate), "{command}");
+        }
+    }
 
     #[test]
     fn built_in_help_accepts_one_filter_reading_only_the_pipe() {
-        use crate::policy::{read_only_rules, tool_gate, GateMode, GatedKeyword};
+        use crate::policy::read_only_rules;
         use crate::signaling::is_outward;
         for command in [
             "gh pr review --help | grep commit",
@@ -307,15 +363,16 @@ mod tests {
             assert!(!standalone_help(&command), "{command}");
             assert!(is_outward(&command), "{command}");
             assert_eq!(tool_gate::match_keyword("Bash", &command, &[]), Some(GateMode::Gate), "{command}");
+            assert_eq!(tool_gate::match_keyword("Bash", &command, &help_keywords()), Some(GateMode::Gate), "{command}");
         }
         assert!(!standalone_help("gh pr review --body --help | grep commit"));
         let explicit = GatedKeyword { keyword: "gh pr review".into(), mode: GateMode::Gate };
-        assert_eq!(tool_gate::match_keyword("Bash", "gh pr review --help | grep commit", &[explicit]), Some(GateMode::Gate));
+        assert_eq!(tool_gate::match_keyword("Bash", "gh pr review --help | grep commit", &[explicit]), None);
     }
 
     #[test]
     fn only_standalone_builtin_help_is_exempt_from_publish_review() {
-        use crate::policy::{read_only_rules, tool_gate, GateMode, GatedKeyword};
+        use crate::policy::read_only_rules;
         use crate::signaling::is_outward;
         for command in [
             "gh pr ready --help", "gh help pr create", "gh pr create --help",
@@ -335,9 +392,10 @@ mod tests {
         ] {
             assert!(is_outward(command), "{command}");
             assert_eq!(tool_gate::match_keyword("Bash", command, &[]), Some(GateMode::Gate), "{command}");
+            assert_eq!(tool_gate::match_keyword("Bash", command, &help_keywords()), Some(GateMode::Gate), "{command}");
         }
         let explicit = GatedKeyword { keyword: "gh pr ready".into(), mode: GateMode::Gate };
-        assert_eq!(tool_gate::match_keyword("Bash", "gh pr ready --help", &[explicit]), Some(GateMode::Gate));
+        assert_eq!(tool_gate::match_keyword("Bash", "gh pr ready --help", &[explicit]), None);
     }
 
     fn said(command: &str) -> Vec<String> {
