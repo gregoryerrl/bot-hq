@@ -82,7 +82,9 @@ describe("HaltBanner", () => {
     for (const standing of ["driver", "resting"] as const) expect(says({ driver }, standing)).not.toContain("Answering");
     expect(says({ driver }, "yours")).toContain("clears this and resumes the session");
     // One that counts down offers to be cut short, whoever directs the session.
-    expect(says({ driver, wake_at: "2999-01-01T00:00:00Z" }, "waking")).toMatch(/answer to cut it short.*Answering/);
+    expect(says({ driver, wake_at: "2999-01-01T00:00:00Z" }, "waking")).toContain(
+      "It wakes by itself. A message from you resumes it sooner.",
+    );
     expect(says({ driver: { ...driver, cannot_be_woken: "paused" } })).toContain(
       "the session is waiting on you — its Driver cannot be woken: paused",
     );
@@ -230,10 +232,27 @@ describe("HaltBanner", () => {
     );
   });
 
+  it("offers a tray answer only while a question is open", () => {
+    const timed = halt({ wake_at: "2999-01-01T00:00:00Z" });
+    const view = render(<HaltBanner halt={timed} rows={[]} />);
+    const banner = screen.getByRole("status");
+    expect(banner).not.toHaveTextContent(/answer|tray/i);
+    expect(banner).toHaveTextContent("It wakes by itself. A message from you resumes it sooner.");
+
+    view.rerender(<HaltBanner halt={timed} rows={[row()]} />);
+    expect(banner).toHaveTextContent("answer to cut it short");
+    expect(banner).toHaveTextContent("Answering — here or in the tray — clears this and resumes the session.");
+
+    view.rerender(<HaltBanner halt={halt()} rows={[row({ status: "answered" })]} standing="yours" />);
+    expect(banner).not.toHaveTextContent(/answer|tray/i);
+    expect(banner).toHaveTextContent("A message from you clears this and resumes the session.");
+  });
+
   it("points at the tray when a structured pick is parked too", () => {
     // "in the tray", never "waiting" — the tray is asynchronous on both
     // branches (round 10 aligned the halted branch with the rule above).
     render(<HaltBanner halt={halt()} rows={[row()]} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Answering — here or in the tray");
     expect(
       screen.getByRole("button", { name: /1 question in the tray/i }),
     ).toBeInTheDocument();

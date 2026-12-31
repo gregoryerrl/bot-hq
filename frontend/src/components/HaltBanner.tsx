@@ -132,7 +132,12 @@ function haltHeader(
 
 /** What an answer would do: the banner's last line, which must not ask for one
  *  under a header that says nothing waits on the user. */
-function haltFoot(halt: SessionHalt, standing: HaltStanding | undefined, approval: boolean): string {
+function haltFoot(
+  halt: SessionHalt,
+  standing: HaltStanding | undefined,
+  approval: boolean,
+  hasQuestion: boolean,
+): string {
   // An approval has TAKEN the input box (rc3 D33), so "answer here" would
   // point at a textarea that is not on screen. Both can be pending at once:
   // one participant can park an approval while another halts.
@@ -142,7 +147,10 @@ function haltFoot(halt: SessionHalt, standing: HaltStanding | undefined, approva
   if (!halt.wake_at && standing === "driver")
     return "Its Driver goes on with it. A message or an answer from you resumes it too.";
   if (!halt.wake_at && standing === "resting") return "A message from you starts it again.";
-  return "Answering — here or in the tray — clears this and resumes the session.";
+  if (hasQuestion) return "Answering — here or in the tray — clears this and resumes the session.";
+  return halt.wake_at
+    ? "It wakes by itself. A message from you resumes it sooner."
+    : "A message from you clears this and resumes the session.";
 }
 
 /** A recap with its `inline code` drawn as code; the marks are dropped. */
@@ -198,7 +206,7 @@ export function HaltBanner({
    *  nothing; the last line then agrees, and the recap's inline code is drawn.
    *  The classic page passes none and leaves every halt the user's. */
   standing?: HaltStanding;
-  /** Every tray row for this session — read ONLY for the questions pointer.
+  /** Every tray row for this session, for the questions pointer and resume instructions.
    *  Halts are not rows (rc3 D35); approvals belong to the gate. */
   rows: readonly TrayRow[];
   /** slug → what to print for it (rc3 D10/D20), so the banner names a
@@ -225,6 +233,7 @@ export function HaltBanner({
   const pending = rows.filter((r) => r.status === "pending");
   const approvals = pending.filter(isApproval);
   const choices = pending.filter(isTrayItem);
+  const hasQuestion = choices.length > 0;
 
   // **HALT is a claim about the SESSION, not about the tray** (rc3 D32).
   //
@@ -247,7 +256,7 @@ export function HaltBanner({
   // the session halts on it) — a banner narrating it on top would be the
   // second surface for one fact. With no halt and no questions, render
   // nothing: a banner that is always present stops being read.
-  if (!halted && choices.length === 0) return null;
+  if (!halted && !hasQuestion) return null;
 
   // Questions only: ONE line (user, reviewing s-761704e8: "shorten the
   // message on top of the input box, a one line 'You have questions in the
@@ -295,7 +304,7 @@ export function HaltBanner({
             </span>
             <span className="font-code-sm text-code-sm text-muted">
               {wakeAtMs - now > 0
-                ? `wakes in ${countdownLabel(wakeAtMs, now)} — the session resumes on its own; answer to cut it short`
+                ? `wakes in ${countdownLabel(wakeAtMs, now)} — the session resumes on its own${hasQuestion ? "; answer to cut it short" : ""}`
                 : "waking…"}
             </span>
           </>
@@ -349,13 +358,13 @@ export function HaltBanner({
           )}
         </div>
       )}
-      {choices.length > 0 && (
+      {hasQuestion && (
         <Button variant="link" onClick={onOpenTray} className="mt-1 font-code-sm text-code-sm">
           {`${choices.length} question${choices.length > 1 ? "s" : ""} in the tray →`}
         </Button>
       )}
       <p className="mt-1 font-code-sm text-code-sm text-muted">
-        {haltFoot(activeHalt, standing, approvals.length > 0)}
+        {haltFoot(activeHalt, standing, approvals.length > 0, hasQuestion)}
       </p>
     </div>
   );
