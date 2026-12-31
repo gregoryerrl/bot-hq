@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Drivers can check the Mac’s power before a long wait.** Both machine views show the power source, battery percentage when available, and idle sleep setting. A warning explains that sessions, host commands and timed halts stop while the Mac sleeps. This read leaves sleep settings alone and never keeps the Mac awake. Power information is unavailable on Linux and Windows.
+
 **Approved commands survive a Driver’s turn ending.** When a Driver approves a parked command, the app finishes the run and delivers its result even if the call disconnects. After 30 seconds the Driver can move on and check the card for the outcome. The command keeps its own time limit.
 
 **GitHub CLI help skips Tool Gate keywords.** A built-in lookup such as `gh pr review --help` can run alone or feed one `grep`, `head`, `tail`, `wc` or `cut` that reads only the pipe. Adding another command restores the usual keyword checks. An explicit request for approval still opens a card.

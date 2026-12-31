@@ -19,11 +19,12 @@ impl SignalingBridge {
             let logins = accounts::logins(&self.machine_auth, &slots).await;
             anyhow::Ok(accounts::lines(storage, &slots, &logins, self.provider_meters().await).await)
         };
-        let ((sessions, not_listed), accounts, native, controllers) = tokio::try_join!(
+        let ((sessions, not_listed), accounts, native, controllers, power) = tokio::try_join!(
             async { anyhow::Ok(classic::sessions(self, storage, caller).await?.lines()) },
             accounts,
             async { anyhow::Ok(host::native_counts(self).await) },
             storage.controller_participants_open(),
+            async { anyhow::Ok(self.machine_power.read().await) },
         )?;
         let mut unwakeable = Vec::new();
         for (session, slug) in controllers {
@@ -42,7 +43,7 @@ impl SignalingBridge {
         };
         let mut reply = json!({
             "version": 1, "brief": true, "at": crate::core::provider_limits::instant(Utc::now()),
-            "app": host::app_line(self), "last_user": last_user, "cannot_be_woken": unwakeable, "accounts": accounts, "sessions": sessions, "native": native,
+            "app": host::app_line(self), "power": power, "last_user": last_user, "cannot_be_woken": unwakeable, "accounts": accounts, "sessions": sessions, "native": native,
         });
         if not_listed > 0 {
             reply["cut"] = json!({"sessions": not_listed});
@@ -57,7 +58,7 @@ impl SignalingBridge {
 /// Cut until the reply fits, the least wanted first: the halt words of
 /// sessions with no runtime, those sessions, the other halt words, the other
 /// sessions, the native projects, the accounts, the controllers. `cut` counts
-/// what is not shown. When the user last wrote is never cut.
+/// what is not shown. Power and the last user activity are never cut.
 fn fit(reply: &mut Value) {
     while reply.to_string().len() > BRIEF_MAX_BYTES {
         let Some(what) = cut_one(reply) else { return };
@@ -184,7 +185,11 @@ mod tests {
             r.storage.declare_session_halt(&id, "hands", &"\"\\é".repeat(60)).await.unwrap();
         }
         r.storage.record_user_words("t", 1, "words").await.unwrap();
+        let power = json!({"source":"battery","battery_percent":100,"idle_sleep_minutes":1,
+            "checked_at":Utc::now(),"note":"Sessions, host commands and timed halts stop while the Mac sleeps."});
+        r.bridge.machine_power.sample(async { Some(power.clone()) }).await;
         let state = r.bridge.machine_state_brief(&r.storage, "c").await.unwrap();
+        assert_eq!(state.get("power"), Some(&power));
         assert!(state.to_string().len() <= BRIEF_MAX_BYTES);
         assert_eq!(state["last_user"]["session"], "t", "never cut: {state}");
         let sessions = state["sessions"].as_array().unwrap();

@@ -103,6 +103,7 @@ pub(super) fn help(topic: Option<&str>) -> anyhow::Result<Value> {
         }
         let extra = match topic {
             "rules" => RULES,
+            "machine_state" => "Both forms include power on macOS (source, battery_percent if present, idle_sleep_minutes with 0 for never, checked_at). A positive setting warns that sessions, host commands and timed halts stop while the Mac sleeps. Cached for 30 seconds. Null on error, Linux or Windows. This read never keeps the Mac awake.",
             "choice" => "On a replaced or withdrawn question, explained.decision.late_answer records the latest late pick delivered as the user's words (at, picked, message_id), never an approval, with a note on the nearest replacement. On an answered command card, explained.decision.run gives its status, start and bound while running, exit, duration and message id when finished, or why it did not run.",
             "answer" => "Optional why is one line up to 600 characters for the answered card and your driver-log. It is visible in the record but never sent as part of the answer. Keep a rejection reason in picked. Waits up to 30 seconds. With running, the command continues under its own bound even if your turn ends. The asker receives the result in its session. With resolving, the decision or delivery is still being processed. Read choice for the outcome before acting again.",
             "create" => "Each participant needs roleId. Optional modelId selects a saved model, effort and ultracode set thinking, color and label set its appearance.",

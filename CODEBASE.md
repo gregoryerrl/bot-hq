@@ -368,6 +368,8 @@ The delegated `machine_state` read is assembled in
 budget and source integration). `src/signaling/bridge/machine_state/host.rs`
 reads app, volume and OS state (`app_line` includes `restart_wants_bytes` in the brief read) and projects the admitted planner's boards
 (a listed run's `model`, asked beside reported, is `run_model`).
+`src/signaling/bridge/machine_state/power.rs` shares the bounded macOS
+power and idle sleep read across both forms.
 `src/signaling/bridge/machine_state/classic.rs` reads session metadata,
 activity (a dormant stored Pause reads paused, `pause_record::add_stored_pause`), card kinds and the human ledger.
 `src/signaling/bridge/machine_state/accounts.rs` groups account folders and

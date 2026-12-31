@@ -803,6 +803,7 @@ pub struct SignalingBridge {
     /// call's own word of it are one step (`native_control`).
     native_requests: Mutex<()>,
     machine_auth: machine_state::AuthCache,
+    machine_power: machine_state::PowerCache,
     machine_record_scans: Arc<tokio::sync::Semaphore>,
     /// The newest reading of each provider account's windows; `None` until
     /// the stored ones are read back.
@@ -1121,6 +1122,7 @@ impl SignalingBridge {
             journal_requests: std::sync::OnceLock::new(),
             native_requests: Mutex::new(()),
             machine_auth: machine_state::AuthCache::default(),
+            machine_power: machine_state::PowerCache::default(),
             machine_record_scans: Arc::new(tokio::sync::Semaphore::new(2)),
             provider_meters: Mutex::new(None),
             #[cfg(test)]

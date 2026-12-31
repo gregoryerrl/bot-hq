@@ -4,6 +4,8 @@ mod auth;
 mod brief;
 mod classic;
 mod host;
+mod power;
+pub(super) use power::PowerCache;
 pub(super) use auth::AuthCache;
 
 use super::SignalingBridge;
@@ -121,12 +123,13 @@ impl SignalingBridge {
                 sessions,
             )
         };
-        let ((accounts, sessions), (app, native), last_user) = tokio::join!(
+        let ((accounts, sessions), (app, native), last_user, power) = tokio::join!(
             classic,
             host::read(self, storage),
-            classic::last_user(storage)
+            classic::last_user(storage),
+            self.machine_power.read()
         );
-        json!({"version":1,"generated_at":Utc::now(),"app":app,"accounts":accounts,"sessions":sessions,"native":native,"last_user":last_user})
+        json!({"version":1,"generated_at":Utc::now(),"app":app,"power":power,"accounts":accounts,"sessions":sessions,"native":native,"last_user":last_user})
     }
 }
 
@@ -189,7 +192,10 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let power = json!({"source":"ac","battery_percent":null,"idle_sleep_minutes":0,"checked_at":Utc::now()});
+        bridge.machine_power.sample(async { Some(power.clone()) }).await;
         let state = bridge.machine_state(&db, "first").await;
+        assert_eq!(state.get("power"), Some(&power));
         let raw = state.to_string();
         assert!(raw.len() <= 48000);
         assert!(

@@ -1524,7 +1524,13 @@ no runtime is not named while a waking condition watch of its will start it
 (`conditions_start_it`). `last_user` says when (to the second) and in which
 session the user last wrote, never the words (`null`: nobody yet; `"unreadable"`: the row could
 not be read). What does not fit is cut, sessions with no runtime first, and
-counted in `cut`; `last_user` never is.
+counted in `cut`. Both `last_user` and `power` stay in the short form.
+
+Both forms share a 30-second cache of the Mac's power source, battery
+percentage when present and configured idle sleep minutes. The two
+`pmset` reads share a two-second deadline. The setting describes idle sleep
+even when another process temporarily prevents it. An unavailable sample
+or another operating system gives `power: null`. No sleep assertion is taken.
 
 A controller can request `{"action":"machine_state","whole":true}` for
 full detail. The older `brief: false` also requests full detail.
