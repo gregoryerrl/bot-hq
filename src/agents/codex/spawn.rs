@@ -2483,6 +2483,23 @@ mod tests {
         panic!("the stand-in server never had {at_least} child(ren)");
     }
 
+    // The PID exists before exec. The harness needs the program path in its
+    // first snapshot to recognize helpers started later from that directory.
+    #[cfg(unix)]
+    fn wait_for_codex_child(server_pid: u32, codex: &str) -> u32 {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(child) = crate::process::descendants_named(server_pid)
+                .and_then(|tree| tree.into_iter().find(|d| d.ppid == server_pid && d.program == codex))
+            {
+                return child.pid;
+            }
+            std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())));
+        }
+        panic!("stand-in server {server_pid} had no direct child running {codex} within 5 seconds");
+    }
+
     #[cfg(unix)]
     fn alive(pid: u32) -> bool {
         unsafe { libc::kill(pid as i32, 0) == 0 }
@@ -2644,13 +2661,14 @@ mod tests {
         // nested codex.
         // …and a `codex` launched straight from the installation directory
         // by the server itself (EYES dfcddc4e): a command, not a helper.
+        // Delay exec so the direct child starts out visible as a shell.
         let script = format!(
-            "{codex} 300 & trap '{helper} 400 & {user_tool} 400 & {codex} 400 & sh -c \"{codex} 401; true\" &' USR1; while :; do wait; done"
+            "(sleep 0.15; exec {codex} 300) & trap '{helper} 400 & {user_tool} 400 & {codex} 400 & sh -c \"{codex} 401; true\" &' USR1; while :; do wait; done"
         );
         let shell = crate::process::command("sh").args(["-c", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let server_pid = shell.id();
-        let own = wait_for_descendants(server_pid, 1);
         let server = ServerGuard(shell);
+        let own = [wait_for_codex_child(server_pid, &codex)];
         SERVER_PID.with(|p| p.set(Some(server_pid)));
         let mut h = harness();
         SERVER_PID.with(|p| p.set(None));
