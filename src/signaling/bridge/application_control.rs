@@ -1697,6 +1697,10 @@ mod tests {
             }
 
             async fn finish(&mut self) {
+                self.finish_after(None).await;
+            }
+
+            async fn finish_after(&mut self, click: Option<i64>) {
                 assert!(!self.r.bridge.restart_barrier.try_close("probe").unwrap());
                 let quiet = json!(self.r.bridge.restart_quiet(&self.r.storage).await.unwrap());
                 assert_eq!(quiet["running_gates"], 1);
@@ -1719,7 +1723,7 @@ mod tests {
                 }).await.unwrap();
                 assert!(self.r.bridge.restart_barrier.open("probe"));
                 let row = self.r.storage.get_tray_entry("gate").await.unwrap().unwrap();
-                let messages = self.r.storage.messages_for_session("t", None).await.unwrap();
+                let messages = self.r.storage.messages_for_session("t", click).await.unwrap();
                 let mut wakes = 0;
                 while let Ok(cmd) = self.rx.try_recv() {
                     match cmd {
@@ -1770,6 +1774,41 @@ mod tests {
         #[tokio::test]
         async fn answer_wait_expires_before_the_command() {
             let mut gate = Gate::new(Some(WAIT)).await;
+            wait_for_running(&gate).await;
+            let run = gate.run().await;
+            assert_eq!(run["status"], "running");
+            assert_eq!(run["bound_secs"], 90);
+            assert!(run["run_started_at"].is_string());
+            assert!(asked(&gate.r, gate.answer.clone()).await.unwrap_err().to_string().contains("answered"));
+            gate.finish().await;
+            let done = gate.run().await;
+            assert_eq!(done["status"], "finished");
+            assert_eq!(done["exit_code"], 7);
+            assert!(done["ran_ms"].is_number() && done["message_id"].is_number());
+            assert!(asked(&gate.r, gate.answer.clone()).await.unwrap_err().to_string().contains("answered"));
+            gate.core.resolve_choice("gate", "Approve".into(), true).await.unwrap();
+            assert_eq!(gate.run().await, done);
+            assert_eq!(std::fs::read_to_string(gate.dir.path().join("starts")).unwrap(), "x");
+            gate.audit("ok").await;
+        }
+
+        #[tokio::test]
+        async fn answer_without_why_survives_a_second_approve_click_during_the_run() {
+            let mut gate = Gate::new(Some(WAIT)).await;
+            gate.answer.as_object_mut().unwrap().remove("why");
+            wait_for_running(&gate).await;
+            let run = gate.run().await;
+            gate.core.resolve_choice("gate", "Approve".into(), true).await.unwrap();
+            assert_eq!(gate.run().await, run);
+            assert!(gate.rx.is_empty());
+            // A late click records the user's words. It delivers no output.
+            let clicks = gate.r.storage.messages_for_session("t", None).await.unwrap();
+            assert_eq!(clicks.len(), 1);
+            assert!(!clicks[0].content.contains("Output:"));
+            gate.finish_after(Some(clicks[0].id)).await;
+        }
+
+        async fn wait_for_running(gate: &Gate) {
             let mut answer = Box::pin(asked(&gate.r, gate.answer.clone()));
             tokio::select! {
                 reply = &mut answer => panic!("premature reply {reply:?}"),
@@ -1786,21 +1825,6 @@ mod tests {
             assert_eq!(reply["session_id"], "t");
             assert!(reply["run_started_at"].is_string());
             assert_eq!(reply["bound_secs"], 90);
-            let run = gate.run().await;
-            assert_eq!(run["status"], "running");
-            assert_eq!(run["bound_secs"], 90);
-            assert!(run["run_started_at"].is_string());
-            assert!(asked(&gate.r, gate.answer.clone()).await.unwrap_err().to_string().contains("answered"));
-            gate.finish().await;
-            let done = gate.run().await;
-            assert_eq!(done["status"], "finished");
-            assert_eq!(done["exit_code"], 7);
-            assert!(done["ran_ms"].is_number() && done["message_id"].is_number());
-            assert!(asked(&gate.r, gate.answer.clone()).await.unwrap_err().to_string().contains("answered"));
-            gate.core.resolve_choice("gate", "Approve".into(), true).await.unwrap();
-            assert_eq!(gate.run().await, done);
-            assert_eq!(std::fs::read_to_string(gate.dir.path().join("starts")).unwrap(), "x");
-            gate.audit("ok").await;
         }
 
         #[tokio::test]
