@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**The Desk clock updates on the minute and half minute.** The shared timer realigns after a delay so a new ticker entry no longer routinely appears a minute ahead of the clock.
+
 Relay now labels a question with a single option “Question · 1 option” in the Queue and at a Driver’s station.
 
 **Halt banners give clearer directions in both interfaces.** With no question open, a halt waiting on you asks for a message. A timed halt explains that it wakes by itself and a message resumes it sooner.
