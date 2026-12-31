@@ -3205,6 +3205,12 @@ impl SignalingBridge {
                 },
             );
         }
+        // Short substrings like "done" or "true" can all occur in unrelated
+        // rows (#319). Require one substantial body before checking them all.
+        const MIN_PRIOR_REVIEW_CHARS: usize = 40;
+        if !bodies.iter().any(|body| body.trim().chars().nth(MIN_PRIOR_REVIEW_CHARS - 1).is_some()) {
+            return Ok(OutwardReview::Queued { reviewer_id: reviewer.id });
+        }
         // Coverage window: the newest 500 rows at or below the cursor that the
         // reviewer RECEIVED (its backlog's own filter, clamped as delivered).
         // A body older than that reads as uncovered — failing closed, documented.
@@ -9928,6 +9934,86 @@ mod tests {
         assert!(!storage.has_pending_tray("s1").await.unwrap());
     }
 
+    async fn read_draft_rows(bridge: &SignalingBridge, storage: &Storage, eyes: i64, rows: &[&str]) {
+        let mut delivery = Vec::new();
+        for row in rows {
+            let message = storage.post_to_channel("s1", "participant", Some("hands"), "text", *row, None).await.unwrap();
+            delivery.push((message.message_id(), None));
+        }
+        storage.commit_delivery(eyes, &delivery).await.unwrap();
+        bridge.note_read_to_cursor("s1", eyes).await;
+    }
+
+    #[tokio::test]
+    async fn prior_coverage_does_not_join_short_dispatch_fields_from_unrelated_rows() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, storage, eyes, ..) = outward_fixture(&data, &repo).await;
+        read_draft_rows(&bridge, &storage, eyes, &["Comparing stage-b/bp-ci with main", "enabled=true"]).await;
+        let command = "gh api -X POST 'repos/{owner}/{repo}/actions/workflows/test.yml/dispatches' \
+                       -f ref=stage-b/bp-ci -F return_run_details=true";
+        let review = bridge.outward_review_check("s1", "hands", command, None).await.unwrap();
+        assert!(matches!(review, OutwardReview::Queued { reviewer_id } if reviewer_id == eyes));
+    }
+
+    #[tokio::test]
+    async fn prior_coverage_does_not_park_a_one_word_comment() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, storage, eyes, ..) = outward_fixture(&data, &repo).await;
+        read_draft_rows(&bridge, &storage, eyes, &["The build is done."]).await;
+        let command = "gh issue comment 5 --body done";
+        let outcome = bridge.park_gated_command("s1", "hands", command).await.unwrap();
+        assert!(matches!(outcome, ParkOutcome::Queued { existing: false, .. }), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn prior_coverage_does_not_auto_publish_a_short_file() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, storage, eyes, path, _) = outward_fixture(&data, &repo).await;
+        tool_gate::save(data.path(), &[gk("gh", GateMode::AutoAllow)]).unwrap();
+        std::fs::write(repo.path().join("draft.md"), "done\n").unwrap();
+        read_draft_rows(&bridge, &storage, eyes, &["The build is done."]).await;
+        let command = format!("gh issue comment 5 --body-file {path}");
+        let prepared = bridge.prepare_auto_publication("s1", "hands", &command, None, None).await.unwrap();
+        if let AutoPublishPreparation::Direct { note } = &prepared {
+            panic!("short file allowed through directly: {note:?}");
+        }
+        assert!(matches!(prepared, AutoPublishPreparation::Deferred {
+            outcome: ParkOutcome::Queued { existing: false, .. },
+            approval_required: false,
+        }));
+    }
+
+    #[tokio::test]
+    async fn prior_coverage_needs_one_trimmed_body_of_forty_characters_and_every_field_read() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, storage, eyes, ..) = outward_fixture(&data, &repo).await;
+        let short = "界".repeat(39);
+        let draft = format!("{short}!");
+        read_draft_rows(&bridge, &storage, eyes, &["Title", &draft]).await;
+        let create = |title: &str, body: &str| format!("gh issue create --title {title} --body ' {body} '");
+        let read = create("Title", &draft);
+        let missing = create("Missing", &draft);
+        let padded = create("Title", &short);
+        assert!(matches!(bridge.outward_review_check("s1", "hands", &read, None).await.unwrap(), OutwardReview::Covered { .. }));
+        for command in [missing, padded] {
+            let review = bridge.outward_review_check("s1", "hands", &command, None).await.unwrap();
+            assert!(matches!(review, OutwardReview::Queued { .. }), "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prior_coverage_of_a_short_prefix_covers_neither_it_nor_an_unread_long_draft() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, storage, eyes, ..) = outward_fixture(&data, &repo).await;
+        let prefix = "All tests passed.";
+        read_draft_rows(&bridge, &storage, eyes, &[prefix]).await;
+        for suffix in [" The change is ready for another review.", ""] {
+            let command = format!("gh issue comment 5 --body '{prefix}{suffix}'");
+            let review = bridge.outward_review_check("s1", "hands", &command, None).await.unwrap();
+            assert!(matches!(review, OutwardReview::Queued { .. }), "{command}");
+        }
+    }
+
     #[tokio::test]
     async fn an_outward_body_delivered_to_the_reviewer_parks_and_reparks_after_reject() {
         let data = tempdir().unwrap();
@@ -11879,7 +11965,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
     async fn a_diff_posted_again_covers_the_edit_once_it_is_read() {
         for changed_roster in [false, true] {
             let mut edit = QueuedEdit::against("Text A.").await;
-            std::fs::write(&edit.draft, "A revised body.").unwrap();
+            std::fs::write(&edit.draft, "A revised body long enough to qualify for prior review.").unwrap();
             assert_eq!(edit.issued_and_queued().await, edit.gate);
             let before = body_row_of(&edit.storage, &edit.gate).await;
             if changed_roster {

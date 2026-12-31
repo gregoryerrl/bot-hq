@@ -3482,6 +3482,16 @@ three stays refused, and so does every form the check does not know.
   — an action request, not a permission request. (There are no session push grants: a gate-run `git push` meets the
   pre-push hook like any other push, and under `push_gate=ask` that hook is the
   gate.)
+- **Prior review of outward content** (feedback #319). For both approval
+  cards and automatic publication, `outward_review_check` can credit an
+  earlier read only if at least one inline or file body has 40 or more
+  Unicode scalar values after trimming whitespace. Short values such as
+  `true` and `done` can occur in unrelated rows. When all bodies are short,
+  the reviewer gets the command for a fresh read. Otherwise every trimmed
+  body, including a short title or field, must occur in full (literal or
+  JSON-escaped) in a row the reviewer read among the latest 500 received.
+  Different rows can cover different bodies. Commands without content
+  (merge, close, label) keep their separate check for a reviewer turn.
 - **Automatic publication after review** (feedback #105, migration 0104):
   `approval_required` defaults true; only a validated outward `auto_allow`
   request inserts false. `reviewed_at` authorizes exactly `body_row_id`.
