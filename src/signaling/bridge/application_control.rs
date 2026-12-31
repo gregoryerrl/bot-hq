@@ -1347,7 +1347,7 @@ impl SignalingBridge {
         let mut decision = decision_explained(&row.status, row.picked_option.as_deref(), row.answered_at.as_deref(), actor);
         if row.status == "answered" {
             if let Some(command) = row.command_text.as_deref() {
-                decision["run"] = command_outcome(row, command);
+                decision["run"] = command_outcome(self, row, command);
             }
         }
         if let Some(receipt) = row.withdrawal() {
@@ -1402,15 +1402,25 @@ fn decision_explained(status: &str, picked: Option<&str>, answered_at: Option<&s
 
 /// The same stored row as the card body and hash. A refusal can carry
 /// timing from preparation, and only an interruption retains the start.
-fn command_outcome(row: &crate::storage::SessionTrayEntry, command: &str) -> Value {
+fn command_outcome(bridge: &SignalingBridge, row: &crate::storage::SessionTrayEntry, command: &str) -> Value {
     if let Some(reason) = &row.run_refusal {
         let status = if row.run_started_at.is_some() { "interrupted" } else { "refused" };
-        json!({"status":status,"reason":reason,"run_started_at":row.run_started_at})
+        let mut run = json!({"status":status,"reason":reason,"run_started_at":row.run_started_at});
+        if let Some(id) = row.result_row_id {
+            run["message_id"] = json!(id);
+        }
+        run
     } else if row.ran_ms.is_some() || row.result_row_id.is_some() || row.exit_code.is_some() {
         json!({"status":"finished","exit_code":row.exit_code,"ran_ms":row.ran_ms,"message_id":row.result_row_id})
     } else if let Some(start) = &row.run_started_at {
         let bound = super::tray::gate_run_plan(command, Some(row)).1;
-        json!({"status":"running","run_started_at":start,"bound_secs":bound.as_secs()})
+        // The claim can precede the guard, or outlive it if result linking failed.
+        if bridge.is_gate_running(&row.session_id, &row.choice_id) {
+            json!({"status":"running","run_started_at":start,"bound_secs":bound.as_secs()})
+        } else {
+            json!({"status":"unknown","run_started_at":start,"bound_secs":bound.as_secs(),
+                "note":"No result is recorded. Process state and outcome are unknown. Do not re-run it. Read choice again for updates."})
+        }
     } else if !matches!(super::util::gate_verdict(row.picked_option.as_deref().unwrap_or("")), crate::policy::ViolationOutcome::Approved) {
         json!({"status":"rejected","reason":"The answer did not approve the command."})
     } else if super::tray::is_scheduled(row) {
@@ -1448,7 +1458,10 @@ impl SignalingBridge {
         ticket.answer_committed = Some(committed.clone());
         let task = tokio::spawn(async move {
             let _admission = admission;
-            core.resolve_controlled_choice(&id, picked, confirm_stale, &ticket).await
+            // The caller may have left. The error itself can contain private text.
+            core.resolve_controlled_choice(&id, picked, confirm_stale, &ticket).await.inspect_err(|_| {
+                tracing::warn!(choice_id = %id, "delegated answer task failed");
+            })
         });
         // A dropped JoinHandle detaches the task. Never time out the operation
         // itself, or wait on another database read to establish progress.
@@ -1847,6 +1860,47 @@ mod tests {
             assert_eq!(asked(&gate.r, gate.answer.clone()).await.unwrap()["status"], "recorded");
             let card = asked(&gate.r, json!({"action":"choice","choice_id":"gate"})).await.unwrap();
             assert!(card["explained"]["decision"].get("run").is_none());
+        }
+
+        #[tokio::test]
+        async fn choice_claim_needs_a_live_guard_to_report_running() {
+            let gate = Gate::new(Some("true")).await;
+            let s = &gate.r.storage;
+            s.answer_tray_entry("gate", "Approve").await.unwrap();
+            assert!(s.claim_gate_run("gate").await.unwrap());
+            let row = s.get_tray_entry("gate").await.unwrap().unwrap();
+            let read = || asked(&gate.r, json!({"action":"choice","choice_id":"gate"}));
+            let before = read().await.unwrap();
+            let guard = gate.r.bridge.note_gate_running("t", "gate", Duration::from_secs(90));
+            let during = read().await.unwrap();
+            drop(guard); // No result linked, just as after a failed write.
+            let after = read().await.unwrap();
+            assert_eq!(during["explained"]["decision"]["run"]["status"], "running");
+            for card in [before, after] {
+                assert_eq!(card["sha256"], during["sha256"]);
+                let run = &card["explained"]["decision"]["run"];
+                assert_eq!(run["status"], "unknown");
+                assert_eq!(run["run_started_at"], json!(row.run_started_at));
+                assert_eq!(run["bound_secs"], 90);
+                let note = run["note"].as_str().unwrap();
+                assert!(note.contains("No result is recorded") && note.contains("Process state and outcome are unknown")
+                    && note.contains("Do not re-run"), "{note}");
+            }
+        }
+
+        #[tokio::test]
+        async fn choice_links_the_scheduled_refusal_message() {
+            let gate = Gate::new(Some("true")).await;
+            let s = &gate.r.storage;
+            assert!(s.set_tray_run_window("gate", "2000-01-01T00:00:00Z", "2000-01-01T00:01:00Z").await.unwrap());
+            s.answer_tray_entry("gate", "Approve").await.unwrap();
+            let row = s.get_tray_entry("gate").await.unwrap().unwrap();
+            assert_eq!(gate.r.bridge.run_scheduled_gate(s, &row, None).await, Some(false));
+            let id = s.get_tray_entry("gate").await.unwrap().unwrap().result_row_id.unwrap();
+            assert!(s.message_content(id).await.unwrap().unwrap().contains("run window closed"));
+            let run = gate.run().await;
+            assert_eq!(run["status"], "refused");
+            assert_eq!(run["message_id"], id);
         }
 
         #[tokio::test]

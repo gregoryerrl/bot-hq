@@ -2291,10 +2291,15 @@ one run claim still apply. A running reply requires this call's committed
 decision and a live gate guard. Without that evidence a timeout says
 `resolving`. A returned status completes the call's audit. A disconnect
 before audit completion can leave it at `started`. The optional driver-log
-line commits with the decision. On answered command cards,
-`choice.explained.decision.run` reports the stored outcome, including the
-result message id when available. A waiting hook can act on a decision
-without a host run. Direct commands retain their caller's lifetime.
+line commits with the decision. A task error logs a fixed warning and the
+card id even if the caller has left. On answered command cards,
+`choice.explained.decision.run` reports the stored outcome, including a
+linked message id even for a refusal. A claim without a recorded outcome
+shows `running` only while the app holds the run guard. Otherwise it shows
+`unknown`, including briefly before the guard is acquired or if the result
+link failed. Read the card again without repeating the command. The guard
+does not affect the card hash. A waiting hook can act on a decision without
+a host run. Direct commands retain their caller's lifetime.
 
 **A card read with `choice`** is the row without its fields that are null; an
 absent field holds nothing. `total_bytes` and the offsets are of that text, and
