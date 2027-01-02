@@ -81,13 +81,23 @@ const question = (session_id: string, choice_id: string, prompt: string) => ({
   asked_at: "2026-12-21T10:00:00Z",
   review_state: "not_applicable",
 });
+const project = (name: string, driver: string, worked: boolean) => ({
+  name,
+  registered: true,
+  driver_session_id: driver,
+  driver_worked: worked,
+});
 let tray: unknown[];
 let opened: unknown[];
+let projects: unknown[];
+let lost: string | null;
 
 beforeEach(() => {
   trusted = false;
   taken = [];
   opened = [];
+  projects = [project("alpha", "s-drv", true)];
+  lost = null;
   tray = [question("s-drv", "c-drv", "Which slice next?")];
   doneIds = [];
   doneFails = false;
@@ -98,6 +108,7 @@ beforeEach(() => {
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
+    if (command === lost) throw { kind: "Unknown", message: "no answer" };
     switch (command) {
       case "list_settled_documents":
         return taken;
@@ -149,9 +160,9 @@ beforeEach(() => {
         return [{ session_id: "s-drv", slugs: ["driver"], last: [] }];
       case "get_session_project_info":
         if (a["sessionId"] === "s-new") return new Promise(() => {});
-        return { project: "alpha", provenance: "explicit" };
+        return { project: a["sessionId"] === "s-loose" ? null : a["sessionId"] === "s-beta" ? "beta" : "alpha", provenance: "explicit" };
       case "list_projects":
-        return [{ name: "alpha", registered: true, driver_session_id: "s-drv", driver_worked: true }];
+        return projects;
       case "list_pending_tray":
         return tray;
       case "native_projects":
@@ -279,12 +290,12 @@ describe("Day", () => {
     await waitFor(() => expect(fold).not.toBeInTheDocument());
   });
 
-  it("puts the Drivers' cards and his list before the journal, and reads no journal until it is opened", async () => {
+  it("puts the projects' cards and his list before the journal, and reads no journal until it is opened", async () => {
     renderDay();
-    await main().findByRole("listitem", { name: "Driver alpha driver" });
+    await main().findByRole("listitem", { name: "Project alpha" });
     await main().findByRole("heading", { name: "For you · 2 open, the newest 1 shown" });
     expect(main().getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual([
-      "Drivers",
+      "Projects",
       "For you · 2 open, the newest 1 shown",
       "The journal",
     ]);
@@ -429,8 +440,8 @@ describe("Day", () => {
     expect(main().getByRole("button", { name: "Not done: settled-doc" })).toBeInTheDocument();
   });
 
-  // The Drivers' cards stand above his documents: one that comes moves them.
-  it("marks nothing done by a still mouse once a Driver's card above has come", async () => {
+  // The projects' cards stand above his documents: one that comes moves them.
+  it("marks nothing done by a still mouse once a card above has come", async () => {
     renderDay();
     const done = await main().findByRole("button", { name: "Done: deploy-command" });
     let y = 100;
@@ -471,19 +482,20 @@ describe("Day", () => {
     await waitFor(() => expect(itemCalls).toHaveLength(3));
   });
 
-  it("lists a Driver's open cards and leads to its Log in its project", async () => {
+  it("lists a project's open cards and leads to its Driver's Log", async () => {
     const router = renderDay();
-    const driver = within(await main().findByRole("listitem", { name: "Driver alpha driver" }));
-    expect(await driver.findByText("Which slice next?")).toBeInTheDocument();
+    const driver = within(await main().findByRole("listitem", { name: "Project alpha" }));
+    // The Driver's own card names no session: the project does.
+    expect(await driver.findByRole("button", { name: /^Question · 2 options\s*Which slice next\?$/ })).toBeInTheDocument();
     fireEvent.click(driver.getByRole("link", { name: "Open its Log" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/relay/projects/alpha/log"));
     fireEvent.click(await screen.findByRole("link", { name: "Back to Day" }));
-    expect(await main().findByRole("listitem", { name: "Driver alpha driver" })).toBeInTheDocument();
+    expect(await main().findByRole("listitem", { name: "Project alpha" })).toBeInTheDocument();
   });
 
   it("opens a card in its project's Queue", async () => {
     const router = renderDay();
-    const driver = within(await main().findByRole("listitem", { name: "Driver alpha driver" }));
+    const driver = within(await main().findByRole("listitem", { name: "Project alpha" }));
     fireEvent.click(await driver.findByRole("button", { name: /Which slice next\?$/ }));
     expect(await screen.findByRole("region", { name: /^Question from/ })).toBeInTheDocument();
     expect(router.state.location).toMatchObject({ pathname: "/relay/projects/alpha/queue", search: "?card=c-drv" });
@@ -492,22 +504,61 @@ describe("Day", () => {
   it("says on a card's row that only the user may answer it", async () => {
     tray = [{ ...question("s-1", "c-1", "Which slice next?"), user_only_reason: "it spends money" }];
     renderDay();
-    const driver = within(await main().findByRole("listitem", { name: "Driver alpha driver" }));
+    const driver = within(await main().findByRole("listitem", { name: "Project alpha" }));
     expect(driver.getByRole("button", { name: /^Question · 2 options · only you · fix the parser\s*Which slice next\?$/ })).toBeInTheDocument();
   });
 
   it("counts the card of a session under a Driver, and names that session", async () => {
     tray = [question("s-1", "c-1", "Which slice next?")];
     renderDay();
-    const driver = within(await main().findByRole("listitem", { name: "Driver alpha driver" }));
+    const driver = within(await main().findByRole("listitem", { name: "Project alpha" }));
     expect(driver.getByRole("button", { name: /^Question · 2 options · fix the parser\s*Which slice next\?$/ })).toBeInTheDocument();
     expect(driver.queryByText(/^No open cards/)).toBeNull();
     // One more session opens, its project not read yet: the list stands.
     opened = [session("s-new", "a new one")];
     fire("session:created", { id: "s-new" });
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("get_session_project_info", { sessionId: "s-new" }));
-    expect(main().queryByText("Reading the Drivers…")).toBeNull();
-    expect(main().getByRole("listitem", { name: "Driver alpha driver" })).toBeInTheDocument();
+    expect(main().queryByText("Reading the projects…")).toBeNull();
+    expect(main().getByRole("listitem", { name: "Project alpha" })).toBeInTheDocument();
+  });
+
+  it("leaves out a project whose Driver never worked until a card waits in it", async () => {
+    projects = [project("alpha", "s-drv", true), project("beta", "s-beta", false)];
+    opened = [session("s-beta", "beta driver")];
+    renderDay();
+    await main().findByText("Which slice next?");
+    expect(main().queryByRole("listitem", { name: "Project beta" })).toBeNull();
+    tray = [question("s-beta", "c-beta", "Which shape?")];
+    fire("session:pending_choice", { session_id: "s-beta", choice_id: "c-beta" });
+    const beta = within(await main().findByRole("listitem", { name: "Project beta" }));
+    expect(beta.getByRole("button", { name: /Which shape\?$/ })).toBeInTheDocument();
+    // The one that worked stays, with the way to its Log.
+    const alpha = within(main().getByRole("listitem", { name: "Project alpha" }));
+    expect(alpha.getByText("No open cards in this project.")).toBeInTheDocument();
+    expect(alpha.getByRole("link", { name: "Open its Log" })).toBeInTheDocument();
+  });
+
+  it("names the cards of sessions without a project, each opening where it can be answered", async () => {
+    opened = [session("s-loose", "a loose one")];
+    tray = [question("s-loose", "c-loose", "Which name?")];
+    const router = renderDay();
+    const none = within(await main().findByRole("listitem", { name: "No project" }));
+    expect(none.queryByRole("link")).toBeNull();
+    fireEvent.click(none.getByRole("button", { name: /a loose one\s*Which name\?$/ }));
+    expect(await screen.findByRole("region", { name: /^Question from/ })).toBeInTheDocument();
+    expect(router.state.location.search).toBe("?card=c-loose");
+  });
+
+  it("says what gave no answer, and calls no project free of cards on it", async () => {
+    tray = [];
+    renderDay();
+    await main().findByText("No open cards in this project.");
+    // The next read of the cards fails: what stood before is no proof of now.
+    lost = "list_pending_tray";
+    fire("session:pending_choice", { session_id: "s-1", choice_id: "c-1" });
+    expect(await main().findByText(/^No answer from .*What is shown can be short or old\./)).toBeInTheDocument();
+    expect(main().queryByText("No open cards in this project.")).toBeNull();
+    expect(main().getByText("No open card that could be read.")).toBeInTheDocument();
   });
 
   it("says that a Driver asked for is not open rather than open another", async () => {

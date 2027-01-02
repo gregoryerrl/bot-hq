@@ -8,9 +8,11 @@ import { CardRow } from "./CardRow";
 import type { Card } from "./cards";
 import { DocRows } from "./ForYouDocs";
 import { JournalView, useJournal, type JournalSpan } from "./Journal";
-import { DAY_PATH, relayCardPath, relayLogPath } from "./shellSetting";
-import { useDesk, useDocPages, useOpenDocs } from "./useRelayData";
-import { useStations } from "./useStations";
+import { UNASSIGNED_LABEL } from "./places";
+import { ReadTrouble } from "./ProjectView";
+import { DAY_PATH, projectPath, relayCardPath } from "./shellSetting";
+import { useDocPages, useOpenDocs } from "./useRelayData";
+import { isWhole, useWorkspace, type Workspace } from "./workspace";
 
 /** The spans Day offers beside "since your last words", in hours. */
 export const DAY_SPANS = [1, 4, 12, 24] as const;
@@ -28,7 +30,7 @@ export function dayStart(span: Span, last: LastUserActivityView | null, pickedAt
 }
 
 /**
- * Day — "While you were away": each Driver's open cards with the way to its
+ * Day — "While you were away": each project's open cards with the way to its
  * Log, the FOR YOU documents, and after them the journal, collapsed. A card
  * holds a session up and a document does not: the cards come first.
  */
@@ -40,19 +42,20 @@ export function Day() {
   const open = count === undefined ? "" : ` · ${count} open${listed < count ? `, the newest ${listed} shown` : ""}`;
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const titleOf = (id: string) => sessionRead.data?.find((s) => s.id === id)?.title || undefined;
-  const drivers = useStations(useDesk());
-  // What the Drivers' part draws, by which it grows or shrinks and moves the documents.
+  const w = useWorkspace();
+  // What the projects' part draws, by which it grows or shrinks and moves the documents.
   const above = [
-    drivers.state.state === "failed" ? drivers.state.what : drivers.stood,
-    ...drivers.list.flatMap((s) => [s.sessionId, s.title, ...s.yours.cards.map((c) => c.choice_id)]),
-    ...(drivers.rest?.yours.cards ?? []).map((c) => c.choice_id),
+    w.missing.join(),
+    w.stood,
+    ...w.list.flatMap((p) => [p.label, p.worked, ...p.at.yours.cards.map((c) => c.choice_id)]),
+    ...(w.rest?.yours.cards ?? []).map((c) => c.choice_id),
   ].join(" ");
   return (
     <div className="rl-agents rl-day">
       <h2>While you were away</h2>
-      <section aria-labelledby="rl-day-drivers">
-        <h3 id="rl-day-drivers">Drivers</h3>
-        <Drivers of={drivers} titleOf={titleOf} />
+      <section aria-labelledby="rl-day-projects">
+        <h3 id="rl-day-projects">Projects</h3>
+        <Projects w={w} titleOf={titleOf} />
       </section>
       <section aria-labelledby="rl-day-foryou">
         <h3 id="rl-day-foryou">For you{open}</h3>
@@ -174,42 +177,32 @@ function ForYouList({ done, above, onCount }: { done: boolean; above: string; on
   );
 }
 
-/** Each open Driver, with the cards its station counts (its own and those of
- *  the sessions it directs), each opening there, beside this page, and the way
- *  to its Log on the radio. Then those that stand under none. */
-function Drivers({
-  of: { state, stood, list, rest },
-  titleOf,
-}: {
-  of: ReturnType<typeof useStations>;
-  titleOf: (id: string) => string | undefined;
-}) {
-  if (state.state === "failed")
-    return (
-      <p className="rl-alert" role="alert">
-        Could not read {state.what.join(", ")}; the Drivers' cards are not shown.
-      </p>
-    );
-  // A session that opens starts a read of its own: the list stands meanwhile.
-  if (!stood) return <p className="rl-empty">Reading the Drivers…</p>;
+/** Each project with its open cards, its Driver's own and those of its
+ *  sessions, each opening in its Queue, and the way to its Driver's Log. One
+ *  whose Driver never took a turn has neither, and is on the Desk. */
+function Projects({ w, titleOf }: { w: Workspace; titleOf: (id: string) => string | undefined }) {
+  const list = w.list.filter((p) => p.worked || p.at.yours.cards.length > 0);
+  const cards = w.rest?.yours.cards ?? [];
   return (
     <>
-      {list.length === 0 && <p className="rl-empty">No Driver session open.</p>}
+      <ReadTrouble w={w} />
+      {/* A session that opens starts a read of its own: the list stands meanwhile. */}
+      {!w.stood && w.missing.length === 0 && <p className="rl-empty">Reading the projects…</p>}
+      {w.stood && list.length === 0 && cards.length === 0 && <p className="rl-empty">No Driver of a project has worked yet.</p>}
       <ul className="rl-drivers">
-        {list.map((s) => (
-          <li key={s.sessionId} aria-label={`Driver ${s.title}`}>
-            <b>{s.title}</b>{" "}
-            <Link to={relayLogPath(s.sessionId)}>Open its Log</Link>
-            {s.yours.cards.length === 0 && (
-              <p className="rl-empty">No open cards in its session or in those it directs.</p>
+        {w.stood && list.map((p) => (
+          <li key={p.project} aria-label={`Project ${p.label}`}>
+            <b>{p.label}</b> <Link to={projectPath(p.project, "log")}>Open its Log</Link>
+            {p.at.yours.cards.length === 0 && (
+              <p className="rl-empty">{isWhole(w) ? "No open cards in this project." : w.missing.length > 0 ? "No open card that could be read." : "Reading its cards…"}</p>
             )}
-            <DriverCards cards={s.yours.cards} own={s.sessionId} titleOf={titleOf} />
+            <CardRows cards={p.at.yours.cards} own={p.driverId} titleOf={titleOf} />
           </li>
         ))}
-        {rest && rest.yours.cards.length > 0 && (
-          <li aria-label="No Driver">
-            <b>No Driver</b>
-            <DriverCards cards={rest.yours.cards} titleOf={titleOf} />
+        {w.stood && cards.length > 0 && (
+          <li aria-label={UNASSIGNED_LABEL}>
+            <b>{UNASSIGNED_LABEL}</b>
+            <CardRows cards={cards} titleOf={titleOf} />
           </li>
         )}
       </ul>
@@ -217,14 +210,14 @@ function Drivers({
   );
 }
 
-/** Cards as rows, each opening at its station; one of another session than `own` names it. */
-function DriverCards({
+/** Cards as rows, each opening in its project's Queue; one of another session than `own` names it. */
+function CardRows({
   cards,
   own,
   titleOf,
 }: {
   cards: Card[];
-  own?: string;
+  own?: string | null;
   titleOf: (id: string) => string | undefined;
 }) {
   const navigate = useNavigate();
