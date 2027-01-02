@@ -31,6 +31,7 @@ export function ToolBurst({
   pendingLabel = "running",
   expanded,
   onToggle,
+  rawOpen,
   onRaw,
   onViewFile,
 }: {
@@ -38,8 +39,10 @@ export function ToolBurst({
   pendingLabel?: string;
   expanded: boolean;
   onToggle: () => void;
+  /** The calls whose raw text stands open when the group is drawn. */
+  rawOpen?: ReadonlySet<string>;
   /** A call's raw text was opened or folded. */
-  onRaw?: (open: boolean) => void;
+  onRaw?: (call: string, open: boolean) => void;
   onViewFile?: (path: string) => void;
 }) {
   const { calls } = burst;
@@ -101,9 +104,19 @@ export function ToolBurst({
       )}
       {expanded && (
         <ol className="mt-1 space-y-1 border-l border-outline-variant pl-3">
-          {calls.map((call, i) => (
-            <CallLine key={call.id ?? i} call={call} pendingLabel={pendingLabel} onRaw={onRaw} onViewFile={onViewFile} />
-          ))}
+          {calls.map((call, i) => {
+            const id = call.id ?? `${burst.key}/${i}`;
+            return (
+              <CallLine
+                key={call.id ?? i}
+                call={call}
+                pendingLabel={pendingLabel}
+                rawOpen={rawOpen?.has(id)}
+                onRaw={(open) => onRaw?.(id, open)}
+                onViewFile={onViewFile}
+              />
+            );
+          })}
         </ol>
       )}
     </div>
@@ -144,13 +157,14 @@ function CallText({ call }: { call: ToolCall }) {
   );
 }
 
-function CallLine({ call, pendingLabel, onRaw, onViewFile }: {
+function CallLine({ call, pendingLabel, rawOpen = false, onRaw, onViewFile }: {
   call: ToolCall;
   pendingLabel: string;
-  onRaw?: (open: boolean) => void;
+  rawOpen?: boolean;
+  onRaw: (open: boolean) => void;
   onViewFile?: (path: string) => void;
 }) {
-  const [raw, setRaw] = useState(false);
+  const [raw, setRaw] = useState(rawOpen);
   const path = viewablePath(call);
   const summary = call.result ? firstLine(call.text) : "";
   return (
@@ -172,7 +186,7 @@ function CallLine({ call, pendingLabel, onRaw, onViewFile }: {
           type="button"
           onClick={() => {
             setRaw(!raw);
-            onRaw?.(!raw);
+            onRaw(!raw);
           }}
           aria-expanded={raw}
           className="shrink-0 text-subtle underline decoration-dotted underline-offset-2 hover:text-on-surface"

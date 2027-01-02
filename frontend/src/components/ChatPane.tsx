@@ -61,9 +61,13 @@ function changeLine(m: AgentMessage, names: Record<string, string>): { line: str
   return slug && what ? { line: `${authorLabel(slug, names)} ${what}`, more: whole!.length > slug.length + 1 + what.length } : null;
 }
 /** Where the user reads in a chat that is drawn again later: the row at its top
- *  edge and how far into it, or `null` at its newest line. */
+ *  edge, how far into it and how high it was, or `null` at its newest line;
+ *  and what they had open: groups and notices by their row, raw texts by their
+ *  call. */
 export interface ReadingPlace {
-  at: { row: number | string; offset: number } | null;
+  at: { row: number | string; offset: number; size?: number } | null;
+  open?: ReadonlySet<number>;
+  raw?: Set<string>;
 }
 /** How long after a burst is opened or closed its resize counts as the
  *  user's own (it is measured within a frame or two). */
@@ -188,12 +192,15 @@ export function ChatPane({
   // The burst the user just opened or closed, and when: its own growth must
   // not scroll the chat (see the virtualizer's size-change rule below).
   const toggled = useRef<{ key: number; at: number } | null>(null);
-  // What the user opened or folded, until its new height is known.
-  const changed = useRef<"opened" | "folded" | null>(null);
-  const onRaw = useCallback((open: boolean) => void (changed.current = open ? "opened" : "folded"), []);
+  // The row in which the user opened or folded something, until its new height
+  // is known.
+  const changed = useRef<{ row: number; size: number | undefined; open: boolean } | null>(null);
+  const change = (row: number, open: boolean) => {
+    changed.current = { row, size: sizeOf(row), open };
+  };
   // Lifted tool-burst expand state (see doc comment).
-  const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set());
-  const onToggleExpand = useCallback((id: number) => {
+  const [expandedIds, setExpandedIds] = useState<ReadonlySet<number>>(() => new Set(place?.open));
+  const onToggleExpand = (id: number) => {
     // Opening a burst is the user reading it: the chat stops following the
     // bottom, so the burst's line stays where it was clicked and its calls
     // open below it. Pinned, the growth scrolled the opened list up and out
@@ -202,9 +209,20 @@ export function ChatPane({
     toggled.current = { key: id, at: Date.now() };
     const next = new Set(expandedIds);
     if (!next.delete(id)) next.add(id);
-    changed.current = next.has(id) ? "opened" : "folded";
+    change(id, next.has(id));
     setExpandedIds(next);
-  }, [expandedIds]);
+    if (!place) return;
+    place.open = next;
+    // No scroll tells of this place.
+    keepPlace();
+  };
+  const onRaw = (row: number, call: string, open: boolean) => {
+    change(row, open);
+    if (!place) return;
+    place.raw ??= new Set();
+    if (open) place.raw.add(call);
+    else place.raw.delete(call);
+  };
 
   // Passes compacted (feedback #13): `pass_turn` call/result rows hidden and a
   // run of pass lines folded into one "passed — A · B" row. Tool rows folded
@@ -216,8 +234,10 @@ export function ChatPane({
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
-    // Rough single-message height; measureElement corrects per row.
-    estimateSize: () => 64,
+    // Rough single-message height; measureElement corrects per row. The one
+    // read last is taken for as high as it was: a place deep in a tall row
+    // would else be looked for far below it, and the row never drawn.
+    estimateSize: (i) => (place?.at?.row === rows[i].key && place.at.size) || 64,
     overscan: 8,
     getItemKey: (i) => rows[i].key,
   });
@@ -254,9 +274,8 @@ export function ChatPane({
       const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
       const atEnd = distance < STICKY_THRESHOLD_PX;
       setStuck(atEnd);
-      if (!place) return;
-      const top = atEnd ? undefined : measured.current.measurementsCache.find((item) => item.end > el.scrollTop);
-      place.at = top ? { row: rowsNow.current[top.index].key, offset: el.scrollTop - top.start } : null;
+      if (atEnd && place) place.at = null;
+      if (!atEnd) keepPlace();
     };
     el.addEventListener("scroll", onScroll, { passive: true });
     return () => el.removeEventListener("scroll", onScroll);
@@ -266,6 +285,13 @@ export function ChatPane({
   const rowsNow = useRef(rows);
   measured.current = virtualizer;
   rowsNow.current = rows;
+  const sizeOf = (row: number) => measured.current.measurementsCache.find((item) => item.key === row)?.size;
+  /** Keeps the row at the top edge as the one that is read. */
+  const keepPlace = () => {
+    const el = scrollRef.current;
+    const top = el && measured.current.measurementsCache.find((item) => item.end > el.scrollTop);
+    if (place && top) place.at = { row: rowsNow.current[top.index].key, offset: el.scrollTop - top.start, size: top.size };
+  };
   /** Puts the row read last back at the top edge, again as rows above it are
    *  measured, until the user scrolls on. */
   const putBack = () => {
@@ -297,13 +323,11 @@ export function ChatPane({
   // left that could say so: after a fold by the distance a scroll goes by,
   // after an opening only when all of it is in view.
   const rowsRef = useRef<HTMLDivElement>(null);
-  const size = useRef(totalSize);
   useLayoutEffect(() => {
-    const grew = totalSize - size.current;
-    size.current = totalSize;
     const el = scrollRef.current;
-    if (!el || !rowsRef.current || !changed.current || (changed.current === "opened" ? grew <= 0 : grew >= 0)) return;
-    const near = changed.current === "folded" ? STICKY_THRESHOLD_PX : 2;
+    const was = changed.current;
+    if (!el || !rowsRef.current || !was || sizeOf(was.row) === was.size) return;
+    const near = was.open ? 2 : STICKY_THRESHOLD_PX;
     changed.current = null;
     if (stuck || rowsRef.current.offsetTop + totalSize - el.scrollTop - el.clientHeight >= near) return;
     if (place) place.at = null;
@@ -414,7 +438,8 @@ export function ChatPane({
                       pendingLabel={pendingToolLabel}
                       expanded={expandedIds.has(row.key)}
                       onToggle={() => onToggleExpand(row.key)}
-                      onRaw={onRaw}
+                      rawOpen={place?.raw}
+                      onRaw={(call, open) => onRaw(row.key, call, open)}
                       onViewFile={onViewFile}
                     />
                   </article>

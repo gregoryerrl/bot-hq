@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, fireEvent, act, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, afterAll, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
@@ -786,6 +786,63 @@ describe("ChatPane", () => {
     }
   });
 
+  it("decides by the row that was folded, not by another one that changes its height meanwhile", async () => {
+    const t = await folding(100);
+    try {
+      t.click(360);
+      fireEvent.click(screen.getByRole("button", { name: /^Bash/ }));
+      const other = screen.getByText("hello one").closest("[data-index]")!;
+      resized(other, 50);
+      expect(t.pill()).toBeInTheDocument();
+      resized(screen.getByRole("button", { name: /^Bash/ }).closest("[data-index]")!, 60);
+      expect(t.pill()).toBeNull();
+    } finally {
+      t.restore();
+    }
+  });
+
+  it("opens again deep in the raw text that was read, with its group and it open", async () => {
+    const t = await folding(100);
+    const raw = () => screen.getByRole("button", { name: "raw" });
+    // A row that is drawn is as high as what it has open.
+    const high = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      if (!this.hasAttribute("data-index")) return 600;
+      const open = [...this.querySelectorAll("button[aria-expanded=true]")];
+      return open.some((b) => b.textContent === "raw") ? 5000 : open.length ? 360 : 60;
+    });
+    try {
+      // Opened by a click alone, the group's line is the place.
+      t.click(360);
+      expect(t.place.at).not.toBeNull();
+      t.click(5000, /^raw$/);
+      t.pane.scrollTop = t.pane.scrollTop + 3000;
+      fireEvent.scroll(t.pane);
+      const read = { ...t.place.at! };
+      expect(read).toMatchObject({ size: 5000 });
+      cleanup();
+
+      renderPane({ place: t.place });
+      await waitFor(() => expect(raw()).toHaveAttribute("aria-expanded", "true"));
+      const pane = raw().closest<HTMLElement>(".overflow-y-auto")!;
+      const row = raw().closest("[data-index]")!;
+      const top = () => pane.scrollTop - Number(/translateY\((.*)px\)/.exec((row as HTMLElement).style.transform)![1]);
+      expect(top()).toBe(read.offset);
+      expect(t.place.at).toEqual(read);
+
+      // Folded, it is folded on the next way back.
+      fireEvent.click(raw());
+      fireEvent.click(screen.getByRole("button", { name: /^Bash/ }));
+      cleanup();
+      renderPane({ place: t.place });
+      expect(await screen.findByRole("button", { name: /^Bash/ })).toHaveAttribute("aria-expanded", "false");
+      fireEvent.click(screen.getByRole("button", { name: /^Bash/ }));
+      expect(raw()).toHaveAttribute("aria-expanded", "false");
+    } finally {
+      high.mockRestore();
+      t.restore();
+    }
+  });
+
   it("opens again at the row that was read, also one older than its first page, and without a place at the end", async () => {
     const page = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i, `line ${from + i}`));
     vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
@@ -837,6 +894,15 @@ describe("ChatPane", () => {
       expect(invoke).toHaveBeenCalledWith("get_session_messages", expect.objectContaining({ beforeId: 101 }));
       expect(old.at).toEqual({ row: 40, offset: 10 });
       older.unmount();
+
+      // Deep in a tall row, which is out of the rows around that place unless
+      // it is taken for as high as it was.
+      act(() => useChatStore.setState(useChatStore.getInitialState()));
+      const deep: ReadingPlace = { at: { row: 40, offset: 3000, size: 5000 } };
+      const tall = draw(deep);
+      await screen.findByText("line 40");
+      expect(deep.at).toEqual({ row: 40, offset: 3000, size: 5000 });
+      tall.unmount();
 
       const classic = draw();
       await screen.findAllByText(/^line \d+$/);
