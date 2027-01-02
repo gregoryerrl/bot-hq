@@ -77,12 +77,19 @@ describe("chat store", () => {
       expect(ids()).toEqual(to(255, 295));
     });
 
-    it("stay up to a bound, and the older ones can be read again", () => {
-      const { setMessages } = useChatStore.getState();
+    it("stay up to a bound once the chat is left, and the older ones can be read again", () => {
+      const { setMessages, left } = useChatStore.getState();
       const last = CHAT_KEPT + 500;
+      setMessages("s1", rows(501, last));
+      left("s1");
+      expect(ids()).toEqual(to(501, last));
+      expect(useChatStore.getState().hasOlder.s1).toBe(false);
       setMessages("s1", rows(1, last));
+      // Not while it is drawn: who reads far back stays there.
       setMessages("s1", rows(last - 99, last), true, true);
-      expect(ids()).toEqual(to(401, last));
+      expect(ids()).toEqual(to(1, last));
+      left("s1");
+      expect(ids()).toEqual(to(501, last));
       expect(useChatStore.getState().hasOlder.s1).toBe(true);
     });
   });

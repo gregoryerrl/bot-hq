@@ -3,7 +3,7 @@ import { describe, it, expect, vi, afterAll, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { ChatPane, type ReadingPlace } from "./ChatPane";
-import { useChatStore } from "../stores/chat";
+import { CHAT_KEPT, useChatStore } from "../stores/chat";
 import type { AgentMessage } from "../lib/bindings";
 
 // The virtualizer observes the scroll element; jsdom has no ResizeObserver.
@@ -1503,6 +1503,27 @@ describe("ChatPane", () => {
         await t.older();
         await t.settle();
         expect(t.at()).toEqual(t.read);
+      } finally {
+        t.restore();
+      }
+    });
+
+    it("lets go of what is beyond the bound as it is left, without another visit, and reads it again at one", async () => {
+      const last = CHAT_KEPT + 400;
+      const t = browser(lines(1, last));
+      try {
+        t.place.at = { row: 340, offset: 10 };
+        await t.draw();
+        await waitFor(() => expect(t.ids()[0]).toBeLessThan(340));
+        await t.settle();
+        expect(t.at()).toMatchObject({ text: expect.stringContaining("line 340"), into: 10 });
+        t.leave();
+        expect(t.ids()).toEqual(Array.from({ length: CHAT_KEPT }, (_, i) => 401 + i));
+        t.asked.mockClear();
+        await t.draw();
+        await t.settle();
+        expect(t.asked.mock.calls.flat()).toEqual([undefined, 401]);
+        expect(t.at()).toMatchObject({ text: expect.stringContaining("line 340"), into: 10 });
       } finally {
         t.restore();
       }

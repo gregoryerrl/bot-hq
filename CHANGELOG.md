@@ -77,9 +77,9 @@ output you read moves to its call.
 
 **Everything opens again where you read, however far back.** After "Load 300
 older", the way back from Lines could land on another message. You stand at the
-same lines now, also when new ones came meanwhile. Up to 3,000 older messages
-stay loaded while you read among them. Further back they are read again, and
-until the one you were at is there, you see the oldest message loaded so far.
+same lines now, also when new ones came meanwhile. The newest 3,300 messages of
+a chat you leave stay loaded. Further back they are read again, and until the
+one you were at is there, you see the oldest message loaded so far.
 
 **One Driver that could not be read no longer clouds the whole Desk.** Its own
 project's card says "not fully read" and stands apart, and the others say what

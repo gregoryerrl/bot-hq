@@ -162,6 +162,7 @@ export function ChatPane({
   // The last page asked for did not come. Nothing asks again by itself.
   const [olderFailed, setOlderFailed] = useState(false);
   const opened = useChatStore((s) => s.opened);
+  const leftIt = useChatStore((s) => s.left);
   const answered = isSuccess && isFetchedAfterMount;
   useEffect(() => {
     if (initialMsgs.length === 0) return;
@@ -174,7 +175,10 @@ export function ChatPane({
     setMessages(sessionId, more ? initialMsgs.slice(1) : initialMsgs, more, !!place?.at);
   }, [initialMsgs, answered, sessionId, setMessages, place]);
   // After it, so that an earlier answer taken above counts as held.
-  useEffect(() => opened(sessionId), [opened, sessionId]);
+  useEffect(() => {
+    opened(sessionId);
+    return () => leftIt(sessionId);
+  }, [opened, leftIt, sessionId]);
   const prependOlder = useChatStore((s) => s.prependOlder);
   const loadOlder = useCallback(async () => {
     const first = useChatStore.getState().messages[sessionId]?.[0];

@@ -3,9 +3,9 @@ import type { AgentMessage } from "../lib/bindings";
 
 /** Rows per history page: the chat's mount read and each "load older" step. */
 export const CHAT_PAGE = 300;
-/** Older rows kept above the newest page for somebody who reads among them, at
- *  most. One who reads further back has the rest read again. */
-export const CHAT_KEPT = 10 * CHAT_PAGE;
+/** Rows kept of a chat that is left, at most: the newest. One who read further
+ *  back has the rest read again. */
+export const CHAT_KEPT = 11 * CHAT_PAGE;
 
 interface ChatState {
   /** session_id → last seen message id. Used to dedupe batched events. */
@@ -19,10 +19,12 @@ interface ChatState {
   wholeTo: Record<string, number>;
   /** A chat is drawn and its newest page is asked for. */
   opened: (sessionId: string) => void;
+  /** It is drawn no more: only its newest `CHAT_KEPT` rows stay. */
+  left: (sessionId: string) => void;
   /** Take the newest page, read from the backend, as the session's list.
    *  `hasOlder`: there are rows before it. Rows held that are newer than its
    *  last one came live after that read, and stay. With `keepOlder` so do those
-   *  before its first one, where none is missing between, `CHAT_KEPT` at most. */
+   *  before its first one, where none is missing between. */
   setMessages: (sessionId: string, msgs: AgentMessage[], hasOlder?: boolean, keepOlder?: boolean) => void;
   /** Apply a batch of new messages, advancing the watermark. */
   applyBatch: (msgs: AgentMessage[]) => void;
@@ -48,6 +50,15 @@ export const useChatStore = create<ChatState>((set) => ({
       if (held === undefined || s.wholeTo[sessionId] !== undefined) return s;
       return { wholeTo: { ...s.wholeTo, [sessionId]: held } };
     }),
+  left: (sessionId) =>
+    set((s) => {
+      const held = s.messages[sessionId];
+      if (!held || held.length <= CHAT_KEPT) return s;
+      return {
+        messages: { ...s.messages, [sessionId]: held.slice(-CHAT_KEPT) },
+        hasOlder: { ...s.hasOlder, [sessionId]: true },
+      };
+    }),
   setMessages: (sessionId, msgs, hasOlder = false, keepOlder = false) =>
     set((s) => {
       const last = msgs[msgs.length - 1]?.id ?? 0;
@@ -56,14 +67,11 @@ export const useChatStore = create<ChatState>((set) => ({
       const { [sessionId]: wholeTo = Infinity, ...others } = s.wholeTo;
       const first = msgs[0]?.id ?? Infinity;
       const before = keepOlder && first <= wholeTo ? Math.max(0, held.findIndex((m) => m.id === first)) : 0;
-      const older = held.slice(Math.max(0, before - CHAT_KEPT), before);
+      const older = held.slice(0, before);
       return {
         messages: { ...s.messages, [sessionId]: older.concat(msgs, since) },
         watermarks: { ...s.watermarks, [sessionId]: since[since.length - 1]?.id ?? last },
-        hasOlder: {
-          ...s.hasOlder,
-          [sessionId]: older.length === 0 ? hasOlder : older.length < before || !!s.hasOlder[sessionId],
-        },
+        hasOlder: { ...s.hasOlder, [sessionId]: older.length > 0 ? !!s.hasOlder[sessionId] : hasOlder },
         wholeTo: others,
       };
     }),
