@@ -296,17 +296,22 @@ model and snapshots its grants at creation. Record creation starts no runtime.
 
 At launch the host reconciles the project registry in the background, then
 starts previously worked Drivers one at a time, leaving persisted Pauses in
-place. A fresh Driver starts when it receives its first input. Returning
-runtimes resume without a new orientation turn. Existing timers, watches and
+place. A fresh Driver starts on explicit input. Opening its Classic view
+does not start it. Returning runtimes resume without a new orientation
+turn. Existing timers, watches and
 staged user input keep their delivery rules. The control journal bounds its
 wait for reconciliation so an error cannot prevent journal startup.
 
 Closing a Driver frees the slot and keeps its conversation. Reopening it
 restores an ordinary project session. Rename carries the association and
-refreshes the project context of a quiet runtime. Unregistering or deleting
-the project closes its Driver without a close-out turn. An omitted watch
-target for a project Driver covers the project's other sessions and sessions
-it created or last instructed. Explicit watch targets retain their scope.
+refreshes the project context of a quiet runtime. A direct Driver picks up
+the project's current checkout when dormant or at the next start, and
+adopted worktrees keep their placement. Unregistering or deleting the project
+closes its Driver after confirming shutdown, without a close-out turn. A failed
+stop leaves its designation and project registration in place. An omitted
+watch target for a project Driver covers the project's other sessions and
+sessions it created or last instructed, including their closed history.
+Explicit watch targets retain their scope.
 
 ---
 

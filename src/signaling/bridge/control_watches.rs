@@ -300,10 +300,9 @@ impl WatchScope {
         for (driver, target) in creators {
             scope.directed.entry(driver).or_default().insert(target);
         }
-        for row in storage.session_drivers_open_for(only).await? {
-            if scope.driver_projects.contains_key(&row.driver) {
-                scope.directed.entry(row.driver).or_default().insert(row.session_id);
-            }
+        let drivers: Vec<_> = scope.driver_projects.keys().map(String::as_str).collect();
+        for (target, driver) in storage.session_drivers_for_watch(&drivers, only).await? {
+            scope.directed.entry(driver).or_default().insert(target);
         }
         Ok(scope)
     }
@@ -1869,6 +1868,53 @@ mod tests {
         r.bridge.retry_all_watches().await;
         assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty());
         assert_eq!(r.storage.control_watch_by_id(default.id).await.unwrap().unwrap().pending_since, None);
+    }
+
+    #[tokio::test]
+    async fn project_driver_watch_keeps_a_closed_instructed_session_in_its_inbox() {
+        let r = rig().await;
+        r.storage.upsert_project("alpha", "Alpha", None, None, None).await.unwrap();
+        r.storage.link_project_driver("alpha", "c").await.unwrap();
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        r.tracker.set_paused(true);
+        let watch = r.bridge.control_watch_upsert(&r.storage, &actor, "scope", None,
+            Some(vec!["health".into(), "session_closed".into()]), true).await.unwrap();
+        for id in ["closed-controller", "takeover", "new-driver"] {
+            r.storage.create_session(id, id, None).await.unwrap();
+        }
+        for id in ["closed-controller", "new-driver"] {
+            r.storage.ensure_session_roster(id, 2).await.unwrap();
+        }
+        for (source, target, at) in [
+            ("c", "t", "2026-01-01"), ("c", "closed-controller", "2026-01-01"),
+            ("c", "takeover", "2026-01-01"), ("new-driver", "takeover", "2026-01-02"),
+        ] {
+            let id = sqlx::query(
+                "INSERT INTO messages (session_id, origin, kind, content, author, created_at)
+                 VALUES (?, 'system', 'system_notice', 'direction', 'user', ?)",
+            ).bind(target).bind(at).execute(r.storage.pool()).await.unwrap().last_insert_rowid();
+            sqlx::query(
+                "INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id)
+                 VALUES (?, 1, ?, ?, 'digest', ?)",
+            ).bind(source).bind(target).bind(target).bind(id).execute(r.storage.pool()).await.unwrap();
+        }
+        let earlier = r.storage.insert_control_event(&NewControlEvent {
+            session_id: "t".into(), kind: "health".into(), detail: Some("dead".into()), ..Default::default()
+        }).await.unwrap();
+        let event = r.storage.control_event_by_id(earlier).await.unwrap().unwrap();
+        r.journal.watches().on_event(&r.bridge, &r.storage, &event).await;
+        assert_eq!(r.storage.control_watch_by_id(watch.id).await.unwrap().unwrap().pending_since, Some(earlier));
+        for id in ["t", "closed-controller", "takeover"] {
+            r.storage.close_session(id, true).await.unwrap();
+        }
+        r.journal.record(&SignalingEvent::SessionClosed { session_id: "t".into() }).await;
+        let inbox = r.bridge.control_inbox(&r.storage, &actor, Some(&["t".into()]), false).await
+            .expect("the closed worker must still be in scope");
+        let events = inbox["events"].as_array().unwrap();
+        assert!(events.iter().any(|event| event["kind"] == "health"), "{inbox}");
+        assert!(events.iter().any(|event| event["kind"] == "session_closed"), "{inbox}");
+        assert_eq!(r.storage.session_drivers_for_watch(&["c"], None).await.unwrap(), [("t".to_string(), "c".to_string())]);
+        assert!(r.storage.session_drivers_open().await.unwrap().iter().all(|row| row.session_id != "t"));
     }
 
     /// #132/#135: omitted targets means every matching non-controller

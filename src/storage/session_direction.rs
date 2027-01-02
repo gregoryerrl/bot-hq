@@ -200,22 +200,10 @@ impl Storage {
 
     /// The same on a caller's connection, inside its transaction.
     pub(crate) async fn session_drivers_open_on(conn: &mut sqlx::SqliteConnection) -> Result<Vec<DrivenSession>> {
-        Self::session_drivers_open_matching_on(conn, None).await
-    }
-
-    pub(crate) async fn session_drivers_open_for(&self, targets: Option<&[&str]>) -> Result<Vec<DrivenSession>> {
-        Self::session_drivers_open_matching_on(&mut *self.pool.acquire().await?, targets).await
-    }
-
-    async fn session_drivers_open_matching_on(
-        conn: &mut sqlx::SqliteConnection, targets: Option<&[&str]>,
-    ) -> Result<Vec<DrivenSession>> {
-        let scope = targets.map(serde_json::to_string).transpose()?;
         sqlx::query_as(&format!(
             "WITH controllers AS (SELECT DISTINCT p.session_id AS id FROM {}), \
                   led AS (SELECT id FROM sessions WHERE closed_at IS NULL AND archived = 0
-                  AND id NOT IN (SELECT id FROM controllers)
-                  AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1)))), \
+                  AND id NOT IN (SELECT id FROM controllers)), \
                   latest AS (SELECT target, session, MAX(at) FROM ({}) WHERE session IS NOT NULL GROUP BY target) \
              SELECT l.target AS session_id, l.session AS driver, substr(m.content, 1, 4096) AS message, m.created_at AS said_at \
                  FROM latest l LEFT JOIN messages m ON m.id = ( \
@@ -225,10 +213,23 @@ impl Storage {
             super::application_control::CONTROLLER_PARTICIPANTS,
             controller_instructions("IN (SELECT id FROM led)"),
         ))
-        .bind(scope)
         .fetch_all(&mut *conn)
         .await
         .context("reading which controller last instructed each open session")
+    }
+
+    /// Closed workers keep their last Driver for historical watch events.
+    /// Seed the ranking from targets these Drivers actually instructed, then
+    /// compare every instruction to those targets so a takeover still wins.
+    pub(crate) async fn session_drivers_for_watch(
+        &self, drivers: &[&str], targets: Option<&[&str]>,
+    ) -> Result<Vec<(String, String)>> {
+        sqlx::query_as(&watch_directions_sql())
+            .bind(serde_json::to_string(drivers)?)
+            .bind(targets.map(serde_json::to_string).transpose()?)
+            .fetch_all(&self.pool)
+            .await
+            .context("reading open and closed sessions directed by the watched Drivers")
     }
 
     /// The last message of the controller an open session stands under
@@ -266,6 +267,41 @@ impl Storage {
         }
         read.fetch_all(&self.pool).await.context("reading who directed the planner's tasks")
     }
+}
+
+fn watch_directions_sql() -> String {
+    format!(
+        "WITH interested AS (SELECT value FROM json_each(?1)),
+              only_targets AS (SELECT value FROM json_each(?2)),
+              controllers AS (SELECT DISTINCT p.session_id AS id FROM {}),
+              candidates AS MATERIALIZED (
+                  SELECT target_session AS id FROM delegated_messages
+                  WHERE source_session IN interested AND instr(request_id, ':') = 0
+                    AND (?2 IS NULL OR target_session IN only_targets)
+                  UNION
+                  SELECT session_id FROM session_tray
+                  WHERE (?2 IS NULL OR session_id IN only_targets)
+                    AND status = 'answered' AND answered_at IS NOT NULL
+                    AND CASE WHEN json_valid(decision_actor_json) THEN json_extract(decision_actor_json, '$.session_id') END IN interested
+                  UNION
+                  SELECT target_session FROM application_control_audit
+                  WHERE source_session IN interested AND operation = 'create' AND outcome = 'ok'
+                    AND (?2 IS NULL OR target_session IN only_targets)
+              ),
+              led AS (
+                  SELECT s.id FROM candidates c JOIN sessions s ON s.id = c.id
+                  WHERE s.id NOT IN (SELECT id FROM controllers)
+                    AND ((s.closed_at IS NULL AND s.archived = 0) OR NOT EXISTS (
+                        SELECT 1 FROM session_participants p JOIN json_each(CASE WHEN json_valid(p.capabilities) THEN p.capabilities ELSE '[]' END) grant
+                        WHERE p.session_id = s.id AND grant.value = 'control_bot_hq'
+                    ))
+              ),
+              latest AS (SELECT target, session, MAX(at) FROM ({}) WHERE session IS NOT NULL GROUP BY target)
+         SELECT target, session FROM latest WHERE session IN interested
+           AND session IN (SELECT id FROM controllers)",
+        super::application_control::CONTROLLER_PARTICIPANTS,
+        controller_instructions("IN (SELECT id FROM led)"),
+    )
 }
 
 /// How far back the audit is read, which grows for as long as bot-hq is used
