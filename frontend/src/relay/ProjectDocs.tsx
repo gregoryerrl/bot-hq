@@ -97,7 +97,7 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
       </div>
       <div className="rl-rscroll" {...scroll}>
         <div className="rl-stationdocs">
-          <TakenOff rows={settled} above={above} titleOf={titleOf} onLayout={setTaken} />
+          <TakenOff rows={settled} above={above} list={keptTo(only)} titleOf={titleOf} onLayout={setTaken} />
           <h3 className="rl-sect">Waiting for you{w.docs.items && ` · ${mine.length}`}</h3>
           {w.docs.isError && (
             <p role="alert" className="rl-alert">
@@ -107,7 +107,7 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
           {mine.length === 0 && (
             <p className="rl-empty">{isWhole(w) ? "No open FOR YOU documents." : w.reading ? "Reading the documents…" : "Not fully read."}</p>
           )}
-          <DocRows key={asked ? key : "list"} items={mine} done={false} undo opened={asked} above={[above, taken, w.docs.isError].join(" ")} />
+          <DocRows key={asked ? key : "list"} list={keptTo(only)} items={mine} done={false} undo opened={asked} above={[above, taken, w.docs.isError].join(" ")} />
           {project === null ? (
             <p className="rl-note">A document that is not for you stands on its session&apos;s page: no list holds those of sessions without a project.</p>
           ) : (

@@ -35,8 +35,11 @@ export const HOSTED_BASE = "/relay/classic";
 export const libraryFilePath = (project: string, file: string) => `${HOSTED_BASE}/cl?${new URLSearchParams({ project, file })}`;
 /** Relay's own page for one session (`SessionPage.tsx`). */
 export const relaySessionPath = (id: string) => `${RELAY_BASE}/sessions/${encodeURIComponent(id)}`;
-/** That page with one of the session's custom documents open. */
-export const relayDocPath = (id: string, slug: string) => `${relaySessionPath(id)}?doc=${encodeURIComponent(slug)}`;
+/** That page with one of the session's custom documents open. `list`: what the
+ *  project's list it was chosen from is kept to. A Driver's document leads to
+ *  its project's (`Resolving`), and takes that along for the way back. */
+export const relayDocPath = (id: string, slug: string, list: Record<string, string> = {}) =>
+  `${relaySessionPath(id)}?${new URLSearchParams({ doc: slug, ...list })}`;
 export const DAY_PATH = `${RELAY_BASE}/day`;
 /** An open card by its id alone: `Resolving` finds its project and opens it
  *  there. `page`: the one that the way back leads to. */

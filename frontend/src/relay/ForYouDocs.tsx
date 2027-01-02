@@ -19,7 +19,7 @@ import { When } from "./When";
  * and nothing but these rows sets it. `undo` offers it back once the row is
  * gone, where no list of the done ones stands below. `opened`: the document
  * the user picked to come here. `above`: what stands above the rows and moves
- * them when it changes.
+ * them when it changes. `list`: what a project's list they stand in is kept to.
  */
 export function DocRows({
   items,
@@ -27,12 +27,14 @@ export function DocRows({
   undo = false,
   opened = null,
   above = "",
+  list,
 }: {
   items: ActionItemView[];
   done: boolean;
   undo?: boolean;
   opened?: number | null;
   above?: string;
+  list?: Record<string, string>;
 }) {
   const client = useQueryClient();
   const [openId, setOpenId] = useState(opened);
@@ -110,7 +112,7 @@ export function DocRows({
             </li>
             {d.id === openId && (
               <li>
-                <DocText item={d} done={done} onShown={setShown} onRead={setText} />
+                <DocText item={d} done={done} list={list} onShown={setShown} onRead={setText} />
               </li>
             )}
           </Fragment>
@@ -126,11 +128,13 @@ export function DocRows({
 function DocText({
   item,
   done,
+  list,
   onShown,
   onRead,
 }: {
   item: ActionItemView;
   done: boolean;
+  list?: Record<string, string>;
   onShown: (what: string) => void;
   /** Which revision the text that stands here is; `null` while there is none. */
   onRead: (text: { id: number; at: string } | null) => void;
@@ -174,7 +178,7 @@ function DocText({
       )}
       <small>
         {doc && doc.body.length > NEWEST_CHARS ? "This is its first part; the whole is on " : "It is also on "}
-        <Link to={relayDocPath(item.session_id, item.slug)}>its session&apos;s page</Link>.
+        <Link to={relayDocPath(item.session_id, item.slug, list)}>its session&apos;s page</Link>.
       </small>
     </section>
   );

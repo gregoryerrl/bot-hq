@@ -449,6 +449,29 @@ describe("the way back to a list", () => {
     expect(await fold(/^History/)).toHaveAttribute("aria-expanded", "false");
   });
 
+  it.each([
+    ["the Driver's, read in place", "s-drv", "a draft of it"],
+    ["a worker's, read in place", "s-1", "a draft of it"],
+    ["the Driver's, taken off the list", "s-drv", "Taken off"],
+  ])("keeps to what is for the user behind a document of %s", async (_, id, from) => {
+    be.docs = [doc("draft", "the text of it")];
+    be.workerDocs = [{ ...doc("draft", "the text of it"), session_id: "s-1" }];
+    const taken = from === "Taken off";
+    be.forYou = taken ? [] : [{ ...forYouDoc(9, id, "draft"), first_line: from }];
+    be.takenDocs = !taken ? [] : [{
+      id: 9, session_id: id, audit_id: 1, slug: "draft", source_slug: "lead", source_session: "s-drv", why: "sent",
+      at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(),
+    }];
+    const others = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd, args) => (cmd === "get_session" ? session(id, "its title", "working") : others(cmd, args)));
+    const router = renderRelay("/relay/projects/alpha/documents?show=foryou");
+    fireEvent.click(await view().findByRole("button", { name: new RegExp(from) }));
+    fireEvent.click(await view().findByRole("link", { name: taken ? /^draft ·/ : "its session's page" }));
+    await screen.findByText("the text of it");
+    fireEvent.click(await screen.findByRole("link", { name: id === "s-1" ? "Back to alpha" : "Back to the documents" }));
+    expect(where(router)).toBe("/relay/projects/alpha/documents?show=foryou");
+  });
+
   it("still has the older documents that were read, however long one of them was read", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {

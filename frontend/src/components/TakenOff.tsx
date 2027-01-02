@@ -29,10 +29,12 @@ export function useSettlements() {
   return rows;
 }
 
-export function TakenOff({ rows, above, openDoc, titleOf, onLayout }: {
+export function TakenOff({ rows, above, openDoc, list, titleOf, onLayout }: {
   rows: SettledDocument[];
   above: string;
   openDoc?: (slug: string) => void;
+  /** What a project's Documents are kept to, for the way back from one of these. */
+  list?: Record<string, string>;
   /** On Day and in a project's Documents this list sits above guarded Done buttons. */
   titleOf?: (id: string) => string | undefined;
   onLayout?: (layout: string) => void;
@@ -66,7 +68,7 @@ export function TakenOff({ rows, above, openDoc, titleOf, onLayout }: {
           {openDoc ? (
             <button type="button" className="underline" onClick={() => openDoc(r.slug)}>{r.slug}</button>
           ) : (
-            <Link to={relayDocPath(r.session_id, r.slug)} className="underline">{r.slug} · {titleOf?.(r.session_id) ?? r.session_id}</Link>
+            <Link to={relayDocPath(r.session_id, r.slug, list)} className="underline">{r.slug} · {titleOf?.(r.session_id) ?? r.session_id}</Link>
           )}
           {titleOf ? (
             <p>Taken off by {driverWords(titleOf(r.source_session) ?? r.source_session)} — {r.why}</p>
