@@ -638,6 +638,7 @@ impl Storage {
         .execute(&mut *conn)
         .await
         .with_context(|| format!("ending the project Driver for {id}"))?;
+        Self::clear_control_attention_origins_on(&mut *conn, id).await?;
         // A closed session is not paused (#199): a close is not a row delete,
         // so the Pause row's cascade does not fire.
         sqlx::query("DELETE FROM session_pauses WHERE session_id = ?")

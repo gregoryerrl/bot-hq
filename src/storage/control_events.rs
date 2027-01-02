@@ -13,6 +13,15 @@ use serde::Serialize;
 
 /// Rows older than this are swept on insert.
 pub const CONTROL_EVENT_RETENTION_DAYS: i64 = 7;
+const ATTENTION_ORIGIN_PREFIX: &str = "internal.control_attention_origin:";
+const MAX_ATTENTION_ORIGINS: i64 = 4096;
+const STANDING_ATTENTION: &str = "
+    SELECT 'halt_declared' AS kind, id AS session_id, halt_id AS ref_id
+    FROM sessions WHERE closed_at IS NULL AND halt_declared_by IS NOT NULL AND halt_id IS NOT NULL
+    UNION ALL
+    SELECT 'decision_pending', t.session_id, t.choice_id
+    FROM session_tray t JOIN sessions s ON s.id = t.session_id
+    WHERE s.closed_at IS NULL AND t.status = 'pending'";
 /// And rows past this count, oldest first.
 pub const CONTROL_EVENT_MAX_ROWS: i64 = 50_000;
 /// The most a page returns or scans.
@@ -456,9 +465,31 @@ impl Storage {
     /// The retention sweep: rows older than `cutoff` (RFC3339-Z) and rows past
     /// the cap, oldest first. Returns how many went.
     pub async fn purge_control_events(&self, cutoff: &str, max_rows: i64) -> Result<u64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let origin_keys = format!("{ATTENTION_ORIGIN_PREFIX}*");
+        sqlx::query(&format!(
+            "WITH standing AS ({STANDING_ATTENTION})
+             DELETE FROM app_settings WHERE key GLOB ?1 AND key NOT IN (
+                 SELECT ?2 || json_array(kind, session_id, ref_id) FROM standing
+             )",
+        )).bind(&origin_keys).bind(ATTENTION_ORIGIN_PREFIX).execute(&mut *tx).await?;
+        sqlx::query(&format!(
+            "WITH standing AS ({STANDING_ATTENTION}), known AS (
+                 SELECT ?1 || json_array(s.kind, s.session_id, s.ref_id) AS key, MIN(e.id) AS original
+                 FROM standing s JOIN control_events e
+                   ON e.kind = s.kind AND e.session_id = s.session_id AND e.ref_id = s.ref_id
+                 GROUP BY s.kind, s.session_id, s.ref_id
+             )
+             INSERT OR IGNORE INTO app_settings (key, value)
+             SELECT k.key, CAST(k.original AS TEXT) FROM known k
+             WHERE NOT EXISTS (SELECT 1 FROM app_settings a WHERE a.key = k.key)
+             ORDER BY k.original
+             LIMIT MAX(0, ?2 - (SELECT COUNT(*) FROM app_settings WHERE key GLOB ?3))",
+        )).bind(ATTENTION_ORIGIN_PREFIX).bind(MAX_ATTENTION_ORIGINS).bind(&origin_keys)
+            .execute(&mut *tx).await?;
         let aged = sqlx::query("DELETE FROM control_events WHERE at < ?")
             .bind(cutoff)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?
             .rows_affected();
         let over = sqlx::query(
@@ -466,10 +497,45 @@ impl Storage {
                  (SELECT id FROM control_events ORDER BY id DESC LIMIT 1 OFFSET ?), 0)",
         )
         .bind(max_rows)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+        tx.commit().await?;
         Ok(aged + over)
+    }
+
+    pub(super) async fn clear_control_attention_origins_on(
+        conn: &mut sqlx::SqliteConnection, session_id: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM app_settings WHERE key GLOB ?1
+             AND CASE WHEN json_valid(substr(key, length(?2) + 1))
+                 THEN json_extract(substr(key, length(?2) + 1), '$[1]') END = ?3",
+        ).bind(format!("{ATTENTION_ORIGIN_PREFIX}*")).bind(ATTENTION_ORIGIN_PREFIX).bind(session_id)
+            .execute(conn).await?;
+        Ok(())
+    }
+
+    /// Exact earlier IDs for re-listed attention, not a filter on journal
+    /// visibility. An invalid or missing receipt proves nothing.
+    pub(crate) async fn control_attention_origins(
+        &self, events: &[ControlEvent],
+    ) -> Result<std::collections::HashMap<i64, i64>> {
+        let ids: Vec<_> = events.iter().filter(|event| {
+            event.ref_id.is_some() && matches!(event.kind.as_str(), "halt_declared" | "decision_pending")
+        }).map(|event| event.id).collect();
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT e.id, a.value FROM control_events e JOIN app_settings a
+               ON a.key = ?1 || json_array(e.kind, e.session_id, e.ref_id)
+             WHERE e.id IN (SELECT value FROM json_each(?2))",
+        ).bind(ATTENTION_ORIGIN_PREFIX).bind(serde_json::to_string(&ids)?).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().filter_map(|(event, receipt)| {
+            let original = receipt.parse::<i64>().ok()?;
+            (original > 0 && original < event).then_some((event, original))
+        }).collect())
     }
 
     /// Whether the journal already holds a row of `kind` for this identity —
@@ -744,6 +810,47 @@ mod tests {
         assert_eq!(s.purge_control_events(future, 100).await.unwrap(), 4, "all aged out");
         assert_eq!(s.last_control_event().await.unwrap(), None);
         assert_eq!(Storage::memory().await.unwrap().purge_control_events(future, 10).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn attention_receipts_disappear_when_actions_settle_or_close() {
+        let s = Storage::memory().await.unwrap();
+        for id in ["halt", "card"] {
+            s.create_session(id, id, None).await.unwrap();
+        }
+        let halt_id = s.declare_session_halt_stamped("halt", "hands", "waiting").await.unwrap().unwrap();
+        s.insert_tray_entry("card", "claim", "hands", crate::storage::QuestionKind::Choice,
+            "Continue?", Some(&["yes".into(), "no".into()]), None, None).await.unwrap();
+        for (kind, id, key) in [("halt_declared", "halt", halt_id.as_str()), ("decision_pending", "card", "claim")] {
+            s.insert_control_event(&NewControlEvent {
+                kind: kind.into(), session_id: id.into(), ref_id: Some(key.into()), ..Default::default()
+            }).await.unwrap();
+        }
+        s.purge_control_events("2000-01-01", 0).await.unwrap();
+        let key = |kind: &str, session: &str, id: &str| format!("{ATTENTION_ORIGIN_PREFIX}{}", serde_json::json!([kind, session, id]));
+        let halt_key = key("halt_declared", "halt", &halt_id);
+        let card_key = key("decision_pending", "card", "claim");
+        assert!(s.get_setting(&halt_key).await.unwrap().is_some());
+        assert!(s.get_setting(&card_key).await.unwrap().is_some());
+        s.clear_session_halt("halt").await.unwrap();
+        s.purge_control_events("2000-01-01", 0).await.unwrap();
+        assert!(s.get_setting(&halt_key).await.unwrap().is_none());
+        assert!(s.get_setting(&card_key).await.unwrap().is_some());
+        s.close_session("card", true).await.unwrap();
+        assert!(s.get_setting(&card_key).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_sweep_without_standing_state_leaves_rows_and_receipts_intact() {
+        let s = Storage::memory().await.unwrap();
+        let key = format!("{ATTENTION_ORIGIN_PREFIX}[\"halt_declared\",\"t\",\"fixture\"]");
+        s.set_setting(&key, "1").await.unwrap();
+        let row = s.insert_control_event(&ev("t", "message")).await.unwrap();
+        sqlx::query("ALTER TABLE session_tray RENAME COLUMN status TO fixture_status")
+            .execute(s.pool()).await.unwrap();
+        assert!(s.purge_control_events("2999-01-01", 0).await.is_err());
+        assert!(s.control_event_by_id(row).await.unwrap().is_some());
+        assert_eq!(s.get_setting(&key).await.unwrap().as_deref(), Some("1"));
     }
 
     /// The reconciliation queries: pending decisions and standing halts

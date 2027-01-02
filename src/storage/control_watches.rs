@@ -563,19 +563,40 @@ impl Storage {
     /// never moved while pending (an older pending event stays the one the
     /// wake is for). The event's kind rides along for the boot query.
     pub async fn arm_control_watch(&self, id: i64, event_id: i64, kind: &str) -> Result<bool> {
+        self.arm_control_watch_with_origin(id, event_id, kind, None).await
+    }
+
+    pub(crate) async fn arm_control_watch_with_origin(
+        &self, id: i64, event_id: i64, kind: &str, original: Option<i64>,
+    ) -> Result<bool> {
         Ok(sqlx::query(
             "UPDATE control_watches SET pending_since = ?, pending_kind = ?, updated_at = ? \
-             WHERE id = ? AND pending_since IS NULL AND cursor < ?",
+             WHERE id = ? AND pending_since IS NULL AND cursor < ? AND (? IS NULL OR cursor < ?)",
         )
         .bind(event_id)
         .bind(kind)
         .bind(now_utc())
         .bind(id)
         .bind(event_id)
+        .bind(original)
+        .bind(original)
         .execute(&self.pool)
         .await?
         .rows_affected()
             > 0)
+    }
+
+    /// Retire a replay already consumed by an older build while preserving
+    /// its actual delivery time for the normal per-watch wake rate limit.
+    pub(crate) async fn clear_delivered_attention_echo(
+        &self, watch: i64, event: i64, original: i64,
+    ) -> Result<bool> {
+        Ok(sqlx::query(
+            "UPDATE control_watches SET pending_since = NULL, pending_kind = NULL, wake_attempt_at = NULL, updated_at = ?1
+             WHERE id = ?2 AND pending_since = ?3 AND woke_for = ?3
+               AND wake_delivered_at IS NOT NULL AND cursor >= ?4",
+        ).bind(now_utc()).bind(watch).bind(event).bind(original)
+            .execute(&self.pool).await?.rows_affected() != 0)
     }
 
     /// Drop a pending event the watch's CURRENT filter no longer matches —

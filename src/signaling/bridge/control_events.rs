@@ -1393,6 +1393,28 @@ mod tests {
         assert!(last.detail.as_deref().unwrap().starts_with("17 bridge events were dropped"));
     }
 
+    #[tokio::test]
+    async fn restart_sweep_and_relist_preserve_the_original_attention_id() {
+        let (_bridge, storage, journal) = fixture().await;
+        let first_id = storage.declare_session_halt_stamped("t", "hands", "standing").await.unwrap().unwrap();
+        let original = storage.insert_control_event(&NewControlEvent {
+            kind: "halt_declared".into(), session_id: "t".into(), ref_id: Some(first_id.clone()), ..Default::default()
+        }).await.unwrap();
+        sqlx::query("UPDATE control_events SET at = '2000-01-01T00:00:00Z' WHERE id = ?")
+            .bind(original).execute(storage.pool()).await.unwrap();
+        // The catch-up visits decisions before halts. This new card trips the
+        // sweep, removing the halt row just before the same start re-lists it.
+        storage.insert_tray_entry("c", "new", "hands", crate::storage::QuestionKind::Choice,
+            "Continue?", Some(&["yes".into(), "no".into()]), None, None).await.unwrap();
+        journal.inserts.store(SWEEP_EVERY - 1, Ordering::Relaxed);
+        journal.start().await;
+        assert!(storage.control_event_by_id(original).await.unwrap().is_none());
+        let echo = rows(&storage).await.into_iter().find(|row| row.ref_id.as_deref() == Some(first_id.as_str())).unwrap();
+        assert!(echo.id > original);
+        assert_eq!(storage.control_attention_origins(std::slice::from_ref(&echo)).await.unwrap().get(&echo.id),
+            Some(&original));
+    }
+
     /// The spawned task consumes the bridge's broadcast: a notify on the bridge
     /// becomes a row without any call from the test.
     #[tokio::test]

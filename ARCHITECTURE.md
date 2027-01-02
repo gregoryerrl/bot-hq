@@ -1976,6 +1976,15 @@ with the count; a reader sees the discontinuity. The chatty kinds (`message`, `a
 while some enabled participant of an open session holds `control_bot_hq`
 (re-read every 30 s and on roster/session changes); attention kinds always are.
 
+Before age and count retention, a single transaction saves the earliest known
+journal ID for each still-standing halt or pending decision. These private,
+bounded receipts survive normal retention and are removed when the attention
+no longer stands or its session closes. Restart reconciliation can still
+re-list a swept action for history. A watch whose cursor already covered the
+original ID sees no pending event, running-turn news, or wake from that
+re-list. An unknown original follows ordinary wake rules. New watches still
+start at the journal frontier.
+
 **Ten minutes without visible work** (#241). Each dealt turn has a clock
 from the deal or its latest stored text, `say` line, tool call or tool
 result. Runtime signals and retries leave that clock alone. At ten minutes

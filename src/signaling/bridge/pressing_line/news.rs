@@ -2,7 +2,7 @@
 //! and ids are offered. The ordinary deliveries and receipts are untouched.
 use super::*;
 use crate::signaling::bridge::{account_mask::AccountMask, control_inbox::clean_line,
-    control_watches::{card_stands, Standing, WakeDue, WatchScope, QUEUED_REVIEW, WAKE_MIN_GAP}};
+    control_watches::{acknowledged_echo, attention_origins, card_stands, Standing, WakeDue, WatchScope, QUEUED_REVIEW, WAKE_MIN_GAP}};
 use crate::storage::{ControlEvent, ControlWatch};
 use std::collections::HashSet;
 use std::sync::Mutex as SyncMutex;
@@ -283,6 +283,7 @@ impl SignalingBridge {
         ).bind(serde_json::to_string(&ids)?).fetch_all(storage.pool()).await?;
         let targets: Vec<_> = events.iter().map(|event| event.session_id.as_str()).collect();
         let scope = WatchScope::read(&storage, &watches, controllers, Some(&targets)).await?;
+        let origins = attention_origins(&storage, &events).await;
         let standing = Standing::read(&storage, None).await;
         let card_key = |event: &ControlEvent| {
             let id = event.ref_id.as_ref()?;
@@ -293,7 +294,7 @@ impl SignalingBridge {
         let now = chrono::Utc::now();
         for event in events {
             let matches = |w: &ControlWatch| pending[&event.id].contains(&w.id) && w.wake && event.id > w.cursor &&
-                scope.matches(w, &event);
+                scope.matches(w, &event) && !acknowledged_echo(w, event.id, &origins);
             if !watches.iter().any(matches) || watches.iter().any(|w| matches(w) && marks.get(&w.request_id).is_some_and(|v| *v >= event.id)) {
                 continue;
             }

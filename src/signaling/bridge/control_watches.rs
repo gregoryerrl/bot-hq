@@ -62,6 +62,26 @@ use serde_json::{json, Value};
 const CONTROLLER_SESSIONS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 /// One page of the re-arm scan; the scan pages to the journal's end.
 const REARM_PAGE: usize = 500;
+
+/// A retention receipt is positive evidence only. An unreadable receipt
+/// must not hide a possibly new halt or decision.
+pub(super) async fn attention_origins(
+    storage: &Storage, events: &[ControlEvent],
+) -> std::collections::HashMap<i64, i64> {
+    match storage.control_attention_origins(events).await {
+        Ok(origins) => origins,
+        Err(error) => {
+            tracing::warn!(%error, "reading watch attention receipts failed");
+            Default::default()
+        }
+    }
+}
+
+pub(super) fn acknowledged_echo(
+    watch: &ControlWatch, event: i64, origins: &std::collections::HashMap<i64, i64>,
+) -> bool {
+    origins.get(&event).is_some_and(|original| watch.cursor >= *original)
+}
 /// The normal gap between wakes. This backstop rate-limits
 /// (not terminates) a loop two controllers build by naming each other's
 /// sessions with `message`/`activity`; the pending event stays and the
@@ -500,9 +520,11 @@ impl WatchEngine {
                 Ok(scope) => scope,
                 Err(error) => { tracing::warn!(%error, "reading project watch scope for card"); return; }
             };
+            let origins = attention_origins(&storage, std::slice::from_ref(&card)).await;
             for w in watches {
                 if w.wake && w.pending_since.is_none() && w.cursor < event_id && scope.matches(&w, &card)
-                    && storage.arm_control_watch(w.id, event_id, &card.kind).await.unwrap_or(false) {
+                    && !acknowledged_echo(&w, event_id, &origins)
+                    && storage.arm_control_watch_with_origin(w.id, event_id, &card.kind, origins.get(&event_id).copied()).await.unwrap_or(false) {
                     engine.try_fire(&bridge, &storage, w.id).await;
                 }
             }
@@ -525,7 +547,10 @@ impl WatchEngine {
                 Ok(scope) => scope,
                 Err(error) => { tracing::warn!(%error, "reading project watch scope for event"); return; }
             };
-            let due = if watches.iter().any(|w| w.wake && scope.matches(w, event)) {
+            let origins = attention_origins(storage, std::slice::from_ref(event)).await;
+            let is_news = |watch: &ControlWatch| scope.matches(watch, event)
+                && !acknowledged_echo(watch, event.id, &origins);
+            let due = if watches.iter().any(|w| w.wake && is_news(w)) {
                 let standing = Standing::read(storage, Some(event)).await;
                 let due = standing.due(event, chrono::Utc::now());
                 if due == WakeDue::Later {
@@ -539,17 +564,17 @@ impl WatchEngine {
             };
             // A pending wake holds only one id. Later news still belongs to
             // this running turn. Age and standing are checked at the hook.
-            for watch in watches.iter().filter(|w| w.wake && scope.matches(w, event)) {
+            for watch in watches.iter().filter(|w| w.wake && is_news(w)) {
                 bridge.offer_news(watch, event).await;
             }
             for watch in watches.iter().filter(|w| w.pending_since.is_none()) {
-                if (!watch.wake || due == WakeDue::Now) && scope.matches(watch, event) {
+                if (!watch.wake || due == WakeDue::Now) && is_news(watch) {
                     // A passive watch has no fire to check its grant: it is
                     // checked here, before tracking.
                     if !watch.wake && !self.passive_may_track(storage, watch).await {
                         continue;
                     }
-                    match storage.arm_control_watch(watch.id, event.id, &event.kind).await {
+                    match storage.arm_control_watch_with_origin(watch.id, event.id, &event.kind, origins.get(&event.id).copied()).await {
                         Ok(true) if watch.wake => {
                             self.try_fire(bridge, storage, watch.id).await;
                         }
@@ -593,13 +618,18 @@ impl WatchEngine {
             }
         };
         for watch in watches {
-            if watch.pending_since.is_some() {
+            if let Some(pending) = watch.pending_since {
                 if watch.wake {
                     self.try_fire(bridge, storage, watch.id).await;
-                } else {
-                    // Nothing to fire; a confirmed loss of the grant still
-                    // drops the passive watch.
-                    self.passive_may_track(storage, &watch).await;
+                } else if self.passive_may_track(storage, &watch).await {
+                    if let Ok(Some(event)) = storage.control_event_by_id(pending).await {
+                        let origins = attention_origins(storage, std::slice::from_ref(&event)).await;
+                        if acknowledged_echo(&watch, pending, &origins) {
+                            if let Err(e) = self.rearm_from_cursor(bridge, storage, watch.id).await {
+                                tracing::warn!(?e, watch = watch.id, "passive replay re-arm failed");
+                            }
+                        }
+                    }
                 }
             } else if let Err(e) = self.rearm_from_cursor(bridge, storage, watch.id).await {
                 tracing::warn!(?e, watch = watch.id, "re-arm failed");
@@ -634,12 +664,13 @@ impl WatchEngine {
                 return Ok(Some(watch));
             }
             let event = storage.control_event_by_id(pending).await?;
+            let origins = attention_origins(storage, event.as_slice()).await;
             let targets = event.as_ref().map(|row| [row.session_id.as_str()]);
             let scope = self.scope(storage, std::slice::from_ref(&watch), Some(targets.as_ref().map(|ids| ids.as_slice()).unwrap_or(&[]))).await?;
-            if !scope.project_default(&watch)
-                || event.as_ref().is_some_and(|event| scope.matches(&watch, event))
-                || !storage.disarm_control_watch(watch_id, pending).await?
-            {
+            let stale_scope = scope.project_default(&watch)
+                && !event.as_ref().is_some_and(|event| scope.matches(&watch, event));
+            let stale = stale_scope || acknowledged_echo(&watch, pending, &origins);
+            if !stale || !storage.disarm_control_watch(watch_id, pending).await? {
                 return Ok(Some(watch));
             }
         }
@@ -651,14 +682,16 @@ impl WatchEngine {
         let mut standing = None;
         loop {
             let page = storage.control_events_after(from, REARM_PAGE).await?;
+            let origins = attention_origins(storage, &page).await;
             if watch.wake && standing.is_none() && page.iter().any(|e| matches!(e.kind.as_str(), "decision_pending" | "gate_urgent" | "halt_declared")) {
                 standing = Some(Standing::read(storage, None).await);
             }
             let now = chrono::Utc::now();
             if let Some(first) = page.iter().find(|e| {
-                scope.matches(&watch, e) && standing.as_ref().is_none_or(|look| look.due(e, now) == WakeDue::Now)
+                scope.matches(&watch, e) && !acknowledged_echo(&watch, e.id, &origins)
+                    && standing.as_ref().is_none_or(|look| look.due(e, now) == WakeDue::Now)
             }) {
-                if storage.arm_control_watch(watch.id, first.id, &first.kind).await? && watch.wake {
+                if storage.arm_control_watch_with_origin(watch.id, first.id, &first.kind, origins.get(&first.id).copied()).await? && watch.wake {
                     self.try_fire_inner(bridge, storage, watch.id, false).await;
                 }
                 break;
@@ -688,16 +721,22 @@ impl WatchEngine {
         if claimed && (current.woke_for != Some(pending) || current.wake_delivered_at.is_some()) {
             return Admission::Defer("the watch changed under the wake");
         }
-        if claimed && current.targets.is_none() && current.condition.is_none() {
+        if claimed && current.condition.is_none() {
             let Ok(event) = storage.control_event_by_id(pending).await else {
                 return Admission::Defer("pending event read failed");
             };
-            let targets = event.as_ref().map(|row| [row.session_id.as_str()]);
-            let Ok(scope) = self.scope(storage, std::slice::from_ref(&current), Some(targets.as_ref().map(|ids| ids.as_slice()).unwrap_or(&[]))).await else {
-                return Admission::Defer("project watch scope unreadable");
-            };
-            if scope.project_default(&current) && !event.as_ref().is_some_and(|event| scope.matches(&current, event)) {
-                return Admission::Defer("pending event no longer belongs to the Driver's watch");
+            let origins = attention_origins(storage, event.as_slice()).await;
+            if acknowledged_echo(&current, pending, &origins) {
+                return Admission::Defer("the watch already acknowledged this attention");
+            }
+            if current.targets.is_none() {
+                let targets = event.as_ref().map(|row| [row.session_id.as_str()]);
+                let Ok(scope) = self.scope(storage, std::slice::from_ref(&current), Some(targets.as_ref().map(|ids| ids.as_slice()).unwrap_or(&[]))).await else {
+                    return Admission::Defer("project watch scope unreadable");
+                };
+                if scope.project_default(&current) && !event.as_ref().is_some_and(|event| scope.matches(&current, event)) {
+                    return Admission::Defer("pending event no longer belongs to the Driver's watch");
+                }
             }
         }
         let actor = match storage.controller_actor(&watch.session_id, &watch.slug).await {
@@ -762,6 +801,23 @@ impl WatchEngine {
         }
         let resuming = watch.woke_for == Some(pending);
         if resuming && watch.wake_delivered_at.is_some() {
+            if let Ok(Some(event)) = storage.control_event_by_id(pending).await {
+                let origins = attention_origins(storage, std::slice::from_ref(&event)).await;
+                if let Some(original) = origins.get(&pending).filter(|id| **id <= watch.cursor) {
+                    match storage.clear_delivered_attention_echo(watch.id, pending, *original).await {
+                        Ok(true) => {
+                            if rearm {
+                                if let Err(error) = Box::pin(self.rearm_from_cursor(bridge, storage, watch.id)).await {
+                                    tracing::warn!(%error, watch = watch.id, "re-arm after discarding a delivered replay failed");
+                                }
+                            }
+                            return FireOutcome::NothingPending;
+                        }
+                        Ok(false) => {}
+                        Err(_) => return FireOutcome::Deferred("clearing delivered replay failed"),
+                    }
+                }
+            }
             return FireOutcome::AlreadyFired;
         }
         if resuming {
@@ -806,7 +862,8 @@ impl WatchEngine {
                     Ok(scope) => scope,
                     Err(_) => return FireOutcome::Deferred("project watch scope unreadable"),
                 };
-                scope.matches(&watch, &event)
+                let origins = attention_origins(storage, std::slice::from_ref(&event)).await;
+                scope.matches(&watch, &event) && !acknowledged_echo(&watch, pending, &origins)
                     && Standing::read(storage, Some(&event)).await.due(&event, chrono::Utc::now()) == WakeDue::Now
             }
             Ok(None) => {
@@ -1031,7 +1088,8 @@ impl WatchEngine {
         let mut from = watch.cursor;
         loop {
             let Ok(page) = storage.control_events_after(from, REARM_PAGE).await else { break };
-            waiting += page.iter().filter(|e| scope.matches(watch, e)).count();
+            let origins = attention_origins(storage, &page).await;
+            waiting += page.iter().filter(|e| scope.matches(watch, e) && !acknowledged_echo(watch, e.id, &origins)).count();
             match page.last() {
                 Some(last) if page.len() == REARM_PAGE => from = last.id,
                 _ => break,
@@ -1651,6 +1709,97 @@ mod tests {
             options: vec!["yes".into(), "no".into()],
             approval: None,
         })
+    }
+
+    #[tokio::test]
+    async fn restart_relisted_attention_wakes_only_unacknowledged_watches() {
+        for kind in ["halt_declared", "decision_pending"] {
+            for acknowledged in [false, true] {
+                let mut r = rig().await;
+                let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+                let waking = r.bridge.control_watch_upsert(&r.storage, &actor, "waking", None, None, true)
+                    .await.unwrap();
+                let passive = r.bridge.control_watch_upsert(&r.storage, &actor, "passive", None, None, false)
+                    .await.unwrap();
+                let identity = if kind == "halt_declared" {
+                    r.storage.declare_session_halt_stamped("t", "eyes", "Waiting").await.unwrap().unwrap()
+                } else {
+                    park_decision(&r.storage, "t", "card").await;
+                    "card".into()
+                };
+                // The watch can acknowledge a row it read before the engine
+                // reached it; no pending claim is needed to move a cursor.
+                let first = r.storage.insert_control_event(&NewControlEvent {
+                    session_id: "t".into(), agent: Some("eyes".into()), kind: kind.into(),
+                    ref_id: Some(identity.clone()), ..Default::default()
+                }).await.unwrap();
+                if acknowledged {
+                    r.bridge.control_watch_ack(&r.storage, &actor, "waking", first).await.unwrap();
+                    r.bridge.control_watch_ack(&r.storage, &actor, "passive", first).await.unwrap();
+                }
+                r.storage.purge_control_events("2999-01-01", 25_000).await.unwrap();
+                assert!(r.storage.control_event_by_id(first).await.unwrap().is_none());
+                r.journal.start().await;
+                let echo = r.storage.control_events_after(first, 20).await.unwrap().into_iter()
+                    .find(|event| event.ref_id.as_deref() == Some(identity.as_str())).unwrap();
+                let wakes = pump(&r.bridge, "c", &mut r.rx).await;
+                let storage = &r.storage;
+                let pending = |watch_id| async move { storage.control_watch_by_id(watch_id).await.unwrap().unwrap().pending_since };
+                if acknowledged {
+                    assert!(wakes.is_empty(), "{kind} already acknowledged woke again");
+                    assert_eq!(pending(waking.id).await, None);
+                    assert_eq!(pending(passive.id).await, None);
+                    // Another sweep must preserve first, not promote the
+                    // relisted id and make it news on the following boot.
+                    r.storage.purge_control_events("2999-01-01", 25_000).await.unwrap();
+                    r.journal.start().await;
+                    assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty());
+                    assert_eq!(r.storage.control_watch_by_id(passive.id).await.unwrap().unwrap().pending_since, None);
+                } else {
+                    assert_eq!(wakes, [(r.hands, waking.id, echo.id)], "{kind} not acknowledged");
+                    assert_eq!(pending(waking.id).await, Some(echo.id));
+                    assert_eq!(pending(passive.id).await, Some(echo.id));
+                    r.bridge.retry_all_watches().await;
+                    assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty(), "the same pending wake repeated");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_echo_already_pending_is_cleared_before_new_attention_wakes() {
+        let mut r = rig().await;
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        let watch = r.bridge.control_watch_upsert(&r.storage, &actor, "waking", None, None, true).await.unwrap();
+        let identity = r.storage.declare_session_halt_stamped("t", "eyes", "Waiting").await.unwrap().unwrap();
+        let row = NewControlEvent {
+            session_id: "t".into(), agent: Some("eyes".into()), kind: "halt_declared".into(),
+            ref_id: Some(identity), ..Default::default()
+        };
+        let first = r.storage.insert_control_event(&row).await.unwrap();
+        r.bridge.control_watch_ack(&r.storage, &actor, "waking", first).await.unwrap();
+        r.storage.purge_control_events("2999-01-01", 25_000).await.unwrap();
+        let echo = r.storage.insert_control_event(&row).await.unwrap();
+        assert!(r.storage.arm_control_watch(watch.id, echo, "halt_declared").await.unwrap());
+        r.bridge.retry_all_watches().await;
+        assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty(), "a pending acknowledged echo woke the ring");
+        assert_eq!(r.storage.control_watch_by_id(watch.id).await.unwrap().unwrap().pending_since, None);
+        // Even an echo the preceding build already delivered cannot hold the
+        // pending slot open. Its real delivery receipt still stands.
+        assert!(r.storage.arm_control_watch(watch.id, echo, "halt_declared").await.unwrap());
+        assert!(r.storage.claim_control_watch_wake(watch.id, echo).await.unwrap());
+        assert!(r.storage.mark_control_watch_delivered(watch.id, echo).await.unwrap());
+        r.bridge.retry_all_watches().await;
+        let cleared = r.storage.control_watch_by_id(watch.id).await.unwrap().unwrap();
+        assert_eq!(cleared.pending_since, None);
+        assert!(cleared.wake_delivered_at.is_some());
+        let new_id = r.storage.declare_session_halt_stamped("t", "eyes", "A different stop").await.unwrap().unwrap();
+        r.journal.record(&SignalingEvent::AwaitingUser {
+            session_id: "t".into(), agent: "eyes".into(), reason: "A different stop".into(), halt_id: Some(new_id),
+        }).await;
+        let next = r.storage.control_watch_by_id(watch.id).await.unwrap().unwrap().pending_since.unwrap();
+        assert!(next > echo);
+        assert_eq!(pump(&r.bridge, "c", &mut r.rx).await, [(r.hands, watch.id, next)]);
     }
 
     #[tokio::test]
