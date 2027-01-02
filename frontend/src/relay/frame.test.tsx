@@ -780,6 +780,47 @@ describe("the way back to a list", () => {
     }
   });
 
+  it.each(["the open", "the done"])("is on Day where the user was in one of %s documents, its text read in place", async (which) => {
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return { top: this.tagName === "LI" ? 500 - (this.closest(".rl-scroll")?.scrollTop ?? 0) : 0, left: 0, width: 0, bottom: 0, height: 0 } as DOMRect;
+    });
+    try {
+      const done = which === "the done";
+      be.forYou = [forYouDoc(9, "s-1", "draft"), { ...forYouDoc(8, "s-1", "letter"), done: true }];
+      const name = done ? "letter" : "draft";
+      be.takenDocs = [{
+        id: 7, session_id: "s-1", audit_id: 1, slug: "note", source_slug: "lead", source_session: "s-drv", why: "sent",
+        at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(),
+      }];
+      const others = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation(async (cmd, args) => (cmd === "get_session" ? session("s-1", "its title", "working") : others(cmd, args)));
+      const router = renderRelay("/relay/day");
+      const pane = () => document.querySelector<HTMLElement>(".rl-scroll")!;
+      const row = () => screen.findByRole("button", { name: new RegExp(`^${name}`) });
+      await screen.findByRole("button", { name: /^draft/ });
+      fireEvent.click(await screen.findByRole("button", { name: /^Taken off/ }));
+      if (done) fireEvent.click(await screen.findByRole("button", { name: /^Done ·/ }));
+      fireEvent.click(await row());
+      await screen.findByText(`the whole of ${name}`);
+      pane().scrollTop = 1234;
+      fireEvent.scroll(pane());
+      fireEvent.click(screen.getByRole("link", { name: "its session's page" }));
+      const back = await screen.findByRole("link", { name: "Back to Day" });
+      expect(screen.queryByText(`the whole of ${name}`)).toBeNull();
+      fireEvent.click(back);
+      expect(where(router)).toBe("/relay/day");
+      // In the first drawing already: the place is put back over it.
+      expect(screen.getByText(`the whole of ${name}`)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Taken off/ })).toHaveAttribute("aria-expanded", "true");
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      expect(await row()).toHaveAttribute("aria-expanded", "true");
+      expect(pane().scrollTop).toBe(1234);
+      expect(calls("read_action_item")).toHaveLength(1);
+    } finally {
+      box.mockRestore();
+    }
+  });
+
   it("still has the older documents that were read, however long one of them was read", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {

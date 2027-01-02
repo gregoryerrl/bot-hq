@@ -160,6 +160,8 @@ export function useDocPages(done: boolean) {
     initialPageParam: null as ActionItemsCursor | null,
     queryFn: ({ pageParam }) => invoke<ActionItemsPageView>("list_action_items", { before: pageParam, done, limit: null }),
     getNextPageParam: (last) => last.next ?? undefined,
+    // The pages read stay, however long one of the documents is read elsewhere.
+    gcTime: Infinity,
   });
 }
 

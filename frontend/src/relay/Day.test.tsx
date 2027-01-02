@@ -7,6 +7,7 @@ import { Providers } from "../Providers";
 import { dayStart } from "./Day";
 import { journalTarget } from "./Journal";
 import RelayApp from "./RelayApp";
+import { forgetLists } from "./useKeptScroll";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -94,6 +95,7 @@ let projects: unknown[];
 let lost: string | null;
 
 beforeEach(() => {
+  forgetLists();
   trusted = false;
   taken = [];
   opened = [];

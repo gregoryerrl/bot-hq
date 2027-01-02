@@ -88,7 +88,7 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
   });
   const [taken, setTaken] = useState("");
   const mine = docsOf(place, w.docs.items ?? []);
-  const settled = docsOf(place, useSettlements());
+  const settled = docsOf(place, useSettlements(Infinity));
   const titleOf = (id: string) => w.desk.sessions.find((s) => s.id === id)?.title;
   const all = useInventory(project);
   const total = all.data?.pages[0]?.total ?? 0;

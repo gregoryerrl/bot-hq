@@ -15,9 +15,11 @@ import { useKept } from "../relay/useKeptScroll";
 const SETTLED = "list_settled_documents";
 
 /** One shared read, independent of the open and Done pages. A window left
- * open across an expiry loses the line too. The host checks expiry again. */
-export function useSettlements() {
-  const read = useTauriQuery<SettledDocument[]>(SETTLED, {}, { refetchOnWindowFocus: "always" });
+ * open across an expiry loses the line too. The host checks expiry again.
+ * `gcTime`: how long the read outlives the last page that shows it, where
+ * the way back to that page counts on it. */
+export function useSettlements(gcTime?: number) {
+  const read = useTauriQuery<SettledDocument[]>(SETTLED, {}, { refetchOnWindowFocus: "always", ...(gcTime !== undefined && { gcTime }) });
   const [, refresh] = useState(0);
   const now = Date.now();
   const rows = (read.data ?? []).filter((r) => Date.parse(r.expires_at) > now);

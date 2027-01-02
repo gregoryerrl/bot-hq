@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { TakenOff, useSettlements } from "../components/TakenOff";
 import { Link, useNavigate } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
@@ -11,6 +11,7 @@ import { JournalView, useJournal, type JournalSpan } from "./Journal";
 import { UNASSIGNED_LABEL } from "./places";
 import { ReadTrouble } from "./ProjectView";
 import { DAY_PATH, projectPath, relayCardPath } from "./shellSetting";
+import { useKept } from "./useKeptScroll";
 import { useDocPages, useOpenDocs } from "./useRelayData";
 import { isWhole, useWorkspace, type Workspace } from "./workspace";
 
@@ -122,20 +123,20 @@ function DayJournal({ titleOf }: { titleOf: (id: string) => string | undefined }
 }
 
 /** The FOR YOU documents: the open ones, and the done ones behind their count.
- *  `above`: what is drawn over them. */
+ *  What is open here stays so for the way back. `above`: what is drawn over them. */
 function ForYou({ above, titleOf }: { above: string; titleOf: (id: string) => string | undefined }) {
   const [layout, setLayout] = useState("");
-  const settled = useSettlements();
-  const [showDone, setShowDone] = useState(false);
-  const [doneCount, setDoneCount] = useState(0);
+  const settled = useSettlements(Infinity);
+  const [showDone, setShowDone] = useKept("day done", false);
   const open = useDocPages(false);
+  const doneCount = open.data?.pages[0]?.done_count ?? 0;
   const openRows = open.data?.pages.flatMap((p) => p.items.map((d) => d.id)) ?? [];
   return (
     <>
-      <TakenOff rows={settled} above={above} titleOf={titleOf} onLayout={setLayout} />
-      <ForYouList done={false} above={above + layout} onCount={setDoneCount} />
+      <TakenOff rows={settled} above={above} keep="day taken off" titleOf={titleOf} onLayout={setLayout} />
+      <ForYouList done={false} above={above + layout} />
       {doneCount > 0 && (
-        <button type="button" className="rl-soft" aria-expanded={showDone} onClick={() => setShowDone((s) => !s)}>
+        <button type="button" className="rl-soft" aria-expanded={showDone} onClick={() => setShowDone(!showDone)}>
           Done · {doneCount}
         </button>
       )}
@@ -149,12 +150,8 @@ function ForYou({ above, titleOf }: { above: string; titleOf: (id: string) => st
 /** The open or the done FOR YOU documents of the open sessions, last written
  *  first, a page at a time — two reads, so a page of done ones cannot hide an
  *  open one. */
-function ForYouList({ done, above, onCount }: { done: boolean; above: string; onCount?: (n: number) => void }) {
+function ForYouList({ done, above }: { done: boolean; above: string }) {
   const q = useDocPages(done);
-  const count = q.data?.pages[0]?.done_count;
-  useEffect(() => {
-    if (count !== undefined) onCount?.(count);
-  }, [count, onCount]);
   if (q.isPending) return <p className="rl-empty">Reading the documents…</p>;
   if (q.isError && !q.data)
     return (
@@ -166,7 +163,7 @@ function ForYouList({ done, above, onCount }: { done: boolean; above: string; on
   return (
     <>
       {!done && items.length === 0 && !q.hasNextPage && <p className="rl-empty">No open FOR YOU documents.</p>}
-      <DocRows items={items} done={done} above={above} />
+      <DocRows items={items} done={done} above={above} keep={done ? "day done read in place" : "day open read in place"} />
       {q.hasNextPage && (
         <button type="button" className="rl-soft" disabled={q.isFetchingNextPage} onClick={() => void q.fetchNextPage()}>
           {q.isFetchingNextPage ? "Reading…" : "Older documents"}

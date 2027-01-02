@@ -320,7 +320,7 @@ beforeEach(() => {
         if (be.forYouFail) throw { kind: "DbError", message: "unreadable" };
         if (a["before"]) await be.forYouNext;
         if (a["before"]) throw { kind: "DbError", message: "unreadable" };
-        return { items: be.forYou.filter((d) => !d.done), next: be.forYouMore ? { updated_at: "x", id: 1 } : null, open_count: 0, done_count: 0 };
+        return { items: be.forYou.filter((d) => !!d.done === !!a["done"]), next: be.forYouMore ? { updated_at: "x", id: 1 } : null, open_count: 0, done_count: be.forYou.filter((d) => d.done).length };
       case "read_action_item": {
         await be.docRead;
         const d = be.forYou.find((x) => x.id === a["id"]);
