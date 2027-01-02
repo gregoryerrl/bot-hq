@@ -7,6 +7,8 @@
 //! - the per-session live agent handles
 
 pub mod activity;
+mod atomic_work;
+pub use atomic_work::AtomicWork;
 pub mod build_info;
 mod broadcast;
 pub use broadcast::{post_system_notice, Authored};

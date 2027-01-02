@@ -1,7 +1,7 @@
 mod roster_boundary {
     use super::*;
     use crate::core::roster_boundary::RosterBoundary;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[tokio::test]
     async fn scoped_join_survives_the_hold_and_cannot_replace_new_input_after_retirement() {
@@ -216,11 +216,11 @@ mod roster_boundary {
         seats[0].expect(1).await;
         let mut waiter = reserve(&bridge);
         assert!(tokio::time::timeout(QUIET, &mut waiter).await.is_err());
-        atomic.store(true, Ordering::Release);
+        let atomic_hold = atomic.hold();
         finish(&tx, seats[0].id, 1).await;
         assert!(tokio::time::timeout(QUIET, &mut waiter).await.is_err());
         seats[1].quiet().await;
-        atomic.store(false, Ordering::Release);
+        drop(atomic_hold);
         let boundary = acquired(waiter).await;
         let holder: Option<i64> =
             sqlx::query_scalar("SELECT current_turn_participant_id FROM sessions WHERE id = 's1'")
@@ -466,8 +466,8 @@ mod roster_boundary {
 
     #[tokio::test]
     async fn cancelled_pending_waiter_replays_and_does_not_leave_a_hold() {
-        let (mut deps, storage, mut seats) = ring(&[("a", "active")]).await;
-        deps.in_atomic_tool = Arc::new(AtomicBool::new(true));
+        let (deps, storage, mut seats) = ring(&[("a", "active")]).await;
+        let _atomic_hold = deps.in_atomic_tool.hold();
         let (bridge, tx, task) = start(deps).await;
         let mut waiter = reserve(&bridge);
         assert!(tokio::time::timeout(QUIET, &mut waiter).await.is_err());

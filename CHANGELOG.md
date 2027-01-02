@@ -11,6 +11,10 @@ and in `docs/rebuild-archive/`.
 time to finish before the next row proceeds. Machine state shows retry and loss
 counts, including lock failures on Send and other channel writes that get one try.
 
+**Pause accounts for slow participant output.** If a slow write holds up a
+participant's output, Pause waits up to eight seconds for it to catch up. A
+commit or push that just started is less likely to be interrupted.
+
 **Project Drivers stay quiet across restarts.** Re-listed halts and decisions
 remain in the journal without waking a watch that already acknowledged the
 original. Classic Restart agents leaves unworked dormant Drivers down, and

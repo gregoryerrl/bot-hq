@@ -142,12 +142,10 @@ pub struct SessionHandle {
     /// dispatch paths in `AppState` (`cancelling` on cancel). Reads the same `awaiting` Arc above for the
     /// `AwaitingUser` state.
     pub activity: Arc<crate::core::ActivityTracker>,
-    /// Shared "HANDS is mid-atomic-tool" flag (interrupt redesign, Batch 3.1
-    /// Part 1) — read by `cancel_session_turn` to DEFER the kill until a
-    /// `git commit`/`git push`/migration finishes, so a cancel never leaves the
-    /// working tree half-written. Session-level (every pump holds the Arc; only
-    /// HANDS sets it).
-    pub in_atomic_tool: Arc<std::sync::atomic::AtomicBool>,
+    /// Counted interruption guard shared by every output pump in the session.
+    /// A running atomic command or a pump that may have one queued holds it
+    /// independently. Pause and the ring read the same guard.
+    pub in_atomic_tool: Arc<crate::core::AtomicWork>,
     /// Set by `broadcast` when a user message arrives, so an in-flight cancel
     /// escalation skips its SIGKILL (the user superseded the cancel). Reset by
     /// `cancel_session_turn`. Shared with `interrupt_then_escalate`.
@@ -972,10 +970,8 @@ async fn spawn_session_handle(
         .await;
     // (Who the commit gate watches was registered with the spawn roster above.)
 
-    // Shared "HANDS mid-atomic-tool" flag (interrupt redesign, Batch 3.1 Part
-    // 1) — lets a cancel defer the kill until a git commit/push/migration
-    // finishes. Session-level: every pump holds the Arc, only HANDS sets it.
-    let in_atomic_tool = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Each runtime and its slow output can independently defer interruption.
+    let in_atomic_tool = Arc::new(crate::core::AtomicWork::default());
     // A user message sent during a cancel's interrupt→SIGKILL escalation window
     // supersedes the cancel: `broadcast` sets this, and `interrupt_then_escalate`
     // skips its SIGKILL when set (the user's message + its own preempt-interrupt
@@ -4033,7 +4029,7 @@ pub(crate) async fn stub_session_for_tests(
             Arc::clone(bridge),
             vec!["hands".to_string()],
         ),
-        in_atomic_tool: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        in_atomic_tool: Arc::new(crate::core::AtomicWork::default()),
         cancel_superseded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         booting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         orienting: crate::core::sequencer::seed_orienting(false, []),
@@ -8000,7 +7996,7 @@ mod tests {
             .await;
 
         let deps = crate::core::sequencer::SequencerDeps {
-            in_atomic_tool: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            in_atomic_tool: Arc::new(crate::core::AtomicWork::default()),
             session_id: "s1".into(),
             storage: s.clone(),
             inputs: std::collections::HashMap::new(),

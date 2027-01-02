@@ -501,6 +501,12 @@ command bot-hq runs itself (`action_gate`) that is still in its interrupt
 grace. A recovery on the runtime's idle report ends that turn's commands,
 which stop within that grace whether or not a participant change follows.
 
+The session counts independent holds for active atomic tools and output pumps
+processing slow events. When one event has been in handling for 200 ms, that
+pump holds the interruption guard until it observes an empty queue after
+processing the queued events. A matching tool result releases only its own
+hold. Pause uses the existing eight-second cap on waiting for this guard.
+
 At a staged boundary the ring reserves delivery until the stage worker's
 outcome reaches its command queue. A watch wake during that handoff is withheld
 under the watch's existing claim and receipt rules. Its notice can travel on

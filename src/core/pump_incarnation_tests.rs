@@ -168,7 +168,7 @@ mod incarnation_fence {
                 control_tx,
                 kill_tx,
             );
-            let atomic = Arc::new(AtomicBool::new(false));
+            let atomic = Arc::new(crate::core::AtomicWork::default());
             let (ring_tx, mut ring_rx) = mpsc::channel(8);
             let cfg = PumpConfig {
                 participant_id: Some(pid),
@@ -202,9 +202,10 @@ mod incarnation_fence {
                 .await
                 .unwrap();
             wait_for_row(&storage, "old event barrier").await;
-            assert!(atomic.load(Ordering::Acquire));
+            assert!(atomic.pending());
             // This is the ACTUAL handle-to-pump join, not a separate test flag.
             handle.retire().await;
+            let replacement_atomic = atomic.hold();
             storage
                 .set_participant_claude_id("s1", pid, "replacement-resume-id")
                 .await
@@ -229,9 +230,11 @@ mod incarnation_fence {
                 "old cleanup cleared replacement busy: {case}"
             );
             assert!(
-                atomic.load(Ordering::Acquire),
-                "old cleanup cleared replacement atomic flag: {case}"
+                atomic.pending(),
+                "old cleanup cleared the replacement's atomic hold: {case}"
             );
+            drop(replacement_atomic);
+            assert!(!atomic.pending(), "the retired pump left a hold behind: {case}");
             assert_eq!(
                 storage
                     .participant_by_id(pid)

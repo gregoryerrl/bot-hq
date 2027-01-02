@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 pub(crate) struct LiveContext {
     pub activity: Arc<crate::core::ActivityTracker>,
     pub ipav: Arc<Mutex<IpavState>>,
-    pub atomic: Arc<std::sync::atomic::AtomicBool>,
+    pub atomic: Arc<crate::core::AtomicWork>,
     pub booting: Arc<std::sync::atomic::AtomicBool>,
     pub orienting: crate::core::sequencer::OrientingSet,
     pub watchdog: crate::core::watchdog::LiveWatchdogRoster,

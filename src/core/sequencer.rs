@@ -890,9 +890,9 @@ fn orienting_now(deps: &SequencerDeps) -> std::collections::HashSet<i64> {
 /// router in `3adfc68` — a rustdoc link to a deleted type, which resolves to
 /// nothing and reads as a live sibling.)
 pub struct SequencerDeps {
-    /// The SAME flag the pumps set for an atomic tool; time alone is never a
-    /// proof that a roster mutation can retire its process safely.
-    pub in_atomic_tool: Arc<std::sync::atomic::AtomicBool>,
+    /// The same guard Pause reads for active atomic tools and slow pumps.
+    /// A roster change cannot retire a runtime while the guard is held.
+    pub in_atomic_tool: Arc<crate::core::AtomicWork>,
     /// The session whose turn cycle this task runs. Every ring, cursor and
     /// consensus query is scoped by it.
     pub session_id: Arc<str>,
@@ -3211,7 +3211,7 @@ async fn poll_roster_boundary(deps: &SequencerDeps, state: &mut RingState) {
     }
     if boundary.granted || state.has_live_turn() || state.winding_down.is_some()
         || state.boot_hold || state.pause_releases_pending != 0 || !state.deferred.is_empty()
-        || deps.in_atomic_tool.load(Ordering::Acquire) {
+        || deps.in_atomic_tool.pending() {
         return;
     }
     let open = matches!(deps.storage.get_session(&deps.session_id).await,
@@ -6520,7 +6520,7 @@ mod tests {
             seats.push(Seat { id, rx });
         }
         let deps = SequencerDeps {
-            in_atomic_tool: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            in_atomic_tool: Arc::new(crate::core::AtomicWork::default()),
             session_id: "s1".into(),
             storage: storage.clone(),
             inputs,
@@ -15244,7 +15244,7 @@ mod tests {
         let before = storage.cursor_for(first).await.unwrap();
 
         let deps = SequencerDeps {
-            in_atomic_tool: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            in_atomic_tool: Arc::new(crate::core::AtomicWork::default()),
             session_id: session.as_str().into(),
             storage: storage.clone(),
             inputs,
@@ -15589,14 +15589,14 @@ mod tests {
         use crate::agents::{AgentEvent, incarnation::Incarnation, turn_status::RuntimeTurns};
         use crate::core::pump::{pump_agent, PumpConfig};
         use crate::core::roster_boundary::RosterBoundary;
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::AtomicU64;
 
         let (mut deps, storage, mut seats) = ring(&[("worker", "active")]).await;
         let session = deps.session_id.clone();
         let id = seats[0].id;
         let cell = Arc::new(AtomicU64::new(0));
         deps.epochs.insert(id, cell.clone());
-        let atomic = Arc::new(AtomicBool::new(false));
+        let atomic = Arc::new(crate::core::AtomicWork::default());
         deps.in_atomic_tool = atomic.clone();
         let bridge = SignalingBridge::new();
         bridge.set_storage(storage.clone()).await;
@@ -15622,7 +15622,7 @@ mod tests {
             input: serde_json::json!({"command": "git commit -m work"}),
         }).await.unwrap();
         tokio::time::timeout(DEADLINE, async {
-            while !atomic.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(5)).await; }
+            while !atomic.pending() { tokio::time::sleep(Duration::from_millis(5)).await; }
         }).await.expect("the commit is flagged atomic");
         // While the turn is live, the change waits.
         let mut change = tokio::spawn(RosterBoundary::acquire(tx.clone(), "add".into()));
@@ -15643,7 +15643,7 @@ mod tests {
             .expect("a participant change waited for another provider event")
             .unwrap()
             .unwrap();
-        assert!(!atomic.load(Ordering::Acquire), "the recovered turn's atomic flag is cleared");
+        assert!(!atomic.pending(), "the recovered turn's atomic flag is cleared");
         boundary.release().await.unwrap();
         task.abort();
         pump.abort();

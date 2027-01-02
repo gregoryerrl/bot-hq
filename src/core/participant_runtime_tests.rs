@@ -1359,10 +1359,11 @@ async fn driver_lifecycle_self_pause_and_close_are_audited_before_interrupt() {
             let sessions = f.state.sessions.lock().await;
             (sessions["s1"].activity.clone(), sessions["s1"].in_atomic_tool.clone())
         };
+        let atomic_hold = (!close).then(|| atomic.hold());
         if close {
             sqlx::query("UPDATE session_participants SET capabilities = '[\"read_channel\",\"control_bot_hq\"]' WHERE session_id = 's1'")
                 .execute(f.state.storage.pool()).await.unwrap();
-        } else { atomic.store(true, Ordering::Release); }
+        }
         let action = if close { "close" } else { "pause" };
         let result = driver_rpc(&f.state, serde_json::json!({"action":action,"session_id":"s1"})).await.unwrap();
         let outcome: (String, Option<String>) = sqlx::query_as("SELECT outcome, detail FROM application_control_audit WHERE id = ?")
@@ -1379,7 +1380,7 @@ async fn driver_lifecycle_self_pause_and_close_are_audited_before_interrupt() {
             assert!(outcome.1.unwrap().contains("runtime interruption follows"));
             assert!(activity.is_paused());
             for seat in &f.seats { assert!(!*seat.stopped.borrow(), "atomic grace must precede interruption"); }
-            atomic.store(false, Ordering::Release);
+            drop(atomic_hold);
             tokio::time::timeout(Duration::from_secs(4), async {
                 while f.state.storage.list_cancel_events(Some("s1")).await.unwrap().is_empty() { tokio::task::yield_now().await; }
             }).await.unwrap();

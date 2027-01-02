@@ -51,12 +51,12 @@ const PAUSE_EXIT_CONFIRMATION: std::time::Duration = std::time::Duration::from_s
 pub enum CancelOutcome {
     /// The session wasn't live (no-op). Nothing more to do.
     Done,
-    /// HANDS was mid an atomic op (git commit/push/migration); the cancel is
-    /// DEFERRED. The caller polls this flag lock-free until it clears (or a
+    /// An atomic command is active or a slow pump may have one queued. The
+    /// cancel is deferred. The caller polls the guard until it clears (or a
     /// timeout), THEN runs `interrupt_then_escalate` so the working tree isn't left
     /// half-written. `Cancelling` is already set, so the UI shows "Cancelling…"
     /// for the whole window.
-    Deferred(Arc<std::sync::atomic::AtomicBool>, PauseTicket),
+    Deferred(Arc<crate::core::AtomicWork>, PauseTicket),
     /// The common path: the caller spawns a detached task that runs
     /// `interrupt_then_escalate` — a `control_request` interrupt (abort the turn,
     /// keep the process: warm cache, no respawn) with a ~2s SIGKILL fallback.
@@ -105,13 +105,13 @@ pub const ATOMIC_OP_DEFERRAL_CAP: std::time::Duration = std::time::Duration::fro
 /// still running at the deadline. Pure enough to test with a flag a task
 /// clears; the wait used to be inlined in the Tauri command (round 11).
 pub async fn await_atomic_op_or_cap(
-    flag: &std::sync::atomic::AtomicBool,
+    flag: &crate::core::AtomicWork,
     cap: std::time::Duration,
 ) -> (u64, bool) {
     let started = tokio::time::Instant::now();
     let deadline = started + cap;
     let mut capped = false;
-    while flag.load(std::sync::atomic::Ordering::Acquire) {
+    while flag.pending() {
         if tokio::time::Instant::now() >= deadline {
             capped = true;
             break;
@@ -1330,11 +1330,11 @@ impl AppState {
             handle
                 .cancel_superseded
                 .store(false, Ordering::Release);
-            // HANDS mid an atomic op (git commit/push/migration)? Defer: hand the
-            // shared flag to the caller to poll, and do NOT kill yet.
+            // An atomic tool may be active, or still queued behind a slow
+            // event. Hand the guard to the caller without interrupting yet.
             let atomic = handle
                 .in_atomic_tool
-                .load(Ordering::Acquire)
+                .pending()
                 .then(|| Arc::clone(&handle.in_atomic_tool));
             (atomic, ticket)
         };
@@ -1346,7 +1346,7 @@ impl AppState {
         self.bridge.notify_ring_pause(session_id).await;
         match deferred {
             (Some(flag), ticket) => {
-                tracing::info!(session_id, "cancel: deferring interrupt — mid atomic tool");
+                tracing::info!(session_id, "cancel: deferring interrupt for atomic work or a slow pump");
                 Ok(CancelOutcome::Deferred(flag, ticket))
             }
             (None, ticket) => Ok(CancelOutcome::Interrupting(ticket)),
@@ -1485,8 +1485,7 @@ impl AppState {
                 });
             }
             CancelOutcome::Deferred(flag, ticket) => {
-                // An edit-capable participant is mid an atomic op. Poll the flag
-                // lock-free until it clears, THEN interrupt+escalate — with a
+                // Poll atomic work and pump backlog before interrupting, with a
                 // hard cap so a hung op still gets cancelled (the SIGKILL
                 // fallback reaps it). Detached, like the common path.
                 let this = Arc::clone(self);
@@ -1499,7 +1498,7 @@ impl AppState {
                     if capped {
                         tracing::warn!(
                             session_id = %sid,
-                            "cancel: atomic-op deferral hit the cap — interrupting now"
+                            "cancel: interruption deferral hit the cap — interrupting now"
                         );
                     }
                     // Recorded because this window is the leading candidate for
@@ -1978,7 +1977,7 @@ impl AppState {
             let mut sessions = self.sessions.lock().await;
             let Some(handle) = sessions.get(id) else { return Ok(false) };
             anyhow::ensure!(!handle.booting.load(Ordering::Acquire) && !handle.agents().any(|agent| handle.is_orienting(agent)) && !handle.activity.turn_in_flight()
-                && !handle.in_atomic_tool.load(Ordering::Acquire)
+                && !handle.in_atomic_tool.pending()
                 && handle.activity.current() != super::SessionActivity::Cancelling
                 && handle.change_run.as_ref().is_none_or(|run| run.is_done()),
                 "the project's Driver is working; rename it when the Driver is at rest");
@@ -4006,7 +4005,7 @@ impl AppState {
             }
             Arc::clone(&handle.in_atomic_tool)
         };
-        if atomic.load(Ordering::Acquire) {
+        if atomic.pending() {
             let (waited_ms, capped) = await_atomic_op_or_cap(&atomic, ATOMIC_OP_DEFERRAL_CAP).await;
             // **A cap is a reason NOT to stop it** (EYES a4821aeb). Pause may
             // cut an atomic operation after its cap because the user asked it
@@ -4018,7 +4017,7 @@ impl AppState {
                     session_id,
                     agent = agent_slug,
                     waited_ms,
-                    "stray turn: an atomic operation outlasted the cap; not stopping the turn"
+                    "stray turn: the interruption guard outlasted the cap"
                 );
                 return;
             }
@@ -4026,7 +4025,7 @@ impl AppState {
                 session_id,
                 agent = agent_slug,
                 waited_ms,
-                "stray turn: waited out an atomic operation before stopping it"
+                "stray turn: the interruption guard cleared"
             );
         }
         let holder = {
@@ -4113,9 +4112,9 @@ impl AppState {
             }
             (Arc::clone(&handle.in_atomic_tool), Arc::clone(&handle.activity))
         };
-        if atomic.load(Ordering::Acquire) {
+        if atomic.pending() {
             let (waited_ms, capped) = await_atomic_op_or_cap(&atomic, ATOMIC_OP_DEFERRAL_CAP).await;
-            tracing::info!(session_id, agent = agent_slug, waited_ms, capped, "paused stray turn: waited out an atomic operation");
+            tracing::info!(session_id, agent = agent_slug, waited_ms, capped, "paused stray turn: waited on the interruption guard");
         }
         // Stop it, or end it: `None` = nothing to do any more.
         let stop = |sessions: &mut HashMap<String, SessionHandle>, interrupt: bool| -> Option<bool> {
@@ -4218,7 +4217,10 @@ mod tests {
 
     /// An `AppState` with one stub session `s1` live in it, no subprocesses.
     async fn state_with_stub() -> (AppState, Storage, tempfile::TempDir) {
-        let storage = Storage::memory().await.unwrap();
+        state_with_stub_storage(Storage::memory().await.unwrap()).await
+    }
+
+    async fn state_with_stub_storage(storage: Storage) -> (AppState, Storage, tempfile::TempDir) {
         storage.create_session("s1", "t", None).await.unwrap();
         let bridge = SignalingBridge::new();
         bridge.set_storage(storage.clone()).await;
@@ -4235,6 +4237,139 @@ mod tests {
         let (handle, _stdin) = crate::core::session::stub_session_for_tests("s1", &bridge).await;
         state.sessions.lock().await.insert("s1".into(), handle);
         (state, storage, tmp)
+    }
+
+    async fn pump_for_pause(
+        state: &AppState,
+        storage: &Storage,
+    ) -> (tokio::sync::mpsc::Sender<crate::agents::AgentEvent>, tokio::task::JoinHandle<()>, Arc<crate::core::AtomicWork>) {
+        let (mut cfg, ipav, work) = {
+            let sessions = state.sessions.lock().await;
+            let handle = &sessions["s1"];
+            let agent = &handle.participants[0].handle;
+            let cfg = crate::core::pump::PumpConfig::new(
+                "s1", "hands", agent.interrupted_epoch(), agent.incarnation(),
+                Arc::new(crate::agents::turn_status::Recovered::default()),
+            );
+            (cfg, handle.ipav.clone(), handle.in_atomic_tool.clone())
+        };
+        cfg.in_atomic_tool = Some(work.clone());
+        let (events, receive) = tokio::sync::mpsc::channel(8);
+        let task = tokio::spawn(crate::core::pump::pump_agent(cfg, receive, storage.clone(), ipav));
+        (events, task, work)
+    }
+
+    #[tokio::test]
+    async fn pump_pause_without_write_contention_interrupts_immediately() {
+        use crate::agents::AgentEvent;
+
+        let (state, storage, _tmp) = state_with_stub().await;
+        let (events, pump, work) = pump_for_pause(&state, &storage).await;
+        events.send(AgentEvent::Text("normally progressing".into())).await.unwrap();
+        wait_for_pump_output(&storage).await;
+        wait_for_pump_guard(&work, false).await;
+        let outcome = state.cancel_session_turn("s1").await.unwrap();
+        assert!(matches!(outcome, CancelOutcome::Interrupting(_)));
+        assert!(!work.pending());
+        drop(events);
+        pump.await.unwrap();
+    }
+
+    async fn wait_for_pump_output(storage: &Storage) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while storage.latest_message_id("s1").await.unwrap() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.expect("the pump must have saved its first row");
+    }
+
+    async fn wait_for_pump_guard(work: &crate::core::AtomicWork, expected: bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while work.pending() != expected {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.expect("the pump must reach the expected interruption guard state");
+    }
+
+    async fn pause_while_atomic_tool_is_queued(earlier_tool: bool) {
+        use crate::agents::AgentEvent;
+        use std::time::Duration;
+
+        let db = tempfile::tempdir().unwrap();
+        let storage = Storage::open_waiting(&db.path().join("t.db"), Duration::from_millis(1200))
+            .await.unwrap().with_write_retry_window(Duration::from_secs(10));
+        let (state, storage, _tmp) = state_with_stub_storage(storage).await;
+        let (events, pump, work) = pump_for_pause(&state, &storage).await;
+        if earlier_tool {
+            events.send(AgentEvent::ToolUse {
+                id: "earlier".into(),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": "git commit"}),
+            }).await.unwrap();
+        } else {
+            events.send(AgentEvent::Text("pump is running".into())).await.unwrap();
+        }
+        wait_for_pump_output(&storage).await;
+        wait_for_pump_guard(&work, earlier_tool).await;
+
+        // The first attempt will reach a warm connection rather than wait for
+        // a new connection's pragmas. A separate connection holds the writer.
+        let first = storage.pool().acquire().await.unwrap();
+        let second = storage.pool().acquire().await.unwrap();
+        drop((first, second));
+        let writer = storage.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let blocked = if earlier_tool {
+            AgentEvent::ToolResult {
+                tool_use_id: "earlier".into(), content: "finished".into(), is_error: false,
+            }
+        } else {
+            AgentEvent::Text("waiting for the writer".into())
+        };
+        events.send(blocked).await.unwrap();
+        events.send(AgentEvent::ToolUse {
+            id: "queued".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "git push"}),
+        }).await.unwrap();
+
+        // Acquiring a connection for the blocked write is downstream of
+        // processing its ToolResult, which has already released A's guard.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while storage.pool().size() as usize - storage.pool().num_idle() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("the pump must reach its first write under the held lock");
+        let _ = tokio::time::timeout(Duration::from_millis(600), async {
+            while !work.pending() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await;
+        assert_eq!(storage.database_writes().writes_retried, 0);
+        let first_pause = state.cancel_session_turn("s1").await.unwrap();
+        storage.wait_for_write_retries(1).await;
+        let retry_pause = state.cancel_session_turn("s1").await.unwrap();
+
+        // The handler can be dropped with queued events and an open retry.
+        // A replacement must never inherit that backlog hold.
+        pump.abort();
+        assert!(pump.await.unwrap_err().is_cancelled());
+        assert!(!work.pending());
+        writer.rollback().await.unwrap();
+        assert_eq!(
+            (matches!(first_pause, CancelOutcome::Deferred(..)), matches!(retry_pause, CancelOutcome::Deferred(..))),
+            (true, true),
+            "Pause must defer on both the first write attempt and the retry with an atomic tool queued",
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_pause_write_contention_defers_with_an_atomic_tool_queued() {
+        pause_while_atomic_tool_is_queued(false).await;
+    }
+
+    #[tokio::test]
+    async fn pump_pause_write_contention_stays_deferred_after_an_earlier_tool_result() {
+        pause_while_atomic_tool_is_queued(true).await;
     }
 
     fn snapshot(tools_in_flight: i64, last_tool: Option<&str>) -> crate::storage::PressSnapshot {
@@ -5340,7 +5475,7 @@ mod tests {
                 activity.set_paused(false);
                 continue;
             }
-            atomic.store(true, Ordering::Release);
+            let atomic_hold = atomic.hold();
             state.cancel_and_escalate(&sid, "2026-12-15T11:00:00Z".into()).await.unwrap();
             activity.set_paused(false);
             if case == "newer" {
@@ -5348,7 +5483,7 @@ mod tests {
                 activity.set_cancelling(true);
                 activity.set_paused(true);
             }
-            atomic.store(false, Ordering::Release);
+            drop(atomic_hold);
             tokio::time::sleep(INTERRUPT_ESCALATION + std::time::Duration::from_millis(600)).await;
             assert!(crx.try_recv().is_err(), "{case}: the old worker interrupts nothing");
             assert!(krx.try_recv().is_err(), "{case}: and ends nothing");
@@ -5694,7 +5829,7 @@ mod tests {
             // Even an active but different incarnation must not target the
             // installed handle just because its slug and epoch match.
             state.halt_declared("s1", "hands", Some(old.clone()), true, false).await;
-            state.sessions.lock().await.get("s1").unwrap().in_atomic_tool.store(true, Ordering::Release);
+            let _atomic_hold = state.sessions.lock().await["s1"].in_atomic_tool.hold();
             tokio::time::timeout(std::time::Duration::from_millis(100), state.stray_turn("s1", "hands", 15, Some(old)))
                 .await.expect("a stale callback must not wait on the replacement's atomic tool");
             assert_eq!(stamp.load(Ordering::Acquire), crate::agents::NO_INTERRUPT_EPOCH);
@@ -5945,7 +6080,7 @@ mod tests {
             let sessions = state.sessions.lock().await;
             Arc::clone(&sessions.get("s1").unwrap().in_atomic_tool)
         };
-        atomic.store(true, Ordering::Release);
+        let atomic_hold = atomic.hold();
         let task = tokio::spawn({
             let state = Arc::clone(&state);
             async move { state.stray_turn("s1", "hands", 15, None).await }
@@ -5956,7 +6091,7 @@ mod tests {
             crate::agents::NO_INTERRUPT_EPOCH,
             "not while the atomic operation runs"
         );
-        atomic.store(false, Ordering::Release);
+        drop(atomic_hold);
         task.await.unwrap();
         assert_eq!(stamp.load(Ordering::Acquire), 15, "stopped once it finished");
     }
@@ -5972,13 +6107,13 @@ mod tests {
             let sessions = state.sessions.lock().await;
             Arc::clone(&sessions.get("s1").unwrap().in_atomic_tool)
         };
-        atomic.store(true, Ordering::Release);
+        let _atomic_hold = atomic.hold();
         // Virtual time for the wait only — the storage reads below run on the
         // real clock again.
         tokio::time::pause();
         state.stray_turn("s1", "hands", 15, None).await;
         tokio::time::resume();
-        assert!(atomic.load(Ordering::Acquire), "still mid-operation past the cap");
+        assert!(atomic.pending(), "still mid-operation past the cap");
         assert_eq!(stamp.load(Ordering::Acquire), crate::agents::NO_INTERRUPT_EPOCH);
         assert!(!said_stopped(&storage).await);
     }
@@ -7020,19 +7155,19 @@ mod tests {
     /// interrupt was late.
     #[tokio::test(start_paused = true)]
     async fn the_atomic_op_deferral_waits_for_the_flag_and_caps() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let flag = Arc::new(AtomicBool::new(true));
-        let clears = Arc::clone(&flag);
+        let flag = Arc::new(crate::core::AtomicWork::default());
+        let clears = flag.hold();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            clears.store(false, Ordering::Release);
+            drop(clears);
         });
         let (waited_ms, capped) =
             await_atomic_op_or_cap(&flag, std::time::Duration::from_secs(8)).await;
         assert!(!capped, "the op cleared before the cap");
         assert!((300..8000).contains(&waited_ms), "waited for the op, not the cap: {waited_ms}ms");
 
-        let stuck = AtomicBool::new(true);
+        let stuck = Arc::new(crate::core::AtomicWork::default());
+        let _stuck_hold = stuck.hold();
         let (waited_ms, capped) =
             await_atomic_op_or_cap(&stuck, std::time::Duration::from_millis(500)).await;
         assert!(capped, "a hung op is interrupted at the cap");

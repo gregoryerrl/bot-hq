@@ -11,11 +11,10 @@ use crate::core::ipav::{IpavPhase, IpavState};
 use crate::core::provider_limits::{instant, ProviderAccount};
 use crate::signaling::{FailingOn, SignalingBridge};
 use crate::storage::{MessageKind, Storage, WriteContentionLost};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-// Test-only since Batch 6 removed the buffered-window timer (the sole non-test
-// `Duration` user); the test sleeps below still need it.
 #[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, warn};
@@ -96,13 +95,10 @@ pub struct PumpConfig {
     /// ends with the hook never having asked means the gate is NOT armed —
     /// a setting the user or a managed policy holds — and the channel is told.
     pub prompt_gated: bool,
-    /// Shared "this agent is mid-atomic-tool" flag (interrupt redesign, Batch
-    /// 3.1 Part 1). The pump sets it on an atomic `ToolUse` (git commit/push/
-    /// migration) and clears it on the matching `ToolResult`/`TurnComplete`, so
-    /// `cancel_session_turn` can DEFER a kill until the op completes (no
-    /// half-written worktree). Shared session-level; only HANDS trips it. `None`
-    /// in tests / solo configs that don't drive cancel deferral.
-    pub in_atomic_tool: Option<Arc<AtomicBool>>,
+    /// Session-wide interruption guard. This pump holds it for each active
+    /// atomic command, and independently while a slow event can hide queued
+    /// commands. Normally advancing pumps add no backlog hold.
+    pub in_atomic_tool: Option<Arc<crate::core::AtomicWork>>,
     /// Per-agent liveness for the Batch 7 stall watchdog — the pump touches it on
     /// every event and tracks tools-in-flight. `None` in tests / solo configs
     /// that don't run the watchdog.
@@ -1516,9 +1512,62 @@ const LIMIT_NOTICE_DEDUPE: std::time::Duration = std::time::Duration::from_secs(
 /// done) and clears this agent's busy flag.
 pub async fn pump_agent(
     cfg: PumpConfig,
+    event_rx: mpsc::Receiver<AgentEvent>,
+    storage: Storage,
+    ipav_state: Arc<Mutex<IpavState>>,
+) {
+    let Some(work) = cfg.in_atomic_tool.clone() else {
+        run_pump(cfg, event_rx, storage, ipav_state, None).await;
+        return;
+    };
+    let (progress, observed) = tokio::sync::watch::channel(None);
+    // Both futures run on this task. No detached observer can outlive the
+    // pump or hold the session's deferral after its incarnation retires.
+    tokio::select! {
+        () = run_pump(cfg, event_rx, storage, ipav_state, Some(&progress)) => {}
+        () = protect_pump_backlog(work, observed) => {}
+    }
+}
+
+const SLOW_EVENT: Duration = Duration::from_millis(200);
+
+async fn protect_pump_backlog(
+    work: Arc<crate::core::AtomicWork>,
+    mut progress: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+) {
+    let mut backlog = None;
+    loop {
+        let started_at = *progress.borrow_and_update();
+        if started_at.is_none() {
+            backlog = None;
+        }
+        match (started_at, &backlog) {
+            (Some(at), None) => {
+                // Prefer a reported completion or a different event over an
+                // obsolete timer if both become ready together.
+                tokio::select! {
+                    biased;
+                    status = progress.changed() => if status.is_err() { return; },
+                    () = tokio::time::sleep_until(at + SLOW_EVENT) => {
+                        backlog = Some(work.hold());
+                    }
+                }
+            }
+            _ => {
+                if progress.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn run_pump(
+    cfg: PumpConfig,
     mut event_rx: mpsc::Receiver<AgentEvent>,
     storage: Storage,
     ipav_state: Arc<Mutex<IpavState>>,
+    progress: Option<&tokio::sync::watch::Sender<Option<tokio::time::Instant>>>,
 ) {
     // A replacement inherits the session/slug, never the retired process's
     // cached health. Publish startup once, without relying on a model event
@@ -1549,7 +1598,7 @@ pub async fn pump_agent(
     // push/migration), so a cancel can defer the kill until it completes. We
     // match the clearing ToolResult by id — claude-code can emit parallel tool
     // calls, so clearing on ANY result would race a still-running commit.
-    let mut atomic_tool_id: Option<String> = None;
+    let mut atomic_tools = std::collections::HashMap::new();
     // A1b (round 8): the tool_use_id of an in-flight `halt` /
     // `mark_awaiting_user` call. Its ID-matched, non-error ToolResult is the
     // moment the D35 self-interrupt fires (`HaltAcked` → `halt_declared`): the
@@ -1686,6 +1735,13 @@ pub async fn pump_agent(
     // (`AgentEvent::EndedTurnEpoch`); taken by that completion.
     let mut ended_turn: Option<u64> = None;
     loop {
+        if let Some(progress) = progress {
+            // The previous event has been processed, including its write
+            // receipt. Seeing an empty queue here retires the backlog hold.
+            if event_rx.is_empty() && progress.borrow().is_some() {
+                progress.send_replace(None);
+            }
+        }
         // A retirement wakes the pump on its own: a quiet stream may send no
         // further event, and turn-local state (an atomic tool's flag whose
         // result never came) would otherwise hold a participant change.
@@ -1693,6 +1749,9 @@ pub async fn pump_agent(
             event = event_rx.recv() => Some(event),
             () = cfg.recovered_epoch.retired() => None,
         };
+        if let Some(progress) = progress {
+            progress.send_replace(Some(tokio::time::Instant::now()));
+        }
         let Some(_incarnation_lease) = cfg.incarnation.enter().await else { return };
 
         // Only a retirement committed by the ring may discard turn-local
@@ -1721,9 +1780,7 @@ pub async fn pump_agent(
                 limit_from_notice = false;
                 halt_tool = None;
                 if let Some(liveness) = &cfg.liveness { liveness.reset_tools(); }
-                if atomic_tool_id.take().is_some() {
-                    if let Some(flag) = &cfg.in_atomic_tool { flag.store(false, Ordering::Release); }
-                }
+                atomic_tools.clear();
             }
         }
         // A wake carries no event: applying the retirement was its work.
@@ -2135,7 +2192,7 @@ pub async fn pump_agent(
                             | AgentEvent::Init { .. }
                     );
                     let paused = cfg.activity.as_ref().is_some_and(|a| a.is_paused());
-                    if still_running && !stray_stop_asked && atomic_tool_id.is_none() && !paused {
+                    if still_running && !stray_stop_asked && atomic_tools.is_empty() && !paused {
                         if let (Some(activity), Some(bridge)) = (&cfg.activity, &cfg.bridge) {
                             if let Some(holder) = activity.busy_other_than(&cfg.slug) {
                                 stray_stop_asked = true;
@@ -2433,10 +2490,9 @@ pub async fn pump_agent(
                 // Batch 3.1 Part 1: flag an atomic op (git commit/push/
                 // migration) so a cancel defers the kill until it completes.
                 // Shared session flag; only an editing participant trips it.
-                if let Some(flag) = cfg.in_atomic_tool.as_ref() {
+                if let Some(work) = cfg.in_atomic_tool.as_ref() {
                     if is_atomic_command(&name, &input) {
-                        flag.store(true, Ordering::Release);
-                        atomic_tool_id = Some(id.clone());
+                        atomic_tools.entry(id.clone()).or_insert_with(|| work.hold());
                     }
                 }
                 // A3a (adherence): catch the executor mutating before the Apply
@@ -2528,14 +2584,8 @@ pub async fn pump_agent(
                 if let Some(liveness) = &cfg.liveness {
                     liveness.tool_finished();
                 }
-                // Batch 3.1 Part 1: clear the atomic-op flag once THIS op's
-                // result returns (id-matched → parallel-call safe).
-                if atomic_tool_id.as_deref() == Some(tool_use_id.as_str()) {
-                    if let Some(flag) = cfg.in_atomic_tool.as_ref() {
-                        flag.store(false, Ordering::Release);
-                    }
-                    atomic_tool_id = None;
-                }
+                // Release only this call, even if its result is out of order.
+                atomic_tools.remove(&tool_use_id);
                 // A1b: the declarer's halt was acked in its own stream — now
                 // the residual generation can be interrupted (rc3 D35). Only a
                 // NON-error result: a halt that failed took no effect, and a
@@ -3439,18 +3489,8 @@ pub async fn pump_agent(
                 if let Some(liveness) = &cfg.liveness {
                     liveness.reset_tools();
                 }
-                // Batch 3.1 Part 1: safety-clear a stranded atomic-op flag at
-                // turn end (an atomic ToolUse with no matching ToolResult
-                // shouldn't happen, but never strand the flag → never wedge a
-                // future cancel). Guarded by our own id so this pump can't clear
-                // a flag it didn't set (a read-only participant's pump never
-                // holds an id).
-                if atomic_tool_id.is_some() {
-                    if let Some(flag) = cfg.in_atomic_tool.as_ref() {
-                        flag.store(false, Ordering::Release);
-                    }
-                    atomic_tool_id = None;
-                }
+                // Safety-release calls whose results never came.
+                atomic_tools.clear();
                 // A1b: same for a halt declaration whose result never came —
                 // it must not fire on the next turn's unrelated result.
                 halt_tool = None;
@@ -3542,14 +3582,7 @@ pub async fn pump_agent(
         activity.set_busy_slug(&cfg.slug, false);
         activity.set_background(&cfg.slug, None);
     }
-    // Batch 3.1 Part 1: crashed/stopped mid-atomic-tool → clear the flag so a
-    // pending deferred cancel can proceed (the agent's already dead) and a
-    // respawn isn't blocked. Guarded by our own id (a read-only pump never sets it).
-    if atomic_tool_id.is_some() {
-        if let Some(flag) = cfg.in_atomic_tool.as_ref() {
-            flag.store(false, Ordering::Release);
-        }
-    }
+    atomic_tools.clear();
     // B2: the event loop ended → the agent's supervisor returned (exhausted
     // retries / permanent error / process exit / intentional close). Flag it
     // dead so the UI dot goes red. On an intentional close the session is being
@@ -4410,7 +4443,7 @@ mod tests {
         let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
         cfg.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(2)));
         cfg.interrupted_epoch.store(1, Ordering::Release);
-        let atomic = Arc::new(AtomicBool::new(false));
+        let atomic = Arc::new(crate::core::AtomicWork::default());
         cfg.in_atomic_tool = Some(Arc::clone(&atomic));
         let (ev_tx, ev_rx) = mpsc::channel(8);
         let task = tokio::spawn(pump_agent(cfg, ev_rx, storage, state));
@@ -4419,17 +4452,17 @@ mod tests {
             input: serde_json::json!({"command": "git commit -m fixture"}),
         }).await.unwrap();
         for _ in 0..200 {
-            if atomic.load(Ordering::Acquire) { break; }
+            if atomic.pending() { break; }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(atomic.load(Ordering::Acquire), "the new turn opened before the old completion");
+        assert!(atomic.pending(), "the new turn opened before the old completion");
         let mut old_end = turn_end();
         if let AgentEvent::TurnComplete { stop_reason, .. } = &mut old_end {
             *stop_reason = Some("interrupted".into());
         }
         ev_tx.send(old_end).await.unwrap();
         assert_eq!(next_epoch(&mut ring_rx).await, 1);
-        assert!(atomic.load(Ordering::Acquire), "a stale completion cannot clear the new atomic tool");
+        assert!(atomic.pending(), "a stale completion cannot clear the new atomic tool");
         ev_tx.send(turn_end()).await.unwrap();
         assert_eq!(next_epoch(&mut ring_rx).await, 2);
         drop(ev_tx);
@@ -5248,7 +5281,7 @@ mod tests {
         let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
         let cell = Arc::new(std::sync::atomic::AtomicU64::new(15));
         cfg.turn_epoch = Some(Arc::clone(&cell));
-        let atomic = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let atomic = Arc::new(crate::core::AtomicWork::default());
         cfg.in_atomic_tool = Some(Arc::clone(&atomic));
         let bridge = SignalingBridge::new();
         bridge.set_storage(storage.clone()).await;
@@ -5291,12 +5324,12 @@ mod tests {
         // The barrier: the flag goes up only once the pump has processed the
         // tool call — with nobody else busy yet, so that event asked nothing.
         for _ in 0..200 {
-            if atomic.load(std::sync::atomic::Ordering::Acquire) {
+            if atomic.pending() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert!(atomic.load(std::sync::atomic::Ordering::Acquire), "the commit is in flight");
+        assert!(atomic.pending(), "the commit is in flight");
         // …and only now does another participant take the ring.
         activity.set_busy_slug("eyes", true);
         ev_tx.send(AgentEvent::Text("committing".into())).await.unwrap();
@@ -7912,7 +7945,7 @@ mod tests {
         // NOT clear it (parallel-call safety); the id-matching ToolResult clears.
         let (storage, state) = setup().await;
         let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(crate::core::AtomicWork::default());
         let cfg = PumpConfig {
             in_atomic_tool: Some(Arc::clone(&flag)),
             ..fast_cfg("hands")
@@ -7928,7 +7961,7 @@ mod tests {
             .await
             .unwrap();
         handled(&ev_tx).await;
-        assert!(flag.load(Ordering::Acquire), "atomic ToolUse sets the flag");
+        assert!(flag.pending(), "atomic ToolUse sets the flag");
 
         ev_tx
             .send(AgentEvent::ToolResult {
@@ -7940,7 +7973,7 @@ mod tests {
             .unwrap();
         handled(&ev_tx).await;
         assert!(
-            flag.load(Ordering::Acquire),
+            flag.pending(),
             "a non-matching ToolResult must NOT clear the flag"
         );
 
@@ -7954,7 +7987,7 @@ mod tests {
             .unwrap();
         handled(&ev_tx).await;
         assert!(
-            !flag.load(Ordering::Acquire),
+            !flag.pending(),
             "the id-matching ToolResult clears the flag"
         );
 
@@ -8142,7 +8175,7 @@ mod tests {
         // must not strand the flag — TurnComplete safety-clears it.
         let (storage, state) = setup().await;
         let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(crate::core::AtomicWork::default());
         let cfg = PumpConfig {
             in_atomic_tool: Some(Arc::clone(&flag)),
             ..fast_cfg("hands")
@@ -8158,7 +8191,7 @@ mod tests {
             .await
             .unwrap();
         handled(&ev_tx).await;
-        assert!(flag.load(Ordering::Acquire));
+        assert!(flag.pending());
 
         ev_tx
             .send(AgentEvent::TurnComplete {
@@ -8172,7 +8205,7 @@ mod tests {
             .unwrap();
         handled(&ev_tx).await;
         assert!(
-            !flag.load(Ordering::Acquire),
+            !flag.pending(),
             "TurnComplete safety-clears a stranded atomic flag"
         );
 
