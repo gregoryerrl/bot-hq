@@ -45,6 +45,10 @@ describe("how a project's Driver stands", () => {
     expect(says({}, { run: { ...RUN, failing: [{ on: "refused" }] } as SessionRuntime, working: true })).toEqual({
       words: "Refused by its provider", tone: "bad",
     });
+    // A Pause does not hide that it cannot go on.
+    expect(says({ state: "paused" }, { run: { ...RUN, failing: [{ on: "refused" }] } as SessionRuntime }).words).toBe(
+      "Paused, refused by its provider",
+    );
     expect(says({ halt: { ...HALT, wake_at: "2027-01-03T06:00:00Z" } }, { stuck: stuck("provider_limit") }).words).toMatch(
       /^At its provider's limit, wakes at /,
     );

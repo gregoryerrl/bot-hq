@@ -69,6 +69,19 @@ export function places(
   };
 }
 
+/**
+ * The places as they last stood, under what the registry says now: a project
+ * that was registered since is there, one that is gone is not, and a new Driver
+ * is the one that its project names. `bare` are the places of a first read.
+ */
+export const keptPlaces = (kept: Place[], bare: Place[]): Place[] =>
+  bare.map((now) => {
+    const was = kept.find((p) => p.project === now.project);
+    if (!was) return now;
+    const driver = was.driverId === now.driverId ? was.driver : null;
+    return { ...was, label: now.label, driverId: now.driverId, worked: now.worked, driver };
+  });
+
 function undriven(
   project: string | null,
   title: string,

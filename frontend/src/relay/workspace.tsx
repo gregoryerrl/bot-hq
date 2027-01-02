@@ -10,7 +10,7 @@ import { useNow } from "../hooks/useNow";
 import { isLocked, useActivityStore } from "../stores/activity";
 import type { Critical } from "./critical";
 import type { Member } from "./model";
-import { places, type Place } from "./places";
+import { keptPlaces, places, type Place } from "./places";
 import { ownerOf, useRegistry } from "./projectContract";
 import type { Undriven } from "./stations";
 import { useCritical, useDesk, useOpenItems, type Desk, type ItemsRead } from "./useRelayData";
@@ -54,6 +54,10 @@ export function useWorkspace(): Workspace {
 
 /** Whether everything a count rests on has answered. */
 export const isWhole = (w: Pick<Workspace, "missing" | "reading" | "stood">) => w.stood && !w.reading && w.missing.length === 0;
+
+/** Whether a Driver can be said to be well: also what stops one was read. */
+export const sawAll = (w: Pick<Workspace, "missing" | "reading" | "stood" | "critical">) =>
+  isWhole(w) && !w.critical.pending && w.critical.unread.length === 0;
 
 /** Draws `children` over one {@link Workspace}. */
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
@@ -104,13 +108,17 @@ function useReadWorkspace(): Workspace {
       projects: registry.projects, sessions: [], controllers: [], halts: [], needs: {}, cards: [], docs: [],
       paused: () => false, turn: () => ({}), items: [], now,
     });
+  const standing = () => {
+    if (!stands.current) return { ...bare(), rest: null };
+    return drawable ? stands.current : { ...stands.current, list: keptPlaces(stands.current.list, bare().list) };
+  };
   return {
     desk,
     critical,
     docs,
     registry,
     stood: stands.current !== null,
-    ...(stands.current ?? { ...bare(), rest: null }),
+    ...standing(),
     missing,
     reading,
     retry: () => void client.refetchQueries({ type: "active", predicate: (q) => q.state.status === "error" }),

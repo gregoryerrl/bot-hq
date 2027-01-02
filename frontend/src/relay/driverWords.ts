@@ -40,7 +40,8 @@ export function driverState(
     run: SessionRuntime | null | undefined;
     stuck: StuckDriverView | undefined;
     working: boolean;
-    /** Every read a count rests on has answered. */
+    /** Every read has answered: those a count rests on, and those that say
+     *  whether something stops a Driver (`sawAll`). */
     whole: boolean;
     now: number;
   },
@@ -51,8 +52,9 @@ export function driverState(
   if (!driver) return whole ? bad("Its Driver's session is not open") : plain("Not read");
   const halt = driver.halt;
   const wakes = halt?.wake_at && wakesLater(halt, now) ? `wakes at ${formatShort(halt.wake_at, now)}` : null;
-  if (driver.state === "paused") return plain("Paused");
-  if (run?.failing?.some((f) => f.on === "refused")) return bad("Refused by its provider");
+  const paused = driver.state === "paused";
+  if (run?.failing?.some((f) => f.on === "refused")) return bad(`${paused ? "Paused, refused" : "Refused"} by its provider`);
+  if (paused) return plain("Paused");
   if (stuck?.kind === "provider_limit") return bad(["At its provider's limit", wakes].filter(Boolean).join(", "));
   if (stuck?.kind === "dead" || (run && anyHealth(run, "dead"))) return bad("Stopped after errors");
   if (working) {

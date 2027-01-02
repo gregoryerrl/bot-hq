@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Card } from "./cards";
 import { workItems, type Member, type Move } from "./model";
-import { places } from "./places";
+import { keptPlaces, places } from "./places";
 import type { Registered } from "./projectContract";
 
 const now = Date.parse("2027-01-02T10:00:00Z");
@@ -56,5 +56,18 @@ describe("the places of projects", () => {
     expect(list.flatMap((p) => p.at.yours.cards)).toEqual([]);
     expect(rest).toBeNull();
     expect(unread.map((m) => m.id)).toEqual(["s-1"]);
+  });
+
+  it("follows the registry while the reads are under way: a new project, a new Driver, one that is gone", () => {
+    const { list: kept } = read([worker("s-1", "alpha")]);
+    const now = [{ ...projects[0], driverId: "d-a2", worked: false }, projects[1], { name: "delta", label: "Delta", driverId: "d-d", worked: false }];
+    const { list: bare } = read([], { projects: now, sessions: [], controllers: [] });
+    const list = keptPlaces(kept, bare);
+    expect(list.map((p) => [p.project, p.driverId, p.driver?.sessionId ?? null])).toEqual([
+      ["alpha", "d-a2", null],
+      ["beta", "d-b", "d-b"],
+      ["delta", "d-d", null],
+    ]);
+    expect(idsOf(list[0].at)).toEqual(["s-1"]);
   });
 });
