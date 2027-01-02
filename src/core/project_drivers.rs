@@ -284,15 +284,15 @@ mod tests {
         let started = Arc::new(std::sync::Mutex::new(Vec::new()));
         let inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        core.set_session_starter(Arc::new({
+        core.set_session_starter_with_intent(Arc::new({
             let started = Arc::clone(&started);
             let inputs = Arc::clone(&inputs);
             let bridge = Arc::clone(&core.bridge);
-            move |id| {
+            move |id, quiet| {
                 let tx = tx.clone();
                 let bridge = Arc::clone(&bridge);
                 let inputs = Arc::clone(&inputs);
-                started.lock().unwrap().push(id.clone());
+                started.lock().unwrap().push((id.clone(), quiet));
                 Box::pin(async move {
                     anyhow::ensure!(id != "broken", "fixture failure");
                     let (handle, input) = crate::core::session::stub_session_for_tests(&id, &bridge).await;
@@ -303,7 +303,10 @@ mod tests {
             }
         }));
         core.respawn_project_drivers().await;
-        assert_eq!(*started.lock().unwrap(), ["broken", "quiet", "staged"]);
+        let seen = started.lock().unwrap().clone();
+        assert_eq!(seen.iter().map(|(id, quiet)| (id.as_str(), *quiet)).collect::<Vec<_>>(), [
+            ("broken", true), ("quiet", true), ("staged", true),
+        ]);
         assert_eq!(storage.latest_message_id("quiet").await.unwrap(), 0);
         assert!(!core.sessions.lock().await["quiet"].activity.turn_in_flight());
         assert!(matches!(rx.try_recv(), Ok(crate::core::sequencer::SequencerCommand::MessageStaged)));
@@ -312,5 +315,7 @@ mod tests {
         let messages = storage.messages_for_session("staged", None).await.unwrap();
         assert!(messages.iter().any(|row| row.content == "queued earlier"));
         assert!(storage.staged_message("staged").await.unwrap().is_none());
+        core.ensure_session_started("cold").await.unwrap();
+        assert_eq!(started.lock().unwrap().last().map(|(id, quiet)| (id.as_str(), *quiet)), Some(("cold", false)));
     }
 }

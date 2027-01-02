@@ -1864,6 +1864,7 @@ mod tests {
             assert!(!scope.covers(&default, target), "scope included {target}");
         }
         assert!(scope.covers(&watch("c", Some(&["t"]), None), "t"));
+        assert!(scope.covers(&default, crate::storage::JOURNAL_SESSION));
         r.tracker.set_paused(false);
         r.bridge.retry_all_watches().await;
         assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty());

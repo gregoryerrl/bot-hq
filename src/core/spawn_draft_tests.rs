@@ -426,6 +426,26 @@ mod spawn_drafts {
         assert!(ordinary.announce && ordinary.restore_idle_nudges);
     }
 
+    #[test]
+    fn quiet_project_driver_startup_decisions_are_used_by_the_spawn_path() {
+        let state = include_str!("state.rs");
+        assert!(state.contains("self.signaling_addr, start_paused, quiet_driver_start).await"));
+        let source = include_str!("session.rs");
+        let wrapper = &source[source.find("pub async fn spawn_existing_session(").unwrap()
+            ..source.find("pub enum ProjectProvenance").unwrap()];
+        assert!(wrapper.contains("start_paused,\n        quiet_driver_start,"));
+        let spawn = &source[source.find("async fn spawn_session_handle(").unwrap()
+            ..source.find("struct StartupEffects").unwrap()];
+        for decision in [
+            "StartupEffects::for_start(quiet_driver_start)",
+            "startup.orients(",
+            "if startup.restore_idle_nudges",
+            "if startup.announce { SpawnPersistence::Immediate } else { SpawnPersistence::QuietImmediate }",
+        ] {
+            assert!(spawn.contains(decision), "the runtime must use the startup decision: {decision}");
+        }
+    }
+
     #[tokio::test]
     async fn quiet_project_driver_spawn_writes_metadata_without_posting_a_spawn_notice() {
         let storage = Storage::memory().await.unwrap();

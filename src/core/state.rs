@@ -472,7 +472,7 @@ pub struct AppState {
     spawn_gate: Mutex<()>,
     pub(crate) project_driver_gate: Mutex<()>,
     #[cfg(test)]
-    session_starter: std::sync::Mutex<Option<Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, Result<SessionHandle>> + Send + Sync>>>,
+    session_starter: std::sync::Mutex<Option<Arc<dyn Fn(String, bool) -> futures::future::BoxFuture<'static, Result<SessionHandle>> + Send + Sync>>>,
     /// Called with the runtime a release started, before its claim is
     /// checked: a test's replacement or newer Pause in that window (#234).
     #[cfg(test)]
@@ -818,7 +818,7 @@ impl AppState {
         {
             let starter = self.session_starter.lock().unwrap().clone();
             if let Some(starter) = starter {
-                let handle = starter(session_id.to_string()).await?;
+                let handle = starter(session_id.to_string(), quiet_driver_start).await?;
                 // The real spawn's seed, row and time included (#234).
                 crate::core::pause_record::seed_stored_pause(&self.storage, session_id, &handle.activity, start_paused).await;
                 return Ok(handle);
@@ -829,6 +829,11 @@ impl AppState {
 
     #[cfg(test)]
     pub(crate) fn set_session_starter(&self, starter: Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, Result<SessionHandle>> + Send + Sync>) {
+        self.set_session_starter_with_intent(Arc::new(move |id, _| starter(id)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_session_starter_with_intent(&self, starter: Arc<dyn Fn(String, bool) -> futures::future::BoxFuture<'static, Result<SessionHandle>> + Send + Sync>) {
         *self.session_starter.lock().unwrap() = Some(starter);
     }
 
