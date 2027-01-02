@@ -893,6 +893,16 @@ describe("ChatPane", () => {
     }
   });
 
+  // As a browser does, and jsdom does not: a place that is set is told as a scroll.
+  const tellsScrolls = () => {
+    const top = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+    return vi.spyOn(HTMLElement.prototype, "scrollTop", "set").mockImplementation(function (this: HTMLElement, y: number) {
+      if (top.get!.call(this) === y) return;
+      top.set!.call(this, y);
+      queueMicrotask(() => act(() => void this.dispatchEvent(new Event("scroll"))));
+    });
+  };
+
   it("opens again at the row that was read, also one older than its first page, and without a place at the end", async () => {
     const page = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i, `line ${from + i}`));
     vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
@@ -901,13 +911,7 @@ describe("ChatPane", () => {
       return Promise.resolve(before === undefined ? page(100, 400) : page(1, before - 1));
     });
     const full = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(50_000);
-    // As a browser does, and jsdom does not: a place that is set is told as a scroll.
-    const top = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
-    const told = vi.spyOn(HTMLElement.prototype, "scrollTop", "set").mockImplementation(function (this: HTMLElement, y: number) {
-      if (top.get!.call(this) === y) return;
-      top.set!.call(this, y);
-      queueMicrotask(() => act(() => void this.dispatchEvent(new Event("scroll"))));
-    });
+    const told = tellsScrolls();
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const draw = (place?: ReadingPlace) =>
       render(
@@ -958,6 +962,39 @@ describe("ChatPane", () => {
       await screen.findAllByText(/^line \d+$/);
       expect(pane(classic.container).scrollTop).toBe(50_000);
       expect(old.at).toEqual({ row: 40, offset: 10 });
+    } finally {
+      told.mockRestore();
+      full.mockRestore();
+    }
+  });
+
+  it("asks no further back than the row that was read, and shows the group that older calls made of it", async () => {
+    // Every page is full, for as long as anybody asks. Four calls stand over the
+    // first page's edge: one group, named by the first of them that is read.
+    const call = (id: number) => msg(id, JSON.stringify({ name: "Bash", input: { command: `step ${id}` }, tool_use_id: `t-${id}` }), "tool_use");
+    const row = (id: number) => (id >= 5098 && id <= 5101 ? call(id) : msg(id, `line ${id}`));
+    const page = (last: number) => Array.from({ length: 301 }, (_, i) => row(last - 300 + i));
+    const older = vi.fn((before: number) => page(before - 1));
+    vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd !== "get_session_messages") return defaultInvoke(cmd);
+      const before = (args as { beforeId?: number }).beforeId;
+      // A seek without an end of its own is stopped here.
+      if (before !== undefined && older.mock.calls.length > 5) return Promise.resolve([]);
+      return Promise.resolve(before === undefined ? page(5400) : older(before));
+    });
+    const full = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(50_000);
+    const told = tellsScrolls();
+    try {
+      // Left when the page began within the group.
+      const place: ReadingPlace = { at: { row: 5100, offset: 20, size: 60 }, open: new Set([5100]) };
+      renderPane({ place });
+      const group = await screen.findByRole("button", { name: /^4 tools/ });
+      await act(() => new Promise((done) => setTimeout(done, 50)));
+      expect(older).toHaveBeenCalledTimes(1);
+      const line = group.closest<HTMLElement>("[data-index]")!;
+      expect(group.closest(".overflow-y-auto")!.scrollTop).toBe(Number(/translateY\((.*)px\)/.exec(line.style.transform)![1]));
+      expect(group).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByRole("alert")).toBeNull();
     } finally {
       told.mockRestore();
       full.mockRestore();

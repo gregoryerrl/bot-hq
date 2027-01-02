@@ -65,7 +65,7 @@ function changeLine(m: AgentMessage, names: Record<string, string>): { line: str
  *  and what they had open: groups and notices by their row, raw texts by their
  *  call. */
 export interface ReadingPlace {
-  at: { row: number | string; offset: number; size?: number } | null;
+  at: { row: number; offset: number; size?: number } | null;
   open?: ReadonlySet<number>;
   raw?: Set<string>;
 }
@@ -292,14 +292,18 @@ export function ChatPane({
     if (place && top) place.at = { row: rowsNow.current[top.index].key, offset: el.scrollTop - top.start, size: top.size };
   };
   /** Puts the row read last back at the top edge, again as rows above it are
-   *  measured, until the user scrolls on. */
+   *  measured, until the user scrolls on. A group is named by its first call,
+   *  and older calls can have joined it since: where the rows reach past the one
+   *  that is sought and it is not there, the row it stands in now is shown from
+   *  its line on. */
   const putBack = () => {
     const el = scrollRef.current;
     const at = place?.at;
-    const index = at ? rows.findIndex((r) => r.key === at.row) : -1;
+    const next = at ? rows.findIndex((r) => r.key > at.row) : 0;
+    const index = next < 0 ? rows.length - 1 : next - 1;
     const item = virtualizer.measurementsCache[index];
     if (!el || !at || !item || el.closest("[hidden]")) return;
-    el.scrollTop = item.start + at.offset;
+    el.scrollTop = item.start + (rows[index].key === at.row ? at.offset : 0);
     pinnedTop.current = el.scrollTop;
   };
 
@@ -337,7 +341,7 @@ export function ChatPane({
   }, [totalSize, stuck, place, expandedIds, virtualizer]);
   // The row read last can be older than the page that opens the chat.
   const sought = place?.at?.row;
-  const missing = sought !== undefined && rows.length > 0 && !stuck && !rows.some((r) => r.key === sought);
+  const missing = sought !== undefined && rows.length > 0 && !stuck && rows[0].key > sought;
   useEffect(() => {
     if (missing && mayHaveOlder && !loadingOlder && !olderFailed) void loadOlder();
   }, [missing, mayHaveOlder, loadingOlder, olderFailed, loadOlder]);
