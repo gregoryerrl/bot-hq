@@ -155,6 +155,8 @@ const fresh = () => ({
   /** Those older ones, which only the longest read gives. */
   earlier: [] as unknown[],
   earlierFail: false,
+  /** The Driver's whole transcript, tools included. */
+  transcript: [] as unknown[],
   controllersFail: false,
   noProject: false,
   /** The sessions whose project is another than it began with, and those whose project cannot be read. */
@@ -287,7 +289,7 @@ beforeEach(() => {
       case "native_tasks":
         return { project: { project: "alpha" }, tasks: be.tasks };
       case "get_session_messages":
-        return [];
+        return a["beforeId"] ? [] : be.transcript;
       case "session_doc_list":
         return (a["sessionId"] === "s-drv" ? be.docs : be.workerDocs)
           .filter((d) => !/@\d+$/.test(d.slug))

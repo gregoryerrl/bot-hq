@@ -252,6 +252,26 @@ describe("the conversation with a project's Driver", () => {
     await waitFor(() => expect(view().queryByText("Waiting for a peer.")).toBeNull());
   });
 
+  it("has in Everything a burst of tools in one row, each call with its file, which opens over the page", async () => {
+    // The transcript draws what fits, and jsdom has no sizes.
+    const sizes = ["offsetWidth", "offsetHeight"].map((of) => vi.spyOn(HTMLElement.prototype, of as "offsetWidth", "get").mockReturnValue(600));
+    try {
+      const call = (id: number, name: string, input: unknown) => msg(id, "driver", "tool_use", JSON.stringify({ name, input, tool_use_id: `t-${id}` }));
+      be.transcript = [msg(1, "driver", "text", "I read the two."), call(2, "Read", { file_path: "/repo/src/one.rs" }), call(3, "Read", { file_path: "/repo/src/two.rs" }), call(4, "Bash", { command: "ls" })];
+      renderRelay();
+      await view().findByLabelText("Message this Driver");
+      fireEvent.click(view().getByRole("button", { name: "Everything" }));
+      const all = within(await view().findByRole("region", { name: "The whole transcript" }));
+      expect(all.queryByRole("button", { name: "View two.rs" })).toBeNull();
+      fireEvent.click(await all.findByRole("button", { name: /3 tools/ }));
+      fireEvent.click(await all.findByRole("button", { name: "View two.rs" }));
+      expect(await screen.findByRole("dialog")).toHaveTextContent("two.rs");
+      expect(view().getAllByRole("textbox", { name: "Message this Driver" })).toHaveLength(1);
+    } finally {
+      sizes.forEach((of) => of.mockRestore());
+    }
+  });
+
   it("keeps a draft per Driver across sections, projects and remounts, separate from the session composer", async () => {
     be.controllers.push({ session_id: "s-b", slugs: ["driver"], last: [] });
     be.projects = [project("alpha", "s-drv"), project("beta", "s-b")];

@@ -1,6 +1,6 @@
 import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { be, calls, counts, fire, forYouDoc, go, ready, renderRelay, view } from "./relayHarness";
+import { be, calls, counts, fire, forYouDoc, go, mockInvoke, ready, renderRelay, view } from "./relayHarness";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -24,6 +24,19 @@ describe("a project's documents", () => {
     fireEvent.click(await view().findByRole("button", { name: "Taken off · 1" }));
     expect(view().getByRole("button", { name: "Put it back: s-1-draft" })).toBeInTheDocument();
     expect(view().queryByText("s-b-draft")).toBeNull();
+  });
+
+  it("counts an open document beyond the first page of 200, and gives it its Done", async () => {
+    be.forYou = Array.from({ length: 201 }, (_, i) => forYouDoc(i + 1, "s-1", `draft-${i + 1}`));
+    const whole = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd !== "list_action_items") return whole(cmd, args);
+      const later = !!(args as { before: unknown }).before;
+      return { items: later ? be.forYou.slice(200) : be.forYou.slice(0, 200), next: later ? null : { updated_at: "x", id: 1 }, open_count: 201, done_count: 0 };
+    });
+    renderRelay("/relay/projects/alpha/documents");
+    await counts("Documents", 201);
+    expect(await view().findByRole("button", { name: "Done: draft-201" })).toBeInTheDocument();
   });
 
   it("says in Standing that more of them are being read, and when they could not be", async () => {

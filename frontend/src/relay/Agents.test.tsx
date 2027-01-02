@@ -272,6 +272,23 @@ describe("Agents", () => {
     expect(tasks.queryByText("an archived one")).not.toBeInTheDocument();
   });
 
+  it("keeps the rows of one issue and of one pull request together, and the two of one number apart", async () => {
+    const titles = ["PR 7 the first part", "sort the shelf", "#7 the report", "pull request #7 its tests", "fix #7 again"];
+    moreTasks = titles.map((title, i) => ({ id: 50 + i, number: 20 + i, title, status: "running", hold: false, archived_at: null, run: null }));
+    renderAgents();
+    const tasks = within(await main().findByRole("region", { name: "Tasks of alpha" }));
+    const rows = tasks.getAllByRole("link").filter((row) => /^Task 2\d/.test(row.textContent!));
+    expect(rows.map((row) => row.querySelector(".rl-atitle")!.textContent)).toEqual([
+      "PR 7 PR 7 the first part",
+      "PR 7 pull request #7 its tests",
+      " sort the shelf",
+      "#7 #7 the report",
+      "#7 fix #7 again",
+    ]);
+    // Each is still a row of its own, with its own way.
+    expect(new Set(rows.map((row) => row.getAttribute("href"))).size).toBe(5);
+  });
+
   it("shows finished tasks as a count, their rows once opened", async () => {
     renderAgents();
     const done = within(await main().findByRole("region", { name: "Done in alpha" }));
