@@ -3220,6 +3220,12 @@ mod tests {
         assert!(refused.contains("does not exist"), "{refused}");
         let reply = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"watch","request_id":"w1","wake":true})).await.unwrap());
         assert_eq!(reply["result"]["status"], "watching");
+        let default_note = reply["result"]["note"].as_str().expect("an initial watch describes its default kinds");
+        for kind in crate::storage::ATTENTION_KINDS.iter().copied()
+            .chain([crate::storage::ANSWERED_KIND, crate::storage::FOR_DRIVER_KIND])
+        {
+            assert!(default_note.contains(kind), "missing default watch kind {kind}");
+        }
         let watch = &reply["result"]["watch"];
         let start = watch["cursor"].as_i64().unwrap();
         assert!(start > 0, "starts at the journal's end: {watch}");
