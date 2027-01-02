@@ -114,11 +114,39 @@ export function useSilences(): Record<string, number> {
   return silentSince(health, since);
 }
 
+/** How soon the stuck Drivers are read again while the backend could not tell
+ *  of one of them (`unread`), and how often before the halts' rhythm goes on:
+ *  what stood in its way is over in a moment. */
+const UNSURE_MS = 3_000;
+const UNSURE_TRIES = 5;
+
+/** Which Drivers cannot go on by themselves, and why. */
+export function useStuckDrivers() {
+  const since = useRef<number | null>(null);
+  return useTauriQuery<StuckDriverView[]>("list_stuck_drivers", {}, {
+    refetchInterval: ({ state }) => {
+      if (!state.data?.some((d) => d.kind === "unread")) {
+        since.current = null;
+        return HALT_REFRESH_MS;
+      }
+      const answers = state.dataUpdateCount + state.errorUpdateCount;
+      since.current ??= answers;
+      return answers - since.current < UNSURE_TRIES ? UNSURE_MS : HALT_REFRESH_MS;
+    },
+  });
+}
+
+/** What is critical, and what of it gave no answer: a read, which can be about
+ *  any project, or the state of a Driver. */
+export interface CriticalRead extends Critical {
+  failed: boolean;
+  unsure: string[];
+}
+
 /** What is critical (`critical.ts`), and which of its reads gave no answer:
  *  while one did not, an empty list does not mean that nothing is. */
-export function useCritical(desk: Desk): Critical {
+export function useCritical(desk: Desk, stuck: ReturnType<typeof useStuckDrivers>): CriticalRead {
   const runtimes = useRuntimes();
-  const stuck = useTauriQuery<StuckDriverView[]>("list_stuck_drivers", {}, { refetchInterval: HALT_REFRESH_MS });
   const restart = useTauriQuery<RestartTroubleView | null>("get_restart_trouble", {}, { refetchInterval: HALT_REFRESH_MS });
   const now = useNow(30_000);
   const reads: [string, Q][] = [
@@ -143,6 +171,8 @@ export function useCritical(desk: Desk): Critical {
     rows: criticalRows(input),
     unread: [...reads.filter(([, r]) => r.isError).map(([name]) => name), ...unreadDrivers(input)],
     pending: reads.some(([, r]) => r.isPending),
+    failed: reads.some(([, r]) => r.isError),
+    unsure: input.stuck.filter((d) => d.kind === "unread").map((d) => d.session_id),
   };
 }
 

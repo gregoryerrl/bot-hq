@@ -1,7 +1,9 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { CriticalStrip } from "./CriticalStrip";
-import { be, fire, msg, renderRelay, tray, view } from "./relayHarness";
+import { be, calls, fire, msg, renderRelay, tray, view } from "./relayHarness";
+import { useStuckDrivers } from "./useRelayData";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -72,6 +74,38 @@ describe("what is critical", () => {
     expect(strip().getByRole("alert")).toHaveTextContent(
       "Could not be read: which Driver can go on. Something critical may be missing here.",
     );
+  });
+
+  it("asks again soon, and a few times, while the backend could not tell of a Driver", async () => {
+    vi.useFakeTimers();
+    try {
+      const unread = [{ session_id: "s-drv", kind: "unread", why: "unknown" }];
+      be.stuck = unread;
+      const client = new QueryClient();
+      const { unmount } = renderHook(useStuckDrivers, {
+        wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+      });
+      const after = async (seconds: number) => {
+        await act(() => vi.advanceTimersByTimeAsync(seconds * 1000));
+        return calls("list_stuck_drivers").length;
+      };
+      expect(await after(0.5)).toBe(1);
+      expect(await after(3)).toBe(2);
+      // Five times, then as often as ever.
+      expect(await after(12)).toBe(6);
+      expect(await after(28)).toBe(6);
+      expect(await after(2)).toBe(7);
+      // An answer ends it, and the next one that is none begins it anew.
+      be.stuck = [];
+      expect(await after(30)).toBe(8);
+      expect(await after(20)).toBe(8);
+      be.stuck = unread;
+      expect(await after(10)).toBe(9);
+      expect(await after(3)).toBe(10);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("counts no failing session as undriven while it cannot be read who directs it, and says so", async () => {

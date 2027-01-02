@@ -64,8 +64,10 @@ export type Show = "waiting" | "sessions" | Wait;
 export const showOf = (word: string | null): Show | null =>
   word === "waiting" || word === "sessions" ? word : (WAITS.find((k) => k === word) ?? null);
 
-export type Need = "critical" | "waiting" | "working" | "quiet";
-const NEEDS: Need[] = ["critical", "waiting", "working", "quiet"];
+/** `unknown`: nothing is known to wait there, and not everything that could say
+ *  so was read. */
+export type Need = "critical" | "waiting" | "working" | "unknown" | "quiet";
+const NEEDS: Need[] = ["critical", "waiting", "working", "unknown", "quiet"];
 
 /** A way from a card of the Desk to what it counts. */
 export interface DeskLink {
@@ -129,10 +131,11 @@ export interface DeskInput {
   owner: (sessionId: string) => string | null | undefined;
   working: (sessionId: string) => boolean;
   stateOf: (place: Place) => DriverState;
+  unsure: (project: string | null) => boolean;
 }
 
 /** A card for each registration, then one for what belongs to none. */
-export function deskCards({ list, rest, critical, owner, working, stateOf }: DeskInput): DeskCard[] {
+export function deskCards({ list, rest, critical, owner, working, stateOf, unsure }: DeskInput): DeskCard[] {
   const card = (
     project: string | null,
     label: string,
@@ -157,7 +160,7 @@ export function deskCards({ list, rest, critical, owner, working, stateOf }: Des
       project,
       label,
       state,
-      need: mine.length > 0 ? "critical" : waitParts(waits).length > 0 ? "waiting" : works ? "working" : "quiet",
+      need: mine.length > 0 ? "critical" : waitParts(waits).length > 0 ? "waiting" : works ? "working" : unsure(project) ? "unknown" : "quiet",
       critical: mine,
       waits,
       links: linksOf(project, at.yours),

@@ -25,13 +25,14 @@ const ownerOf = (members: Member[]) => (id: string) => {
   const m = members.find((x) => x.id === id);
   return m ? (m.project ?? null) : id.replace("d-", "");
 };
-const draw = (members: Member[], over: object = {}, critical: Partial<CriticalRow>[] = [], working: string[] = []) => {
+const draw = (members: Member[], over: object = {}, critical: Partial<CriticalRow>[] = [], working: string[] = [], unread: string[] = []) => {
   const at = placed(members, over);
   return deskCards({
     ...at,
     critical: critical as CriticalRow[],
     owner: ownerOf(members),
     working: (id) => working.includes(id),
+    unsure: (project) => unread.includes(project ?? ""),
     stateOf: (p) => ({ words: "At rest", tone: working.includes(p.driverId ?? "") ? "works" : "plain" }),
   });
 };
@@ -41,9 +42,14 @@ describe("the cards of the Desk", () => {
   it("stands each under its highest need, by name within it", () => {
     const members = [worker("s-1", "beta", "yours"), worker("s-2", "delta", "yours"), worker("s-3", "gamma")];
     const cards = draw(members, {}, [urgent("s-1"), urgent("s-3", false)], ["s-3"]);
-    expect(orderOf(cards)).toEqual([["critical", ["beta"]], ["waiting", ["delta"]], ["working", ["gamma"]], ["quiet", ["alpha"]]]);
-    expect(orderOf(draw([]))[3]).toEqual(["quiet", ["alpha", "beta", "delta", "gamma"]]);
+    expect(orderOf(cards)).toEqual([["critical", ["beta"]], ["waiting", ["delta"]], ["working", ["gamma"]], ["unknown", []], ["quiet", ["alpha"]]]);
+    expect(orderOf(draw([]))[4]).toEqual(["quiet", ["alpha", "beta", "delta", "gamma"]]);
     expect(orderOf(draw([], {}, [], ["d-beta"]))[2]).toEqual(["working", ["beta"]]);
+  });
+
+  it("calls a project quiet only where everything of it was read, and what is known to wait as it is", () => {
+    const cards = draw([worker("s-1", "beta", "yours")], {}, [], [], ["alpha", "beta"]);
+    expect(orderOf(cards)).toEqual([["critical", []], ["waiting", ["beta"]], ["working", []], ["unknown", ["alpha"]], ["quiet", ["delta", "gamma"]]]);
   });
 
   it("names a critical row of several sessions in each of their projects", () => {

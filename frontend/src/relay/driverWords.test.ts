@@ -17,7 +17,7 @@ const says = (driver: Partial<Station> | null, reads: Partial<Reads> = {}, { wor
       driver: driver && ({ state: "open", halt: null, haltWords: null, ...driver } as Station),
       worked,
     },
-    { run: RUN, stuck: undefined, working: false, whole: true, now: NOW, ...reads },
+    { run: RUN, stuck: undefined, working: false, whole: true, unsure: false, now: NOW, ...reads },
   );
 const stuck = (kind: StuckDriverView["kind"]) => ({ session_id: "d", kind, why: "" });
 
@@ -60,6 +60,16 @@ describe("how a project's Driver stands", () => {
     expect(says({ halt: { ...HALT, wake_at: "2027-01-02T13:00:00Z" }, haltWords: "halted" }).words).toMatch(/^Halted, wake set for /);
     expect(says({ halt: { ...HALT, at_rest: true, wake_at: "2027-01-02T13:00:00Z" }, resumesItself: true }).words).toMatch(/^At rest, wakes at /);
     expect(says({ halt: { ...HALT, wake_at: "2027-01-02T11:30:00Z" }, haltWords: "halted" }).words).toBe("Halted");
+  });
+
+  it("says that it is not fully read where a Driver gave no answer, and what is known before it", () => {
+    const unsure = { unsure: true };
+    expect(says({}, unsure)).toEqual({ words: "Not fully read", tone: "plain" });
+    expect(says({}, unsure, { worked: false }).words).toBe("Not fully read");
+    const halted = { halt: { ...HALT, wake_at: "2027-01-02T13:00:00Z" }, haltWords: "halted", resumesItself: true };
+    expect(says(halted, unsure).words).toMatch(/^Halted, wakes at .*, not fully read$/);
+    expect(says({ haltWords: "halted" }, unsure).words).toBe("Halted, not fully read");
+    expect(says({}, { ...unsure, working: true })).toEqual({ words: "Working, not fully read", tone: "works" });
   });
 
   it("tells a project without a Driver from one whose session is not open or not read", () => {

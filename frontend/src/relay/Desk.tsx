@@ -24,9 +24,11 @@ import {
 import { ReadTrouble } from "./ProjectView";
 import { projectPath, RELAY_BASE, relaySessionPath } from "./shellSetting";
 import { When } from "./When";
-import { sawAll, useWorkspace, type Workspace } from "./workspace";
+import { useWorkspace, type Workspace } from "./workspace";
 
-const NEED: Record<Need, string> = { critical: "Critical", waiting: "Waiting for you", working: "Working", quiet: "Quiet" };
+const NEED: Record<Need, string> = {
+  critical: "Critical", waiting: "Waiting for you", working: "Working", unknown: "Nothing known to wait", quiet: "Quiet",
+};
 
 const deskPath = (show: Show | null, name: string) => {
   const query = new URLSearchParams({ ...(show && { show }), ...(name && { name }) }).toString();
@@ -52,6 +54,10 @@ export function Desk() {
   const cards = deskCards({ ...w, critical: w.critical.rows });
   const cardOf = (id: string) => cards.find((c) => c.id === id);
   const { order, hold } = useHeldOrder(orderOf(cards.filter((c) => standsUnder(c, show, name))), `${show} ${name}`, (id) => !!cardOf(id));
+  // By its cards as they are now: an order that is held can keep one where it
+  // stood before it was read, or before it was not.
+  const headOf = (need: Need, ids: string[]) =>
+    NEED[need !== "unknown" && need !== "quiet" ? need : ids.some((id) => cardOf(id)?.need === "unknown") ? "unknown" : "quiet"];
   const list = useRef<HTMLDivElement>(null);
   const drawn = order.some(([, ids]) => ids.length > 0);
 
@@ -101,11 +107,11 @@ export function Desk() {
         {order.map(
           ([need, ids]) =>
             ids.length > 0 && (
-              <section key={need} aria-label={`Projects: ${headOf(need, w)}`}>
+              <section key={need} aria-label={`Projects: ${headOf(need, ids)}`}>
                 <h2 className="rl-sect">
-                  {headOf(need, w)} · {ids.length}
+                  {headOf(need, ids)} · {ids.length}
                 </h2>
-                <ul className={cn("rl-pcards", need === "quiet" && "rl-pquiet")}>
+                <ul className={cn("rl-pcards", (need === "unknown" || need === "quiet") && "rl-pquiet")}>
                   {ids.map((id) => (
                     <ProjectCard key={id} card={cardOf(id)!} sessions={show === "sessions"} />
                   ))}
@@ -138,9 +144,6 @@ export function Desk() {
     </div>
   );
 }
-
-/** A project is called quiet only when everything that could say otherwise was read. */
-const headOf = (need: Need, w: Workspace) => (need === "quiet" && !sawAll(w) ? "Nothing known to wait" : NEED[need]);
 
 /** What waits over every project, each part a filter of the projects. */
 function Waiting({ w, show, name }: { w: Workspace; show: Show | null; name: string }) {

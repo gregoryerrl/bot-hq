@@ -145,6 +145,44 @@ describe("the Desk", () => {
     expect(await waits().findByRole("link", { name: "2 cards" })).toBeInTheDocument();
   });
 
+  it("says of one Driver whose state gave no answer so on its own project's card, and on no other", async () => {
+    be.cardless = true;
+    be.projects = [project("alpha", "s-drv"), project("beta", "s-b"), project("gamma", "s-g", { driver_worked: false })];
+    be.created = [session("s-g", "gamma driver", "")];
+    be.stuck = [{ session_id: "s-drv", kind: "unread", why: "unknown: a restart's record is in use" }];
+    await desk();
+    expect(await screen.findByRole("heading", { name: "Nothing known to wait · 1" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Quiet · 2" })).toBeInTheDocument();
+    expect(screen.getByRole("article", { name: "alpha" })).toHaveTextContent(/^alphaNot fully read$/);
+    expect(screen.getByRole("article", { name: "beta" })).toHaveTextContent(/^betaAt rest$/);
+    expect(screen.getByRole("article", { name: "gamma" })).toHaveTextContent(/^gammaReady$/);
+    fireEvent.click(screen.getByRole("button", { name: "Not everything could be read" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not be read: whether “alpha driver” can go on.");
+    cleanup();
+
+    // A read that is about all of them stays a word of all of them.
+    be.stuck = [];
+    be.stuckFail = true;
+    renderRelay("/relay");
+    expect(await screen.findByRole("button", { name: "Not everything could be read" }, { timeout: 4000 })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Nothing known to wait · 3" })).toBeInTheDocument();
+    expect(screen.getAllByText("Not fully read")).toHaveLength(3);
+  });
+
+  it("heads the cards by what they are, also while the pointer keeps them where they stood", async () => {
+    be.cardless = true;
+    be.projects = [project("alpha", "s-drv"), project("beta", "s-b")];
+    be.stuck = [{ session_id: "s-drv", kind: "unread", why: "unknown" }];
+    await desk();
+    await screen.findByRole("heading", { name: "Nothing known to wait · 1" });
+    fireEvent.pointerEnter(document.querySelector(".rl-needs")!);
+    be.stuck = [];
+    expect(await screen.findAllByRole("heading", { name: "Quiet · 1" }, { timeout: 5000 })).toHaveLength(1);
+    await waitFor(() => expect(screen.getAllByRole("heading", { name: "Quiet · 1" })).toHaveLength(2), { timeout: 5000 });
+    fireEvent.pointerLeave(document.querySelector(".rl-needs")!);
+    expect(await screen.findByRole("heading", { name: "Quiet · 2" })).toBeInTheDocument();
+  }, 15_000);
+
   it("says that the projects could not be read rather than that there are none", async () => {
     be.projectsFail = true;
     renderRelay("/relay");

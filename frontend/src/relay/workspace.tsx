@@ -9,21 +9,19 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useNow } from "../hooks/useNow";
 import { isLocked, useActivityStore } from "../stores/activity";
 import { useTauriQuery } from "../hooks/useInvoke";
-import { HALT_REFRESH_MS } from "../hooks/useSessionHalts";
-import type { SessionProjectInfo, StuckDriverView } from "../lib/bindings";
+import type { SessionProjectInfo } from "../lib/bindings";
 import { runtimeFor } from "../stores/runtime";
-import type { Critical } from "./critical";
 import { driverState, type DriverState } from "./driverWords";
 import type { Member } from "./model";
 import { keptPlaces, places, stillOwned, type Place } from "./places";
 import { ownerOf, useRegistry } from "./projectContract";
 import type { Undriven } from "./stations";
-import { useCritical, useDesk, useOpenItems, useRuntimes, type Desk, type ItemsRead } from "./useRelayData";
+import { useCritical, useDesk, useOpenItems, useRuntimes, useStuckDrivers, type CriticalRead, type Desk, type ItemsRead } from "./useRelayData";
 import { noteHalts, useDriverWakes } from "./useDriverWakes";
 
 export interface Workspace {
   desk: Desk;
-  critical: Critical;
+  critical: CriticalRead;
   docs: ItemsRead;
   registry: ReturnType<typeof useRegistry>;
   /** What was read at least once, so that there are places to draw. */
@@ -45,6 +43,9 @@ export interface Workspace {
   working: (sessionId: string) => boolean;
   /** How a project's Driver stands, in a few words. */
   stateOf: (place: Place) => DriverState;
+  /** Whether something that could say that a project is not well gave no
+   *  answer: a read that is about all of them, or a Driver of its own. */
+  unsure: (project: string | null) => boolean;
   /** The project that owns a session: `null` is no registered one, `undefined`
    *  is not read. */
   owner: (sessionId: string) => string | null | undefined;
@@ -62,9 +63,10 @@ export function useWorkspace(): Workspace {
 /** Whether everything a count rests on has answered. */
 export const isWhole = (w: Pick<Workspace, "missing" | "reading" | "stood">) => w.stood && !w.reading && w.missing.length === 0;
 
-/** Whether a Driver can be said to be well: also what stops one was read. */
-export const sawAll = (w: Pick<Workspace, "missing" | "reading" | "stood" | "critical">) =>
-  isWhole(w) && !w.critical.pending && w.critical.unread.length === 0;
+/** Whether a Driver can be said to be well: also what stops one was read. What
+ *  gave no answer of one Driver alone is its own project's (`unsure`). */
+const sawAll = (w: Pick<Workspace, "missing" | "reading" | "stood" | "critical">) =>
+  isWhole(w) && !w.critical.pending && !w.critical.failed;
 
 /**
  * The project that owns a session, open or closed: a closed one is in no list
@@ -96,7 +98,8 @@ function useReadWorkspace(): Workspace {
   const client = useQueryClient();
   const registry = useRegistry();
   const desk = useDesk(registry.projects);
-  const critical = useCritical(desk);
+  const stuck = useStuckDrivers();
+  const critical = useCritical(desk, stuck);
   const docs = useOpenItems();
   const activity = useActivityStore((s) => s.bySession);
   const busy = useActivityStore((s) => s.busyBySession);
@@ -105,8 +108,6 @@ function useReadWorkspace(): Workspace {
   const wakes = useDriverWakes({ ...desk, now });
   const working = (id: string) => isLocked(activity[id], busy[id]);
   const runtimes = useRuntimes();
-  // The same read as the critical list's.
-  const stuck = useTauriQuery<StuckDriverView[]>("list_stuck_drivers", {}, { refetchInterval: HALT_REFRESH_MS }).data;
   useEffect(() => noteHalts(desk.halts), [desk.halts]);
 
   const reads = [["the projects", registry.read] as const, ...desk.allReads, ["the documents for you", docs] as const];
@@ -148,6 +149,8 @@ function useReadWorkspace(): Workspace {
     return { list: keptPlaces(list, bare().list, owner), rest: rest && stillOwned(rest, owner), unread };
   };
   const stood = stands.current !== null;
+  const whole = sawAll({ stood, reading, missing, critical });
+  const unreadAt = (project: string | null) => critical.unsure.some((id) => owner(id) === project);
   return {
     desk,
     critical,
@@ -163,12 +166,14 @@ function useReadWorkspace(): Workspace {
       const id = place.driverId ?? "";
       return driverState(place, {
         run: runtimeFor(runtimes, id),
-        stuck: stuck?.find((s) => s.session_id === id),
+        stuck: stuck.data?.find((s) => s.session_id === id),
         working: working(id),
-        whole: sawAll({ stood, reading, missing, critical }),
+        whole,
+        unsure: unreadAt(place.project),
         now,
       });
     },
+    unsure: (project) => !whole || unreadAt(project),
     owner,
     now,
   };

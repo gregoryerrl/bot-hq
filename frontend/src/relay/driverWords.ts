@@ -27,25 +27,30 @@ function howLong(ms: number): string {
   return min < 60 ? `${min} min` : `${Math.floor(min / 60)} h ${min % 60} min`;
 }
 
-export function driverState(
-  { driverId, driver, worked }: Pick<Place, "driverId" | "driver" | "worked">,
-  {
-    run,
-    stuck,
-    working,
-    whole,
-    now,
-  }: {
-    /** `null`: it does not run. `undefined`: that is not read. */
-    run: SessionRuntime | null | undefined;
-    stuck: StuckDriverView | undefined;
-    working: boolean;
-    /** Every read has answered: those a count rests on, and those that say
-     *  whether something stops a Driver (`sawAll`). */
-    whole: boolean;
-    now: number;
-  },
-): DriverState {
+interface Reads {
+  /** `null`: it does not run. `undefined`: that is not read. */
+  run: SessionRuntime | null | undefined;
+  stuck: StuckDriverView | undefined;
+  working: boolean;
+  /** Every read has answered: those a count rests on, and those that say
+   *  whether something stops a Driver (`sawAll`). */
+  whole: boolean;
+  /** Whether a Driver of this project can go on gave no answer. */
+  unsure: boolean;
+  now: number;
+}
+
+type Of = Pick<Place, "driverId" | "driver" | "worked">;
+
+const UNREAD = "Not fully read";
+
+/** What is known of it, and that it is not all where a Driver gave no answer. */
+export function driverState(of: Of, reads: Reads): DriverState {
+  const known = knownState(of, reads);
+  return reads.unsure && known.words !== UNREAD ? { ...known, words: `${known.words}, not fully read` } : known;
+}
+
+function knownState({ driverId, driver, worked }: Of, { run, stuck, working, whole, unsure, now }: Reads): DriverState {
   const plain = (words: string): DriverState => ({ words, tone: "plain" });
   const bad = (words: string): DriverState => ({ words, tone: "bad" });
   if (driverId === null) return bad("No Driver yet");
@@ -64,7 +69,7 @@ export function driverState(
   if (run?.failing?.length) return bad("Its turns fail");
   if (wakes) return plain(`${halt?.at_rest ? "At rest" : "Halted"}, ${wakes}`);
   if (driver.haltWords) return plain(driver.haltWords.charAt(0).toUpperCase() + driver.haltWords.slice(1));
-  if (!whole || run === undefined) return plain("Not fully read");
+  if (!whole || unsure || run === undefined) return plain(UNREAD);
   // What waits in its project is said by what counts it, not of the Driver.
   return plain(worked ? "At rest" : "Ready");
 }
