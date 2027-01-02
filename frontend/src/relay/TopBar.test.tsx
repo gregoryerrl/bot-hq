@@ -1,6 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { be, fire, forYouDoc, mockInvoke, renderRelay } from "./relayHarness";
+import { be, fire, forYouDoc, mockInvoke, renderRelay, session } from "./relayHarness";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -44,6 +44,16 @@ describe("the top bar", () => {
     renderRelay("/relay/day");
     expect(top().getByRole("link", { name: "Waiting for you: reading…" })).toBeInTheDocument();
     expect(await top().findByRole("link", { name: "Waiting for you: not fully read" }, { timeout: 4000 })).toBeInTheDocument();
+  });
+
+  it("never says nothing while the project of a new session is being read", async () => {
+    be.cardless = true;
+    renderRelay("/relay/day");
+    expect(await top().findByRole("link", { name: "Waiting for you: nothing" })).toBeInTheDocument();
+    be.created = [session("s-new", "just begun", "x")];
+    be.projectOfNew = new Promise(() => {});
+    act(() => fire("session:list_changed", {}));
+    expect(await top().findByRole("link", { name: "Waiting for you: reading…" })).toBeInTheDocument();
   });
 
   it("keeps the rest under More, which a page it opens, a step elsewhere and Escape close", async () => {

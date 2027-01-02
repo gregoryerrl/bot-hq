@@ -40,7 +40,7 @@ export function TopBar({
   const desk = pathname === RELAY_BASE;
   const waiting = desk && new URLSearchParams(search).get("show") === "waiting";
   const parts = waitParts(waitsOver(w, { cards: w.desk.cards, docs: w.docs.items ?? [] })).map(([kind, n]) => WAIT_WORDS[kind](n));
-  const unsure = w.missing.length > 0 ? "not fully read" : w.stood ? null : "reading…";
+  const unsure = w.missing.length > 0 ? "not fully read" : w.stood && !w.reading ? null : "reading…";
   const words = [...parts, ...(unsure ? [unsure] : [])].join(" · ");
   return (
     <header className="rl-top">
