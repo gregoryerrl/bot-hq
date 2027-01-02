@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { useTauriQuery } from "./useInvoke";
 
 /** The user's `/` promptcodes, for every box that expands them: the session
- *  composer (`useSessionComposer`) and the Driver radio's. */
+ *  composer (`useSessionComposer`) and Relay's message boxes. */
 export function usePromptcodes(): { code: string; prompt: string }[] {
   // ideas.md 2026-08-24: `/` promptcodes — user-configured code → prompt pairs
   // (Settings → Promptcodes, `app_settings` key "promptcodes"). Parsed

@@ -40,7 +40,7 @@ export function TakenOff({ rows, above, openDoc, titleOf, onLayout }: {
   const [expanded, setExpanded] = useState(false);
   const client = useQueryClient();
   // Observe the parent's shared read without issuing another. A failed
-  // refresh still has its previous rows, even when this station has none.
+  // refresh still has its previous rows, even when this project has none.
   const { isLoadingError } = useTauriQuery<SettledDocument[]>(SETTLED, {}, { enabled: false });
   const put = useMutation({
     mutationFn: (row: SettledDocument) => invoke("put_document_back", { id: row.id, auditId: row.audit_id }),

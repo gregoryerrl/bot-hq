@@ -92,7 +92,7 @@ function watchState(w: WatchView): string {
 }
 
 /**
- * The tuned Driver's watches (`list_session_watches`, the read `app_control
+ * The Driver's watches (`list_session_watches`, the read `app_control
  * watches` returns): one sentence each and where it stands, with the watch as
  * stored under "As stored" — an event watch's sessions and kinds, a condition
  * watch's condition verbatim, its deadline and checks. No event tells the

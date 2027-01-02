@@ -1210,7 +1210,7 @@ each staging has an id, so the same words staged again are another one.
 A failed delivery keeps the id unless it merges with a newer stage.
 A reading without an id is compared by its content)
 and never while
-the session's own composer keeps an unsent draft; over every page, what is
+the session's own composer keeps an unsent draft; on the Desk, over all projects, what is
 critical (`relay/critical.ts`, from the tray, `get_session_runtime` — a runtime
 that lives and is silent only after ten minutes of it, and turns that fail:
 one line for a refused account, one for several sessions that fail on the
@@ -1221,10 +1221,10 @@ act —,
 the user only in the process that restart launched), in one line that is always
 there, with its list over the page on a click;
 since slice 2 also its `driver-log` document, and a Control pane that
-pauses with `cancel_session_turn`, resumes with `resume_session` and closes
-with the classic Close's probe, confirmation and `close_session`, beside each
+pauses with `cancel_session_turn` and resumes with `resume_session`, beside each
 Driver participant's context meter and handoff document, and does the same for
-each session of the project, whose approved gates that wait for their window
+each session of the project, which it also closes with the classic Close's probe,
+confirmation and `close_session`, and whose approved gates that wait for their window
 (`list_scheduled_gates`) stand there with the classic Cancel), the sessions and agents of a
 project (every open session in one state — the user's move, runtime stopped, paused,
 busy, at rest where its ring stopped by itself (with or without a runtime), its

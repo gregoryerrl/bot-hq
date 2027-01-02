@@ -37,7 +37,7 @@ const yoursAt = (place: Station | Undriven, docs: ItemsRead) =>
   waitingAt(place.yours, docsCount(docs.items && place.yours.docs.length, docs.isError && !docs.items));
 const yoursWords = (place: Station | Undriven, docs: ItemsRead) => waitingWords(yoursAt(place, docs));
 
-/** The tuned Driver's record: its Pause and its halt, as stored. */
+/** The Driver's record: its Pause and its halt, as stored. */
 export function DriverRecord({ station, now }: { station: Station; now: number }) {
   const { labels } = useParticipantLabels(station.sessionId);
   const paused = station.state === "paused";
@@ -172,8 +172,8 @@ export function Moves({
       {line}
     </button>
   );
-  // Without a named project only what its Driver instructed stands under the
-  // station; its own cards and halt always do.
+  // Without a named project only what its Driver instructed stands here; its
+  // own cards and halt always do.
   const moves = typeof place.project === "string" || place.items.length > 0 ? MOVES : MOVES.slice(0, 1);
   const own = place.yours.docs;
   const unread = docs.isError && !docs.items;

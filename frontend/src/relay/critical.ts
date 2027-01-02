@@ -1,8 +1,7 @@
 /**
  * What is critical, as one list and one number: what stops work until the user
- * acts, said before everything else on every page. Pure,
- * over the backend's own records. One line per session, the first of these
- * that applies:
+ * acts, said before everything else on the Desk. Pure, over the backend's own
+ * records. One line per session, the first of these that applies:
  *
  * 1. an approval its session marked urgent;
  * 2. a participant's runtime that stopped after errors (the halt that says the

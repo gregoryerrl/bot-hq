@@ -56,7 +56,7 @@ export function DocBody({ read }: { read: ReturnType<typeof useSessionDocument> 
   );
 }
 
-/** The tuned Driver's log: its `driver-log` document, as it stands, opened
+/** The Driver's log: its `driver-log` document, as it stands, opened
  *  at its newest end — Drivers write newest last, and a log runs to megabytes.
  *  Only the opening is placed: a later refresh leaves the user's scroll be.
  *  How old it is stands over the pane, in view at either end. */
