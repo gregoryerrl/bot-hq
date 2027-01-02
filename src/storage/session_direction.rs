@@ -293,7 +293,7 @@ fn watch_directions_sql() -> String {
                   WHERE s.id NOT IN (SELECT id FROM controllers)
                     AND ((s.closed_at IS NULL AND s.archived = 0) OR NOT EXISTS (
                         SELECT 1 FROM session_participants p JOIN json_each(CASE WHEN json_valid(p.capabilities) THEN p.capabilities ELSE '[]' END) grant
-                        WHERE p.session_id = s.id AND grant.value = 'control_bot_hq'
+                        WHERE p.session_id = s.id AND p.enabled <> 0 AND grant.value = 'control_bot_hq'
                     ))
               ),
               latest AS (SELECT target, session, MAX(at) FROM ({}) WHERE session IS NOT NULL GROUP BY target)

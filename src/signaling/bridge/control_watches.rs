@@ -1917,6 +1917,40 @@ mod tests {
         assert!(r.storage.session_drivers_open().await.unwrap().iter().all(|row| row.session_id != "t"));
     }
 
+    #[tokio::test]
+    async fn project_driver_watch_keeps_closed_workers_with_a_disabled_controller_seat() {
+        let r = rig().await;
+        r.storage.upsert_project("alpha", "Alpha", None, None, None).await.unwrap();
+        r.storage.link_project_driver("alpha", "c").await.unwrap();
+        for id in ["retired-seat", "enabled-seat"] {
+            r.storage.create_session(id, id, None).await.unwrap();
+            r.storage.ensure_session_roster(id, 2).await.unwrap();
+            let message = sqlx::query(
+                "INSERT INTO messages (session_id, origin, kind, content, author, created_at)
+                 VALUES (?, 'system', 'system_notice', 'direction', 'user', '2026-01-01')",
+            ).bind(id).execute(r.storage.pool()).await.unwrap().last_insert_rowid();
+            sqlx::query(
+                "INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id)
+                 VALUES ('c', ?, ?, ?, 'digest', ?)",
+            ).bind(r.hands).bind(id).bind(id).bind(message).execute(r.storage.pool()).await.unwrap();
+        }
+        sqlx::query("UPDATE session_participants SET enabled = 0 WHERE session_id = 'retired-seat' AND slug = 'hands'")
+            .execute(r.storage.pool()).await.unwrap();
+        let default = watch("c", None, None);
+        let watches = std::slice::from_ref(&default);
+        let scope = WatchScope::read(&r.storage, watches, r.storage.controller_sessions_open().await.unwrap(), None).await.unwrap();
+        assert!(scope.covers(&default, "retired-seat"));
+        assert!(!scope.covers(&default, "enabled-seat"));
+        for (id, enabled) in [("retired-seat", false), ("enabled-seat", true)] {
+            r.storage.close_session(id, true).await.unwrap();
+            let seat = r.storage.participant_by_slug(id, "hands").await.unwrap().unwrap();
+            assert_eq!(seat.enabled, enabled);
+        }
+        let scope = WatchScope::read(&r.storage, watches, r.storage.controller_sessions_open().await.unwrap(), None).await.unwrap();
+        assert!(scope.covers(&default, "retired-seat"), "closing dropped a worker whose controller seat was disabled");
+        assert!(!scope.covers(&default, "enabled-seat"), "closing included an enabled controller");
+    }
+
     /// #132/#135: omitted targets means every matching non-controller
     /// session, including one created after this waking watch was registered.
     #[tokio::test]
