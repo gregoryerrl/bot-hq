@@ -56,5 +56,6 @@ pub mod tool_gate;
 pub mod tray;
 pub mod telemetry;
 pub mod updates;
+pub mod window_commands;
 
 pub use error::AppError;

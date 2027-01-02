@@ -22,7 +22,7 @@ pub fn typescript_config() -> specta_typescript::Typescript {
 
 use crate::tauri_cmd::{
     claude_config, cl, critical, day, docs, files, find, findings, meeting, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate, watches,
-    tray, updates,
+    tray, updates, window_commands,
 };
 use tauri_specta::{collect_commands, Builder};
 
@@ -263,6 +263,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         telemetry::set_telemetry_enabled,
         telemetry::set_telemetry_endpoint,
         telemetry::mark_telemetry_asked,
+        window_commands::report_window_command_error,
     ])
 }
 

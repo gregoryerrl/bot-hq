@@ -2436,6 +2436,13 @@ async markTelemetryAsked() : Promise<Result<TelemetryStatus, AppError>> {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * A failed invoke from the app window. Accept the command identifier only,
+ * so request arguments and error bodies never cross this diagnostic boundary.
+ */
+async reportWindowCommandError(command: string) : Promise<void> {
+    await TAURI_INVOKE("report_window_command_error", { command });
 }
 }
 

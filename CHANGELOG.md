@@ -7,6 +7,17 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Clean turns clear account limits without scanning the participant table.**
+When no mark matches, the check leaves the SQLite writer available. When a
+mark clears, its address is kept in the same transaction.
+
+**Pause releases a stale wait when output catches up.** A new event arriving
+after an empty queue no longer inherits the earlier event's wait.
+
+**Failed window commands are named in the app log.** The log records the
+command name, with repeated failures suppressed between warnings. A driver-log
+line discarded before commit also counts as a lost write in machine state.
+
 **Parallel database reads contend less.** The bundled SQLite build now uses
 separate page-cache groups for its connections. Machine state reports whether
 the linked library enables SQLite's memory-management option.

@@ -1,5 +1,5 @@
 /// <reference types="vitest/config" />
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, normalizePath, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { realpathSync, rmSync } from "fs";
 import { tmpdir } from "os";
@@ -41,8 +41,24 @@ const removeTestRunFolder: Plugin = {
   },
 };
 
+// App code and the generated command bindings import the same public SDK
+// entry. Observe that boundary without changing the native IPC bootstrap or
+// intercepting calls made internally by third-party Tauri plugins.
+const windowCommandErrors: Plugin = {
+  name: "window-command-errors",
+  enforce: "pre",
+  apply: (_config, { mode }) => mode !== "test",
+  resolveId(id, importer) {
+    if (id !== "@tauri-apps/api/core" || !importer) return;
+    const source = normalizePath(path.resolve(import.meta.dirname, "src")) + "/";
+    const wrapper = source + "lib/windowInvoke.ts";
+    const from = normalizePath(importer.split("?", 1)[0]);
+    if (from.startsWith(source) && from !== wrapper) return wrapper;
+  },
+};
+
 export default defineConfig({
-  plugins: [react(), removeTestRunFolder],
+  plugins: [react(), removeTestRunFolder, windowCommandErrors],
   // Tauri serves the bundled frontend from a non-root origin; absolute
   // asset URLs (`/assets/...`) fail with "Could not connect to the server"
   // in the production webview. Relative paths resolve correctly.
