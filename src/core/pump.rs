@@ -1535,9 +1535,16 @@ const SLOW_EVENT: Duration = Duration::from_millis(200);
 struct PumpProgress {
     started_at: Option<tokio::time::Instant>,
     slow_since_drain: bool,
+    drains: u64,
 }
 
 impl PumpProgress {
+    fn drain(&mut self) {
+        self.started_at = None;
+        self.slow_since_drain = false;
+        self.drains = self.drains.wrapping_add(1);
+    }
+
     fn start(&mut self, now: tokio::time::Instant) {
         // The pump can start another queued event before the observer is
         // polled. Carry the completed event's elapsed time across that start.
@@ -1551,12 +1558,20 @@ async fn protect_pump_backlog(
     mut progress: tokio::sync::watch::Receiver<PumpProgress>,
 ) {
     let mut backlog = None;
+    let mut seen_drains = 0;
     loop {
         let current = *progress.borrow_and_update();
-        if current.started_at.is_none() {
+        let drained = current.drains != seen_drains;
+        seen_drains = current.drains;
+        let slow = current.slow_since_drain || current.started_at.is_some_and(|at| at.elapsed() >= SLOW_EVENT);
+        if slow {
+            // A new slow event can already need the old hold when the
+            // observer wakes. Keep it continuously in that case.
+            if backlog.is_none() {
+                backlog = Some(work.hold());
+            }
+        } else if drained || current.started_at.is_none() {
             backlog = None;
-        } else if current.slow_since_drain && backlog.is_none() {
-            backlog = Some(work.hold());
         }
         match (current.started_at, &backlog) {
             (Some(at), None) => {
@@ -1756,7 +1771,7 @@ async fn run_pump(
             // The previous event has been processed, including its write
             // receipt. Seeing an empty queue here retires the backlog hold.
             if event_rx.is_empty() && progress.borrow().started_at.is_some() {
-                progress.send_replace(PumpProgress::default());
+                progress.send_modify(PumpProgress::drain);
             }
         }
         // A retirement wakes the pump on its own: a quiet stream may send no
@@ -3992,10 +4007,44 @@ mod tests {
             poll_once(monitor.as_mut()).await;
             assert!(work.pending(), "the slow event still protects queued events");
 
-            progress.send_replace(PumpProgress::default());
+            progress.send_modify(PumpProgress::drain);
             poll_once(monitor.as_mut()).await;
             assert!(!work.pending(), "observing an empty queue releases the hold");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missed_queue_drain_releases_the_old_backlog_hold() {
+        use std::future::{poll_fn, Future};
+        use std::pin::Pin;
+        use std::task::Poll;
+        use tokio::time::{advance, Instant};
+
+        async fn poll_once(mut monitor: Pin<&mut impl Future<Output = ()>>) {
+            poll_fn(|cx| {
+                assert!(monitor.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }).await;
+        }
+        let work = Arc::new(crate::core::AtomicWork::default());
+        let (progress, observed) = tokio::sync::watch::channel(PumpProgress::default());
+        let monitor = protect_pump_backlog(work.clone(), observed);
+        tokio::pin!(monitor);
+
+        progress.send_modify(|state| state.start(Instant::now()));
+        poll_once(monitor.as_mut()).await;
+        advance(SLOW_EVENT).await;
+        poll_once(monitor.as_mut()).await;
+        assert!(work.pending(), "the old slow event is protected");
+
+        progress.send_modify(PumpProgress::drain);
+        progress.send_modify(|state| state.start(Instant::now()));
+        poll_once(monitor.as_mut()).await;
+        assert!(!work.pending(), "the old hold must not follow a drain into a fresh, fast event");
+
+        advance(SLOW_EVENT).await;
+        poll_once(monitor.as_mut()).await;
+        assert!(work.pending(), "the fresh event can acquire its own hold");
     }
 
     /// The named turn owns the completion, even with the supervisor's

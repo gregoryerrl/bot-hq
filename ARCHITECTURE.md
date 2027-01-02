@@ -504,7 +504,8 @@ which stop within that grace whether or not a participant change follows.
 The session counts independent holds for active atomic tools and output pumps
 processing slow events. When one event has been in handling for 200 ms, that
 pump holds the interruption guard until it observes an empty queue after
-processing the queued events. A matching tool result releases only its own
+processing the queued events. The drain generation carries that observation
+across a fresh event even when the progress observer misses the empty update. A matching tool result releases only its own
 hold. Pause uses the existing eight-second cap on waiting for this guard.
 
 At a staged boundary the ring reserves delivery until the stage worker's
