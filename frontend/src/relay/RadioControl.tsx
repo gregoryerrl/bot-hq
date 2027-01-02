@@ -3,7 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { Fragment, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ContextMeter } from "../components/ContextMeter";
+import { MeetingDialog } from "../components/MeetingDialog";
 import { ScheduledRuns } from "../components/ScheduledRuns";
+import { SessionPolicyPanel } from "../app/SessionPolicyPanel";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { useSessionDocument, useSessionDocuments } from "../hooks/useSessionDocuments";
 import { HALT_REFRESH_MS } from "../hooks/useSessionHalts";
@@ -16,6 +18,7 @@ import { rowToTop } from "./inView";
 import { newestHaltFirst } from "./model";
 import { once } from "./once";
 import { newestPart, RelayMarkdown } from "./RelayMarkdown";
+import { Roster } from "./Roster";
 import { SessionControls } from "./SessionControls";
 import { relayDocPath, relaySessionPath } from "./shellSetting";
 import type { Station, Undriven } from "./stations";
@@ -90,8 +93,7 @@ export function RadioLog({ station }: { station: Station }) {
         {docs.isPending && <p className="rl-empty">Reading its documents…</p>}
         {log ? <DocBody read={read} /> : docs.isSuccess && (
           <p className="rl-empty">
-            This Driver keeps no <code>{DRIVER_LOG_SLUG}</code> document.{" "}
-            <Link to={sessionPath(station.sessionId)}>Open the session</Link>
+            This Driver keeps no <code>{DRIVER_LOG_SLUG}</code> document.
           </p>
         )}
       </div>
@@ -240,9 +242,10 @@ export function UndrivenControl({ place, above }: { place: Undriven; above: stri
 }
 
 /**
- * The tuned Driver's controls: Pause, Resume and Close (`SessionControls`,
- * the classic session's own commands, shared with Relay's session page); the
- * same for each session under it; each Driver participant's context meter (the
+ * A project's Driver's controls: Pause and Resume (`SessionControls`, the
+ * classic session's own commands; bot-hq keeps a Driver for each project, so
+ * there is no Close), who is in it, its meeting and its settings; Pause, Resume
+ * and Close of each session under it; each Driver participant's context meter (the
  * classic `ContextMeter`); and links to its handoff documents. No card is
  * answered here. `above`: what the radio draws above its panes.
  */
@@ -253,6 +256,8 @@ export function RadioControl({ station, above }: { station: Station; above: stri
   const docs = useSessionDocuments(sessionId);
   const drivers = participants.filter((p) => station.slugs.includes(p.slug));
   const handoffs = (docs.data ?? []).filter((d) => station.slugs.some((s) => d.slug === `handoff-${s}`));
+
+  const [open, setOpen] = useState<"meeting" | "settings" | null>(null);
 
   // A new reading can move Pause and the controls of every session below.
   const meter = useRef<HTMLElement>(null);
@@ -282,7 +287,21 @@ export function RadioControl({ station, above }: { station: Station; above: stri
       </section>
       {/* Keyed: a Close confirmation opened on one station must not carry
           over to the next station's session. */}
-      <SessionControls key={sessionId} sessionId={sessionId} noun="Driver session" title={station.title} beside={position} />
+      <SessionControls key={sessionId} sessionId={sessionId} noun="Driver session" title={station.title} beside={position} closes={false} />
+      <section className="rl-record" aria-label="Who is in it">
+        <h3>Who is in it</h3>
+        <div className="rl-sessnow">
+          <Roster sessionId={sessionId} meters={false} />
+        </div>
+        <div className="rl-controls">
+          <button type="button" className="rl-soft" onClick={() => setOpen("meeting")}>
+            Meeting
+          </button>
+          <button type="button" className="rl-soft" onClick={() => setOpen("settings")}>
+            Session settings
+          </button>
+        </div>
+      </section>
       <SessionsUnder place={station} own={sessionId} above={position} />
       <section className="rl-record" aria-label="Handoff">
         <h3>Handoff</h3>
@@ -299,9 +318,10 @@ export function RadioControl({ station, above }: { station: Station; above: stri
           </p>
         ))}
       </section>
-      <p className="rl-rfoot">
-        <Link to={sessionPath(sessionId)}>Open the whole session</Link>
-      </p>
+      <div key={`over ${sessionId}`} className="rl-skin rl-over">
+        <MeetingDialog sessionId={sessionId} open={open === "meeting"} onClose={() => setOpen(null)} />
+        <SessionPolicyPanel sessionId={sessionId} open={open === "settings"} onClose={() => setOpen(null)} />
+      </div>
     </div>
   );
 }

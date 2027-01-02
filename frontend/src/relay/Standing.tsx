@@ -1,5 +1,5 @@
 import { Fragment, useRef, useState, type ReactNode } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionPause } from "../lib/bindings";
 import { cn } from "../lib/cn";
@@ -14,11 +14,13 @@ import { MessageBox } from "./MessageBox";
 import { MOVE_LABEL, newestHaltFirst, refLabel, rowWords, sessionNumbers, type Member, type Move } from "./model";
 import { once } from "./once";
 import { waitingAt, wakesLater, type Station, type Undriven } from "./stations";
+import { relaySessionPath } from "./shellSetting";
 import { memberPath } from "./Tile";
 import { STATION_DOCS_MAX, type Desk, type StationDocsRead } from "./useRelayData";
 import { useStagedCards } from "./useStaged";
 import { RowReason, When } from "./When";
 import { WorkerDetail, type SessionMember } from "./WorkerDetail";
+import type { Workspace } from "./workspace";
 
 export const MOVES: Move[] = ["yours", "watching", "parked"];
 
@@ -268,7 +270,7 @@ export function Moves({
             <button type="button" className="rl-rcard rl-opens" onClick={once(onDocs)}>
               {docsWords(own.length)}
               <span>
-                Listed in Docs; the newest is {own[0].slug}.
+                Listed in Documents; the newest is {own[0].slug}.
                 {docs.cut && ` Only the ${STATION_DOCS_MAX} written last are looked through; Day lists every one.`}
               </span>
             </button>
@@ -316,6 +318,28 @@ export function Moves({
         </p>
       )}
     </div>
+  );
+}
+
+/** What this Driver directs in other projects: each stands, and is counted, in
+ *  its own, which is named here. */
+export function Elsewhere({ w, driver, project }: { w: Pick<Workspace, "desk" | "owner" | "registry">; driver: string; project: string | null }) {
+  const away = w.desk.sessions.flatMap((s) => {
+    const owner = w.owner(s.id);
+    return w.desk.driverOf[s.id] === driver && s.id !== driver && owner !== undefined && owner !== project ? [{ ...s, owner }] : [];
+  });
+  if (away.length === 0) return null;
+  const label = (owner: string | null) => w.registry.projects.find((p) => p.name === owner)?.label ?? projectName(owner);
+  return (
+    <section aria-label="Directed in other projects">
+      <h3 className="rl-sect">Directed in other projects</h3>
+      {away.map((s) => (
+        <Link key={s.id} className="rl-rcard rl-opens" to={relaySessionPath(s.id)}>
+          <small>In {label(s.owner)}</small>
+          {s.title}
+        </Link>
+      ))}
+    </section>
   );
 }
 

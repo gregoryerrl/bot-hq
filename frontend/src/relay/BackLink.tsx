@@ -1,7 +1,7 @@
 import { createContext, useContext } from "react";
 import { Link } from "react-router-dom";
 import { Icon } from "./Pixels";
-import { DAY_PATH, HOSTED_BASE, RELAY_BASE } from "./shellSetting";
+import { DAY_PATH, HOSTED_BASE, projectAt, RELAY_BASE } from "./shellSetting";
 
 /** A page the user can come from: where it is and what it is called. */
 export interface Origin {
@@ -28,6 +28,9 @@ export function originOf(pathname: string, search = ""): Origin | null {
   if (pathname === RELAY_BASE) return DESK;
   if (pathname === HOSTED_BASE) return { path: `${HOSTED_BASE}${search}`, label: "Sessions" };
   if (pathname === DAY_PATH) return { path: DAY_PATH, label: "Day" };
+  // A project's page with what was open in it, and its name: the way back.
+  const at = projectAt(pathname);
+  if (at) return { path: `${pathname}${search}`, label: at.project ?? "No project" };
   const page = PAGES.find(([path]) => pathname === path || pathname.startsWith(`${path}/`));
   return page ? { path: `${pathname}${search}`, label: page[1] } : null;
 }

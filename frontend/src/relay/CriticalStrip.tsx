@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { cn } from "../lib/cn";
 import { criticalHead, type Critical, type CriticalStep } from "./critical";
-import { relaySessionPath } from "./shellSetting";
+import { relayCardPath, relayChatPath, relaySessionPath } from "./shellSetting";
 
 const STEP_LABEL: Record<CriticalStep["kind"], string> = {
   card: "Open the card",
@@ -10,10 +10,15 @@ const STEP_LABEL: Record<CriticalStep["kind"], string> = {
   session: "Open the session",
 };
 
-/** A quiet status shares the radio's heading. A warning gets its own
- *  line. The expanded list overlays the stations. `onGo` tunes the radio
- *  to a card or a Driver. */
-export function CriticalStrip({ critical, onGo }: { critical: Critical; onGo: (step: CriticalStep) => void }) {
+const STEP_PATH: Record<CriticalStep["kind"], (id: string) => string> = {
+  card: (id) => relayCardPath(id),
+  driver: relayChatPath,
+  session: relaySessionPath,
+};
+
+/** What is critical, in one line; its list, each with the way to it, opens on
+ *  the user's click only. */
+export function CriticalStrip({ critical }: { critical: Critical }) {
   const { rows, unread } = critical;
   const [open, setOpen] = useState(false);
   const { words, first } = criticalHead(critical);
@@ -46,23 +51,10 @@ export function CriticalStrip({ critical, onGo }: { critical: Critical; onGo: (s
                   {r.title && <b>{r.title}: </b>}
                   {r.what}
                 </span>
-                {r.step?.kind === "session" ? (
-                  <Link to={relaySessionPath(r.step.id)} onClick={() => setOpen(false)}>
-                    {STEP_LABEL.session}
+                {r.step && (
+                  <Link to={STEP_PATH[r.step.kind](r.step.id)} onClick={() => setOpen(false)}>
+                    {STEP_LABEL[r.step.kind]}
                   </Link>
-                ) : (
-                  r.step && (
-                    <button
-                      type="button"
-                      className="rl-soft"
-                      onClick={() => {
-                        setOpen(false);
-                        onGo(r.step!);
-                      }}
-                    >
-                      {STEP_LABEL[r.step.kind]}
-                    </button>
-                  )
                 )}
               </li>
             ))}
@@ -75,20 +67,5 @@ export function CriticalStrip({ critical, onGo }: { critical: Critical; onGo: (s
         </div>
       )}
     </section>
-  );
-}
-
-/** The same line on the Desk; the list is the radio's. */
-export function CriticalLine({ critical }: { critical: Critical }) {
-  const { words, first } = criticalHead(critical);
-  return (
-    <p
-      className={cn("rl-critline", critical.rows.some((r) => r.counted) && "rl-counted")}
-      role="status"
-      title={[words, first].filter(Boolean).join(" — ")}
-    >
-      <b>{words}</b>
-      {first && ` — ${first}`}
-    </p>
   );
 }

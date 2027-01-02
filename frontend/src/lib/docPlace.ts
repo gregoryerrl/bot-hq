@@ -41,3 +41,7 @@ export function headingOf(place: DocPlace, headings: { text: string; down: numbe
 
 /** About how far down its document a part stands. */
 export const downOf = (place: DocPlace) => (place.parts > 0 ? place.part / place.parts : 0);
+
+/** The part of a document that was opened from Find in record, carried by the
+ *  navigation. */
+export const docPlaceIn = (state: unknown): DocPlace | null => (state as { docPlace?: DocPlace } | null)?.docPlace ?? null;

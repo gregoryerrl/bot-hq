@@ -8,12 +8,17 @@ import { createContext, useContext, useEffect, useRef, type ReactNode } from "re
 import { useQueryClient } from "@tanstack/react-query";
 import { useNow } from "../hooks/useNow";
 import { isLocked, useActivityStore } from "../stores/activity";
+import { useTauriQuery } from "../hooks/useInvoke";
+import { HALT_REFRESH_MS } from "../hooks/useSessionHalts";
+import type { StuckDriverView } from "../lib/bindings";
+import { runtimeFor } from "../stores/runtime";
 import type { Critical } from "./critical";
+import { driverState, type DriverState } from "./driverWords";
 import type { Member } from "./model";
 import { keptPlaces, places, type Place } from "./places";
 import { ownerOf, useRegistry } from "./projectContract";
 import type { Undriven } from "./stations";
-import { useCritical, useDesk, useOpenItems, type Desk, type ItemsRead } from "./useRelayData";
+import { useCritical, useDesk, useOpenItems, useRuntimes, type Desk, type ItemsRead } from "./useRelayData";
 import { noteHalts, useDriverWakes } from "./useStations";
 
 export interface Workspace {
@@ -38,6 +43,8 @@ export interface Workspace {
   /** Asks again for everything that failed. */
   retry: () => void;
   working: (sessionId: string) => boolean;
+  /** How a project's Driver stands, in a few words. */
+  stateOf: (place: Place) => DriverState;
   /** The project that owns a session: `null` is no registered one, `undefined`
    *  is not read. */
   owner: (sessionId: string) => string | null | undefined;
@@ -76,6 +83,9 @@ function useReadWorkspace(): Workspace {
   const now = useNow(30_000);
   const wakes = useDriverWakes({ ...desk, now });
   const working = (id: string) => isLocked(activity[id], busy[id]);
+  const runtimes = useRuntimes();
+  // The same read as the critical list's.
+  const stuck = useTauriQuery<StuckDriverView[]>("list_stuck_drivers", {}, { refetchInterval: HALT_REFRESH_MS }).data;
   useEffect(() => noteHalts(desk.halts), [desk.halts]);
 
   const reads = [["the projects", registry.read] as const, ...desk.allReads, ["the documents for you", docs] as const];
@@ -112,17 +122,28 @@ function useReadWorkspace(): Workspace {
     if (!stands.current) return { ...bare(), rest: null };
     return drawable ? stands.current : { ...stands.current, list: keptPlaces(stands.current.list, bare().list) };
   };
+  const stood = stands.current !== null;
   return {
     desk,
     critical,
     docs,
     registry,
-    stood: stands.current !== null,
+    stood,
     ...standing(),
     missing,
     reading,
     retry: () => void client.refetchQueries({ type: "active", predicate: (q) => q.state.status === "error" }),
     working,
+    stateOf: (place) => {
+      const id = place.driverId ?? "";
+      return driverState(place, {
+        run: runtimeFor(runtimes, id),
+        stuck: stuck?.find((s) => s.session_id === id),
+        working: working(id),
+        whole: sawAll({ stood, reading, missing, critical }),
+        now,
+      });
+    },
     owner: (id) => ownerOf(registry.projects, id, desk.projectOf[id]),
     now,
   };

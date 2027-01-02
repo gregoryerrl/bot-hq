@@ -1,0 +1,184 @@
+import { useInfiniteQuery } from "@tanstack/react-query";
+import { invoke } from "@tauri-apps/api/core";
+import { useState } from "react";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
+import { DocumentPane } from "../components/DocumentPane";
+import { TakenOff, useSettlements } from "../components/TakenOff";
+import type { Phase } from "../components/PhasePill";
+import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
+import type { ProjectDocumentRow, ProjectDocumentsCursor, ProjectDocumentsPage, SessionInfo } from "../lib/bindings";
+import { docPlaceIn } from "../lib/docPlace";
+import { PHASE_NAMES } from "../lib/phase";
+import { Fold } from "./Fold";
+import { DocRows } from "./ForYouDocs";
+import { Icon } from "./Pixels";
+import { projectDocPath, projectPath } from "./shellSetting";
+import { docsOf, type Station, type Undriven } from "./stations";
+import { useKeptScroll } from "./useKeptScroll";
+import { When } from "./When";
+import { isWhole, useWorkspace } from "./workspace";
+
+const PAGE = 100;
+
+/** Every document of a project, last written first, a page at a time. */
+const useInventory = (project: string | null) =>
+  useInfiniteQuery({
+    queryKey: ["list_project_documents", { project }],
+    initialPageParam: null as ProjectDocumentsCursor | null,
+    queryFn: ({ pageParam }) => invoke<ProjectDocumentsPage>("list_project_documents", { project, before: pageParam, limit: PAGE }),
+    getNextPageParam: (last) => last.next ?? undefined,
+    enabled: project !== null,
+  });
+
+/** The rows of each session, in the order of its newest. */
+export function bySession(rows: ProjectDocumentRow[]): ProjectDocumentRow[][] {
+  const of = new Map<string, ProjectDocumentRow[]>();
+  for (const r of rows) of.set(r.session_id, [...(of.get(r.session_id) ?? []), r]);
+  return [...of.values()];
+}
+
+/** What a document is for the user: nothing for one that never was. */
+const forUser = (r: ProjectDocumentRow) => (!r.for_you ? null : r.settled ? "For you, taken off" : r.done ? "For you, done" : "For you");
+
+function Rows({ project, rows }: { project: string | null; rows: ProjectDocumentRow[] }) {
+  return (
+    <ul className="rl-docrows">
+      {rows.map((r) => (
+        <li key={r.id}>
+          <Link className="rl-arow" data-rl-item to={projectDocPath(project, r.session_id, r.slug)}>
+            <span className="rl-atitle">{r.slug}</span>
+            <span className="rl-anote">
+              {[r.phase, forUser(r)].filter(Boolean).map((words) => `${words} · `)}
+              <When at={r.updated_at} />
+            </span>
+          </Link>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/**
+ * A project's documents: first what waits for the user, with its Done, then
+ * every document on record by the session that wrote it, closed and archived
+ * sessions and older versions too. Only names are read here; a document is read
+ * when it is opened.
+ */
+export function ProjectDocs({ project, place, above }: { project: string | null; place: Station | Undriven; above: string }) {
+  const w = useWorkspace();
+  const { key } = useLocation();
+  const [params, setParams] = useSearchParams();
+  const only = params.get("show") === "foryou";
+  const asked = Number(params.get("doc")) || null;
+  const scroll = useKeptScroll(projectPath(project, "documents", only ? { show: "foryou" } : {}));
+  const [taken, setTaken] = useState("");
+  const mine = docsOf(place, w.docs.items ?? []);
+  const settled = docsOf(place, useSettlements());
+  const titleOf = (id: string) => w.desk.sessions.find((s) => s.id === id)?.title;
+  const all = useInventory(project);
+  const total = all.data?.pages[0]?.total ?? 0;
+  const read = all.data?.pages.flatMap((p) => p.items) ?? [];
+  const rows = only ? read.filter((r) => r.for_you) : read;
+  return (
+    <>
+      <div className="rl-span rl-queuetabs" role="group" aria-label="Which documents">
+        <button type="button" aria-pressed={!only} onClick={() => setParams({}, { replace: true })}>
+          All{project !== null && all.data && ` · ${total}`}
+        </button>
+        <button type="button" aria-pressed={only} onClick={() => setParams({ show: "foryou" }, { replace: true })}>
+          For you
+        </button>
+      </div>
+      <div className="rl-rscroll" {...scroll}>
+        <div className="rl-stationdocs">
+          <TakenOff rows={settled} above={above} titleOf={titleOf} onLayout={setTaken} />
+          <h3 className="rl-sect">Waiting for you{w.docs.items && ` · ${mine.length}`}</h3>
+          {w.docs.isError && (
+            <p role="alert" className="rl-alert">
+              The documents for you could not all be read.
+            </p>
+          )}
+          {mine.length === 0 && (
+            <p className="rl-empty">{isWhole(w) ? "No open FOR YOU documents." : w.reading ? "Reading the documents…" : "Not fully read."}</p>
+          )}
+          <DocRows key={asked ? key : "list"} items={mine} done={false} undo opened={asked} above={above + taken} />
+          {project === null ? (
+            <p className="rl-note">A document that is not for you stands on its session&apos;s page: no list holds those of sessions without a project.</p>
+          ) : (
+            <>
+              <h3 className="rl-sect">{only ? "Every document for you" : "Every document"}</h3>
+              {all.isPending && <p className="rl-empty">Reading the list…</p>}
+              {all.isError && (
+                <p role="alert" className="rl-alert">
+                  The list could not be read{read.length > 0 && " to its end"}: {errorMessage(all.error)}{" "}
+                  <button type="button" className="rl-soft" onClick={() => void (read.length > 0 ? all.fetchNextPage() : all.refetch())}>
+                    Try again
+                  </button>
+                </p>
+              )}
+              {all.data && rows.length === 0 && !all.hasNextPage && <p className="rl-empty">None.</p>}
+              {bySession(rows).map((of) => {
+                const old = of.filter((r) => r.archived_version);
+                const live = of.filter((r) => !r.archived_version);
+                const [{ session_id, session_title, session_closed, session_archived }] = of;
+                return (
+                  <section key={session_id} className="rl-docgroup" aria-label={`Documents of ${session_title}`}>
+                    <h4>
+                      {session_title || "Untitled session"}
+                      {session_closed && <span className="rl-achip">Closed</span>}
+                      {session_archived && <span className="rl-achip">Archived</span>}
+                    </h4>
+                    <Rows project={project} rows={live} />
+                    {old.length > 0 && (
+                      <Fold name="History" holds={`${old.length} older version${old.length === 1 ? "" : "s"}`} label={`Older versions in ${session_title}`}>
+                        <Rows project={project} rows={old} />
+                      </Fold>
+                    )}
+                  </section>
+                );
+              })}
+              {all.hasNextPage && (
+                <p className="rl-note">
+                  The newest {read.length} of {total} are listed.{" "}
+                  <button type="button" className="rl-soft" disabled={all.isFetchingNextPage} onClick={() => void all.fetchNextPage()}>
+                    {all.isFetchingNextPage ? "Reading…" : "Older documents"}
+                  </button>
+                </p>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}
+
+/** One document over the page's whole width, read and edited as on its
+ *  session's page, by its session and its name there. */
+export function ProjectDoc({ project, session, slug }: { project: string | null; session: string; slug: string }) {
+  const { key, state } = useLocation();
+  const of = useTauriQuery<SessionInfo | null>("get_session", { sessionId: session });
+  const { data: phase } = useTauriQuery<string | null>("get_session_phase", { sessionId: session });
+  return (
+    <section className="rl-full" aria-label={`Document ${slug}`}>
+      <p className="rl-note">
+        <Link className="rl-backlink" to={projectPath(project, "documents")}>
+          <Icon name="back" /> Back to the documents
+        </Link>{" "}
+        of {of.data?.title || session}
+        {of.data?.closed_at && " · closed"}
+      </p>
+      <div className="rl-fullbody rl-hosted rl-skin">
+        <DocumentPane
+          key={session}
+          sessionId={session}
+          sessionPhase={PHASE_NAMES.find((p) => p === phase?.toLowerCase()) as Phase | undefined}
+          openDoc={slug}
+          openDocAt={key}
+          openDocPlace={docPlaceIn(state)}
+          documents="menu"
+        />
+      </div>
+    </section>
+  );
+}

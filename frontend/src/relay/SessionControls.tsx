@@ -111,7 +111,7 @@ export function useSessionControls(sessionId: string) {
 
 type Controls = ReturnType<typeof useSessionControls>;
 
-export function ControlButtons({ controls: c }: { controls: Controls }) {
+export function ControlButtons({ controls: c, closes = true }: { controls: Controls; closes?: boolean }) {
   return (
     <>
       {c.paused ? (
@@ -123,9 +123,11 @@ export function ControlButtons({ controls: c }: { controls: Controls }) {
           Pause
         </button>
       )}
-      <button type="button" className="rl-soft" title={CLOSE_HELP} disabled={c.busy || c.confirm !== null} onClick={c.askClose}>
-        Close…
-      </button>
+      {closes && (
+        <button type="button" className="rl-soft" title={CLOSE_HELP} disabled={c.busy || c.confirm !== null} onClick={c.askClose}>
+          Close…
+        </button>
+      )}
     </>
   );
 }
@@ -198,11 +200,14 @@ export function SessionControls({
   noun,
   title,
   beside,
+  closes = true,
 }: {
   sessionId: string;
   noun: string;
   title: string;
   beside: string;
+  /** A project's Driver stays: bot-hq keeps one for each project. */
+  closes?: boolean;
 }) {
   const controls = useSessionControls(sessionId);
   const aim = useAim(`${beside} ${controls.line} ${JSON.stringify(controls.confirm)}`, { afterClick: true });
@@ -215,10 +220,10 @@ export function SessionControls({
       {aim.hint}
       <h3>{controls.line}</h3>
       <div className="rl-controls">
-        <ControlButtons controls={controls} />
+        <ControlButtons controls={controls} closes={closes} />
       </div>
       <small>{PAUSE_HELP}</small>
-      <small>{CLOSE_HELP}</small>
+      {closes && <small>{CLOSE_HELP}</small>}
       <ControlAsk controls={controls} noun={noun} title={title} />
     </section>
   );

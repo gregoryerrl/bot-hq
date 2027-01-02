@@ -65,12 +65,12 @@ export function keyAction(e: KeyLike, hosted: boolean): KeyAction | null {
 /** The map as the help shows it. */
 export const KEY_MAP: [string, string][] = [
   ["H", "Desk"],
-  ["Q", "Queue"],
-  ["G", "Agents"],
+  ["Q", "This project's Queue; elsewhere the Desk, by open cards"],
+  ["G", "This project's sessions and agents; elsewhere the Desk, by sessions"],
   ["D", "Day"],
   ["R", "Records"],
-  ["/", "Find in record"],
-  ["J / K", "Next / previous item on the page"],
+  ["/", "Find in record, over every project"],
+  ["J / K", "Next / previous row of the open list"],
   ["Enter", "Open the focused item"],
   ["A / X", "Approve / reject the focused gate"],
   ["1–9", "Pick an option of the focused question"],

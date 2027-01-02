@@ -8,7 +8,7 @@ import { CardRow } from "./CardRow";
 import type { Card } from "./cards";
 import { DocRows } from "./ForYouDocs";
 import { JournalView, useJournal, type JournalSpan } from "./Journal";
-import { DAY_PATH, RELAY_BASE, relayCardPath } from "./shellSetting";
+import { DAY_PATH, relayCardPath, relayLogPath } from "./shellSetting";
 import { useDesk, useDocPages, useOpenDocs } from "./useRelayData";
 import { useStations } from "./useStations";
 
@@ -199,7 +199,7 @@ function Drivers({
         {list.map((s) => (
           <li key={s.sessionId} aria-label={`Driver ${s.title}`}>
             <b>{s.title}</b>{" "}
-            <Link to={`${RELAY_BASE}?radio=${encodeURIComponent(s.sessionId)}&pane=log`}>Open its Log</Link>
+            <Link to={relayLogPath(s.sessionId)}>Open its Log</Link>
             {s.yours.cards.length === 0 && (
               <p className="rl-empty">No open cards in its session or in those it directs.</p>
             )}

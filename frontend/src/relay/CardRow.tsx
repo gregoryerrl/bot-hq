@@ -54,6 +54,7 @@ export function CardRow({ card, of, age, expanded, staged, onClick }: {
     <button
       type="button"
       className="rl-rcard rl-opens"
+      data-rl-item
       aria-expanded={expanded}
       onClick={once(onClick)}
     >

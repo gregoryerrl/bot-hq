@@ -86,7 +86,7 @@ beforeEach(() => {
       case "get_session_project_info":
         return { project: "alpha", provenance: "explicit" };
       case "list_projects":
-        return [{ name: "alpha" }];
+        return [{ name: "alpha", registered: true, driver_session_id: "s-drv", driver_worked: true }];
       case "list_pending_tray":
         if (trayFails) throw { kind: "DbError", message: "unreadable" };
         return cards;
@@ -180,12 +180,12 @@ describe("the Desk", () => {
     expect(screen.queryByText("an idea")).toBeNull();
   });
 
-  it("says what its Driver last wrote and the newest document for the user, which opens at the station", async () => {
+  it("says what its Driver last wrote and the newest document for the user, which opens in its project", async () => {
     const doc = (id: number, slug: string, updated_at: string) => ({ id, session_id: "s-1", title: "t", slug, updated_at, done: false, first_line: "run this" });
     docs = [doc(9, "deploy-command", "2026-12-21T12:00:00Z"), doc(8, "older", "2026-12-21T11:00:00Z")];
     const told = (session_id: string, said: string | null, said_at: string | null) => ({ session_id, driver: "s-drv", said, said_at });
     drivers = [told("s-1", "**Fix** it first", "2026-12-21T09:00:00Z"), told("s-2", null, null)];
-    renderDesk();
+    const router = renderDesk();
     const tile = within(await screen.findByRole("article", { name: "fix the parser #7" }));
     expect(await tile.findByTitle("Fix it first")).toHaveTextContent(/^Its Driver, .+ ago: Fix it first$/);
     // What the head cuts stands whole in its title.
@@ -195,15 +195,8 @@ describe("the Desk", () => {
     expect(tile.getByText("and 1 more")).toBeInTheDocument();
     expect(tile.getByTitle(/^deploy-command: run this/)).toBeInTheDocument();
     fireEvent.click(tile.getByRole("button", { name: "Document for you: deploy-command and 1 more" }));
-    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
-    expect(await radio.findByRole("tab", { name: "Docs 2" })).toHaveAttribute("aria-selected", "true");
-    const row = () => radio.getByRole("button", { name: /^deploy-command/ });
-    expect(row()).toHaveAttribute("aria-expanded", "true");
-    // Closed there, the same link opens it again.
-    fireEvent.click(row());
-    expect(row()).toHaveAttribute("aria-expanded", "false");
-    fireEvent.click(tile.getByRole("button", { name: "Document for you: deploy-command and 1 more" }));
-    await waitFor(() => expect(row()).toHaveAttribute("aria-expanded", "true"));
+    await waitFor(() => expect(screen.getByRole("button", { name: /^deploy-command/ })).toHaveAttribute("aria-expanded", "true"));
+    expect(router.state.location.pathname).toBe("/relay/projects/alpha/documents");
   });
 
   it("keeps its filter while the user is elsewhere, and lets go of a project that left it", async () => {
@@ -378,8 +371,7 @@ describe("the Desk", () => {
     const asked = within(screen.getByRole("list", { name: "Asked by your Drivers" })).getByRole("link", { name: /^alpha driver · Question/ });
     expect(screen.queryByText("Nothing here under this filter.")).toBeNull();
     fireEvent.click(asked);
-    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
-    expect(await radio.findByRole("region", { name: /Question from/ })).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: /Question from/ })).toBeInTheDocument();
     cleanup();
     // Its halt, when no card stands; not a stop of its own ring.
     cards = [];
@@ -424,12 +416,10 @@ describe("the Desk", () => {
     await screen.findByRole("heading", { name: "2 open cards" });
     fireEvent.click(screen.getByRole("button", { name: "Your move" }));
     expect(screen.getAllByRole("article")).toHaveLength(1);
-    // In place: the card opens in the radio, at the station it stands under.
     fireEvent.click(screen.getByRole("button", { name: "Answer" }));
-    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
-    expect(await radio.findByRole("region", { name: /Approval from/ })).toHaveFocus();
-    expect(radio.getByRole("tab", { name: "Cards 2" })).toHaveAttribute("aria-selected", "true");
-    expect(router.state.location.pathname).toBe("/relay");
+    expect(await screen.findByRole("region", { name: /Approval from/ })).toHaveFocus();
+    expect(router.state.location.pathname).toBe("/relay/projects/alpha/queue");
+    await act(() => router.navigate("/relay"));
     fireEvent.click((await screen.findAllByRole("button", { name: /^Session/ }))[0]);
     await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/relay\/sessions\//));
   });

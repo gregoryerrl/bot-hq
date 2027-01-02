@@ -49,7 +49,7 @@ describe("how a project's Driver stands", () => {
     expect(says({ state: "paused" }, { run: { ...RUN, failing: [{ on: "refused" }] } as SessionRuntime }).words).toBe(
       "Paused, refused by its provider",
     );
-    expect(says({ halt: { ...HALT, wake_at: "2027-01-03T06:00:00Z" } }, { stuck: stuck("provider_limit") }).words).toMatch(
+    expect(says({ halt: { ...HALT, wake_at: "2027-01-03T06:00:00Z" }, resumesItself: true }, { stuck: stuck("provider_limit") }).words).toMatch(
       /^At its provider's limit, wakes at /,
     );
     expect(says({}, { run: { ...RUN, slot0_health: "dead" } as SessionRuntime })).toEqual({ words: "Stopped after errors", tone: "bad" });
@@ -57,7 +57,10 @@ describe("how a project's Driver stands", () => {
   });
 
   it("says a halt with the wake that is still to come, else in the halt's own words", () => {
-    expect(says({ halt: { ...HALT, wake_at: "2027-01-02T13:00:00Z" }, haltWords: "halted" }).words).toMatch(/^Halted, wakes at /);
+    expect(says({ halt: { ...HALT, wake_at: "2027-01-02T13:00:00Z" }, haltWords: "halted", resumesItself: true }).words).toMatch(/^Halted, wakes at /);
+    // While nothing can wake it, a time is only what was set.
+    expect(says({ halt: { ...HALT, wake_at: "2027-01-02T13:00:00Z" }, haltWords: "halted" }).words).toMatch(/^Halted, wake set for /);
+    expect(says({ halt: { ...HALT, at_rest: true, wake_at: "2027-01-02T13:00:00Z" }, resumesItself: true }).words).toMatch(/^At rest, wakes at /);
     expect(says({ halt: { ...HALT, wake_at: "2027-01-02T11:30:00Z" }, haltWords: "halted" }).words).toBe("Halted");
   });
 

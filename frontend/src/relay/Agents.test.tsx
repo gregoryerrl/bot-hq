@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -42,6 +42,8 @@ let busyDone = false;
 let cards: unknown[];
 let haltDriver: unknown = null;
 let haltWakes: string | null = null;
+/** The project's Driver, as the registry names it. Another session can hold control too. */
+let registered = "s-drv";
 let haltReason: string;
 let openDocs = 0;
 let moreTasks: unknown[] = [];
@@ -57,6 +59,7 @@ beforeEach(() => {
   cards = [];
   haltDriver = null;
   haltWakes = null;
+  registered = "s-drv";
   haltReason = "pick one";
   runtimeFails = false;
   busyDone = false;
@@ -93,7 +96,7 @@ beforeEach(() => {
       case "get_session_pause":
         return { paused_by: "user", controller_session: null, paused_at: "2026-12-21T09:00:00Z" };
       case "list_projects":
-        return [{ name: "alpha", display_name: "alpha", working_repo_path: "/repo/alpha" }];
+        return [{ name: "alpha", display_name: "alpha", working_repo_path: "/repo/alpha", registered: true, driver_session_id: registered, driver_worked: true }];
       case "list_roles":
         return [{ id: 1, slug: "hands", display_name: "HANDS", capabilities: ["edit_files"], default_model_id: null }];
       case "get_app_setting":
@@ -141,7 +144,7 @@ function renderAgents() {
         ),
       },
     ],
-    { initialEntries: ["/relay/agents"] },
+    { initialEntries: ["/relay/projects/alpha/agents"] },
   );
   render(
     <Providers>
@@ -163,7 +166,6 @@ describe("Agents", () => {
     expect(held.getByText("review the cache")).toBeInTheDocument();
     // Whose move it is stands in the heading alone; its halt's own words come last.
     expect(held.getByText(/^halted \d+[mhd] ago — pick one$/)).toBeInTheDocument();
-    expect(await main().findByText("Nothing waits on you")).toBeInTheDocument();
     expect(main().queryByRole("region", { name: "Your move" })).toBeNull();
   });
 
@@ -176,6 +178,7 @@ describe("Agents", () => {
   });
 
   it("says that a working Driver's halt words are from before the turn that runs", async () => {
+    registered = "s-other";
     driverRun = { ...live("s-drv", "busy"), busy_slots: [0], busy_turns: [{ slot: 0, started_at: "2026-12-21T10:40:00Z" }] };
     driverLast = {
       id: 5, session_id: "s-drv", author: "driver", kind: "tool_use", created_at: "2026-12-21T10:00:00Z",
@@ -189,6 +192,7 @@ describe("Agents", () => {
   it("shortens a commit's hash in a session's row, and has it whole on hover", async () => {
     const hash = "0123456789abcdef0123456789abcdef01234567";
     haltReason = `READY at ${hash}.`;
+    registered = "s-other";
     // Longer than a commit's: another number, left as it is.
     const sum = `${hash}${hash.slice(0, 24)}`;
     driverLast = { ...driverLast, content: `Installed ${hash}, image ${sum}.` };
@@ -202,15 +206,13 @@ describe("Agents", () => {
 
   it("keeps a halted session with an open card under the user's move", async () => {
     haltDriver = driver;
-    openDocs = 2;
     cards = [
       { id: 1, session_id: "s-halt", choice_id: "c", agent: "hands", kind: "choice", prompt: "p", options: ["A"], status: "pending", asked_at: "2026-12-21T10:00:00Z" },
     ];
     renderAgents();
     const mine = within(await main().findByRole("region", { name: "Your move" }));
     expect(mine.getByText("1 question · halted")).toBeInTheDocument();
-    // The Desk's and the Queue's words.
-    expect(await main().findByText("1 open card · 2 documents for you")).toBeInTheDocument();
+    expect(await main().findByRole("link", { name: /^Queue ?1$/ })).toBeInTheDocument();
   });
 
   it("says on a session's row how many of its cards are the user's alone", async () => {
@@ -230,14 +232,13 @@ describe("Agents", () => {
     expect(note("a paused one")).toHaveTextContent(/^1 question/);
   });
 
-  it("lists every open session under its state, the Driver marked", async () => {
+  it("lists every open session of the project under its state, its own Driver left out and another one marked", async () => {
+    registered = "s-other";
     renderAgents();
     const group = async (name: string) => within(await main().findByRole("region", { name }));
     expect((await group("Your move")).getByText("review the cache")).toBeInTheDocument();
     expect((await group("Your move")).getByText(/^halted \d+[mhd] ago — pick one$/)).toBeInTheDocument();
     expect((await group("Working")).getByText("fix the parser")).toBeInTheDocument();
-    // Each row names its session's project.
-    expect(await (await group("Working")).findByText("alpha")).toBeInTheDocument();
     expect((await group("Paused")).getByText("a paused one")).toBeInTheDocument();
     expect(await (await group("Paused")).findByText(/^by you since /)).toBeInTheDocument();
     expect((await group("Not running")).getByText("a dormant one")).toBeInTheDocument();
@@ -246,6 +247,11 @@ describe("Agents", () => {
     expect(idle.getByText("Driver")).toBeInTheDocument();
     // At rest: when it last spoke, and its line.
     expect(idle.getByRole("link").querySelector(".rl-anote")).toHaveTextContent(/ago · Installed and checked\.$/);
+    cleanup();
+    registered = "s-drv";
+    renderAgents();
+    await main().findByText("fix the parser");
+    await waitFor(() => expect(main().queryByText("alpha driver")).toBeNull());
   });
 
   it("opens a session's classic page, hosted", async () => {
@@ -279,8 +285,7 @@ describe("Agents", () => {
     const run = { session: "z", sight: "waiting", refused: [], waiting_for: "a permission" };
     moreTasks = [{ id: 35, number: 7, title: "a finished one that asks", status: "done", hold: false, archived_at: null, run }];
     renderAgents();
-    expect(await main().findByText(/\b1 task asks\b/)).toBeInTheDocument();
-    const tasks = within(main().getByRole("region", { name: "Tasks of alpha" }));
+    const tasks = within(await main().findByRole("region", { name: "Tasks of alpha" }));
     expect(tasks.getByRole("heading", { name: "Done, waits for you 1" })).toBeInTheDocument();
     expect(tasks.getByRole("link", { name: /a finished one that asks/ })).toHaveAttribute("href", "/relay/tasks/alpha/35");
     expect(tasks.getByRole("button", { name: "Done 2 tasks · 1 still working · 1 held" })).toBeInTheDocument();
@@ -298,21 +303,21 @@ describe("Agents", () => {
     const router = renderAgents();
     fireEvent.click(screen.getByRole("button", { name: "+ Session" }));
     const dialog = within(await screen.findByRole("dialog", { name: "New session" }));
-    expect(router.state.location.pathname).toBe("/relay/agents");
+    expect(router.state.location.pathname).toBe("/relay/projects/alpha/agents");
     // The dialog alone: no second list of the sessions under it.
     expect(screen.queryByRole("button", { name: "+ New session" })).toBeNull();
     // Its keys are its own: a page-wide key leads nowhere while it is open.
     fireEvent.keyDown(dialog.getByRole("button", { name: "Cancel" }), { key: "h" });
-    expect(router.state.location.pathname).toBe("/relay/agents");
+    expect(router.state.location.pathname).toBe("/relay/projects/alpha/agents");
     fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(router.state.location.pathname).toBe("/relay/agents");
+    expect(router.state.location.pathname).toBe("/relay/projects/alpha/agents");
   });
 
-  it("starts a new session with the tuned station's project, and calls the role's default by one name", async () => {
+  it("starts a new session with the project that is open, and calls the role's default by one name", async () => {
     renderAgents();
-    await screen.findByRole("region", { name: "Driver of alpha" });
-    fireEvent.click(screen.getByRole("button", { name: "+ Session" }));
+    await main().findByText("fix the parser");
+    fireEvent.click(main().getByRole("button", { name: "+ Session" }));
     const dialog = within(await screen.findByRole("dialog", { name: "New session" }));
     const project = dialog.getByRole("combobox", { name: /^Project/ });
     await waitFor(() => expect(project).toHaveValue("alpha"));

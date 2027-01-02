@@ -61,7 +61,7 @@
 .relay .rl-main {
   display: grid;
   position: relative;
-  grid-template-columns: minmax(0, 1fr) var(--radio-width);
+  grid-template-columns: minmax(0, 1fr);
   min-height: 0;
 }
 .relay .rl-center,

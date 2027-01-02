@@ -51,7 +51,7 @@ export function driverState(
   if (driverId === null) return bad("No Driver yet");
   if (!driver) return whole ? bad("Its Driver's session is not open") : plain("Not read");
   const halt = driver.halt;
-  const wakes = halt?.wake_at && wakesLater(halt, now) ? `wakes at ${formatShort(halt.wake_at, now)}` : null;
+  const wakes = halt?.wake_at && wakesLater(halt, now) ? `${driver.resumesItself ? "wakes at" : "wake set for"} ${formatShort(halt.wake_at, now)}` : null;
   const paused = driver.state === "paused";
   if (run?.failing?.some((f) => f.on === "refused")) return bad(`${paused ? "Paused, refused" : "Refused"} by its provider`);
   if (paused) return plain("Paused");
@@ -62,7 +62,7 @@ export function driverState(
     return { words: since === null ? "Working" : `Working · ${howLong(now - since)}`, tone: "works" };
   }
   if (run?.failing?.length) return bad("Its turns fail");
-  if (wakes) return plain(`Halted, ${wakes}`);
+  if (wakes) return plain(`${halt?.at_rest ? "At rest" : "Halted"}, ${wakes}`);
   if (driver.haltWords) return plain(driver.haltWords.charAt(0).toUpperCase() + driver.haltWords.slice(1));
   if (!whole || run === undefined) return plain("Not fully read");
   return plain(!worked && at.counts.yours === 0 ? "Ready" : "At rest");

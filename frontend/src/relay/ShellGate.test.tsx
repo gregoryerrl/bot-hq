@@ -183,7 +183,7 @@ describe("under relay", () => {
     expect(screen.queryByText("CLASSIC SHELL")).toBeNull();
   });
 
-  it("opens a hosted project directly without remounting the radio", async () => {
+  it("opens a hosted project directly without remounting the frame", async () => {
     setting = "relay";
     mockInvoke.mockImplementation(async (cmd, args) => {
       if (cmd === "native_health") return { standing: "ready" };
@@ -192,11 +192,12 @@ describe("under relay", () => {
     });
     renderAt({ pathname: "/relay/classic/projects" });
     const link = await screen.findByRole("link", { name: "pilot" }, { timeout: 4000 });
-    const radio = screen.getByRole("complementary", { name: "Project Drivers" });
+    const bar = document.querySelector(".rl-top");
     expect(link).toHaveAttribute("href", "/relay/classic/projects/pilot");
     fireEvent.click(link);
     expect(await screen.findByTestId("where")).toHaveTextContent("/relay/classic/projects/pilot");
-    expect(screen.getByRole("complementary", { name: "Project Drivers" })).toBe(radio);
+    expect(bar).not.toBeNull();
+    expect(document.querySelector(".rl-top")).toBe(bar);
   });
 
   it("follows a classic absolute link from a hosted page into its hosted twin, state included", async () => {

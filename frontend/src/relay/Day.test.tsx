@@ -151,7 +151,7 @@ beforeEach(() => {
         if (a["sessionId"] === "s-new") return new Promise(() => {});
         return { project: "alpha", provenance: "explicit" };
       case "list_projects":
-        return [{ name: "alpha" }];
+        return [{ name: "alpha", registered: true, driver_session_id: "s-drv", driver_worked: true }];
       case "list_pending_tray":
         return tray;
       case "native_projects":
@@ -469,23 +469,22 @@ describe("Day", () => {
     await waitFor(() => expect(itemCalls).toHaveLength(3));
   });
 
-  it("lists a Driver's open cards and tunes the radio to its Log", async () => {
+  it("lists a Driver's open cards and leads to its Log in its project", async () => {
     const router = renderDay();
     const driver = within(await main().findByRole("listitem", { name: "Driver alpha driver" }));
     expect(await driver.findByText("Which slice next?")).toBeInTheDocument();
     fireEvent.click(driver.getByRole("link", { name: "Open its Log" }));
-    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
-    await waitFor(() => expect(radio.getByRole("tab", { name: "Log" })).toHaveAttribute("aria-selected", "true"));
-    expect(router.state.location.search).toBe("?radio=s-drv&pane=log");
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/projects/alpha/log"));
+    fireEvent.click(await screen.findByRole("link", { name: "Back to Day" }));
+    expect(await main().findByRole("listitem", { name: "Driver alpha driver" })).toBeInTheDocument();
   });
 
-  it("opens a card at its station, beside Day", async () => {
+  it("opens a card in its project's Queue", async () => {
     const router = renderDay();
     const driver = within(await main().findByRole("listitem", { name: "Driver alpha driver" }));
     fireEvent.click(await driver.findByRole("button", { name: /Which slice next\?$/ }));
-    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
-    expect(await radio.findByRole("region", { name: /^Question from/ })).toBeInTheDocument();
-    expect(router.state.location).toMatchObject({ pathname: "/relay/day", search: "?open=c-drv" });
+    expect(await screen.findByRole("region", { name: /^Question from/ })).toBeInTheDocument();
+    expect(router.state.location).toMatchObject({ pathname: "/relay/projects/alpha/queue", search: "?card=c-drv" });
   });
 
   it("says on a card's row that only the user may answer it", async () => {
@@ -495,14 +494,12 @@ describe("Day", () => {
     expect(driver.getByRole("button", { name: /^Question · 2 options · only you · fix the parser\s*Which slice next\?$/ })).toBeInTheDocument();
   });
 
-  it("counts the card of a session under a Driver as its station does, and names that session", async () => {
+  it("counts the card of a session under a Driver, and names that session", async () => {
     tray = [question("s-1", "c-1", "Which slice next?")];
     renderDay();
     const driver = within(await main().findByRole("listitem", { name: "Driver alpha driver" }));
     expect(driver.getByRole("button", { name: /^Question · 2 options · fix the parser\s*Which slice next\?$/ })).toBeInTheDocument();
     expect(driver.queryByText(/^No open cards/)).toBeNull();
-    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
-    expect(radio.getByRole("tab", { name: "Cards 1" })).toBeInTheDocument();
     // One more session opens, its project not read yet: the list stands.
     opened = [session("s-new", "a new one")];
     fire("session:created", { id: "s-new" });
@@ -511,21 +508,17 @@ describe("Day", () => {
     expect(main().getByRole("listitem", { name: "Driver alpha driver" })).toBeInTheDocument();
   });
 
-  it("says a Log asked for is unavailable rather than tune another Driver", async () => {
-    const router = createMemoryRouter(
-      [{ path: "relay/*", element: <RelayApp classicPages={[]} /> }],
-      { initialEntries: ["/relay?radio=s-gone&pane=log"] },
-    );
+  it("says that a Driver asked for is not open rather than open another", async () => {
+    const router = createMemoryRouter([{ path: "relay/*", element: <RelayApp classicPages={[]} /> }], {
+      initialEntries: ["/relay?radio=s-gone&pane=log"],
+    });
     render(
       <Providers>
         <RouterProvider router={router} />
       </Providers>,
     );
-    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
-    expect(await radio.findByRole("alert")).toHaveTextContent("The Driver session asked for (s-gone) is not open");
-    expect(radio.queryByRole("tab", { name: "Log" })).not.toBeInTheDocument();
-    // Picking a station by hand tunes it as before.
-    fireEvent.click(radio.getByRole("button", { name: /alpha/ }));
-    expect(await radio.findByRole("tab", { name: "Chat" })).toHaveAttribute("aria-selected", "true");
+    // No project's Driver: its own page says what is on record of it.
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/sessions/s-gone"));
+    expect(screen.queryByLabelText("Message this Driver")).toBeNull();
   });
 });

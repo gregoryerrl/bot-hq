@@ -530,10 +530,10 @@ describe("Relay's session page", () => {
     expect(within(document.querySelector<HTMLElement>(".rl-sess")!).getAllByRole("button", { name: "Pause" })).toHaveLength(1);
   });
 
-  it("pauses and closes nothing for a mouse that has not moved, as at the station", async () => {
+  it("pauses and closes nothing for a mouse that has not moved, as in a project", async () => {
     fireEvent.mouseMove(window, { clientX: 10, clientY: 10 });
     renderPage();
-    const head = within(document.querySelector<HTMLElement>(".rl-sess")!);
+    const head = within((await screen.findByRole("button", { name: "Pause" })).closest<HTMLElement>(".rl-sess")!);
     const pause = await head.findByRole("button", { name: "Pause" });
     fireEvent.mouseMove(window, { clientX: 10, clientY: 10 });
     fireEvent.click(pause, { detail: 1, clientX: 10, clientY: 10 });

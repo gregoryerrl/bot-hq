@@ -1,7 +1,7 @@
 import { useQueries } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, SessionTrayView } from "../lib/bindings";
 import { cn } from "../lib/cn";
@@ -21,12 +21,16 @@ import {
   ledgerWords,
   queueOrder,
   runFacts,
+  type Card,
   type Outcome,
 } from "./cards";
 import { InlineCode } from "./InlineCode";
 import { once } from "./once";
 import { CardAfter, QueueCard, useCardDeparture } from "./QueueCard";
-import { relaySessionPath } from "./shellSetting";
+import { OpenCards } from "./OpenCards";
+import { projectPath, relaySessionPath } from "./shellSetting";
+import type { Station, Undriven } from "./stations";
+import { isWhole, useWorkspace } from "./workspace";
 import { CodeText } from "../components/CodeText";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { readState, useNeeds } from "./useRelayData";
@@ -311,3 +315,85 @@ export function Queue() {
   );
 }
 
+/** The card an address names and that stands elsewhere, or cannot be placed. */
+function OtherCard({ card, project }: { card: Card; project: string | null }) {
+  const w = useWorkspace();
+  const owner = w.owner(card.session_id);
+  if (owner === undefined)
+    return <p className="rl-empty">{w.reading ? "Reading whose card this is…" : "Which project this card belongs to could not be read."}</p>;
+  // Its place has not been drawn anew since it came.
+  if (owner === project) return <p className="rl-empty">Reading the card…</p>;
+  const label = w.registry.projects.find((p) => p.name === owner)?.label;
+  return (
+    <p className="rl-empty" role="status">
+      This card belongs to {label ?? "no project"}.{" "}
+      <Link to={projectPath(owner, "queue", { card: card.choice_id })}>Open it there</Link>
+    </p>
+  );
+}
+
+/**
+ * A project's Queue: its open cards, the urgent ones first, each answered where
+ * it is read, and what became of the answered ones. Only its own cards come in
+ * here, whatever an address names. `above`: where the pane begins.
+ */
+export function ProjectQueue({ project, place, above }: { project: string | null; place: Station | Undriven; above: string }) {
+  const w = useWorkspace();
+  const { key, state } = useLocation();
+  const [params, setParams] = useSearchParams();
+  const wanted = params.get("card");
+  const answered = params.get("tab") === "answered";
+  // The place can be as it last stood; the cards that are open are known.
+  const cards = w.desk.cards.filter((c) => place.yours.cards.some((y) => y.choice_id === c.choice_id));
+  const { count } = useStagedCards(cards);
+  const picked = useRef<string | null>(null);
+  // A card that an address names takes the focus once, and only when it stood
+  // here at that moment: one that is found later must not take a key that is
+  // typed elsewhere.
+  const visited = useRef<string | null>(null);
+  if (visited.current !== key) {
+    visited.current = key;
+    const late = (state as { late?: boolean } | null)?.late;
+    if (wanted && !late && cards.some((c) => c.choice_id === wanted)) picked.current = wanted;
+  }
+  const titleOf = (id: string) => w.desk.sessions.find((s) => s.id === id)?.title || id;
+  const other = wanted === null || cards.some((c) => c.choice_id === wanted) ? undefined : w.desk.cards.find((c) => c.choice_id === wanted);
+  const sessions = w.desk.sessions.filter((s) => w.owner(s.id) === project);
+  return (
+    <>
+      <div className="rl-span rl-queuetabs" role="group" aria-label="Cards">
+        <button type="button" aria-pressed={!answered} onClick={() => setParams({}, { replace: true })}>
+          Open · {cards.length}
+          {!!count && ` (${count} staged)`}
+        </button>
+        <button type="button" aria-pressed={answered} onClick={() => setParams({ tab: "answered" }, { replace: true })}>
+          Answered
+        </button>
+      </div>
+      {answered ? (
+        <div className="rl-rscroll">
+          <Ledger sessions={sessions} titleOf={titleOf} />
+        </div>
+      ) : other ? (
+        <OtherCard card={other} project={project} />
+      ) : cards.length === 0 && !wanted && !isWhole(w) ? (
+        <p className="rl-empty">{w.reading ? "Reading the cards…" : "Not fully read: there can be cards that are not shown."}</p>
+      ) : (
+        <OpenCards
+          cards={cards}
+          open={{
+            id: wanted,
+            all: cards,
+            titleOf,
+            onOpen: (id) => {
+              picked.current = id;
+              setParams(id ? { card: id } : {}, { replace: true });
+            },
+            picked,
+            above,
+          }}
+        />
+      )}
+    </>
+  );
+}

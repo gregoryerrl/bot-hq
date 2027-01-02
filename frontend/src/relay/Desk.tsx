@@ -5,7 +5,7 @@ import { cardsWords, docsWords, haltStanding } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
 import { CardWhat } from "./CardRow";
 import { cardRow } from "./cards";
-import { CriticalLine } from "./CriticalStrip";
+import { CriticalStrip } from "./CriticalStrip";
 import { filterItems, type DeskFilter, type WorkItem } from "./model";
 import { projectTones } from "./pixelArt";
 import { RELAY_BASE, relayCardPath, relayChatPath, relayStationDocPath } from "./shellSetting";
@@ -135,7 +135,7 @@ export function Desk() {
           </Link>
         )}
       </Vista>
-      <CriticalLine critical={critical} />
+      <CriticalStrip critical={critical} />
       {desk.reads.state === "ready" ? (
         <>
           <div className="rl-deskbar">

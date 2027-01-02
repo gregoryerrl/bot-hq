@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Navigate, Outlet, useLocation, useNavigate, useRoutes, type RouteObject } from "react-router-dom";
 import { Dashboard } from "../app/Dashboard";
 import { HostedInRelay } from "../hooks/useHostedInRelay";
@@ -9,27 +9,21 @@ import { byHand } from "./byHand";
 import { Find } from "./Find";
 import { KeyHelp } from "./KeyHelp";
 import { keyAction, step } from "./keys";
-import { Queue } from "./Queue";
-import { Agents } from "./Agents";
+import { HomeContext, NewSessionContext } from "./frame";
+import { ProjectPage } from "./ProjectView";
+import { askedOf } from "./resolve";
+import { Resolving } from "./Resolving";
 import { Day } from "./Day";
-import { Radio, useRadio } from "./Radio";
-import { NO_DRIVER } from "./stations";
 import { Records } from "./Records";
 import { SessionPage } from "./SessionPage";
 import { RelayTask } from "./RelayTask";
 import { RelaySettings } from "./RelaySettings";
 import "./relay.css";
-import { HOSTED_BASE, RELAY_BASE, relaySessionPath } from "./shellSetting";
+import { HOSTED_BASE, projectAt, projectPath, RELAY_BASE, relaySessionPath } from "./shellSetting";
 import { Ticker, useTickerFeed } from "./Ticker";
 import { TopBar } from "./TopBar";
-
-function watchWindow(change: () => void) {
-  window.addEventListener("resize", change);
-  return () => window.removeEventListener("resize", change);
-}
-
-// Room for the reading column, its margins and the full station controls.
-const fitsChat = () => window.innerWidth >= 1100 && window.innerHeight >= 600;
+import { useKeptScroll } from "./useKeptScroll";
+import { WorkspaceProvider } from "./workspace";
 
 const SETTINGS_PATH = `${RELAY_BASE}/settings`;
 
@@ -52,14 +46,21 @@ function Hosted() {
  * classic pages are the classic route table's own children, under `classic`,
  * imported unchanged.
  */
-export default function RelayApp({ classicPages }: { classicPages: RouteObject[] }) {
+export default function RelayApp(props: { classicPages: RouteObject[] }) {
+  return (
+    <WorkspaceProvider>
+      <Frame {...props} />
+    </WorkspaceProvider>
+  );
+}
+
+function Frame({ classicPages }: { classicPages: RouteObject[] }) {
   const [calm, setCalm] = useState(false);
   const [help, setHelp] = useState(false);
   // "+ Session": the New session dialog, over the page he is on, for the
-  // project of the station that is tuned in when it is opened.
-  const tuned = useRef<string | null>(null);
-  const onTuned = useCallback((project: string | null) => void (tuned.current = project), []);
+  // project whose page opened it.
   const [creating, setCreating] = useState<{ project: string | null } | null>(null);
+  const openCreating = useCallback((project: string | null) => setCreating({ project }), []);
   const closeCreating = useCallback(() => setCreating(null), []);
   // Find in record, over the page he is on.
   const [finding, setFinding] = useState(false);
@@ -80,36 +81,18 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   const hosted = pathname.startsWith(HOSTED_BASE);
   useTickerFeed();
 
-  const canExpand = useSyncExternalStore(watchWindow, fitsChat) && pathname === RELAY_BASE;
-  const expanded = useRadio((s) => s.expanded && !s.lost && !!s.tuned && s.tuned !== NO_DRIVER) && canExpand;
-  const deskTop = useRef(0);
-  const scroller = useRef<HTMLDivElement>(null);
-  const expand = (value: boolean) => {
-    if (value) deskTop.current = scroller.current?.scrollTop ?? 0;
-    const { pane, cardId } = useRadio.getState();
-    // A card or document already being read stays beside the conversation.
-    const keep = pane === "standing" || pane === "docs" || (pane === "cards" && cardId !== null);
-    useRadio.setState({ expanded: value, pane: value && !keep ? "chat" : pane });
-  };
+  const desk = pathname === RELAY_BASE;
+  const scroll = useKeptScroll(`${pathname}${desk ? search : ""}`);
 
-  // Other pages start at the top. A Desk behind an expanded conversation
-  // stays mounted, out of both keyboard navigation and the accessibility tree.
-  useLayoutEffect(() => {
-    if (scroller.current) scroller.current.scrollTop = pathname === RELAY_BASE && expanded ? deskTop.current : 0;
-  }, [pathname]);
-  const wasExpanded = useRef(false);
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    if (!el) return;
-    el.inert = expanded;
-    if (wasExpanded.current && !expanded && pathname === RELAY_BASE) el.scrollTop = deskTop.current;
-    wasExpanded.current = expanded;
-  }, [expanded, pathname]);
-
-  // The page a session or a task was opened from: its way back. Set while
-  // drawing, so the page that opens reads it at once.
+  // The page a session or a task was opened from: its way back; and the last
+  // one that is no project's, a project's own. Set while drawing, so the page
+  // that opens reads it at once. An address that only asks where a thing is,
+  // is no page.
   const origin = useRef(DESK);
-  origin.current = originOf(pathname, search) ?? origin.current;
+  const home = useRef(DESK);
+  const from = askedOf(pathname, search) ? null : originOf(pathname, search);
+  if (from) origin.current = from;
+  if (from && !projectAt(pathname)) home.current = from;
 
   // The top bar's Settings opens the tab last open there (`?tab=`).
   const [settingsPath, setSettingsPath] = useState(SETTINGS_PATH);
@@ -117,6 +100,13 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
     const tab = pathname === SETTINGS_PATH ? new URLSearchParams(search).get("tab") : null;
     if (tab) setSettingsPath(`${SETTINGS_PATH}?tab=${encodeURIComponent(tab)}`);
   }, [pathname, search]);
+
+  // Q and G are of the project that is open, or that the session or task that
+  // is open was come to from; anywhere else they are the Desk's, over all.
+  const near = projectAt(pathname) ??
+    (/^\/relay\/(sessions|tasks)\//.test(pathname) ? projectAt(origin.current.path.split("?")[0]) : null);
+  const queuePath = near ? projectPath(near.project, "queue") : `${RELAY_BASE}?show=cards`;
+  const agentsPath = near ? projectPath(near.project, "agents") : `${RELAY_BASE}?show=sessions`;
 
   // The keyboard map (`keys.ts`). Page-wide keys never decide a card: A/X and
   // 1–9 are the focused Queue card's own.
@@ -135,8 +125,8 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
       }
       e.preventDefault();
       if (action === "desk") navigate(RELAY_BASE);
-      else if (action === "queue") navigate(`${RELAY_BASE}/queue`);
-      else if (action === "agents") navigate(`${RELAY_BASE}/agents`);
+      else if (action === "queue") navigate(queuePath);
+      else if (action === "agents") navigate(agentsPath);
       else if (action === "day") navigate(`${RELAY_BASE}/day`);
       else if (action === "records") navigate(`${RELAY_BASE}/records`);
       else if (action === "find") {
@@ -144,7 +134,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
         openFind(e);
       } else if (action === "help") setHelp((h) => !h);
       else {
-        const items = [...document.querySelectorAll<HTMLElement>(".relay [data-rl-item]")].filter((el) => !el.closest('[aria-hidden="true"]'));
+        const items = [...document.querySelectorAll<HTMLElement>(".relay [data-rl-item]")].filter((el) => !el.closest("[hidden]"));
         const now = document.activeElement;
         const current = now instanceof HTMLElement && items.includes(now) ? now : null;
         step(items, current, action === "next" ? 1 : -1)?.focus();
@@ -152,11 +142,14 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [hosted, help, creating, finding, openFind, navigate]);
+  }, [hosted, help, creating, finding, openFind, navigate, queuePath, agentsPath]);
   const page = useRoutes([
     { index: true, element: <Desk /> },
-    { path: "queue", element: <Queue /> },
-    { path: "agents", element: <Agents /> },
+    { path: "projects/:project/*", element: <ProjectPage /> },
+    { path: "unassigned/*", element: <ProjectPage /> },
+    // The former global lists: what is theirs stands on the Desk, by project.
+    { path: "queue", element: <Navigate to={`${RELAY_BASE}?show=cards`} replace /> },
+    { path: "agents", element: <Navigate to={`${RELAY_BASE}?show=sessions`} replace /> },
     { path: "day", element: <Day /> },
     { path: "records", element: <Records onFind={openFind} /> },
     { path: "sessions/:sessionId", element: <SessionPage /> },
@@ -171,26 +164,22 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
         calm={calm}
         onCalm={() => setCalm((c) => !c)}
         onHelp={() => setHelp((h) => !h)}
-        onNewSession={() => setCreating({ project: tuned.current })}
+        onNewSession={() => setCreating({ project: projectAt(pathname)?.project ?? null })}
         settingsPath={settingsPath}
         settingsOpen={pathname === SETTINGS_PATH} />
       <div className="rl-main">
-        <main className="rl-center" aria-owns={expanded ? "rl-expanded-chat" : undefined}>
-          <div
-            className="rl-scroll"
-            ref={scroller}
-            aria-hidden={expanded || undefined}
-            onScroll={(event) => {
-              if (pathname === RELAY_BASE && !expanded) deskTop.current = event.currentTarget.scrollTop;
-            }}
-          >
-            <OriginContext.Provider value={origin.current}>{page}</OriginContext.Provider>
+        <main className="rl-center">
+          <div className="rl-scroll" {...scroll}>
+            <NewSessionContext.Provider value={openCreating}>
+              <HomeContext.Provider value={home.current}>
+                <OriginContext.Provider value={origin.current}>
+                  <Resolving>{page}</Resolving>
+                </OriginContext.Provider>
+              </HomeContext.Provider>
+            </NewSessionContext.Provider>
           </div>
-          <Ticker />
+          {desk && <Ticker />}
         </main>
-        <aside className="rl-radio" aria-label="Project Drivers">
-          <Radio onTuned={onTuned} expanded={expanded} onExpand={canExpand ? expand : undefined} />
-        </aside>
       </div>
       {creating && (
         <div className="rl-skin rl-over">

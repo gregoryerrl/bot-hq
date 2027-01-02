@@ -25,7 +25,7 @@ describe("relay.css", () => {
   it("is found and parsed", () => {
     expect(css.length).toBeGreaterThan(1000);
     expect(rules.length).toBeGreaterThan(30);
-    expect(Object.keys(SHEETS).sort()).toEqual(["./find.css", "./relay.css"]);
+    expect(Object.keys(SHEETS).sort()).toEqual(["./find.css", "./project.css", "./relay.css"]);
     // Vitest reads a sheet it is not told about (`vite.config.ts`) as empty.
     for (const sheet of Object.values(SHEETS)) expect(sheet.length).toBeGreaterThan(1000);
   });

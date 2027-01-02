@@ -1,0 +1,54 @@
+/*
+ * A project's view: its heading, the conversation with its Driver, and what
+ * stands beside it. The colours are the palette of `relay.css`;
+ * `relayCss.test.ts` holds this sheet to the same rules.
+ */
+.relay .rl-project { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; }
+.relay .rl-project [hidden] { display: none; }
+.relay .rl-nowhere { gap: 14px; padding: 22px 26px; }
+.relay .rl-projhead { flex: none; display: flex; align-items: center; gap: 14px; min-height: 48px; padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--bg2); }
+.relay .rl-projhead .rl-backlink { flex: none; }
+.relay .rl-projhead h1 { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 17px; font-weight: 700; letter-spacing: -0.4px; color: var(--ink); }
+.relay .rl-stands { min-width: 0; font-size: 12.5px; color: var(--mute); overflow-wrap: anywhere; }
+.relay .rl-stands-bad { color: var(--bad); }
+.relay .rl-stands-works { color: var(--driver); }
+.relay .rl-projhead nav { display: flex; flex: none; align-items: center; gap: 3px; margin-left: auto; }
+.relay .rl-projhead nav a { padding: 6px 10px; border-radius: 8px; font-size: 13px; font-weight: 580; color: var(--mute); text-decoration: none; white-space: nowrap; }
+.relay .rl-projhead nav a:hover,
+.relay .rl-projhead nav a[aria-current="page"] { background: var(--selected); color: var(--grape); }
+.relay .rl-projhead nav b { margin-left: 6px; padding: 1px 6px; border-radius: 6px; font-size: 12px; background: var(--owner-dim); color: var(--owner); }
+.relay .rl-projhead nav select { min-width: 0; max-width: 100%; padding: 6px 8px; border: 1px solid var(--line2); border-radius: 8px; background: var(--bg); color: var(--text); font-size: 13px; }
+.relay .rl-trouble { flex: none; margin: 0; padding: 8px 16px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.relay .rl-trouble .rl-soft { padding: 3px 9px; font-size: 12px; }
+
+/* 580 and 472 px in a window of 1100; 760 and 632 in one of 1440. */
+.relay .rl-columns { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 55fr) minmax(472px, 45fr); grid-template-rows: minmax(0, 1fr); gap: 16px; padding: 16px; }
+.relay .rl-onecolumn { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.relay .rl-columns > section { min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--bg2); }
+.relay .rl-project .rl-airchat { padding-inline: max(18px, calc((100% - 640px) / 2)); font-size: 15px; }
+.relay .rl-chatmodes { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 8px 16px; border-bottom: 1px solid var(--line); }
+.relay .rl-chatmodes small { color: var(--dim); font-size: 12px; }
+.relay .rl-everything { flex: 1; min-width: 0; overflow: hidden; }
+.relay .rl-inplace { padding: 0; font: inherit; color: var(--info); background: none; border: 0; cursor: pointer; }
+.relay .rl-inplace:hover { text-decoration: underline; }
+.relay .rl-queuetabs { flex: none; padding: 10px 16px; }
+
+.relay .rl-full { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.relay .rl-full > .rl-note { flex: none; margin: 0; padding: 8px 16px; overflow-wrap: anywhere; }
+.relay .rl-full > .rl-note a { color: var(--info); }
+.relay .rl-fullbody { flex: 1; min-width: 0; }
+.relay .rl-docgroup > h4 { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 14px 0 6px; font-size: 13px; color: var(--ink); overflow-wrap: anywhere; }
+.relay .rl-docrows { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.relay .rl-docrows .rl-arow { flex-wrap: wrap; gap: 2px 10px; }
+.relay .rl-docrows .rl-atitle { min-width: 0; overflow-wrap: anywhere; }
+.relay .rl-ofproject { max-width: none; padding: 16px; }
+/* In a pane a row stands on two lines, each part as wide as it is. */
+.relay .rl-ofproject .rl-srow,
+.relay .rl-ofproject .rl-trow { display: flex; flex-wrap: wrap; gap: 2px 10px; }
+.relay .rl-ofproject .rl-atitle { min-width: 0; overflow-wrap: anywhere; }
+
+@media (max-width: 1099px), (max-height: 599px) {
+  .relay .rl-projhead { flex-wrap: wrap; gap: 4px 12px; padding: 8px 12px; }
+  .relay .rl-projhead h1 { white-space: normal; overflow-wrap: anywhere; }
+  .relay .rl-projhead nav { flex: 1 1 auto; min-width: 0; margin-left: 0; }
+}

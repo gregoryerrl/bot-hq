@@ -45,6 +45,8 @@ export const relayCardPath = (choiceId: string, page = RELAY_BASE) => `${page}?o
 export const relayStationDocPath = (id: number) => `${RELAY_BASE}?doc=${id}`;
 /** The Desk with that Driver tuned in the radio, on its chat. */
 export const relayChatPath = (id: string) => `${RELAY_BASE}?radio=${encodeURIComponent(id)}&pane=chat`;
+/** The log of that Driver. */
+export const relayLogPath = (id: string) => `${RELAY_BASE}?radio=${encodeURIComponent(id)}&pane=log`;
 /** Relay's own page for one planner task (`RelayTask.tsx`), by the task's id. */
 export const relayTaskPath = (project: string, task: number | string) =>
   `${RELAY_BASE}/tasks/${encodeURIComponent(project)}/${encodeURIComponent(String(task))}`;

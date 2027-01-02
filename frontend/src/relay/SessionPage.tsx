@@ -9,10 +9,8 @@ import { useSessionHalt } from "../hooks/useSessionHalts";
 import { ChatPane } from "../components/ChatPane";
 import { ChatInput } from "../components/ChatInput";
 import { ClosedSessionBar } from "../components/ClosedSessionBar";
-import { ContextMeter } from "../components/ContextMeter";
 import { DocumentPane } from "../components/DocumentPane";
 import { HaltBanner, isTrayItem, type TrayRow } from "../components/HaltBanner";
-import { HealthDot } from "../components/HealthDot";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { MeetingDialog } from "../components/MeetingDialog";
 import { ScheduledRuns } from "../components/ScheduledRuns";
@@ -22,38 +20,29 @@ import { SessionPolicyPanel } from "../app/SessionPolicyPanel";
 import { PHASE_NAMES } from "../lib/phase";
 import type { SessionInfo } from "../lib/bindings";
 import { cn } from "../lib/cn";
-import type { DocPlace } from "../lib/docPlace";
+import { docPlaceIn } from "../lib/docPlace";
 import { driverMoves } from "../lib/heldBy";
-import { authorLabel, participantLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
+import { authorLabel, participantLabel, useParticipantLabels } from "../lib/participants";
 import { pausedByLine } from "../lib/pause";
-import { runningTool } from "../lib/runningTool";
 import { formatShort } from "../lib/time";
 import { useStoredPause } from "../hooks/useStoredPause";
-import { busyBySlot, NOT_RUNNING } from "../stores/runtime";
 import { useActivityStore } from "../stores/activity";
 import { useChatStore } from "../stores/chat";
-import { useContextStore } from "../stores/context";
-import { useHealthStore } from "../stores/health";
-import { HEALTH_WORDS } from "./agentState";
 import { BackLink } from "./BackLink";
 import { CardRow, focusOf } from "./CardRow";
 import { queueOrder, type Card, type Outcome } from "./cards";
 import { recordSpot } from "./findModel";
 import { CardAfter, QueueCard } from "./QueueCard";
 import { RecordPage } from "./RecordPage";
+import { Roster } from "./Roster";
 import { ControlAsk, ControlButtons, useSessionControls } from "./SessionControls";
 import { SessionFindings } from "./SessionFindings";
 import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
 import { useAim } from "./useAim";
 import { useSessionProjects } from "./useRelayData";
-import { When } from "./When";
 
 /** The classic session page, hosted unchanged inside Relay. */
 export const classicSessionPath = (id: string) => `${HOSTED_BASE}/sessions/${encodeURIComponent(id)}`;
-
-/** The part of the document that was opened from Find in record, carried by the
- *  navigation. */
-const docPlaceIn = (state: unknown): DocPlace | null => (state as { docPlace?: DocPlace } | null)?.docPlace ?? null;
 
 const asPhase = (raw: string | null | undefined): Phase | null => {
   const lower = raw?.toLowerCase();
@@ -160,13 +149,6 @@ export function SessionPage() {
   return <SessionPageOf key={sessionId} sessionId={sessionId} />;
 }
 
-/** Subscribe only to the outstanding-call flag. An unanswered call does not
- * show that a process is still running, or that its participant has a turn. */
-function PendingTool({ sessionId, slug }: { sessionId: string; slug: string }) {
-  const waiting = useChatStore((s) => !!runningTool(s.messages[sessionId], slug));
-  return waiting ? " · Awaiting tool result" : null;
-}
-
 function SessionPageOf({ sessionId }: { sessionId: string }) {
   const navigate = useNavigate();
   const [search] = useSearchParams();
@@ -190,9 +172,6 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   const project = projectOf[sessionId];
   const activity = useActivityStore((s) => s.bySession[sessionId]);
   const busy = useActivityStore((s) => s.busyBySession[sessionId]);
-  const health = useHealthStore((s) => s.bySession[sessionId]);
-  const healthSince = useHealthStore((s) => s.sinceBySession[sessionId]);
-  const agentContext = useContextStore((s) => s.bySession[sessionId]);
   const storedPause = useStoredPause(sessionId, activity);
   const { pendingApprovals, inputProps } = useSessionComposer(sessionId, trayRows);
   const [viewFile, setViewFile] = useState<{ sessionId: string; path: string } | null>(null);
@@ -243,11 +222,6 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
     { afterClick: true },
   );
   const slugOf = (key: string) => (Object.hasOwn(slugs, key) ? slugs[key]! : key);
-  const busySlugs = new Set(
-    Object.entries(busy ?? (runtime && !session.data?.closed_at ? busyBySlot(runtime) : {}))
-      .filter(([, b]) => b)
-      .map(([key]) => slugOf(key)),
-  );
 
   const clearChat = useChatStore((s) => s.clear);
   useTauriEvent<{ session_id: string }>(
@@ -409,43 +383,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
               </select>
             </label>
           )}
-          <ul className="rl-roster" aria-label="Who is in this session">
-            {participants.map((p) => {
-              const label = participantLabel(p);
-              const dormant = !closed && p.enabled && runtime === null;
-              const state = dormant ? "dormant" : participantRuntime(health, participants, p) ?? "running";
-              const since = participantRuntime(healthSince, participants, p);
-              return (
-                <li key={p.slug} data-state={!p.enabled ? "off" : dormant ? "dormant" : busySlugs.has(p.slug) ? "busy" : "idle"}>
-                  <HealthDot health={state} name={label} />
-                  <span>{label}</span>
-                  <small data-health={state}>
-                    {!p.enabled
-                      ? "disabled"
-                      : state === "dormant"
-                        ? NOT_RUNNING
-                        : state !== "running"
-                          ? HEALTH_WORDS[state]
-                          : busySlugs.has(p.slug)
-                            ? "working"
-                            : p.participation_mode === "on_mention"
-                              ? "on mention"
-                              : activity === undefined && (closed || runtime === undefined)
-                                ? "Turn unknown"
-                                : "No active turn"}
-                    {p.enabled && state === "running" && <PendingTool sessionId={sessionId} slug={p.slug} />}
-                    {p.enabled && !dormant && state !== "running" && since !== undefined && (
-                      <>
-                        {" since "}
-                        <When at={new Date(since).toISOString()} />
-                      </>
-                    )}
-                  </small>
-                  <ContextMeter context={participantRuntime(agentContext, participants, p)} name={label} />
-                </li>
-              );
-            })}
-          </ul>
+          <Roster sessionId={sessionId} closed={closed} />
           {!closed && stateLine && <p className="rl-sessstate">{stateLine}</p>}
           <SessionFindings sessionId={sessionId} nameOf={(agent) => authorLabel(agent, labels)} />
         </div>

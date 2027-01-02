@@ -170,18 +170,18 @@ describe("the frame", () => {
   });
 
   it("leads back from a session to the page it was opened from, and marks Settings", async () => {
-    const router = renderRelay("/relay/agents");
+    const router = renderRelay("/relay/day");
     await screen.findByRole("navigation", { name: "Relay pages" });
     await act(() => router.navigate("/relay/tasks/sample/3"));
-    fireEvent.click(await screen.findByRole("link", { name: "Back to Agents" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/agents"));
+    fireEvent.click(await screen.findByRole("link", { name: "Back to Day" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/day"));
     const settings = screen.getByRole("button", { name: "Settings" });
     expect(settings).not.toHaveAttribute("aria-current");
     fireEvent.click(settings);
     await waitFor(() => expect(settings).toHaveAttribute("aria-current", "page"));
     // Settings is not a page to come back to.
     await act(() => router.navigate("/relay/tasks/sample/3"));
-    expect(await screen.findByRole("link", { name: "Back to Agents" })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "Back to Day" })).toBeInTheDocument();
   });
 
   it("does not call a withdrawn or superseded card answered", async () => {
@@ -253,8 +253,8 @@ describe("Relay's Settings page", () => {
     const router = renderRelay("/relay/settings");
     fireEvent.click(await screen.findByRole("tab", { name: "Interface" }));
     await waitFor(() => expect(router.state.location.search).toBe("?tab=interface"));
-    fireEvent.click(screen.getByRole("link", { name: /^Agents/ }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/agents"));
+    fireEvent.click(screen.getByRole("link", { name: /^Day/ }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/day"));
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
     expect(await screen.findByRole("tab", { name: "Interface" })).toHaveAttribute("aria-selected", "true");
   });
@@ -266,11 +266,11 @@ describe("the page scroller", () => {
     await screen.findByRole("heading", { name: "Nothing waits on you" });
     const scroller = document.querySelector(".rl-center > .rl-scroll")!;
     scroller.scrollTop = 300;
-    fireEvent.click(screen.getByRole("link", { name: /^Agents/ }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/agents"));
+    fireEvent.click(screen.getByRole("link", { name: /^Day/ }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/day"));
     expect(scroller.scrollTop).toBe(0);
     scroller.scrollTop = 120;
-    await act(() => router.navigate("/relay/agents?radio=s-none"));
+    await act(() => router.navigate("/relay/day?when=x"));
     expect(scroller.scrollTop).toBe(120);
   });
 });
@@ -278,13 +278,15 @@ describe("the page scroller", () => {
 describe("the keyboard", () => {
   const key = (k: string, over: Record<string, unknown> = {}) => fireEvent.keyDown(document.activeElement ?? document.body, { key: k, ...over });
 
-  it("goes to the Queue and the Desk with Q and H, and not while typing", async () => {
+  it("goes to the Desk by open cards and by sessions with Q and G outside a project, home with H, and not while typing", async () => {
     const router = renderRelay();
     await screen.findByRole("heading", { name: "Nothing waits on you" });
     key("q");
-    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/queue"));
+    await waitFor(() => expect(router.state.location).toMatchObject({ pathname: "/relay", search: "?show=cards" }));
+    key("g");
+    await waitFor(() => expect(router.state.location.search).toBe("?show=sessions"));
     key("h");
-    await waitFor(() => expect(router.state.location.pathname).toBe("/relay"));
+    await waitFor(() => expect(router.state.location).toMatchObject({ pathname: "/relay", search: "" }));
     const field = document.body.appendChild(document.createElement("input"));
     try {
       field.focus();
@@ -312,31 +314,6 @@ describe("the keyboard", () => {
     key("K", { ctrlKey: true, shiftKey: true });
     expect(router.state.location.pathname).toBe("/relay/classic/settings");
     expect(mockInvoke).not.toHaveBeenCalledWith("set_app_setting", expect.anything());
-  });
-
-  it("steps through the queue with J and K; Enter picks a card and hands it the focus", async () => {
-    openSessions = [{ id: "s-a", title: "session a" }];
-    pending = [
-      { ...tray("s-a", "approval"), choice_id: "g-1", prompt: "First?", asked_at: "2026-12-21T10:00:00Z" },
-      { ...tray("s-a", "approval"), choice_id: "g-2", prompt: "Second?", asked_at: "2026-12-21T11:00:00Z" },
-    ];
-    renderRelay("/relay/queue?card=g-1");
-    const list = await screen.findByRole("navigation", { name: "Open cards" });
-    const items = Array.from(list.querySelectorAll<HTMLElement>("[data-rl-item]"));
-    expect(items).toHaveLength(2);
-    key("j");
-    expect(document.activeElement).toBe(items[0]);
-    key("j");
-    expect(document.activeElement).toBe(items[1]);
-    key("k");
-    key("k");
-    expect(document.activeElement).toBe(items[1]);
-    // Enter on a list button is its click: it picks the card and focuses it.
-    fireEvent.click(items[1]);
-    await waitFor(() => expect(document.activeElement).toHaveClass("rl-qcard"));
-    expect(document.activeElement).toHaveTextContent("Second?");
-    // A page key never decides it.
-    expect(mockInvoke.mock.calls.filter(([c]) => c === "resolve_choice")).toHaveLength(0);
   });
 
   it("links the classic pages it hosts", async () => {

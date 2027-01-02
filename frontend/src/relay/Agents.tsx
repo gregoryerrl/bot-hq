@@ -1,34 +1,34 @@
+import { useContext, useState } from "react";
 import { Link } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, TaskView } from "../lib/bindings";
 import { sightWords } from "../lib/nativeTasks";
-import { waitingOf, waitingWords } from "../lib/standing";
 import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
 import { OnlyYouOf } from "./CardRow";
-import { onlyYouWords, queueOrder } from "./cards";
+import { onlyYouWords } from "./cards";
 import { Fold } from "./Fold";
-import { asLine, FINISHED, HELD, taskGroups, waitsForUser } from "./model";
+import { NewSessionContext } from "./frame";
+import { asLine, FINISHED, HELD, parseRef, refLabel, taskGroups, waitsForUser } from "./model";
 import { pauseWords } from "./pauseWords";
-import { relaySessionPath, relayTaskPath } from "./shellSetting";
+import { ownerOf } from "./projectContract";
+import { HOSTED_BASE, projectPath, relaySessionPath, relayTaskPath } from "./shellSetting";
 import { newestOwn, wakesWords } from "./stations";
 import {
-  askingIn,
-  projectWords,
   readState,
-  taskMembers,
   useBatchRefresh,
   useControllers,
   useNativeBoards,
   useNeeds,
-  useOpenDocs,
   usePauses,
   useRuntimes,
   useSessionProjects,
   useSilences,
   useTaskDrivers,
 } from "./useRelayData";
+import { useKeptScroll } from "./useKeptScroll";
 import { useDriverWakes } from "./useStations";
 import { When } from "./When";
+import { isWhole, useWorkspace } from "./workspace";
 import { startsBySlot } from "../stores/runtime";
 
 const sessionPath = relaySessionPath;
@@ -52,18 +52,38 @@ function finishedWords(tasks: TaskView[]): string {
   return parts.join(" · ");
 }
 
+/** Rows of one issue or one pull request stand together, where the first of them
+ *  stands; the others keep their order. */
+export function together<T>(rows: T[], titleOf: (row: T) => string): T[] {
+  const key = (row: T) => {
+    const ref = parseRef(titleOf(row));
+    return ref && refLabel(ref);
+  };
+  return rows.flatMap((row, i) => {
+    const ref = key(row);
+    if (ref === null) return [row];
+    return rows.findIndex((r) => key(r) === ref) === i ? rows.filter((r) => key(r) === ref) : [];
+  });
+}
+
+/** The issue or the pull request that a title names. */
+function RefOf({ title }: { title: string }) {
+  const ref = parseRef(title);
+  return ref && <span className="rl-achip rl-refof">{refLabel(ref)}</span>;
+}
+
 function TaskRows({ project, tasks }: { project: string; tasks: TaskView[] }) {
   const driverOf = useTaskDrivers();
   return (
     <ul>
-      {tasks.map((t) => {
+      {together(tasks, (t) => t.title).map((t) => {
         const sight = t.run ? sightWords(t.run) : null;
         const driver = driverOf(project, t.id);
         return (
           <li key={t.id}>
             <Link to={taskPath(project, t)} className="rl-arow rl-trow" data-rl-item>
-              <span className="rl-anum">#{t.number}</span>
-              <span className="rl-atitle">{t.title}</span>
+              <span className="rl-anum">Task {t.number}</span>
+              <span className="rl-atitle"><RefOf title={t.title} /> {t.title}</span>
               <span>{t.hold && <span className="rl-achip">{HELD}</span>}</span>
               <span className="rl-anote">
                 {sight?.label}
@@ -104,17 +124,22 @@ function Finished({ project, heading, tasks }: { project: string; heading: strin
 }
 
 /**
- * Agents: every open session by state, and every planner task by status with
- * its run as last seen; finished tasks are a count until opened. Each row
- * opens Relay's page for it.
+ * A project's sessions and agents: every open session of it by state but its
+ * Driver, who stands in the heading, those no Driver directs too; the closed
+ * ones behind their count; and every planner task by status with its run as
+ * last seen. Each row opens Relay's page for it. `null`: what belongs to no
+ * registered project.
  */
-export function Agents() {
+export function Agents({ project }: { project: string | null }) {
+  const w = useWorkspace();
+  const openNew = useContext(NewSessionContext);
+  const scroll = useKeptScroll(projectPath(project, "agents"));
+  const driverId = w.list.find((p) => p.project === project)?.driverId;
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const runtimeRead = useRuntimes();
   const needs = useNeeds();
   const { controllers, read: controllerRead } = useControllers();
   const native = useNativeBoards();
-  const docs = useOpenDocs();
   const silent = useSilences();
   const wakes = useDriverWakes({ controllers, halts: needs.halts, needs: needs.bySession, now: needs.now });
   useBatchRefresh(sessionRead.refetch);
@@ -127,17 +152,13 @@ export function Agents() {
     ["the Driver sessions", controllerRead],
     ...needs.reads,
   ]);
-  // A row's project is said when its read lands; no row waits for it.
-  const { projectOf } = useSessionProjects(
-    (sessionRead.data ?? []).filter((s) => !s.closed_at && !s.archived).map((s) => s.id),
-  );
   const taskReads = readState(native.reads);
   const pauses = usePauses((runtimeRead.data ?? []).filter((r) => r.activity === "paused").map((r) => r.session_id));
   const titleOf = (id: string) => sessionRead.data?.find((s) => s.id === id)?.title;
   const groups =
     sessionReads.state === "ready"
       ? agentGroups({
-          sessions: sessionRead.data ?? [],
+          sessions: (sessionRead.data ?? []).filter((s) => s.id !== driverId && w.owner(s.id) === project),
           runtime: runtimeRead.data ?? [],
           needs: needs.bySession,
           now: needs.now,
@@ -157,41 +178,37 @@ export function Agents() {
         })
       : [];
   const boards = native.boards
+    .filter((b) => (w.registry.projects.some((p) => p.name === b.project.project) ? b.project.project : null) === project)
     .map((b) => ({ project: b.project.project, groups: taskGroups(b.tasks.filter((t) => !t.archived_at)) }))
     .filter((b) => b.groups.length > 0);
-  const waiting = waitingOf(
-    needs.bySession,
-    drivers,
-    queueOrder(needs.pending).length,
-    askingIn(taskMembers(native.boards)),
-    docs.said,
-  );
 
   return (
-    <div className="rl-agents">
+    <div className="rl-rscroll" {...scroll}>
+    <div className="rl-agents rl-ofproject">
       <section aria-labelledby="rl-agents-sessions">
         <h2 id="rl-agents-sessions">Sessions</h2>
-        {sessionReads.state === "ready" && taskReads.state === "ready" && (
-          <p className="rl-note">{waitingWords(waiting)}</p>
-        )}
+        <p>
+          <button type="button" className="rl-soft" onClick={() => openNew(project)}>
+            + Session
+          </button>
+        </p>
         {sessionReads.state === "failed" && (
           <p role="alert" className="rl-alert">
             Could not read {sessionReads.what.join(", ")}; no state is shown from a missing read.
           </p>
         )}
         {sessionReads.state === "loading" && <p className="rl-empty">Reading the sessions…</p>}
-        {sessionReads.state === "ready" && groups.length === 0 && <p className="rl-empty">No open sessions.</p>}
+        {sessionReads.state === "ready" && groups.length === 0 && <p className="rl-empty">{isWhole(w) ? "No open sessions but its Driver." : "None that could be read."}</p>}
         {groups.map((g) => (
           <section key={g.state} className="rl-agroup" data-state={g.state} aria-label={AGENT_STATE_LABEL[g.state]}>
             <h3>
               {AGENT_STATE_LABEL[g.state]} <b>{g.rows.length}</b>
             </h3>
             <ul>
-              {g.rows.map((r) => (
+              {together(g.rows, (r) => r.session.title).map((r) => (
                 <li key={r.session.id}>
                   <Link to={sessionPath(r.session.id)} className="rl-arow rl-srow" data-rl-item>
-                    <span className="rl-atitle">{r.session.title || "Untitled session"}</span>
-                    <span className="rl-aproj">{projectWords(projectOf[r.session.id])}</span>
+                    <span className="rl-atitle"><RefOf title={r.session.title} /> {r.session.title || "Untitled session"}</span>
                     <span>{r.driver && <span className="rl-achip">Driver</span>}</span>
                     <span
                       className="rl-anote"
@@ -214,9 +231,15 @@ export function Agents() {
             </ul>
           </section>
         ))}
+        <ClosedSessions project={project} />
       </section>
       <section aria-labelledby="rl-agents-tasks">
         <h2 id="rl-agents-tasks">Planner tasks</h2>
+        {project !== null && (
+          <p>
+            <Link className="rl-backlink" to={`${HOSTED_BASE}/projects/${encodeURIComponent(project)}`}>Open its planner</Link>
+          </p>
+        )}
         {taskReads.state === "failed" && (
           <p role="alert" className="rl-alert">
             Could not read {taskReads.what.join(", ")}; those tasks are not shown.
@@ -243,5 +266,59 @@ export function Agents() {
         ))}
       </section>
     </div>
+    </div>
+  );
+}
+
+/** The project's closed and archived sessions, read once the fold is opened. */
+function ClosedSessions({ project }: { project: string | null }) {
+  return (
+    <Fold name="Closed sessions" holds="ended or archived" label="Closed sessions">
+      <ClosedRows project={project} />
+    </Fold>
+  );
+}
+
+/** How many closed sessions are looked through at a time: each asks once for
+ *  its project. */
+const CLOSED_STEP = 60;
+
+function ClosedRows({ project }: { project: string | null }) {
+  const { registry } = useWorkspace();
+  const [through, setThrough] = useState(CLOSED_STEP);
+  const read = useTauriQuery<SessionInfo[]>("list_closed_sessions");
+  const closed = read.data ?? [];
+  const ids = closed.slice(0, through).map((s) => s.id);
+  const { projectOf, reads } = useSessionProjects(ids);
+  const rows = closed.filter((s) => projectOf[s.id] !== undefined && ownerOf(registry.projects, s.id, projectOf[s.id]) === project);
+  const state = readState([["the closed sessions", read], ...reads]);
+  return (
+    <>
+      {state.state === "loading" && <p className="rl-empty">Reading the closed sessions…</p>}
+      {state.state === "failed" && (
+        <p role="alert" className="rl-alert">
+          Not every closed session could be read; the list can be short.
+        </p>
+      )}
+      {state.state === "ready" && rows.length === 0 && <p className="rl-empty">None.</p>}
+      <ul>
+        {rows.map((s) => (
+          <li key={s.id}>
+            <Link to={relaySessionPath(s.id)} className="rl-arow" data-rl-item>
+              <span className="rl-atitle"><RefOf title={s.title} /> {s.title || "Untitled session"}</span>
+              <span className="rl-anote">{s.closed_at ? <>closed <When at={s.closed_at} /></> : "archived"}</span>
+            </Link>
+          </li>
+        ))}
+      </ul>
+      {closed.length > through && (
+        <p className="rl-note">
+          Looked through the newest {through} of {closed.length} closed sessions of every project.{" "}
+          <button type="button" className="rl-soft" onClick={() => setThrough(through + CLOSED_STEP)}>
+            Look further back
+          </button>
+        </p>
+      )}
+    </>
   );
 }
