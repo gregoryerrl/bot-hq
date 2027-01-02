@@ -543,6 +543,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_driver_restart_leaves_only_unworked_dormant_drivers_down() {
+        let (core, _temp) = fixture().await;
+        let storage = &core.storage;
+        for id in ["cold", "worked", "live", "ordinary"] {
+            storage.create_session(id, id, None).await.unwrap();
+            if id != "ordinary" {
+                register(storage, id, None).await;
+                storage.link_project_driver(id, id).await.unwrap();
+            }
+        }
+        storage.set_current_turn("worked", Some(1)).await;
+        storage.set_current_turn("worked", None).await;
+        let (handle, _input) = crate::core::session::stub_session_for_tests("live", &core.bridge).await;
+        core.sessions.lock().await.insert("live".into(), handle);
+        let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        core.set_session_starter(Arc::new({
+            let starts = Arc::clone(&starts);
+            let bridge = Arc::clone(&core.bridge);
+            move |id| {
+                starts.lock().unwrap().push(id.clone());
+                let bridge = Arc::clone(&bridge);
+                Box::pin(async move {
+                    let (handle, _input) = crate::core::session::stub_session_for_tests(&id, &bridge).await;
+                    Ok(handle)
+                })
+            }
+        }));
+        for id in ["cold", "worked", "live", "ordinary"] {
+            core.restart_session(id).await.unwrap();
+        }
+        assert_eq!(*starts.lock().unwrap(), ["worked", "live", "ordinary"]);
+    }
+
+    #[tokio::test]
     async fn project_driver_failed_registry_stop_leaves_the_original_link_visible() {
         let (core, _temp) = fixture().await;
         let storage = &core.storage;

@@ -619,6 +619,13 @@ impl ActivityTracker {
         }
     }
 
+    pub(crate) fn idle_nudge_armed(&self) -> bool {
+        !matches!(
+            self.inner.lock().unwrap_or_else(|p| p.into_inner()).idle_nudge,
+            IdleNudgeGate::WaitingForInput
+        )
+    }
+
     /// Return false for a stale completion; it must not make a newer turn idle.
     /// None clears an unscoped boot mark, never a dealt generation.
     pub fn clear_busy_for_epoch(&self, slug: &str, epoch: Option<u64>) -> bool {

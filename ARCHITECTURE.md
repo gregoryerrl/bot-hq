@@ -297,8 +297,10 @@ model and snapshots its grants at creation. Record creation starts no runtime.
 At launch the host reconciles the project registry in the background, then
 starts previously worked Drivers one at a time, leaving persisted Pauses in
 place. A fresh Driver starts on explicit input. Opening its Classic view
-does not start it. Returning runtimes resume without a new orientation
-turn. Existing timers, watches and
+or using Classic's bulk Restart agents leaves an unworked dormant Driver
+down. Returning runtimes resume without a new orientation turn. After a
+quiet start, the needs-direction chip and automatic nudge wait for a dealt
+turn or new user input. Existing timers, watches and
 staged user input keep their delivery rules. The control journal bounds its
 wait for reconciliation so an error cannot prevent journal startup.
 

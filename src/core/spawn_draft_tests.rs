@@ -498,13 +498,14 @@ mod spawn_drafts {
             let observer = tokio::spawn(watch_session("driver".into(), Arc::downgrade(&roster),
                 Arc::clone(&activity), Arc::clone(&bridge), Duration::from_millis(8), grace));
             if !halted {
-                tokio::time::timeout(Duration::from_secs(3), async {
+                let early_chip = tokio::time::timeout(grace * 2, async {
                     loop {
                         if matches!(events.recv().await.unwrap(), SignalingEvent::SessionAttention { state: Some(_), .. }) {
                             break;
                         }
                     }
-                }).await.expect("the quiet idle chip should remain visible");
+                }).await;
+                assert!(early_chip.is_err(), "quiet boot showed needs direction before input or a deal");
                 assert!(tokio::time::timeout(grace, ring_rx.recv()).await.is_err(), "quiet boot dealt its own nudge");
             }
             activity.mark_busy_for_epoch("hands", 1);
@@ -513,6 +514,13 @@ mod spawn_drafts {
                 assert!(tokio::time::timeout(grace * 3, ring_rx.recv()).await.is_err(), "the standing halt let a nudge through");
                 assert_eq!(storage.latest_message_id("driver").await.unwrap(), last);
             } else {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        if matches!(events.recv().await.unwrap(), SignalingEvent::SessionAttention { state: Some(_), .. }) {
+                            break;
+                        }
+                    }
+                }).await.expect("the first deal must arm idle attention");
                 let release = tokio::time::timeout(Duration::from_secs(3), ring_rx.recv())
                     .await.expect("an idle Driver should get a nudge after its first real deal");
                 assert!(matches!(release, Some(crate::core::sequencer::SequencerCommand::UserMessage { .. })));

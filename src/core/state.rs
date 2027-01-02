@@ -1235,6 +1235,9 @@ impl AppState {
     pub async fn restart_session(&self, session_id: &str) -> Result<()> {
         let lifecycle = self.lifecycle_lock(session_id);
         let gate = lifecycle.lock().await;
+        if !self.has_live_runtime(session_id).await && self.storage.has_unworked_project_driver(session_id).await? {
+            return Ok(());
+        }
         let mut retired_handle = None;
         {
             let mut sessions = self.sessions.lock().await;

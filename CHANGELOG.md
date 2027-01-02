@@ -7,6 +7,13 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Project Drivers stay quiet across restarts.** Re-listed halts and decisions
+remain in the journal without waking a watch that already acknowledged the
+original. Classic Restart agents leaves unworked dormant Drivers down, and
+quiet startup waits for a turn or new input before showing needs direction.
+The project editor explains when a worked Driver keeps its checkout. Classic
+Rescan all projects includes registered projects without indexed files.
+
 **Relay is arranged by project.** The Desk has one card for each registered
 project: how its Driver stands, what it said last and what waits for you there,
 by kind. A project opens on its Driver, with its Queue, its sessions and agents,

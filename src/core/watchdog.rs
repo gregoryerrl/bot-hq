@@ -535,7 +535,7 @@ pub(crate) async fn watch_session(
                 // (legitimately waiting again). The bridge dedupes.
                 bridge.notify_session_attention(
                     session_id.clone(),
-                    decision.chip.then_some("idle_unflagged"),
+                    (decision.chip && activity.idle_nudge_armed()).then_some("idle_unflagged"),
                 );
                 if decision.nudge {
                     // Re-verify at the send boundary: the user may have paused
