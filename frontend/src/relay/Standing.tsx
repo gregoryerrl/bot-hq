@@ -273,7 +273,7 @@ export function Moves({
               {docsWords(own.length)}
               <span>
                 Listed in Documents; the newest is {own[0].slug}.
-                {docs.cut && ` More of them could not be read.`}
+                {docs.cut && (docs.isError ? " More of them could not be read." : " More of them are being read.")}
               </span>
             </button>
           )}

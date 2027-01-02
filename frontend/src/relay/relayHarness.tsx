@@ -178,8 +178,9 @@ const fresh = () => ({
   /** The FOR YOU documents, as the backend holds them. */
   forYou: [] as ReturnType<typeof forYouDoc>[],
   forYouFail: false,
-  /** There is a further page of them, which cannot be read. */
+  /** There is a further page of them, which cannot be read, and what its read waits for. */
   forYouMore: false,
+  forYouNext: null as Promise<void> | null,
   /** The Drivers bot-hq cannot give a turn. */
   stuck: [] as unknown[],
   stuckFail: false,
@@ -311,6 +312,7 @@ beforeEach(() => {
         return be.takenDocs;
       case "list_action_items":
         if (be.forYouFail) throw { kind: "DbError", message: "unreadable" };
+        if (a["before"]) await be.forYouNext;
         if (a["before"]) throw { kind: "DbError", message: "unreadable" };
         return { items: be.forYou.filter((d) => !d.done), next: be.forYouMore ? { updated_at: "x", id: 1 } : null, open_count: 0, done_count: 0 };
       case "read_action_item": {
