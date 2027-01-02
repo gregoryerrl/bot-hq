@@ -4192,11 +4192,11 @@ psql?: string | null }
 export type ProdReadReadiness = { fields: string[]; path: string; start_line: number | null; end_line: number | null }
 export type ProjectDocumentRow = { id: number; session_id: string; session_title: string; session_closed: boolean; session_archived: boolean; slug: string; phase: string | null; for_you: boolean; done: boolean; settled: boolean; bytes: number; updated_at: string; archived_version: boolean }
 export type ProjectDocumentsCursor = { updated_at: string; id: number }
-export type ProjectDocumentsPage = { items: ProjectDocumentRow[]; next: ProjectDocumentsCursor | null;
+export type ProjectDocumentsPage = { items: ProjectDocumentRow[]; next: ProjectDocumentsCursor | null; 
 /**
  * All project documents, including older versions.
  */
-total: number;
+total: number; 
 /**
  * Pending FOR YOU documents, excluding older versions and closed or
  * archived sessions. A closed session's row can still be marked FOR YOU.
