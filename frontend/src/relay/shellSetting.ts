@@ -41,8 +41,6 @@ export const DAY_PATH = `${RELAY_BASE}/day`;
 /** The Desk, or the `page` the user is on, with that open card in place in the
  *  Driver radio, at the station it stands under. */
 export const relayCardPath = (choiceId: string, page = RELAY_BASE) => `${page}?open=${encodeURIComponent(choiceId)}`;
-/** The same for a document for the user, by its id. */
-export const relayStationDocPath = (id: number) => `${RELAY_BASE}?doc=${id}`;
 /** The Desk with that Driver tuned in the radio, on its chat. */
 export const relayChatPath = (id: string) => `${RELAY_BASE}?radio=${encodeURIComponent(id)}&pane=chat`;
 /** The log of that Driver. */

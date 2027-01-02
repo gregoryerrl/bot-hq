@@ -14,8 +14,7 @@ import { MessageBox } from "./MessageBox";
 import { MOVE_LABEL, newestHaltFirst, refLabel, rowWords, sessionNumbers, type Member, type Move } from "./model";
 import { once } from "./once";
 import { waitingAt, wakesLater, type Station, type Undriven } from "./stations";
-import { relaySessionPath } from "./shellSetting";
-import { memberPath } from "./Tile";
+import { relaySessionPath, relayTaskPath } from "./shellSetting";
 import { STATION_DOCS_MAX, type Desk, type StationDocsRead } from "./useRelayData";
 import { useStagedCards } from "./useStaged";
 import { RowReason, When } from "./When";
@@ -25,6 +24,9 @@ import type { Workspace } from "./workspace";
 export const MOVES: Move[] = ["yours", "watching", "parked"];
 
 const capitalized = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+/** Where a member opens: its Relay page (a session's, or a planner task's). */
+const memberPath = (m: Member) => (m.kind === "session" ? relaySessionPath(m.id) : relayTaskPath(m.project, m.id));
 
 export const projectName = (p: string | null | undefined) =>
   typeof p === "string" ? p : p === null ? "No project" : "Reading its project…";

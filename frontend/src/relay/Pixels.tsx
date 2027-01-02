@@ -1,75 +1,8 @@
-import { memo, useId } from "react";
-import {
-  SPRITE_HEIGHT,
-  SPRITE_WIDTH,
-  VALLEY_HEIGHT,
-  VALLEY_WIDTH,
-  spriteShapes,
-  valleyShapes,
-  type Shape,
-} from "./pixelArt";
+import { SPRITE_HEIGHT, SPRITE_WIDTH, spriteShapes } from "./pixelArt";
 
-/** Draws `pixelArt.ts`'s shapes. Paints go through `style`, which resolves a
- *  `var(--…)` in every engine (a presentation attribute may not). */
-function Shapes({ shapes }: { shapes: Shape[] }) {
-  return (
-    <>
-      {shapes.map((s, i) => {
-        switch (s.kind) {
-          case "path":
-            return <path key={i} d={s.d} transform={s.transform} className={s.className} style={{ fill: s.paint }} />;
-          case "stroke":
-            return (
-              <path key={i} d={s.d} style={{ fill: "none", stroke: s.paint, strokeWidth: s.width ?? 1 }} />
-            );
-          case "circle":
-            return <circle key={i} cx={s.cx} cy={s.cy} r={s.r} style={{ fill: s.paint }} />;
-          case "group":
-            return (
-              <g key={i} transform={s.transform} className={s.className}>
-                <Shapes shapes={s.children} />
-              </g>
-            );
-        }
-      })}
-    </>
-  );
-}
-
-const VALLEY = valleyShapes();
-
-/** The landscape behind the Desk's headline: sky, ridges, lookout, mist. */
-export const Valley = memo(function Valley() {
-  const id = useId().replace(/:/g, "");
-  return (
-    <svg
-      className="rl-valley"
-      aria-hidden="true"
-      viewBox={`0 0 ${VALLEY_WIDTH} ${VALLEY_HEIGHT}`}
-      preserveAspectRatio="none"
-      shapeRendering="crispEdges"
-    >
-      <defs>
-        <linearGradient id={`${id}air`} x2="0" y2="1">
-          <stop style={{ stopColor: "var(--sky)" }} />
-          <stop offset=".58" style={{ stopColor: "var(--dusk)" }} />
-          <stop offset="1" style={{ stopColor: "var(--horizon)" }} />
-        </linearGradient>
-        <linearGradient id={`${id}mist`}>
-          <stop style={{ stopColor: "var(--vista)" }} />
-          <stop offset=".40" style={{ stopColor: "var(--vista)", stopOpacity: 0.99 }} />
-          <stop offset=".55" style={{ stopColor: "var(--vista)", stopOpacity: 0.75 }} />
-          <stop offset=".63" style={{ stopColor: "var(--vista)", stopOpacity: 0 }} />
-        </linearGradient>
-      </defs>
-      <rect width={VALLEY_WIDTH} height={VALLEY_HEIGHT} style={{ fill: `url(#${id}air)` }} />
-      <Shapes shapes={VALLEY} />
-      <rect width={VALLEY_WIDTH} height={VALLEY_HEIGHT} style={{ fill: `url(#${id}mist)` }} />
-    </svg>
-  );
-});
-
-/** A radio sprite; `shell` picks its colours and head (wrapped). */
+/** A Driver's sprite; `shell` picks its colours and head (wrapped). Paints go
+ *  through `style`, which resolves a `var(--…)` in every engine (a presentation
+ *  attribute may not). */
 export function Sprite({ shell, className }: { shell: number; className?: string }) {
   return (
     <svg
@@ -78,7 +11,9 @@ export function Sprite({ shell, className }: { shell: number; className?: string
       viewBox={`0 0 ${SPRITE_WIDTH} ${SPRITE_HEIGHT}`}
       shapeRendering="crispEdges"
     >
-      <Shapes shapes={spriteShapes(shell)} />
+      {spriteShapes(shell).map((s, i) => (
+        <path key={i} d={s.d} style={{ fill: s.paint }} />
+      ))}
     </svg>
   );
 }

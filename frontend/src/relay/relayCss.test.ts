@@ -8,7 +8,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { cssRules, selectorsOf, stripCssComments } from "./relayCss";
-import { spriteShapes, valleyShapes, projectTone, SPRITE_SHELLS, PROJECT_TONES, type Shape } from "./pixelArt";
+import { spriteShapes, SPRITE_SHELLS } from "./pixelArt";
 
 const SHEETS = import.meta.glob("./*.css", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
 // `relay.css` first: its first rule is the palette. The other sheets of the
@@ -82,12 +82,8 @@ describe("relay.css", () => {
   it("defines every paint the pixel art uses", () => {
     const defined = new Set([...css.matchAll(/(--[a-z0-9-]+):/g)].map((m) => m[1]));
     const paints = new Set<string>();
-    const collect = (shapes: Shape[]) =>
-      shapes.forEach((s) => (s.kind === "group" ? collect(s.children) : paints.add(s.paint)));
-    collect(valleyShapes());
-    for (let n = 0; n < SPRITE_SHELLS; n++) collect(spriteShapes(n));
-    for (let n = 0; n < PROJECT_TONES; n++) paints.add(projectTone(n));
-    for (const name of ["sky", "dusk", "horizon", "vista"]) paints.add(`var(--${name})`);
+    for (let n = 0; n < SPRITE_SHELLS; n++) spriteShapes(n).forEach((s) => paints.add(s.paint));
+    expect(paints.size).toBeGreaterThan(0);
     const missing = [...paints]
       .map((p) => /^var\((--[a-z0-9-]+)\)$/.exec(p)?.[1] ?? `not a var: ${p}`)
       .filter((name) => !defined.has(name));
@@ -135,15 +131,6 @@ describe("relay.css", () => {
 
   const all = (selector: string) => rules.filter((r) => selectorsOf(r.prelude).includes(selector)).map((r) => r.body).join(" ");
 
-  it("keeps a tile's head to one line: its number, age and mark whole, its project's name cut", () => {
-    for (const whole of [".relay .rl-tmeta b", ".relay .rl-tmeta .rl-ref", ".relay .rl-tmeta .rl-since"]) {
-      expect(all(whole)).toMatch(/flex: none/);
-      expect(all(whole)).toMatch(/white-space: nowrap/);
-    }
-    expect(all(".relay .rl-tmeta .rl-proj")).toMatch(/min-width: 0/);
-    expect(all(".relay .rl-tmeta .rl-proj span")).toMatch(/min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap/);
-  });
-
   it("limits a long session title to two lines", () => {
     expect(all(".relay .rl-sesstitle h2")).toMatch(/-webkit-line-clamp: 2/);
     expect(all(".relay .rl-sesstitle h2")).toMatch(/overflow: hidden/);
@@ -160,12 +147,6 @@ describe("relay.css", () => {
     expect([600, 700, 850, 900, 1200].map(at)).toEqual([90, 140, 215, 240, 260]);
     expect(all(".relay .rl-sesscards")).not.toMatch(/margin-bottom/);
     expect(all(".relay .rl-sesscards:not(:last-child)")).toMatch(/margin-bottom/);
-  });
-
-  it("cuts a document's name on a tile, not the count behind it", () => {
-    expect(all(".relay .rl-tiledoc")).toMatch(/display: flex/);
-    expect(all(".relay .rl-tiledoc span")).toMatch(/flex: none/);
-    expect(all(".relay .rl-tiledoc b")).toMatch(/min-width: 0; overflow: hidden; text-overflow: ellipsis/);
   });
 
   it("holds the age and only-you mark on one line and shortens only the session title", () => {

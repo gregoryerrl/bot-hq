@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { NeedsYou } from "../lib/attention";
 import type { HaltDriver, TaskView } from "../lib/bindings";
-import { filterItems, newestHaltFirst, onDesk, parseRef, rowWords, sessionMember, taskGroups, taskMember, waitsForUser, workItems, type Member } from "./model";
+import { newestHaltFirst, onDesk, parseRef, rowWords, sessionMember, taskGroups, taskMember, waitsForUser, workItems, type Member } from "./model";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const none: NeedsYou = { questions: 0, approvals: 0, urgent: 0, halt: null, held: null, wakesAt: null };
@@ -388,12 +388,5 @@ describe("work items", () => {
       m({ title: "z", project: null, move: "yours" }),
     ]);
     expect(items.map((i) => i.title)).toEqual(["z", "y", "x"]);
-    const none = () => false;
-    expect(filterItems(items, { kind: "yours" }, none).map((i) => i.title)).toEqual(["z"]);
-    expect(filterItems(items, { kind: "project", project: null }, none)).toHaveLength(3);
-    expect(filterItems(items, { kind: "project", project: "a" }, none)).toHaveLength(0);
-    // One with a document for the user is found under their move, and keeps its own.
-    const found = filterItems(items, { kind: "yours" }, (i) => i.title === "x");
-    expect(found.map((i) => [i.title, i.move])).toEqual([["z", "yours"], ["x", "parked"]]);
   });
 });
