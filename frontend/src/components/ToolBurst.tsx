@@ -168,7 +168,7 @@ function CallLine({ call, pendingLabel, rawOpen = false, onRaw, onViewFile }: {
   const path = viewablePath(call);
   const summary = call.result ? firstLine(call.text) : "";
   return (
-    <li className="font-code-sm text-code-sm text-on-surface-variant">
+    <li data-call={call.id ?? undefined} className="font-code-sm text-code-sm text-on-surface-variant">
       <div className="flex items-start gap-2">
         <StatusMark call={call} pendingLabel={pendingLabel} />
         <span className="min-w-0 flex-1 break-words">

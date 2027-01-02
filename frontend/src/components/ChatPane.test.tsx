@@ -1102,12 +1102,150 @@ describe("ChatPane", () => {
       expect(older).toHaveBeenCalledTimes(1);
       const line = group.closest<HTMLElement>("[data-index]")!;
       expect(group.closest(".overflow-y-auto")!.scrollTop).toBe(Number(/translateY\((.*)px\)/.exec(line.style.transform)![1]));
-      expect(group).toHaveAttribute("aria-expanded", "false");
+      // Open as the part of it was that was read.
+      expect(group).toHaveAttribute("aria-expanded", "true");
       expect(screen.queryByRole("alert")).toBeNull();
     } finally {
       told.mockRestore();
       full.mockRestore();
     }
+  });
+
+  describe("a place in an open group that an older page changes", () => {
+    const use = (id: number, call: string) =>
+      msg(id, JSON.stringify({ name: "Bash", input: { command: `step ${id}` }, tool_use_id: call }), "tool_use");
+    const result = (id: number, call: string) =>
+      msg(id, JSON.stringify({ content: `output ${id}`, is_error: false, tool_use_id: call }), "tool_result");
+    /** An open group is its line of 40 px and its calls: 20 px each, 1000 more
+     *  with the raw output open, and 300 more where its arguments stand above. */
+    const callHigh = (li: Element) => {
+      const raw = li.querySelector("pre")?.textContent;
+      return raw === undefined || raw === null ? 20 : 1020 + (raw.includes('"command"') ? 300 : 0);
+    };
+    const callsOf = (row: Element) => [...row.querySelectorAll("li")];
+    let high = { line: 40, row: 60 };
+    const rowHigh = (row: Element) => (callsOf(row).length ? callsOf(row).reduce((sum, li) => sum + callHigh(li), high.line) : high.row);
+
+    /** Every row stored, by id from 1 on, read as the backend pages them. */
+    const reading = (stored: AgentMessage[]) => {
+      vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+        if (cmd !== "get_session_messages") return defaultInvoke(cmd);
+        const before = (args as { beforeId?: number }).beforeId ?? Infinity;
+        return Promise.resolve(stored.filter((m) => m.id < before).slice(-301));
+      });
+      const spies = [
+        vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(50_000),
+        tellsScrolls(),
+        vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+          return this.hasAttribute("data-index") ? rowHigh(this) : 600;
+        }),
+        vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+          const row = this.closest("[data-index]");
+          const before = row && this.tagName === "LI" ? callsOf(row).slice(0, callsOf(row).indexOf(this as HTMLLIElement)) : null;
+          const top = before ? before.reduce((sum, li) => sum + callHigh(li), high.line) : 0;
+          const height = before ? callHigh(this) : row === this ? rowHigh(this) : 60;
+          return { top, height, left: 0, width: 800, bottom: top + height, right: 800 } as DOMRect;
+        }),
+      ];
+      const pane = () => document.querySelector<HTMLElement>(".overflow-y-auto")!;
+      const group = (name: RegExp) => screen.getByRole("button", { name });
+      const start = (name: RegExp) => Number(/translateY\((.*)px\)/.exec(group(name).closest<HTMLElement>("[data-index]")!.style.transform)![1]);
+      const scroll = (y: number) => act(async () => void (pane().scrollTop = y));
+      return {
+        group, start, scroll,
+        /** Its group is drawn, and the browser's word of its height has come. */
+        drawn: async (name: RegExp) => {
+          const row = (await screen.findByRole("button", { name })).closest("[data-index]")!;
+          resized(row, rowHigh(row));
+        },
+        /** How far into a group's row the top edge stands. */
+        into: (name: RegExp) => pane().scrollTop - start(name),
+        restore: () => spies.forEach((spy) => spy.mockRestore()),
+      };
+    };
+    const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i, `line ${from + i}`));
+    /** The chat's first page begins at 101. */
+    const openFirst = async (t: ReturnType<typeof reading>, place: ReadingPlace, raw: number) => {
+      renderPane({ place });
+      await screen.findByText("line 400");
+      await t.scroll(0);
+      const line = await screen.findByRole("button", { name: /^2 tools/ });
+      fireEvent.click(line);
+      fireEvent.click(screen.getAllByRole("button", { name: "raw" })[raw]);
+      const row = line.closest("[data-index]")!;
+      resized(row, rowHigh(row));
+      await act(async () => {});
+    };
+
+    it("stays at the passage that was read when older calls join the group, in the same chat and in one opened again", async () => {
+      const stored = [...lines(1, 98), use(99, "t-99"), use(100, "t-100"), use(101, "t-101"), use(102, "t-102"), ...lines(103, 400)];
+      const t = reading(stored);
+      try {
+        const place: ReadingPlace = { at: null };
+        await openFirst(t, place, 1);
+        // In the raw text of its second call, 700 px down that call.
+        await t.scroll(t.start(/^2 tools/) + 40 + 20 + 700);
+        const read = place.at!;
+        expect(read).toMatchObject({ row: 101, offset: 760, call: { id: "t-102", offset: 700 } });
+        fireEvent.click(screen.getByRole("button", { name: /older$/ }));
+        await t.drawn(/^4 tools/);
+        expect(t.group(/^4 tools/)).toHaveAttribute("aria-expanded", "true");
+        await waitFor(() => expect(t.into(/^4 tools/)).toBe(40 + 3 * 20 + 700));
+        cleanup();
+
+        // Ten rows more: its first page begins after the group.
+        stored.push(...lines(401, 410));
+        act(() => useChatStore.setState(useChatStore.getInitialState()));
+        place.at = read;
+        renderPane({ place });
+        await t.drawn(/^4 tools/);
+        expect(t.group(/^4 tools/)).toHaveAttribute("aria-expanded", "true");
+        await waitFor(() => expect(t.into(/^4 tools/)).toBe(40 + 3 * 20 + 700));
+        // Folded by its line, it stays folded.
+        fireEvent.click(t.group(/^4 tools/));
+        expect(t.group(/^4 tools/)).toHaveAttribute("aria-expanded", "false");
+        expect(place.open!.size).toBe(0);
+      } finally {
+        t.restore();
+      }
+    });
+
+    it("finds the call also when its group is drawn as high as it was taken for", async () => {
+      // Every row of 64 px, which is what one is taken for before it is measured.
+      high = { line: 24, row: 64 };
+      const t = reading([...lines(1, 98), use(99, "t-99"), use(100, "t-100"), ...lines(101, 410)]);
+      try {
+        // Kept while the group's first call was on the page before.
+        const place: ReadingPlace = { at: { row: 100, offset: 34, size: 44, call: { id: "t-100", offset: 10, size: 20 } }, open: new Set([100]) };
+        renderPane({ place });
+        expect(await screen.findByRole("button", { name: /^2 tools/ })).toHaveAttribute("aria-expanded", "true");
+        await waitFor(() => expect(t.into(/^2 tools/)).toBe(24 + 20 + 10));
+      } finally {
+        high = { line: 40, row: 60 };
+        t.restore();
+      }
+    });
+
+    it("goes with a result to its call, and leaves the calls after it open", async () => {
+      const t = reading([
+        ...lines(1, 98), use(99, "t-a"), msg(100, "a limit", "system_notice"), result(101, "t-a"), use(102, "t-b"), result(103, "t-b"), ...lines(104, 400),
+      ]);
+      try {
+        const place: ReadingPlace = { at: null };
+        await openFirst(t, place, 0);
+        await t.scroll(t.start(/^2 tools/) + 40 + 700);
+        expect(place.at).toMatchObject({ row: 101, call: { id: "t-a", offset: 700 } });
+        fireEvent.click(screen.getByRole("button", { name: /older$/ }));
+        const its = /^Bash.*step 99/;
+        await t.drawn(its);
+        expect(t.group(its)).toHaveAttribute("aria-expanded", "true");
+        // Its arguments stand above what was read.
+        await waitFor(() => expect(t.into(its)).toBe(40 + 300 + 700));
+        expect(t.group(/^Bash.*step 102/)).toHaveAttribute("aria-expanded", "true");
+      } finally {
+        t.restore();
+      }
+    });
   });
 
   it("asks once for the older page of the row that was read: when it fails it says so, and the next click asks again", async () => {

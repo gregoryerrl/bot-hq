@@ -16,7 +16,7 @@ import { ChatMessage, MessageHeader } from "./ChatMessage";
 import { ToolBurst } from "./ToolBurst";
 import { cn } from "../lib/cn";
 import { authorLabel, modelChanges, namedNotice, useParticipantLabels } from "../lib/participants";
-import { chatRows, firstLine } from "../lib/chatRows";
+import { chatRows, firstLine, type ChatRowWithBursts } from "../lib/chatRows";
 import type { AgentMessage } from "../lib/bindings";
 import { SkipIcon } from "./icons";
 import { Button } from "./ui/Button";
@@ -61,14 +61,26 @@ function changeLine(m: AgentMessage, names: Record<string, string>): { line: str
   return slug && what ? { line: `${authorLabel(slug, names)} ${what}`, more: whole!.length > slug.length + 1 + what.length } : null;
 }
 /** Where the user reads in a chat that is drawn again later: the row at its top
- *  edge, how far into it and how high it was, or `null` at its newest line;
- *  and what they had open: groups and notices by their row, raw texts by their
- *  call. */
+ *  edge, how far into it and how high it was, in an open group also the call
+ *  there, or `null` at its newest line; and what they had open: notices by
+ *  their row, groups by the rows of their calls, raw texts by their call. */
 export interface ReadingPlace {
-  at: { row: number; offset: number; size?: number } | null;
+  at: { row: number; offset: number; size?: number; call?: { id: string; offset: number; size: number } } | null;
   open?: ReadonlySet<number>;
   raw?: Set<string>;
 }
+/** What a row is known by once it is open: a group by every call of it, since
+ *  the first of them, which names it, can lose that place to an older one. */
+const idsOf = (row: ChatRowWithBursts): number[] =>
+  row.kind === "burst" ? row.calls.flatMap((c) => c.use?.id ?? c.result?.id ?? []) : [row.key];
+/** Whether this stored row stands in it. A result whose call is on an older page
+ *  is a call by itself until that page is read, and then stands with its call. */
+const holds = (row: ChatRowWithBursts, id: number): boolean =>
+  row.key === id || (row.kind === "burst" && row.calls.some((c) => c.use?.id === id || c.result?.id === id));
+const isOpen = (row: ChatRowWithBursts, open: ReadonlySet<number>): boolean => {
+  const has = (m: AgentMessage | null) => m !== null && open.has(m.id);
+  return open.has(row.key) || (row.kind === "burst" && open.size > 0 && row.calls.some((c) => has(c.use) || has(c.result)));
+};
 /** How long after a burst is opened or closed its resize counts as the
  *  user's own (it is measured within a frame or two). */
 const TOGGLE_SETTLE_MS = 1000;
@@ -213,10 +225,10 @@ export function ChatPane({
   };
   // Lifted tool-burst expand state (see doc comment).
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<number>>(() => new Set(place?.open));
-  const onToggleExpand = (id: number) => {
-    const next = new Set(expandedIds);
-    if (!next.delete(id)) next.add(id);
-    change(id, next.has(id));
+  const onToggleExpand = (row: ChatRowWithBursts) => {
+    const opens = !isOpen(row, expandedIds);
+    const next = new Set(opens ? [...expandedIds, ...idsOf(row)] : [...expandedIds].filter((id) => !holds(row, id)));
+    change(row.key, opens);
     setExpandedIds(next);
     if (place) place.open = next;
   };
@@ -279,6 +291,7 @@ export function ChatPane({
       // Kept under another surface it has no height: nobody scrolled it.
       if (place && el.closest("[hidden]")) return;
       pinnedTop.current = null;
+      waits.current = false;
       const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
       const atEnd = distance < STICKY_THRESHOLD_PX;
       setStuck(atEnd);
@@ -294,25 +307,64 @@ export function ChatPane({
   measured.current = virtualizer;
   rowsNow.current = rows;
   const sizeOf = (row: number) => measured.current.measurementsCache.find((item) => item.key === row)?.size;
+  /** Where the rows begin: below the way to older ones, while there is one. */
+  const rowsRef = useRef<HTMLDivElement>(null);
+  const rowsTop = () => rowsRef.current?.offsetTop ?? 0;
+  /** The calls of an open group as they are drawn, each from where in its row. */
+  const callsDrawn = (row: number) => {
+    const el = measured.current.elementsCache.get(row);
+    const from = el?.getBoundingClientRect().top ?? 0;
+    return [...(el?.querySelectorAll<HTMLElement>("[data-call]") ?? [])].map((line) => {
+      const { top, height } = line.getBoundingClientRect();
+      return { id: line.dataset["call"]!, start: top - from, size: height };
+    });
+  };
   /** Keeps the row at the top edge as the one that is read. */
   const keepPlace = () => {
-    const el = scrollRef.current;
-    const top = el && measured.current.measurementsCache.find((item) => item.end > el.scrollTop);
-    if (place && top) place.at = { row: rowsNow.current[top.index].key, offset: el.scrollTop - top.start, size: top.size };
+    const y = (scrollRef.current?.scrollTop ?? 0) - rowsTop();
+    const top = measured.current.measurementsCache.find((item) => item.end > y);
+    if (!place || !top) return;
+    const row = rowsNow.current[top.index].key;
+    const offset = y - top.start;
+    const call = callsDrawn(row).reverse().find((c) => c.start <= offset);
+    place.at = { row, offset, size: top.size, ...(call && { call: { id: call.id, offset: offset - call.start, size: call.size } }) };
+  };
+  /** Which row holds the place now, and how far into it that is. Since it was
+   *  kept, older calls can have joined its group, or have taken out of it a
+   *  result that is theirs: the place is at the call that was read, wherever
+   *  that stands. Where no call was, such a group is shown from its line on, and
+   *  so it is until the call that was read is drawn (`waits`). */
+  const placeNow = (at: NonNullable<ReadingPlace["at"]>): { index: number; offset: number; waits: boolean } => {
+    const callIn = (r: ChatRowWithBursts) => (r.kind === "burst" && at.call ? r.calls.find((c) => c.id === at.call!.id) : undefined);
+    let index = at.call ? rows.findIndex(callIn) : -1;
+    if (at.call && index >= 0) {
+      const line = callsDrawn(rows[index].key).find((c) => c.id === at.call!.id);
+      // A result that has its call now has the arguments above it: what was read
+      // of it is as far from its end as before.
+      const use = callIn(rows[index])!.use;
+      const more = line && use && use.id < at.row ? line.size - at.call.size : 0;
+      if (line) return { index, offset: line.start + Math.max(0, at.call.offset + more), waits: false };
+    }
+    if (index < 0) index = rows.findIndex((r) => holds(r, at.row));
+    if (index < 0) index = rows.findIndex((r) => r.key > at.row) - 1;
+    if (index === -2) index = rows.length - 1;
+    return { index, offset: rows[index]?.key === at.row ? at.offset : 0, waits: at.call !== undefined };
   };
   /** Puts the row read last back at the top edge, again as rows above it are
-   *  measured, until the user scrolls on. A group is named by its first call,
-   *  and older calls can have joined it since: where the rows reach past the one
-   *  that is sought and it is not there, the row it stands in now is shown from
-   *  its line on. */
-  const putBack = () => {
+   *  measured, until the user scrolls on. */
+  const waits = useRef(false);
+  const putBack = (onceDrawn = false) => {
     const el = scrollRef.current;
     const at = place?.at;
-    const next = at ? rows.findIndex((r) => r.key > at.row) : 0;
-    const index = next < 0 ? rows.length - 1 : next - 1;
-    const item = virtualizer.measurementsCache[index];
-    if (!el || !at || !item || el.closest("[hidden]")) return;
-    el.scrollTop = item.start + (rows[index].key === at.row ? at.offset : 0);
+    if (!el || !at || el.closest("[hidden]")) return;
+    const now = placeNow(at);
+    const item = virtualizer.measurementsCache[now.index];
+    if (!item) return;
+    // Drawn and not measured yet, the row would be left behind before it is.
+    const early = now.offset > item.size;
+    waits.current = now.waits || early;
+    if (onceDrawn && waits.current) return;
+    el.scrollTop = rowsTop() + item.start + (early ? 0 : now.offset);
     pinnedTop.current = el.scrollTop;
   };
 
@@ -330,11 +382,14 @@ export function ChatPane({
   // A kept place is held by its row: the virtualizer's own correction would be
   // read as the user's scroll, and the place would drift with it.
   if (place && !stuck) virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
-  useLayoutEffect(pin, [messages.length, totalSize, stuck]);
+  useLayoutEffect(pin, [messages.length, totalSize, stuck, mayHaveOlder, olderFailed]);
+  // A row as high as it was taken for changes no total when it is drawn.
+  useLayoutEffect(() => {
+    if (waits.current && !stuck) putBack(true);
+  });
   // At the end means at the end, also when no scroll led there and none is
   // left that could say so: after a fold by the distance a scroll goes by,
   // after an opening only when all of it is in view.
-  const rowsRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const was = changed.current;
@@ -451,8 +506,8 @@ export function ChatPane({
                     <ToolBurst
                       burst={row}
                       pendingLabel={pendingToolLabel}
-                      expanded={expandedIds.has(row.key)}
-                      onToggle={() => onToggleExpand(row.key)}
+                      expanded={isOpen(row, expandedIds)}
+                      onToggle={() => onToggleExpand(row)}
                       rawOpen={place?.raw}
                       onRaw={(call, open) => onRaw(row.key, call, open)}
                       onViewFile={onViewFile}
@@ -465,7 +520,7 @@ export function ChatPane({
             const change = foldNotices ? changeLine(m, names) : null;
             const short = foldNotices ? (change?.line ?? noticeLine(m, names)) : null;
             const more = change ? change.more : short !== null;
-            const open = more && expandedIds.has(row.key);
+            const open = more && isOpen(row, expandedIds);
             return (
               <div
                 key={vi.key}
@@ -488,7 +543,7 @@ export function ChatPane({
                     <Button
                       variant="link"
                       aria-expanded={open}
-                      onClick={() => onToggleExpand(row.key)}
+                      onClick={() => onToggleExpand(row)}
                       className="font-code-sm text-code-sm"
                     >
                       {open ? "show less" : "show the whole notice"}
