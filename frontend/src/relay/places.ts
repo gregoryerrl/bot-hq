@@ -1,0 +1,80 @@
+/**
+ * Relay by project, as a pure function of the backend's reads: one place for
+ * each registered project, and one for what belongs to none. A place owns its
+ * sessions, planner tasks, cards and documents by their project, whoever
+ * instructed them last; every one of them stands in one place and is counted
+ * there once.
+ */
+import type { ActionItemView, ControllerSessionView, SessionInfo } from "../lib/bindings";
+import type { Card } from "./cards";
+import { newestHaltFirst, workItems, type Member, type WorkItem } from "./model";
+import type { Registered } from "./projectContract";
+import { countsOf, NO_DRIVER, stationOf, stationYours, type StandingReads, type Station, type Undriven } from "./stations";
+
+export interface Place {
+  /** The project's name; `null` for what belongs to no registered project. */
+  project: string | null;
+  label: string;
+  /** Its current Driver session, as the registry names it. */
+  driverId: string | null;
+  /** Has that Driver taken a turn? */
+  worked: boolean;
+  /** That Driver as it stands; `null` while the open sessions do not hold it. */
+  driver: Station | null;
+  /** What stands here, its Driver's own cards and documents with it. */
+  at: Station | Undriven;
+}
+
+export const UNASSIGNED_LABEL = "No project";
+
+/** The project a member belongs to: `null` for none that is registered,
+ *  `undefined` while it is not read, which is neither. */
+export const placeOfMember = (m: Member, projects: readonly Registered[]): string | null | undefined =>
+  m.project === undefined ? undefined : projects.some((p) => p.name === m.project) ? m.project : null;
+
+export function places(
+  input: StandingReads & {
+    projects: readonly Registered[];
+    sessions: Pick<SessionInfo, "id" | "title">[];
+    controllers: ControllerSessionView[];
+    /** Every item, of every project. */
+    items: WorkItem[];
+  },
+): { list: Place[]; rest: Undriven | null; unread: Member[] } {
+  const { projects, sessions, controllers } = input;
+  const members = input.items.flatMap((i) => i.members);
+  const of = (project: string | null | undefined) => members.filter((m) => placeOfMember(m, projects) === project);
+  const folded = (own: Member[]) => workItems(own).sort(newestHaltFirst);
+  const list = projects.map((p): Place => {
+    const items = folded(of(p.name));
+    const session = sessions.find((s) => s.id === p.driverId);
+    // Until the list of controllers has caught up with it, nobody's words are
+    // taken for the Driver's.
+    const controller = controllers.find((c) => c.session_id === p.driverId) ?? { session_id: p.driverId ?? "", slugs: [], last: [] };
+    const driver = session ? stationOf(controller, session.title, p.name, items, input) : null;
+    return {
+      project: p.name,
+      label: p.label,
+      driverId: p.driverId,
+      worked: p.worked,
+      driver,
+      at: driver ?? undriven(p.name, p.label, items, input),
+    };
+  });
+  const left = folded(of(null));
+  return {
+    list,
+    rest: left.length > 0 ? undriven(null, UNASSIGNED_LABEL, left, input) : null,
+    unread: of(undefined),
+  };
+}
+
+function undriven(
+  project: string | null,
+  title: string,
+  items: WorkItem[],
+  { cards, docs }: { cards: Card[]; docs: ActionItemView[] },
+): Undriven {
+  const yours = stationYours({ sessionId: NO_DRIVER, needs: undefined, cards, docs, items });
+  return { sessionId: NO_DRIVER, title, project, line: "", items, yours, counts: countsOf(yours, items) };
+}
