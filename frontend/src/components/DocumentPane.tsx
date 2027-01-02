@@ -267,6 +267,9 @@ export const DocumentPane = memo(function DocumentPane({
   // says nothing of what there is.
   const [placed, setPlaced] = useState(false);
   const [landed, setLanded] = useState<number | null>(null);
+  // Once one is asked for by name, no other lands: taken back before anything
+  // is drawn, or the newest would scroll to itself beside the one asked for.
+  if (landed !== null && firstDoc !== null) setLanded(null);
   useEffect(() => {
     if (!openNewest || placed || docsFetching || !docsRead) return;
     setPlaced(true);

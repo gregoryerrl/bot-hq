@@ -422,6 +422,78 @@ describe("opening on the newest document (openNewest)", () => {
     expect(slots()).toEqual(["verify", "verify-eyes"]);
   });
 
+  describe("with a sibling of the newest document asked for afterwards", () => {
+    // Each document of the pane is 700 px high; a second heading stands 250 px down its own.
+    beforeEach(() => {
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        const pane = this.closest("[data-doc-scroller]");
+        if (!pane || this === pane) return { top: 0, height: 500 } as DOMRect;
+        const nth = [...pane.querySelectorAll("[data-doc-slot]")].findIndex((slot) => slot.contains(this));
+        return { top: nth * 700 + (this.tagName === "H2" ? 250 : 0) - pane.scrollTop, height: 700 } as DOMRect;
+      });
+      return () => vi.restoreAllMocks();
+    });
+    const NOTES = { ...doc("verify-eyes", "verify", 8), body: "First.\n\n## The finding\n\nIt fails." };
+    const VERIFY = [NOTES, { ...doc("verify", "verify", 9), body: "Not yet.\n\n---\n_appended 2026-07-09T00:00:00Z_\n\nReady now." }];
+    const scroller = () => document.querySelector("[data-doc-scroller]")!;
+    const slots = () => [...document.querySelectorAll<HTMLElement>("[data-doc-slot]")].map((el) => el.dataset["docSlot"]);
+    /** Nothing was named: the pane lands on the newest, which is not the first of its phase. */
+    const landed = async (tray: SessionTrayView[] = []) => {
+      const pane = open(VERIFY, tray, { lastSaidAt: "2026-07-20T00:00:00Z" });
+      await screen.findByText("Ready now.");
+      await screen.findByText("It fails.");
+      await waitFor(() => expect(scroller().scrollTop).toBe(700));
+      expect(slots()).toEqual(["verify-eyes", "verify"]);
+      return pane;
+    };
+
+    it("shows what the page asks for, from its top, and lands on the newest no more", async () => {
+      const pane = await landed();
+      expect(screen.getByText(/the session has gone on since/)).toBeInTheDocument();
+      pane.set({ openDoc: "verify-eyes", openDocAt: "b", lastSaidAt: "2026-07-20T00:00:00Z" });
+      await screen.findByText("It fails.");
+      expect(slots()).toEqual(["verify-eyes", "verify"]);
+      expect(scroller().scrollTop).toBe(0);
+      // It was said of the newest one.
+      expect(screen.queryByText(/the session has gone on since/)).toBeNull();
+      // Nor by a tab from there.
+      fireEvent.click(screen.getByRole("tab", { name: "P" }));
+      fireEvent.click(screen.getByRole("tab", { name: "V" }));
+      expect(await screen.findByText("Ready now.")).toBeInTheDocument();
+      expect(scroller().scrollTop).toBe(0);
+    });
+
+    it("shows what a question on the Tray names, from its top", async () => {
+      await landed([trayRow({ prompt: "Read `verify-eyes` first?" })]);
+      fireEvent.click(screen.getByRole("tab", { name: /Tray/ }));
+      fireEvent.click(await screen.findByRole("button", { name: "verify-eyes" }));
+      await screen.findByText("Ready now.");
+      expect(slots()).toEqual(["verify-eyes", "verify"]);
+      expect(scroller().scrollTop).toBe(0);
+    });
+
+    it("stays at a hit's place when the newest one's text is read after it", async () => {
+      const pane = await landed();
+      // Written again, so that it is read again.
+      const again = VERIFY.map((d) => ({ ...d, updated_at: d.updated_at.replace("T00", "T01") }));
+      let answer = () => {};
+      const late = new Promise<void>((done) => (answer = done));
+      mockInvoke.mockImplementation(async (cmd, args) => {
+        if (cmd === "session_doc_read" && (args as { slug: string }).slug === "verify") await late;
+        return reply(again, cmd, args);
+      });
+      pane.qc.removeQueries({ queryKey: ["session_doc_read"] });
+      pane.qc.setQueryData(["session_doc_list", { sessionId: "s1" }], summaries(again));
+      pane.set({ openDoc: "verify-eyes", openDocAt: "b", openDocPlace: { heading: "The finding", part: 1, parts: 2 } });
+      await waitFor(() => expect(screen.getByText("It fails.")).toBeInTheDocument());
+      await waitFor(() => expect(scroller().scrollTop).toBe(250));
+      expect(screen.queryByText("Ready now.")).toBeNull();
+      await act(async () => answer());
+      expect(await screen.findByText("Ready now.")).toBeInTheDocument();
+      expect(scroller().scrollTop).toBe(250);
+    });
+  });
+
   it("finds the place of a hit in a document that is asked for after another of its phase", async () => {
     // The heading stands 250 px down its document.
     const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
