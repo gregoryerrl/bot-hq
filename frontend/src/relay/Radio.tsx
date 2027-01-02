@@ -6,6 +6,7 @@ import { cn } from "../lib/cn";
 import { docsWords } from "../lib/standing";
 import { formatShort } from "../lib/time";
 import { focusOf } from "./CardRow";
+import { Conversation } from "./Conversation";
 import { CriticalStrip } from "./CriticalStrip";
 import type { CriticalStep } from "./critical";
 import { StationDocs } from "./ForYouDocs";
@@ -14,7 +15,6 @@ import type { Move } from "./model";
 import { OpenCards, type OpenCard } from "./OpenCards";
 import { Icon, Sprite } from "./Pixels";
 import { once } from "./once";
-import { RadioChat, type ChatPosition } from "./RadioChat";
 import { RadioControl, RadioLog, UndrivenControl } from "./RadioControl";
 import { RadioWatches } from "./RadioWatches";
 import { RELAY_BASE } from "./shellSetting";
@@ -492,7 +492,6 @@ function Tuned({
   const mine = docsOf(place, docs.items ?? []);
   const settled = docsOf(place, useSettlements());
   const [takenLayout, setTakenLayout] = useState("");
-  const position = useRef<ChatPosition>({ most: false, anchor: null });
   const allowed = station || UNDRIVEN_PANES.includes(asked);
   const pane = !allowed || (wide && asked === "chat") ? "standing" : asked;
   const tabs: [Pane, string][] = [
@@ -560,7 +559,7 @@ function Tuned({
       {station && (wide || pane === "chat") && (
         <div className={wide ? "rl-conversation rl-expanded" : "rl-conversation"} id={wide ? "rl-expanded-chat" : undefined}>
           {wide}
-          <RadioChat station={station} expanded={!!wide} position={position} />
+          <Conversation station={station} shown />
         </div>
       )}
       {station && pane === "log" && <RadioLog station={station} />}

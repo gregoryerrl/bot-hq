@@ -1,27 +1,18 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { Fragment, useCallback, useLayoutEffect, useRef, useState, type MutableRefObject } from "react";
-import { Link } from "react-router-dom";
+import { Fragment, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { useResized } from "../hooks/useResized";
 import type { AgentMessage, DriverLinesView, UserWordsView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { haltAuthor } from "../lib/heldBy";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
-import { MessageBox } from "./MessageBox";
+import { linesPlace } from "./chatPlaces";
 import { RelayMarkdown } from "./RelayMarkdown";
-import { relaySessionPath } from "./shellSetting";
 import { chatRows, saysSomething, withHalt, withReleased, type ChatRow, type Station } from "./stations";
 import { haltsSeen } from "./useStations";
 import { readState, useBatchRefresh } from "./useRelayData";
 import { When } from "./When";
-
-/** Kept by the tuned station while its evidence occupies the narrow pane.
- * A null anchor follows the newest message. Keep no DOM or message text. */
-export interface ChatPosition {
-  most: boolean;
-  anchor: { id: string; fraction: number } | null;
-}
 
 // Synthetic halt ids are reused when a halt is released or ages out.
 const rowKey = (row: ChatRow) => row.halt ? `halt:${row.at}` : `message:${row.id}`;
@@ -36,19 +27,26 @@ export const CHAT_MOST = 1000;
 /** How near its end the chat counts as at its end (the classic ChatPane's). */
 const AT_END_PX = 80;
 
+/** What sending does to a Driver that is halted, paused or at rest: said beside
+ *  the field, before the click. */
+export const sendingDoes = (station: Station): string | null =>
+  station.resumesItself ? "Message to resume sooner." : station.state === "paused"
+    ? "This Driver is paused: a message releases the Pause."
+    : station.state === "halted" || station.state === "waking"
+      ? "This Driver is halted: a message ends the halt."
+      : station.state === "resting"
+        ? "This Driver is at rest: a message starts it again."
+        : null;
+
 /**
- * The tuned Driver's chat: the user's own recorded words and the Driver's
- * prose, the reasons of its halts among them as its closing words, over the
- * box that sends or stages one message ({@link MessageBox}).
- * What sending does to a Driver that is halted, paused or at rest is said
- * beside the field, before the click.
+ * A Driver's lines: the user's own recorded words and the Driver's prose, the
+ * reasons of its halts among them as its closing words. `shown`: whether it is
+ * on the screen, which it can be under another surface of a narrow window;
+ * `onWhole` goes to the session's own transcript, in the same place.
  */
-export function RadioChat({ station, expanded, position }: {
-  position: MutableRefObject<ChatPosition>;
-  station: Station;
-  expanded: boolean;
-}) {
+export function RadioChat({ station, shown, onWhole }: { station: Station; shown: boolean; onWhole: () => void }) {
   const sessionId = station.sessionId;
+  const position = useRef(linesPlace(sessionId));
   // Its two reads hold no word of a change of model, so no line can be said to
   // come from the one that runs now.
   const { names } = useParticipantLabels(sessionId);
@@ -101,7 +99,6 @@ export function RadioChat({ station, expanded, position }: {
     const el = pane.current;
     if (el && atEnd.current) el.scrollTop = el.scrollHeight;
   };
-  useResized(pane, follow);
   // Keep a reader on the same part of the same message when its lines
   // reflow. A reader following the end stays at the end instead.
   const remember = () => {
@@ -113,7 +110,8 @@ export function RadioChat({ station, expanded, position }: {
     const box = row.getBoundingClientRect();
     if (box.height && row.dataset.chatRow) position.current.anchor = { id: row.dataset.chatRow, fraction: (top - box.top) / box.height };
   };
-  useLayoutEffect(() => {
+  const place = () => {
+    if (!shown) return;
     const el = pane.current;
     const saved = position.current.anchor;
     if (atEnd.current) follow();
@@ -123,10 +121,14 @@ export function RadioChat({ station, expanded, position }: {
       const box = row.getBoundingClientRect();
       el.scrollTop += box.top - el.getBoundingClientRect().top + box.height * saved.fraction;
     }
-  }, [expanded, rowKeys, !!chat, position]);
+  };
+  useLayoutEffect(place, [shown, rowKeys, !!chat]);
+  useResized(pane, place);
   const onScroll = () => {
     const el = pane.current;
-    if (el) follows(el.scrollHeight - el.scrollTop - el.clientHeight < AT_END_PX);
+    // Out of sight it has no height, and every place is its end.
+    if (!shown || !el) return;
+    follows(el.scrollHeight - el.scrollTop - el.clientHeight < AT_END_PX);
     remember();
   };
   const toLatest = () => {
@@ -162,12 +164,17 @@ export function RadioChat({ station, expanded, position }: {
     if (pane.current && kept.current) pane.current.scrollTop += kept.current.row.getBoundingClientRect().top - kept.current.top;
     kept.current = null;
   }, [most]);
-  const sessionPath = relaySessionPath(sessionId);
+  /** The way to the whole transcript, here and not on another page. */
+  const whole = (words: string) => (
+    <button type="button" onClick={onWhole}>
+      {words}
+    </button>
+  );
   /** The way to lines that are not here: read in place, as far as it goes. */
   const earlier = (what: string) =>
     most ? (
       <p className="rl-earlier">
-        {what} are in <Link to={sessionPath}>the whole session</Link>.
+        {what} are in {whole("Everything")}.
       </p>
     ) : (
       <p className="rl-earlier" role={asking === "failed" ? "alert" : undefined}>
@@ -177,23 +184,14 @@ export function RadioChat({ station, expanded, position }: {
         </button>
       </p>
     );
-  const effect =
-    station.resumesItself ? "Message to resume sooner." : station.state === "paused"
-      ? "This Driver is paused: a message releases the Pause."
-      : station.state === "halted" || station.state === "waking"
-        ? "This Driver is halted: a message ends the halt."
-        : station.state === "resting"
-          ? "This Driver is at rest: a message starts it again."
-          : null;
-
   return (
     <>
       <div className="rl-rscroll rl-airchat" aria-label="Chat with this Driver" ref={pane} onScroll={onScroll}>
         {chat?.cut && earlier("Earlier lines")}
         {reads.state === "loading" && <p className="rl-empty">Reading the chat…</p>}
         {reads.state === "failed" && (
-          <p className="rl-alert" role="alert">
-            No answer from {reads.what.join(", ")}: the chat is not shown. <Link to={sessionPath}>Open the session</Link>
+          <p className="rl-alert rl-earlier" role="alert">
+            No answer from {reads.what.join(", ")}: its lines are not shown. {whole("Show everything")}
           </p>
         )}
         {chat && !chat.cut && rows.length === 0 && <p className="rl-empty">Nothing said between you and this Driver yet.</p>}
@@ -218,14 +216,6 @@ export function RadioChat({ station, expanded, position }: {
           </button>
         </div>
       )}
-      <MessageBox
-        sessionId={sessionId}
-        whose="This Driver"
-        label="Message this Driver"
-        sendLabel="Send to Driver"
-        placeholder={station.project ? `Message ${station.project}'s Driver…` : "Message this Driver…"}
-        effect={effect}
-      />
     </>
   );
 }

@@ -12,6 +12,7 @@ import { useActivityStore } from "../stores/activity";
 import { CriticalStrip } from "./CriticalStrip";
 import { watchSentence } from "./RadioWatches";
 import RelayApp from "./RelayApp";
+import { forgetChatPlaces } from "./chatPlaces";
 import { useRadio } from "./Radio";
 import { haltsSeen } from "./useStations";
 
@@ -193,6 +194,7 @@ beforeEach(() => {
   lastWords = { own: [], driver: null };
   docRead = null;
   haltsSeen.clear();
+  forgetChatPlaces();
   forYou = [];
   forYouFail = false;
   stuck = [];
@@ -483,6 +485,13 @@ describe("the Driver radio", () => {
     });
 
     it("keeps the same part of a message when the lines reflow", async () => {
+      const resized = new Set<() => void>();
+      vi.stubGlobal("ResizeObserver", class {
+        constructor(private run: () => void) {}
+        observe(el: Element) { if (el.matches(".rl-airchat")) resized.add(this.run); }
+        unobserve() {}
+        disconnect() { resized.delete(this.run); }
+      });
       messages = [msg(8, "driver", "text", "A long reading.")];
       renderRelay();
       await radio().findByText("A long reading.");
@@ -496,8 +505,10 @@ describe("the Driver radio", () => {
       pane.scrollTop = 800;
       fireEvent.scroll(pane);
       await expand();
+      act(() => resized.forEach((run) => run()));
       expect(pane.scrollTop).toBe(400);
       fireEvent.click(back());
+      act(() => resized.forEach((run) => run()));
       expect(pane.scrollTop).toBe(800);
     });
 
@@ -1195,7 +1206,7 @@ describe("the Driver radio", () => {
     // What even the longest read leaves out is the whole session's.
     words = Array.from({ length: 1000 }, (_, i) => ({ message_id: i + 10, created_at: "2026-12-21T07:47:00Z", text: "yes" }));
     act(() => fire("session:resync", {}));
-    expect(await chat.findByText(/^Earlier lines are in/)).toHaveTextContent("Earlier lines are in the whole session.");
+    expect(await chat.findByText(/^Earlier lines are in/)).toHaveTextContent("Earlier lines are in Everything.");
   });
 
   it("lets go of a halt when its refusal comes", async () => {
