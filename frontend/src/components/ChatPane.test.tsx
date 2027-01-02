@@ -2,7 +2,7 @@ import { render, screen, fireEvent, act, waitFor } from "@testing-library/react"
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { ChatPane } from "./ChatPane";
+import { ChatPane, type ReadingPlace } from "./ChatPane";
 import { useChatStore } from "../stores/chat";
 import type { AgentMessage } from "../lib/bindings";
 
@@ -680,6 +680,68 @@ describe("ChatPane", () => {
     } finally {
       kept.mockRestore();
       seen.mockRestore();
+      full.mockRestore();
+    }
+  });
+
+  it("opens again at the row that was read, also one older than its first page, and without a place at the end", async () => {
+    const page = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i, `line ${from + i}`));
+    vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd !== "get_session_messages") return defaultInvoke(cmd);
+      const before = (args as { beforeId?: number }).beforeId;
+      return Promise.resolve(before === undefined ? page(100, 400) : page(1, before - 1));
+    });
+    const full = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(50_000);
+    // As a browser does, and jsdom does not: a place that is set is told as a scroll.
+    const top = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+    const told = vi.spyOn(HTMLElement.prototype, "scrollTop", "set").mockImplementation(function (this: HTMLElement, y: number) {
+      if (top.get!.call(this) === y) return;
+      top.set!.call(this, y);
+      queueMicrotask(() => act(() => void this.dispatchEvent(new Event("scroll"))));
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const draw = (place?: ReadingPlace) =>
+      render(
+        <QueryClientProvider client={client}>
+          <ChatPane sessionId="s1" place={place} />
+        </QueryClientProvider>,
+      );
+    const pane = (c: HTMLElement) => c.querySelector<HTMLElement>(".overflow-y-auto")!;
+    try {
+      const place: ReadingPlace = { at: null };
+      const first = draw(place);
+      await screen.findAllByText(/^line \d+$/);
+      expect(pane(first.container).scrollTop).toBe(50_000);
+      expect(place.at).toBeNull();
+      // Every row is measured or taken for 60 to 64 px: some row is at the edge.
+      pane(first.container).scrollTop = 1000;
+      fireEvent.scroll(pane(first.container));
+      const read = { ...place.at! };
+      expect(read).toMatchObject({ offset: expect.any(Number) });
+      first.unmount();
+
+      // The rows are measured taller than they were taken for: the row holds the
+      // place, not the pixels above it.
+      const again = draw(place);
+      await screen.findByText(`line ${read.row}`);
+      expect(place.at).toEqual(read);
+      expect(screen.queryByText("line 400")).toBeNull();
+      again.unmount();
+
+      act(() => useChatStore.setState(useChatStore.getInitialState()));
+      const old: ReadingPlace = { at: { row: 40, offset: 10 } };
+      const older = draw(old);
+      await screen.findByText("line 40");
+      expect(invoke).toHaveBeenCalledWith("get_session_messages", expect.objectContaining({ beforeId: 101 }));
+      expect(old.at).toEqual({ row: 40, offset: 10 });
+      older.unmount();
+
+      const classic = draw();
+      await screen.findAllByText(/^line \d+$/);
+      expect(pane(classic.container).scrollTop).toBe(50_000);
+      expect(old.at).toEqual({ row: 40, offset: 10 });
+    } finally {
+      told.mockRestore();
       full.mockRestore();
     }
   });

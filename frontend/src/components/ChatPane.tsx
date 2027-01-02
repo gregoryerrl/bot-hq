@@ -60,6 +60,11 @@ function changeLine(m: AgentMessage, names: Record<string, string>): { line: str
   const [whole, slug, what] = (m.kind === "system_notice" && CHANGED.exec(m.content)) || [];
   return slug && what ? { line: `${authorLabel(slug, names)} ${what}`, more: whole!.length > slug.length + 1 + what.length } : null;
 }
+/** Where the user reads in a chat that is drawn again later: the row at its top
+ *  edge and how far into it, or `null` at its newest line. */
+export interface ReadingPlace {
+  at: { row: number | string; offset: number } | null;
+}
 /** How long after a burst is opened or closed its resize counts as the
  *  user's own (it is measured within a frame or two). */
 const TOGGLE_SETTLE_MS = 1000;
@@ -84,6 +89,7 @@ export function ChatPane({
   onViewFile,
   foldNotices = false,
   pendingToolLabel,
+  place,
 }: {
   sessionId: string;
   /** Opens a file named by a tool call in the session's file viewer (round 8). */
@@ -93,6 +99,9 @@ export function ChatPane({
    *  session page). */
   foldNotices?: boolean;
   pendingToolLabel?: string;
+  /** Kept by whoever draws the chat, to open it again where it was read. Without
+   *  one it opens at its newest line. */
+  place?: ReadingPlace;
 }) {
   // The mount read is the TAIL, not the whole history (round 8, N2): the
   // largest session held 3,412 rows / 6.5 MB, all of it pulled into one Vec
@@ -222,7 +231,7 @@ export function ChatPane({
   // Sticky-bottom tracking (inlined from the retired useStickyScroll hook —
   // the pin effect below additionally needs `totalSize`, which only exists
   // after the virtualizer is constructed on this component's own ref).
-  const [stuck, setStuck] = useState(true);
+  const [stuck, setStuck] = useState(!place?.at);
   // The position our own pin last set. Its scroll event arrives after rows
   // that measured taller in between have moved the bottom away; read as the
   // user's scroll, it unstuck a chat that had just opened (seen in the visual
@@ -234,13 +243,35 @@ export function ChatPane({
     if (!el) return;
     const onScroll = () => {
       if (pinnedTop.current !== null && Math.abs(el.scrollTop - pinnedTop.current) < 1) return;
+      // Kept under another surface it has no height: nobody scrolled it.
+      if (place && el.closest("[hidden]")) return;
       pinnedTop.current = null;
       const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-      setStuck(distance < STICKY_THRESHOLD_PX);
+      const atEnd = distance < STICKY_THRESHOLD_PX;
+      setStuck(atEnd);
+      if (!place) return;
+      const top = atEnd ? undefined : measured.current.measurementsCache.find((item) => item.end > el.scrollTop);
+      place.at = top ? { row: rowsNow.current[top.index].key, offset: el.scrollTop - top.start } : null;
     };
     el.addEventListener("scroll", onScroll, { passive: true });
     return () => el.removeEventListener("scroll", onScroll);
-  }, []);
+  }, [place]);
+  // For what runs between two drawings: every row as it is measured so far.
+  const measured = useRef(virtualizer);
+  const rowsNow = useRef(rows);
+  measured.current = virtualizer;
+  rowsNow.current = rows;
+  /** Puts the row read last back at the top edge, again as rows above it are
+   *  measured, until the user scrolls on. */
+  const putBack = () => {
+    const el = scrollRef.current;
+    const at = place?.at;
+    const index = at ? rows.findIndex((r) => r.key === at.row) : -1;
+    const item = virtualizer.measurementsCache[index];
+    if (!el || !at || !item || el.closest("[hidden]")) return;
+    el.scrollTop = item.start + at.offset;
+    pinnedTop.current = el.scrollTop;
+  };
 
   // Pin to the bottom while stuck. Re-runs when messages arrive AND when the
   // virtualizer's measured total grows (estimated rows measuring taller would
@@ -248,11 +279,21 @@ export function ChatPane({
   // before paint so following a live stream doesn't jitter.
   const pin = () => {
     const el = scrollRef.current;
+    if (!stuck && place?.at) putBack();
     if (!stuck || !el) return;
     el.scrollTop = el.scrollHeight;
     pinnedTop.current = el.scrollTop;
   };
+  // A kept place is held by its row: the virtualizer's own correction would be
+  // read as the user's scroll, and the place would drift with it.
+  if (place && !stuck) virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
   useLayoutEffect(pin, [messages.length, totalSize, stuck]);
+  // The row read last can be older than the page that opens the chat.
+  const sought = place?.at?.row;
+  const missing = sought !== undefined && rows.length > 0 && !stuck && !rows.some((r) => r.key === sought);
+  useEffect(() => {
+    if (missing && mayHaveOlder && !loadingOlder) void loadOlder();
+  }, [missing, mayHaveOlder, loadingOlder, loadOlder]);
   // And when a card or a growing composer under the chat takes of its height:
   // the newest lines went out of view then, and nothing said so.
   useResized(scrollRef, pin);
@@ -262,8 +303,9 @@ export function ChatPane({
     if (!el) return;
     el.scrollTop = el.scrollHeight;
     pinnedTop.current = el.scrollTop;
+    if (place) place.at = null;
     setStuck(true);
-  }, []);
+  }, [place]);
 
   const items = virtualizer.getVirtualItems();
 
