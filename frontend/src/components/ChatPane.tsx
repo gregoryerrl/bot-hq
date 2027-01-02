@@ -325,13 +325,16 @@ export function ChatPane({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const was = changed.current;
-    if (!el || !rowsRef.current || !was || sizeOf(was.row) === was.size) return;
+    if (!el || !rowsRef.current || !was) return;
+    // A row that stands as high as before is not measured anew: nothing to wait for.
+    const row = virtualizer.elementsCache.get(was.row);
+    if (sizeOf(was.row) === was.size && row && Math.round(row.getBoundingClientRect().height) !== was.size) return;
     const near = was.open ? 2 : STICKY_THRESHOLD_PX;
     changed.current = null;
     if (stuck || rowsRef.current.offsetTop + totalSize - el.scrollTop - el.clientHeight >= near) return;
     if (place) place.at = null;
     setStuck(true);
-  }, [totalSize, stuck, place]);
+  }, [totalSize, stuck, place, expandedIds, virtualizer]);
   // The row read last can be older than the page that opens the chat.
   const sought = place?.at?.row;
   const missing = sought !== undefined && rows.length > 0 && !stuck && !rows.some((r) => r.key === sought);

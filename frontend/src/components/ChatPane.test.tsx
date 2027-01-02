@@ -710,6 +710,11 @@ describe("ChatPane", () => {
     const burst = screen.getByRole("button", { name: /^Bash/ });
     const row = burst.closest("[data-index]")!;
     const pane = burst.closest<HTMLElement>(".overflow-y-auto")!;
+    // What is drawn is as high as it is at once; the word of it comes later.
+    let high = 60;
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return { top: 0, left: 0, width: 800, bottom: 0, height: this === row ? high : 60 } as DOMRect;
+    });
     const measure = (height = 60) => {
       document.querySelectorAll("[data-index]").forEach((el) => resized(el, el === row ? height : 60));
       // Shorter than it was scrolled to, it is moved to its end, and that is told.
@@ -720,7 +725,9 @@ describe("ChatPane", () => {
     measure();
     return {
       pane, place, end,
+      draws: (height: number) => void (high = height),
       click: (height: number, name?: RegExp) => {
+        high = height;
         fireEvent.click(name ? screen.getByRole("button", { name }) : burst);
         measure(height);
       },
@@ -729,7 +736,7 @@ describe("ChatPane", () => {
         measure();
       },
       pill: () => screen.queryByRole("button", { name: "↓ Jump to latest" }),
-      restore: () => [full, seen, kept].forEach((spy) => spy.mockRestore()),
+      restore: () => [full, seen, kept, box].forEach((spy) => spy.mockRestore()),
     };
   };
 
@@ -813,10 +820,26 @@ describe("ChatPane", () => {
     }
   });
 
+  it("follows on where what was opened or folded is as high as before", async () => {
+    const t = await folding(100);
+    try {
+      for (let i = 0; i < 2; i++) {
+        t.click(60);
+        expect(t.pill()).toBeNull();
+        expect(t.place.at).toBeNull();
+      }
+      t.arrives();
+      expect(t.pane.scrollTop).toBe(t.end());
+    } finally {
+      t.restore();
+    }
+  });
+
   it("decides by the row that was folded, not by another one that changes its height meanwhile", async () => {
     const t = await folding(100);
     try {
       t.click(360);
+      t.draws(60);
       fireEvent.click(screen.getByRole("button", { name: /^Bash/ }));
       const other = screen.getByText("hello one").closest("[data-index]")!;
       resized(other, 50);
