@@ -70,13 +70,26 @@ export const KEY_MAP: [string, string][] = [
   ["D", "Day"],
   ["R", "Records"],
   ["/", "Find in record, over every project"],
-  ["J / K", "Next / previous row of the open list"],
+  ["J / K", "Next / previous row of the list you are in, else of the page's first"],
   ["Enter", "Open the focused item"],
   ["A / X", "Approve / reject the focused gate"],
   ["1–9", "Pick an option of the focused question"],
-  ["?", "This map"],
+  ["?", "This map; while it is open only ? and Esc act"],
   ["Esc", "Close this map"],
 ];
+
+/**
+ * The rows J and K step through: those in view of one list (`data-rl-list`),
+ * the one that holds `focus`, else the page's first. A page with a single list
+ * marks none; one with more marks each.
+ */
+export function activeRows(focus: Element | null): HTMLElement[] {
+  const rows = [...document.querySelectorAll<HTMLElement>(".relay [data-rl-item]")].filter((el) => !el.closest("[hidden]"));
+  const listOf = (el: Element | null | undefined) => el?.closest("[data-rl-list]") ?? null;
+  const inList = (list: Element | null) => rows.filter((el) => listOf(el) === list);
+  const own = inList(listOf(focus));
+  return own.length > 0 ? own : inList(listOf(rows[0]));
+}
 
 /** The next or previous of `items` from the focused one (wrapping); the
  *  first (or last) when none of them has the focus. */

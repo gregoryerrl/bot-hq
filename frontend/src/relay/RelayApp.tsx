@@ -8,7 +8,7 @@ import { Desk } from "./Desk";
 import { byHand } from "./byHand";
 import { Find } from "./Find";
 import { KeyHelp } from "./KeyHelp";
-import { keyAction, step } from "./keys";
+import { activeRows, keyAction, step } from "./keys";
 import { HomeContext, NewSessionContext } from "./frame";
 import { ProjectPage } from "./ProjectView";
 import { askedOf } from "./resolve";
@@ -116,6 +116,8 @@ function Frame({ classicPages }: { classicPages: RouteObject[] }) {
       // An open dialog keeps its keys, as a hosted page does.
       const action = keyAction(e, hosted || !!creating || finding);
       if (!action) return;
+      // Nor does the page move behind the open map: only its own keys act.
+      if (help && action !== "escape" && action !== "help") return;
       if (action === "escape") {
         if (help) {
           e.preventDefault();
@@ -129,12 +131,10 @@ function Frame({ classicPages }: { classicPages: RouteObject[] }) {
       else if (action === "agents") navigate(agentsPath);
       else if (action === "day") navigate(`${RELAY_BASE}/day`);
       else if (action === "records") navigate(`${RELAY_BASE}/records`);
-      else if (action === "find") {
-        setHelp(false);
-        openFind(e);
-      } else if (action === "help") setHelp((h) => !h);
+      else if (action === "find") openFind(e);
+      else if (action === "help") setHelp((h) => !h);
       else {
-        const items = [...document.querySelectorAll<HTMLElement>(".relay [data-rl-item]")].filter((el) => !el.closest("[hidden]"));
+        const items = activeRows(document.activeElement);
         const now = document.activeElement;
         const current = now instanceof HTMLElement && items.includes(now) ? now : null;
         step(items, current, action === "next" ? 1 : -1)?.focus();

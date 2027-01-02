@@ -105,7 +105,7 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
           {project === null ? (
             <p className="rl-note">A document that is not for you stands on its session&apos;s page: no list holds those of sessions without a project.</p>
           ) : (
-            <>
+            <div data-rl-list>
               <h3 className="rl-sect">{only ? "Every document for you" : "Every document"}</h3>
               {all.isPending && <p className="rl-empty">Reading the list…</p>}
               {all.isError && (
@@ -145,7 +145,7 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
                   </button>
                 </p>
               )}
-            </>
+            </div>
           )}
         </div>
       </div>

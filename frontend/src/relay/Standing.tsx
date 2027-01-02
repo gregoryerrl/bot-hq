@@ -155,7 +155,7 @@ export function Moves({
     const isOpen = who.id === open?.id;
     return (
       <Fragment key={who.id}>
-        <button type="button" className="rl-rcard rl-opens" aria-expanded={isOpen} onClick={toggle(who.id, isOpen)}>
+        <button type="button" className="rl-rcard rl-opens" data-rl-item aria-expanded={isOpen} onClick={toggle(who.id, isOpen)}>
           {over}
           {who.title}
           {!isOpen && <span className="rl-clamp4">{rowWords(who, now)}</span>}
@@ -166,7 +166,7 @@ export function Moves({
   };
   // A task is read on its own page.
   const taskRow = (who: Member, line: ReactNode, over: ReactNode = elsewhere(who.project)) => (
-    <button key={memberPath(who)} type="button" className="rl-rcard rl-opens" onClick={() => navigate(memberPath(who))}>
+    <button key={memberPath(who)} type="button" className="rl-rcard rl-opens" data-rl-item onClick={() => navigate(memberPath(who))}>
       {over}
       {who.title}
       {line}
@@ -183,7 +183,7 @@ export function Moves({
   const { cards, halted: halts, asking, docs: papers } = yoursAt(place, docs);
   const oneKind = typeof papers === "number" && [cards, halts, asking, papers].filter((n) => n > 0).length === 1;
   return (
-    <div ref={list}>
+    <div ref={list} data-rl-list>
       {!cardsFirst && record}
       {moves.map((m) => [
         <section key={m} aria-label={MOVE_LABEL[m]}>
@@ -207,7 +207,7 @@ export function Moves({
             ))}
           {m === "yours" && station?.yours.ownHalt && (
             // Its reason stands whole in the record; the chat is where it is answered.
-            <button type="button" className="rl-rcard rl-opens" onClick={onChat}>
+            <button type="button" className="rl-rcard rl-opens" data-rl-item onClick={onChat}>
               {station.title}
               <span>{station.haltWords}</span>
             </button>
@@ -269,7 +269,7 @@ export function Moves({
           {m === "yours" && own.length > 0 && (
             // One row for them all: each stands in Docs, and listed here they
             // pushed what is watched and parked out of view.
-            <button type="button" className="rl-rcard rl-opens" onClick={once(onDocs)}>
+            <button type="button" className="rl-rcard rl-opens" data-rl-item onClick={once(onDocs)}>
               {docsWords(own.length)}
               <span>
                 Listed in Documents; the newest is {own[0].slug}.
@@ -288,7 +288,7 @@ export function Moves({
               taskRow(i.lead, line)
             ) : (
               <Fragment key={i.key}>
-                <button type="button" className="rl-rcard rl-opens" aria-expanded={isOpen} onClick={toggle(lead.id, isOpen)}>
+                <button type="button" className="rl-rcard rl-opens" data-rl-item aria-expanded={isOpen} onClick={toggle(lead.id, isOpen)}>
                   {elsewhere(i.project)}
                   {i.title}
                   {!isOpen && line}
@@ -326,10 +326,10 @@ export function Elsewhere({ w, driver, project }: { w: Pick<Workspace, "desk" | 
   if (away.length === 0) return null;
   const label = (owner: string | null) => w.registry.projects.find((p) => p.name === owner)?.label ?? projectName(owner);
   return (
-    <section aria-label="Directed in other projects">
+    <section aria-label="Directed in other projects" data-rl-list>
       <h3 className="rl-sect">Directed in other projects</h3>
       {away.map((s) => (
-        <Link key={s.id} className="rl-rcard rl-opens" to={relaySessionPath(s.id)}>
+        <Link key={s.id} className="rl-rcard rl-opens" data-rl-item to={relaySessionPath(s.id)}>
           <small>In {label(s.owner)}</small>
           {s.title}
         </Link>

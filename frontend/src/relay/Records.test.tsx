@@ -347,6 +347,21 @@ describe("Records", () => {
     expect(main().getByText(/older rows are gone/)).toBeInTheDocument();
   });
 
+  it("steps with J and K through one part of the page", async () => {
+    renderRecords();
+    const tasks = await within(await main().findByRole("region", { name: "Tasks of alpha" })).findByRole("button");
+    const session = await main().findByRole("link", { name: /^closed 1/ });
+    const key = (k: string) => fireEvent.keyDown(document.activeElement!, { key: k });
+    tasks.focus();
+    key("j");
+    expect(tasks).toHaveFocus();
+    session.focus();
+    key("k");
+    expect(document.activeElement).toHaveTextContent(/^closed 0/);
+    key("k");
+    expect(session).toHaveFocus();
+  });
+
   it("goes to a part of the page and puts the focus on its heading", async () => {
     const seen: string[] = [];
     Element.prototype.scrollIntoView = function () {

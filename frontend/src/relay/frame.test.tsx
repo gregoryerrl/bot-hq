@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { be, calls, doc, fire, forYouDoc, go, mockInvoke, pane, project, ready, renderRelay, resize, session, stands, tray, view } from "./relayHarness";
 
@@ -11,6 +11,11 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
 }));
 
 const box = () => screen.getByLabelText("Message this Driver");
+/** A document of `s-1` as the inventory lists it. */
+const inventoried = (id: number, slug: string, over: Record<string, unknown> = {}) => ({
+  id, session_id: "s-1", session_title: "fix the parser #7", session_closed: false, session_archived: false, slug,
+  phase: null, for_you: false, done: false, settled: false, bytes: 10, updated_at: "2026-12-21T09:30:00Z", archived_version: false, ...over,
+});
 const change = () => act(() => fire("project:changed", {}));
 
 describe("one destination for a project's Driver", () => {
@@ -287,14 +292,9 @@ describe("a document's own page", () => {
 });
 
 describe("the inventory of documents", () => {
-  const row = (id: number, slug: string, over: Record<string, unknown> = {}) => ({
-    id, session_id: "s-1", session_title: "fix the parser #7", session_closed: false, session_archived: false, slug,
-    phase: null, for_you: false, done: false, settled: false, bytes: 10, updated_at: "2026-12-21T09:30:00Z", archived_version: false, ...over,
-  });
-
   it("lists by session, closed and archived ones said, versions under History, and tells two of one name apart", async () => {
     const old = { session_id: "s-old", session_title: "an older one", session_closed: true, session_archived: true };
-    be.inventory = [row(1, "plan"), row(2, "plan@1", { archived_version: true }), row(3, "plan", old)];
+    be.inventory = [inventoried(1, "plan"), inventoried(2, "plan@1", { archived_version: true }), inventoried(3, "plan", old)];
     renderRelay("/relay/projects/alpha/documents");
     const mine = within(await view().findByRole("region", { name: "Documents of fix the parser #7" }));
     const theirs = within(view().getByRole("region", { name: "Documents of an older one" }));
@@ -316,7 +316,7 @@ describe("the inventory of documents", () => {
       if (cmd !== "list_project_documents") return others(cmd, args);
       const before = (args as { before: unknown }).before;
       if (before && fails) throw { kind: "DbError", message: "unreadable" };
-      return { items: [row(before ? 1 : 2, before ? "the-first" : "the-last")], next: before ? null : { updated_at: "x", id: 2 }, total: 201, open_for_you: 0 };
+      return { items: [inventoried(before ? 1 : 2, before ? "the-first" : "the-last")], next: before ? null : { updated_at: "x", id: 2 }, total: 201, open_for_you: 0 };
     });
     renderRelay("/relay/projects/alpha/documents");
     expect(await view().findByRole("button", { name: "All · 201" })).toBeInTheDocument();
@@ -326,5 +326,104 @@ describe("the inventory of documents", () => {
     fails = false;
     fireEvent.click(view().getByRole("button", { name: "Try again" }));
     expect(await view().findByRole("link", { name: /^the-first/ })).toBeInTheDocument();
+  });
+});
+
+describe("the page-wide keys", () => {
+  const key = (k: string) => fireEvent.keyDown(document.activeElement ?? document.body, { key: k });
+  const focused = () => document.activeElement?.textContent ?? "";
+  /** What `n` presses of J go through. */
+  const walk = (n: number) => Array.from({ length: n }, () => (key("j"), focused()));
+  const at = (router: ReturnType<typeof renderRelay>) => router.state.location.pathname + router.state.location.search;
+
+  it("steps through the rows of Standing, and through what is directed elsewhere only from within it", async () => {
+    be.drivers = [{ session_id: "s-b", driver: "s-drv" }];
+    be.forYou = [forYouDoc(9, "s-1", "deploy-command")];
+    renderRelay("/relay/projects/alpha/standing");
+    const away = within(await view().findByRole("region", { name: "Directed in other projects" })).getByRole("link");
+    const mine = pane().getAllByRole("button").filter((b) => b.matches(".rl-rcard"));
+    // Two cards, and the one row of his documents.
+    expect(mine).toHaveLength(3);
+    // Every row that is drawn, in its order, and around again.
+    expect(walk(mine.length + 1)).toEqual([...mine, mine[0]].map((b) => b.textContent));
+    away.focus();
+    key("j");
+    expect(away).toHaveFocus();
+    key("k");
+    expect(away).toHaveFocus();
+  });
+
+  it("keeps to one list of a project's documents, sessions and tasks", async () => {
+    be.forYou = [forYouDoc(9, "s-1", "deploy-command"), forYouDoc(8, "s-drv", "a-draft")];
+    be.inventory = [inventoried(1, "plan"), inventoried(2, "verify")];
+    be.tasks = [{ id: 30, number: 3, title: "sort the shelf", status: "running", hold: false, archived_at: null, run: null }];
+    renderRelay("/relay/projects/alpha/documents");
+    await view().findByRole("link", { name: /^verify/ });
+    expect(walk(3)).toEqual([/^deploy-command/, /^a-draft/, /^deploy-command/].map((m) => expect.stringMatching(m)));
+    view().getByRole("link", { name: /^verify/ }).focus();
+    expect(walk(2)).toEqual([/^plan/, /^verify/].map((m) => expect.stringMatching(m)));
+    go("Sessions & agents");
+    const task = await view().findByRole("link", { name: /sort the shelf/ });
+    await view().findByRole("link", { name: /fix the parser/ });
+    expect(walk(4).join()).not.toMatch(/sort the shelf/);
+    task.focus();
+    key("j");
+    expect(task).toHaveFocus();
+  });
+
+  it("keeps to one list of Day", async () => {
+    be.forYou = [forYouDoc(9, "s-1", "deploy-command")];
+    renderRelay("/relay/day");
+    const document_ = await screen.findByRole("button", { name: /^deploy-command/ });
+    await screen.findByRole("button", { name: /Which slice next/ });
+    expect(walk(3).join()).not.toMatch(/deploy-command/);
+    document_.focus();
+    key("j");
+    expect(document_).toHaveFocus();
+  });
+
+  it("moves nothing behind the open map, wherever the focus is", async () => {
+    const router = renderRelay("/relay/projects/alpha/queue");
+    const row = await view().findByRole("button", { name: /Push the branch/ });
+    const map = () => screen.queryByRole("dialog", { name: "Keyboard map" });
+    for (const from of [() => map()!, () => row]) {
+      key("?");
+      from().focus();
+      const held = document.activeElement;
+      for (const k of ["h", "q", "g", "d", "r", "j", "k", "/"]) key(k);
+      expect(at(router)).toBe("/relay/projects/alpha/queue");
+      expect(held).toHaveFocus();
+      expect(screen.getAllByRole("dialog")).toEqual([map()]);
+      key("Escape");
+      expect(map()).toBeNull();
+    }
+    key("?");
+    key("?");
+    expect(map()).toBeNull();
+    key("g");
+    await waitFor(() => expect(at(router)).toBe("/relay/projects/alpha/agents"));
+  });
+
+  it("does nothing over a dialog, in the box of the Driver or on a hosted page", async () => {
+    const router = renderRelay("/relay/projects/alpha/agents");
+    fireEvent.click(await view().findByRole("button", { name: "+ Session" }));
+    await screen.findByRole("dialog");
+    // The focus can be on nothing of it.
+    for (const k of ["h", "q", "j"]) fireEvent.keyDown(document.body, { key: k });
+    expect(at(router)).toBe("/relay/projects/alpha/agents");
+    await act(() => router.navigate("/relay/projects/alpha"));
+    cleanup();
+    const second = renderRelay("/relay/projects/alpha");
+    const box = await screen.findByRole("textbox", { name: "Message this Driver" });
+    box.focus();
+    for (const k of ["h", "q", "j", "?"]) key(k);
+    expect(at(second)).toBe("/relay/projects/alpha");
+    expect(box).toHaveFocus();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await act(() => second.navigate("/relay/classic/sessions/s-1"));
+    await screen.findByText("a hosted session");
+    for (const k of ["h", "q", "j", "?"]) fireEvent.keyDown(document.body, { key: k });
+    expect(at(second)).toBe("/relay/classic/sessions/s-1");
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

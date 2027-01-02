@@ -53,7 +53,7 @@ export function Day() {
   return (
     <div className="rl-agents rl-day">
       <h2>While you were away</h2>
-      <section aria-labelledby="rl-day-projects">
+      <section aria-labelledby="rl-day-projects" data-rl-list>
         <h3 id="rl-day-projects">Projects</h3>
         <Projects w={w} titleOf={titleOf} />
       </section>

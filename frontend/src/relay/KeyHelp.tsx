@@ -20,7 +20,7 @@ export function KeyHelp({ onClose }: { onClose: () => void }) {
           </div>
         ))}
       </dl>
-      <p>Keys do nothing while you type in a field, or on a classic page hosted here.</p>
+      <p>Keys do nothing while you type in a field, or on a classic page hosted here, or in an open dialog.</p>
       <button type="button" className="rl-soft" onClick={onClose}>
         Close
       </button>

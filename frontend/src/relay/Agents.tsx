@@ -195,7 +195,7 @@ export function Agents({ project }: { project: string | null }) {
   return (
     <div className="rl-rscroll" {...scroll}>
     <div className="rl-agents rl-ofproject">
-      <section aria-labelledby="rl-agents-sessions">
+      <section aria-labelledby="rl-agents-sessions" data-rl-list>
         <h2 id="rl-agents-sessions">Sessions</h2>
         <p>
           <button type="button" className="rl-soft" onClick={() => openNew(project)}>
@@ -243,7 +243,7 @@ export function Agents({ project }: { project: string | null }) {
         ))}
         <ClosedSessions project={project} />
       </section>
-      <section aria-labelledby="rl-agents-tasks">
+      <section aria-labelledby="rl-agents-tasks" data-rl-list>
         <h2 id="rl-agents-tasks">Planner tasks</h2>
         {project !== null && (
           <p>

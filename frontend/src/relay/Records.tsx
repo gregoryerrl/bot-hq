@@ -144,7 +144,7 @@ export function Records({ onFind }: { onFind?: (event: Event) => void }) {
         )}
       </header>
       {parts.map(([id, title, body]) => (
-        <section key={id} aria-labelledby={id}>
+        <section key={id} aria-labelledby={id} data-rl-list>
           <h3 id={id} tabIndex={-1}>
             {title}
           </h3>
