@@ -1708,10 +1708,12 @@ the operation and session or configuration scope, without a request excerpt.
 After a policy or Tool Gate file is replaced, an error recording the hash or
 audit leaves the file in place. The Driver log reports `outcome unknown`.
 Request identity and delivery exclude the reason.
-A refusal before an attempt writes no line. The separate, bounded write
-appends the line and adds `driver_reason` and `driver_outcome` to the audit
-detail. A failed or unconfirmed write reports a warning without rolling
-back the act. Only a committed line triggers a document refresh. Native
+A refusal before an attempt writes no line. The separate write appends the
+line and adds `driver_reason` and `driver_outcome` to the audit detail. The
+caller waits up to 500 ms for this write. A submitted commit finishes in
+its own task, which refreshes the document on success and counts a failure
+in machine state. A failed or pending write reports a warning in the reply
+without rolling back the act. Native
 reports supply the outcome, and a start counts as attempted at spawn.
 No terminal input or raw error text goes in a line. Audit pages stop at
 20 rows or the byte limit and resume before the last id shown. A single

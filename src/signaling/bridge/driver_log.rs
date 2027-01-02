@@ -3,7 +3,11 @@
 use super::*;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
 use crate::storage::{ControlActor, SessionTrayEntry};
+
+const REPLY_BUDGET: Duration = Duration::from_millis(500);
 
 pub(super) struct DriverLog {
     pub audit: i64,
@@ -115,16 +119,18 @@ impl DriverLog {
         }
     }
 
-    /// True only after a confirmed commit, so the bridge can notify readers.
-    pub(super) async fn record(&self, storage: &Storage, actor: &ControlActor, target: &str, operation: &str, text: &str, result: &mut Result<Value>) -> bool {
+    /// Bound the caller's wait and report the committed document even after
+    /// that caller has left.
+    pub(super) async fn record(&self, bridge: &SignalingBridge, storage: &Storage, actor: &ControlActor, target: &str, operation: &str, text: &str, result: &mut Result<Value>) {
         let Some(outcome) = self.outcome(result) else {
             if let Err(e) = result {
                 *e = anyhow::anyhow!("{e} (no driver-log entry)");
             }
-            return false;
+            return;
         };
-        // The act and its audit have finished. Bound the preparation and
-        // writer wait. A discarded transaction here never submitted COMMIT.
+        // The act and its audit have finished. A discarded preparation
+        // never submitted COMMIT.
+        let deadline = Instant::now() + REPLY_BUDGET;
         let prepare = async {
             let after = super::account_mask::AccountMask::read(storage).await?;
             let masked = |v: &str| after.string(v).unwrap_or_else(|| v.to_owned());
@@ -145,16 +151,35 @@ impl DriverLog {
             Ok::<_, anyhow::Error>(tx)
         };
         let dropped = |cause| {
-            storage.note_driver_log_drop(&actor.session_id, self.audit, cause);
+            storage.note_driver_log_loss(&actor.session_id, self.audit, cause);
             format!("driver-log line dropped before commit for audit {}. Do not repeat the act for this.", self.audit)
         };
-        let warning = match tokio::time::timeout(std::time::Duration::from_millis(500), prepare).await {
-            Ok(Ok(tx)) => match tx.commit().await {
-                Ok(()) => return true,
-                // Once COMMIT is submitted, its outcome must be awaited.
-                // An error here does not prove that the line was lost.
-                Err(_) => format!("driver-log write unconfirmed for audit {}. Do not repeat the act for this.", self.audit),
-            },
+        let warning = match timeout_at(deadline, prepare).await {
+            Ok(Ok(tx)) => {
+                let storage = storage.clone();
+                let session_id = actor.session_id.clone();
+                let audit = self.audit;
+                let events = bridge.event_tx.clone();
+                // Timing out the join leaves COMMIT running and preserves its
+                // receipt. Only a reported failure counts as a loss.
+                let commit = tokio::spawn(async move {
+                    if tx.commit().await.is_err() {
+                        storage.note_driver_log_loss(&session_id, audit, "commit_error");
+                        return false;
+                    }
+                    let _ = events.send(SignalingEvent::DocChanged {
+                        session_id,
+                        slug: Some("driver-log".into()),
+                    });
+                    true
+                });
+                match timeout_at(deadline, commit).await {
+                    Ok(Ok(true)) => return,
+                    Ok(Ok(false)) => format!("driver-log commit failed for audit {audit}. Do not repeat the act for this."),
+                    Ok(Err(_)) => format!("driver-log write unconfirmed for audit {audit}. Do not repeat the act for this."),
+                    Err(_) => format!("driver-log commit still pending for audit {audit}. Do not repeat the act for this."),
+                }
+            }
             Ok(Err(_)) => dropped("error"),
             Err(_) => dropped("timeout"),
         };
@@ -162,13 +187,82 @@ impl DriverLog {
             Ok(reply) => reply["log_warning"] = json!(warning),
             Err(e) => *e = anyhow::anyhow!("{e}; {warning}"),
         }
-        false
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn commit_after_reply(allow_commit: bool) {
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+        use tokio::time::timeout;
+
+        let storage = Storage::memory().await.unwrap();
+        let bridge = SignalingBridge::new();
+        let mut events = bridge.subscribe();
+        storage.create_session("driver", "Driver", None).await.unwrap();
+        let actor = ControlActor { session_id: "driver".into(), participant_id: 1, slug: "agent".into() };
+        let mask = super::super::account_mask::AccountMask::read(&storage).await.unwrap();
+        let log = DriverLog::new(mask, 1, "reviewed").unwrap();
+        log.attempted();
+
+        // The fixture has one SQLite worker. Hold it inside the real COMMIT
+        // until the caller answers, then either let COMMIT finish or refuse it.
+        let (entered, entering) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let mut entered = Some(entered);
+        let mut conn = storage.pool().acquire().await.unwrap();
+        conn.lock_handle().await.unwrap().set_commit_hook(move || {
+            let Some(entered) = entered.take() else { return true };
+            let _ = entered.send(());
+            released.recv_timeout(Duration::from_secs(5)).is_ok() && allow_commit
+        });
+        drop(conn);
+
+        let write_storage = storage.clone();
+        let mut caller = tokio::spawn(async move {
+            let mut result = Ok(json!({"result":{"status":"ok"}}));
+            log.record(&bridge, &write_storage, &actor, "worker", "send", "test line", &mut result).await;
+            result.unwrap()
+        });
+        timeout(Duration::from_secs(5), entering).await.unwrap().unwrap();
+        let reply_before_commit = timeout(Duration::from_secs(2), &mut caller).await;
+        assert_eq!(storage.database_writes().writes_lost, 0, "an outstanding COMMIT is not yet a loss");
+        release.send(()).unwrap();
+        let reply = reply_before_commit.expect("the reply must return while COMMIT is still held").unwrap();
+        assert!(reply["log_warning"].as_str().is_some_and(|line| line.contains("pending")));
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let saved = storage.session_document_by_slug("driver", "driver-log").await.unwrap().is_some();
+                let lost = storage.database_writes().writes_lost;
+                if saved || lost != 0 {
+                    assert_eq!(saved, allow_commit);
+                    assert_eq!(lost, u64::from(!allow_commit));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the task must observe the eventual COMMIT outcome");
+        if allow_commit {
+            let event = timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            assert!(matches!(event, SignalingEvent::DocChanged { session_id, slug: Some(slug) }
+                if session_id == "driver" && slug == "driver-log"));
+        } else {
+            assert!(events.try_recv().is_err(), "a rolled-back line must not refresh the document");
+        }
+    }
+
+    #[tokio::test]
+    async fn driver_log_reply_is_bounded_and_a_late_commit_persists() {
+        commit_after_reply(true).await;
+    }
+
+    #[tokio::test]
+    async fn driver_log_reply_is_bounded_and_a_late_commit_failure_is_counted() {
+        commit_after_reply(false).await;
+    }
 
     #[tokio::test]
     async fn driver_log_counts_a_line_discarded_before_commit() {
@@ -185,10 +279,9 @@ mod tests {
         let mut result = Ok(json!({"result":{"status":"ok"}}));
 
         let writer = storage.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
-        let written = log.record(&storage, &actor, "worker", "send", "test line", &mut result).await;
+        log.record(&SignalingBridge::new(), &storage, &actor, "worker", "send", "test line", &mut result).await;
         writer.rollback().await.unwrap();
 
-        assert!(!written);
         assert!(result.unwrap()["log_warning"].is_string());
         assert!(storage.session_document_by_slug("driver", "driver-log").await.unwrap().is_none());
         assert_eq!(storage.database_writes().writes_lost, 1, "one line timed out before COMMIT");

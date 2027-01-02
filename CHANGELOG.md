@@ -16,7 +16,8 @@ after an empty queue no longer inherits the earlier event's wait.
 
 **Failed window commands are named in the app log.** The log records the
 command name, with repeated failures suppressed between warnings. A driver-log
-line discarded before commit also counts as a lost write in machine state.
+line discarded before commit or whose commit fails counts as a lost write in
+machine state. The reply can return while the log commit finishes.
 
 **Parallel database reads contend less.** The bundled SQLite build now uses
 separate page-cache groups for its connections. Machine state reports whether

@@ -751,9 +751,7 @@ impl SignalingBridge {
             self.card_noted(session);
         }
         if let Some((log, scope, text)) = record {
-            if log.record(&storage, &actor, &scope, operation, &text, &mut result).await {
-                self.notify_doc_changed(&actor.session_id, Some("driver-log"));
-            }
+            log.record(self, &storage, &actor, &scope, operation, &text, &mut result).await;
         }
         result
     }

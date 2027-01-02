@@ -73,11 +73,11 @@ impl Storage {
         }
     }
 
-    /// The driver-log transaction was discarded before COMMIT was sent.
-    pub(crate) fn note_driver_log_drop(&self, session_id: &str, audit_id: i64, cause: &str) {
+    /// The driver-log preparation was discarded or its COMMIT failed.
+    pub(crate) fn note_driver_log_loss(&self, session_id: &str, audit_id: i64, cause: &str) {
         self.write_counters.lost.fetch_add(1, Relaxed);
         tracing::warn!(table = "session_documents", kind = "driver_log", session_id, audit_id, %cause,
-            "driver-log write lost before commit");
+            "driver-log write lost");
     }
 
     /// Retry only after SQLite says the statement could not take the lock.
