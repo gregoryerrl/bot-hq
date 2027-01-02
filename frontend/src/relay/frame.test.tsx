@@ -29,6 +29,9 @@ describe("one destination for a project's Driver", () => {
     ["/relay?open=c-s-1", "/relay/projects/alpha/queue?card=c-s-1"],
     ["/relay?doc=9", "/relay/projects/alpha/documents?doc=9"],
     ["/relay/sessions/s-drv?doc=plan", "/relay/projects/alpha/documents?session=s-drv&slug=plan"],
+    ["/relay/sessions/s-drv?at=", "/relay/projects/alpha"],
+    ["/relay/sessions/s-drv?at=x", "/relay/projects/alpha"],
+    ["/relay/sessions/s-drv?when=x", "/relay/projects/alpha"],
   ])("leads %s to the project, and Back to where it was come from", async (link, to) => {
     be.docs = [doc("plan", "the text of the plan")];
     be.forYou = [forYouDoc(9, "s-1", "deploy-command")];
@@ -38,6 +41,25 @@ describe("one destination for a project's Driver", () => {
     expect(screen.queryAllByLabelText("Message this Driver").length).toBeLessThanOrEqual(1);
     await act(() => router.navigate(-1));
     expect(router.state.location.pathname).toBe("/relay/day");
+  });
+
+  it.each([
+    ["a Driver's", "s-drv", "?at=5", "record"],
+    ["a worker's", "s-1", "?at=5", "record"],
+    ["a worker's", "s-1", "?at=", "live"],
+    ["a worker's", "s-1", "?at=x", "live"],
+  ])("leaves %s session %s%s on its own page, as its %s", async (_, id, search, page) => {
+    const others = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd, args) =>
+      cmd === "cl_index_search" ? [] : cmd === "get_session" ? session(id, "its title", "working") : cmd === "read_record_around" ? { lines: [], older: false, newer: false } : others(cmd, args),
+    );
+    const router = renderRelay(`/relay/sessions/${id}${search}`);
+    await (page === "record"
+      ? screen.findByText(/^A view of the record/)
+      : screen.findByPlaceholderText("Message every participant of this session…"));
+    expect(router.state.location.pathname + router.state.location.search).toBe(`/relay/sessions/${id}${search}`);
+    expect(screen.queryAllByRole("textbox")).toHaveLength(page === "record" ? 0 : 1);
+    expect(screen.queryByLabelText("Message this Driver")).toBeNull();
   });
 
   it("draws no conversation before the registry has answered, and then only the project's", async () => {

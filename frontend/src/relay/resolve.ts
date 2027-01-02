@@ -4,6 +4,7 @@
  * for the user. Each has one destination, found before any page is drawn
  * (`Resolving.tsx`).
  */
+import { recordSpot } from "./findModel";
 import { HOSTED_BASE, RELAY_BASE, type Section } from "./shellSetting";
 
 export type Asked =
@@ -26,7 +27,7 @@ const PANE: Record<string, Section> = {
 
 /** The words of an address that are spent once it is resolved. Left in, they
  *  would ask again at the destination. */
-const SPENT = ["open", "card", "radio", "pane", "doc"];
+const SPENT = ["open", "card", "radio", "pane", "doc", "at", "when"];
 
 /** What is left of an address's search, with what the destination adds. */
 export function searchFor(search: string, add: Record<string, string> = {}): string {
@@ -59,7 +60,8 @@ export function askedOf(pathname: string, search: string): Asked | null {
   if (doc && pathname === RELAY_BASE && /^\d{1,15}$/.test(doc)) return { kind: "document", id: Number(doc) };
   const session = new RegExp(`^(?:${HOSTED_BASE}|${RELAY_BASE})/sessions/([^/]+)/?$`).exec(pathname)?.[1];
   const id = session && decoded(session);
-  // A place in the record is read there, a Driver's too.
-  if (!id || (!hosted && (query.has("at") || query.has("when")))) return null;
+  // A place in the record is read there, a Driver's too. What is one, the
+  // session's page asks the same way: what it cannot read there is no place.
+  if (!id || (!hosted && recordSpot(query))) return null;
   return { kind: "session", id, doc };
 }

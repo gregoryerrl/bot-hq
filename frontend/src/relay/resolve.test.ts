@@ -30,6 +30,9 @@ describe("what an address asks for by id", () => {
       return askedOf(url.pathname, url.search);
     };
     expect(asked("/relay/sessions/s%2D1")).toEqual({ kind: "session", id: "s-1", doc: null });
+    for (const nowhere of ["?at=", "?at=x", "?at=-5", "?when=", "?when=x", "?at=&when="]) {
+      expect(asked(`/relay/sessions/s-1${nowhere}`)).toEqual({ kind: "session", id: "s-1", doc: null });
+    }
     expect(asked("/relay/sessions/s-1?doc=plan%403")).toEqual({ kind: "session", id: "s-1", doc: "plan@3" });
     expect(asked("/relay/classic/sessions/s-1")).toEqual({ kind: "session", id: "s-1", doc: null });
     expect(asked("/relay?radio=s-1&pane=log")).toEqual({ kind: "radio", id: "s-1", section: "log" });
@@ -50,6 +53,7 @@ describe("what an address asks for by id", () => {
       ["/relay/queue", ""],
       ["/relay/sessions/s-1", "?at=12"],
       ["/relay/sessions/s-1", "?when=12"],
+      ["/relay/sessions/s-1", "?at=x&when=12"],
       ["/relay/sessions/%E0", ""],
       ["/relay/projects/alpha/queue", "?card=c-1"],
       ["/relay/classic/sessions", ""],
@@ -61,6 +65,7 @@ describe("what an address asks for by id", () => {
   it("spends the words that asked, and keeps the rest", () => {
     expect(searchFor("?open=c-1&from=day&doc=3", { card: "c-1" })).toBe("?from=day&card=c-1");
     expect(searchFor("?radio=s-1&pane=log")).toBe("");
+    expect(searchFor("?at=x&when=")).toBe("");
   });
 });
 
