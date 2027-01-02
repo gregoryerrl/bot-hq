@@ -490,8 +490,8 @@ mod tests {
         use sha2::{Digest, Sha256};
         let original = REFERENCE.iter().map(|(_, text)| text.replace('\n', " ")).collect::<Vec<_>>().join(" ");
         // Original reference without the capability prefix, with intentional topic edits
-        // for project Driver watch scope and machine-state omission.
-        assert_eq!(format!("{:x}", Sha256::digest(original)), "3870cf9e4e6f5a9164a5fca089b0d0c9f4f42eb04d739640e54253fc410dd16a");
+        // for project Driver watch scope, machine-state omission, and database write counters.
+        assert_eq!(format!("{:x}", Sha256::digest(original)), "7647a5abce6a6568f4c193f7e1b5835bdb53cbba4012bf057cbf3faa0313a652");
     }
 
     #[test]
