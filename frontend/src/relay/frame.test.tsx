@@ -790,7 +790,7 @@ describe("the way back to a list", () => {
     const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       const text = document.querySelector(".rl-tuned .rl-doc");
       const open = !text ? 0 : text.textContent!.includes("the whole of draft") ? LONG : SHORT;
-      const [from, height] = this === text ? [530, open] : this.dataset.rlPart ? [0, 600 + open] : [this.tagName === "LI" ? 500 : 0, 0];
+      const [from, height] = this === text ? [530, open] : this.dataset.rlPart === "in both" ? [0, 600 + open] : [this.tagName === "LI" ? 500 : 0, 0];
       const top = this.closest(".rl-stationdocs") ? from - this.closest(".rl-rscroll")!.scrollTop : 0;
       return { top, left: 0, width: 0, bottom: top + height, height } as DOMRect;
     });
@@ -825,6 +825,57 @@ describe("the way back to a list", () => {
       fireEvent.scroll(pane());
       show(/^All/);
       expect(pane().scrollTop).toBe(1234 - SHORT);
+      fireEvent.scroll(pane());
+      // And opened again in the other, where it had not stood before.
+      show(/^For you$/);
+      fireEvent.click(view().getByRole("button", { name: /^draft/ }));
+      await view().findByText("the whole of draft");
+      show(/^All/);
+      expect(pane().scrollTop).toBe(1234 + LONG - SHORT);
+    } finally {
+      box.mockRestore();
+    }
+  });
+
+  it.each([
+    ["closed", "draft", 0],
+    ["changed for one above it", "plan", 3000],
+    ["changed for one below it", "letter", 0],
+  ])("is between the rows for the user where it was, a text above it %s in the other list", async (_, name, over) => {
+    // Rows of 100 px, and a text under the one that is open: of 3000 px under
+    // the first, else of 5000.
+    const LONG = 5000, names = ["plan", "draft", "note", "last", "letter"];
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const text = document.querySelector(".rl-tuned .rl-doc");
+      const open = text ? names.indexOf(text.getAttribute("aria-label")!) : -1;
+      const long = open === 0 ? 3000 : LONG;
+      const row = names.findIndex((n) => this.tagName === "LI" && this.querySelector(".rl-atitle")?.textContent === n);
+      const from = this === text ? 100 * (open + 1) : row < 0 ? 0 : 100 * row + (open >= 0 && row > open ? long : 0);
+      const height = this === text ? long : this.dataset.rlPart === "in both" ? 500 + (text ? long : 0) : 0;
+      const top = this.closest(".rl-stationdocs") ? from - this.closest(".rl-rscroll")!.scrollTop : 0;
+      return { top, left: 0, width: 0, bottom: top + height, height } as DOMRect;
+    });
+    try {
+      be.forYou = names.map((n, i) => forYouDoc(20 - i, "s-1", n));
+      renderRelay("/relay/projects/alpha/documents");
+      const pane = () => document.querySelector<HTMLElement>(".rl-tuned .rl-rscroll")!;
+      const click = async (n: string) => fireEvent.click(await view().findByRole("button", { name: new RegExp(`^${n}`) }));
+      await click("draft");
+      await view().findByText("the whole of draft");
+      // At the third row, under the text of the second.
+      pane().scrollTop = 230 + LONG;
+      fireEvent.scroll(pane());
+      await click("For you$");
+      await click(name);
+      if (name !== "draft") await view().findByText(`the whole of ${name}`);
+      fireEvent.scroll(pane());
+      await click("All");
+      expect(pane().scrollTop).toBe(230 + over);
+      // And under the one that has come over it, back in the other list and here.
+      fireEvent.scroll(pane());
+      await click("For you$");
+      await click("All");
+      expect(pane().scrollTop).toBe(230 + over);
     } finally {
       box.mockRestore();
     }

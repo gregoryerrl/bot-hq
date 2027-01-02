@@ -1,10 +1,11 @@
 import { useLayoutEffect, useRef, useState } from "react";
 
-/** A place in a list: how far down it is, and the last part (`data-rl-part`)
- *  that ended over it, with where that ended then. */
+/** A place in a list: how far down it is without the parts (`data-rl-part`)
+ *  that ended over it, which those are, and every part that stood there. */
 interface Place {
   top: number;
-  part?: { name: string; end: number };
+  over: string[];
+  seen: string[];
 }
 /** Where each list was scrolled to, by its address, for as long as the window lives. */
 const kept = new Map<string, Place>();
@@ -16,24 +17,33 @@ interface Pane {
 }
 const panes = new WeakMap<Element, Pane>();
 
-/** The parts of what `el` shows, each with where it ends in it. */
+/** The parts of what `el` shows, from its top on: what comes, goes or changes
+ *  its height while another list or page is shown. One can stand `within` another. */
 const partsOf = (el: Element) =>
   [...el.querySelectorAll<HTMLElement>("[data-rl-part]")].flatMap((part) => {
-    const box = part.getBoundingClientRect();
-    return box.height === 0 ? [] : [{ name: part.dataset.rlPart!, end: box.bottom - el.getBoundingClientRect().top + el.scrollTop }];
+    const { top, height } = part.getBoundingClientRect();
+    const within = part.parentElement?.closest<HTMLElement>("[data-rl-part]")?.dataset.rlPart;
+    return height === 0 ? [] : [{ name: part.dataset.rlPart!, within, start: top - el.getBoundingClientRect().top + el.scrollTop, height }];
   });
-const placeOf = (el: Element): Place => ({
-  top: el.scrollTop,
-  part: partsOf(el).filter((p) => p.end <= el.scrollTop).sort((a, b) => b.end - a.end)[0],
-});
-/** Puts `el` at the place it is owed. What ended over that place can end
- *  elsewhere by now, changed while another list or page was shown: the place is
- *  as far under it as it was. */
+function placeOf(el: Element): Place {
+  const parts = partsOf(el);
+  const over = parts.filter((p) => p.start + p.height <= el.scrollTop);
+  const whole = over.filter((p) => !over.some((o) => o.name === p.within));
+  return {
+    top: whole.reduce((top, p) => top - p.height, el.scrollTop),
+    over: whole.map((p) => p.name),
+    seen: parts.map((p) => p.name),
+  };
+}
+/** Puts `el` at the place it is owed: under the parts that ended over it, as
+ *  high as they are now, and under one that has come over it since. */
 function pay(el: Element, pane: Pane) {
   if (!pane.owed) return;
-  const { top, part } = pane.owed;
-  const now = part && partsOf(el).find((p) => p.name === part.name);
-  const to = now ? top + now.end - part.end : top;
+  const { top, over, seen } = pane.owed;
+  const to = partsOf(el).reduce((at, p) => {
+    const came = !seen.includes(p.name) && !over.includes(p.within ?? "") && p.start < at;
+    return over.includes(p.name) || came ? at + p.height : at;
+  }, top);
   el.scrollTop = to;
   if (Math.abs(el.scrollTop - to) <= 1) pane.owed = null;
 }
@@ -70,7 +80,7 @@ export function useKeptScroll(name: string, asked: number | null = null) {
   const ref = useRef<HTMLDivElement>(null);
   const pane = useRef<Pane>({ owed: null }).current;
   useLayoutEffect(() => {
-    pane.owed = kept.get(name) ?? { top: 0 };
+    pane.owed = kept.get(name) ?? { top: 0, over: [], seen: [] };
   }, [pane, name]);
   useLayoutEffect(() => {
     if (asked === null) return;

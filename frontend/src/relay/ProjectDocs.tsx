@@ -108,7 +108,9 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
         <div className="rl-stationdocs">
           {/* The same in both lists, each with a place of its own under it. */}
           <div data-rl-part="in both">
-            <TakenOff rows={settled} above={above} list={keptTo(only)} keep={`${over} taken off`} titleOf={titleOf} onLayout={setTaken} />
+            <div data-rl-part="taken off">
+              <TakenOff rows={settled} above={above} list={keptTo(only)} keep={`${over} taken off`} titleOf={titleOf} onLayout={setTaken} />
+            </div>
             <h3 className="rl-sect">Waiting for you{w.docs.items && ` · ${mine.length}`}</h3>
             {w.docs.isError && (
               <p role="alert" className="rl-alert">
