@@ -31,12 +31,15 @@ export function ToolBurst({
   pendingLabel = "running",
   expanded,
   onToggle,
+  onRaw,
   onViewFile,
 }: {
   burst: BurstRow;
   pendingLabel?: string;
   expanded: boolean;
   onToggle: () => void;
+  /** A call's raw text was opened or folded. */
+  onRaw?: (open: boolean) => void;
   onViewFile?: (path: string) => void;
 }) {
   const { calls } = burst;
@@ -99,7 +102,7 @@ export function ToolBurst({
       {expanded && (
         <ol className="mt-1 space-y-1 border-l border-outline-variant pl-3">
           {calls.map((call, i) => (
-            <CallLine key={call.id ?? i} call={call} pendingLabel={pendingLabel} onViewFile={onViewFile} />
+            <CallLine key={call.id ?? i} call={call} pendingLabel={pendingLabel} onRaw={onRaw} onViewFile={onViewFile} />
           ))}
         </ol>
       )}
@@ -141,7 +144,12 @@ function CallText({ call }: { call: ToolCall }) {
   );
 }
 
-function CallLine({ call, pendingLabel, onViewFile }: { call: ToolCall; pendingLabel: string; onViewFile?: (path: string) => void }) {
+function CallLine({ call, pendingLabel, onRaw, onViewFile }: {
+  call: ToolCall;
+  pendingLabel: string;
+  onRaw?: (open: boolean) => void;
+  onViewFile?: (path: string) => void;
+}) {
   const [raw, setRaw] = useState(false);
   const path = viewablePath(call);
   const summary = call.result ? firstLine(call.text) : "";
@@ -162,7 +170,10 @@ function CallLine({ call, pendingLabel, onViewFile }: { call: ToolCall; pendingL
         </span>
         <button
           type="button"
-          onClick={() => setRaw((v) => !v)}
+          onClick={() => {
+            setRaw(!raw);
+            onRaw?.(!raw);
+          }}
           aria-expanded={raw}
           className="shrink-0 text-subtle underline decoration-dotted underline-offset-2 hover:text-on-surface"
         >

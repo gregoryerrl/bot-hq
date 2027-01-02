@@ -7,20 +7,23 @@ import { useChatStore } from "../stores/chat";
 import type { AgentMessage } from "../lib/bindings";
 
 // The virtualizer observes the scroll element; jsdom has no ResizeObserver.
-const observed = new Map<Element, Set<() => void>>();
+const observed = new Map<Element, Set<(height?: number) => void>>();
 class ResizeObserverStub {
-  constructor(private readonly told: (entries: never[], observer: unknown) => void) {}
-  private readonly run = () => this.told([], this);
+  constructor(private readonly told: (entries: unknown[], observer: unknown) => void) {}
+  private readonly runs = new Set<(height?: number) => void>();
   observe(el: Element) {
-    observed.set(el, (observed.get(el) ?? new Set()).add(this.run));
+    const run = (height?: number) =>
+      this.told(height === undefined ? [] : [{ target: el, borderBoxSize: [{ inlineSize: 800, blockSize: height }] }], this);
+    this.runs.add(run);
+    observed.set(el, (observed.get(el) ?? new Set()).add(run));
   }
   unobserve() {}
   disconnect() {
-    observed.forEach((runs) => runs.delete(this.run));
+    observed.forEach((of) => this.runs.forEach((run) => of.delete(run)));
   }
 }
-/** The browser's word that `el` has another size now. */
-const resized = (el: Element) => act(() => observed.get(el)?.forEach((run) => run()));
+/** The browser's word that `el` has another size now: for a row, its height. */
+const resized = (el: Element, height?: number) => act(() => observed.get(el)?.forEach((run) => run(height)));
 vi.stubGlobal("ResizeObserver", ResizeObserverStub);
 
 // jsdom elements measure 0×0, which makes the virtualizer compute an empty
@@ -687,6 +690,99 @@ describe("ChatPane", () => {
       kept.mockRestore();
       seen.mockRestore();
       full.mockRestore();
+    }
+  });
+
+  // A chat of rows of 60 px, one of them a group of tools, in a pane that is as
+  // the browser has it: as long as the rows are, and never past its end.
+  const folding = async (paneHigh: number) => {
+    const long = () => parseFloat(document.querySelector<HTMLElement>("[data-index]")?.parentElement?.style.height ?? "0");
+    const full = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(() => Math.max(long(), paneHigh));
+    const seen = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(paneHigh);
+    const top = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+    const end = () => Math.max(0, long() - paneHigh);
+    const kept = vi.spyOn(HTMLElement.prototype, "scrollTop", "set").mockImplementation(function (this: HTMLElement, y: number) {
+      top.set!.call(this, Math.min(y, end()));
+    });
+    const place: ReadingPlace = { at: null };
+    renderPane({ place });
+    await screen.findByText("hello one");
+    const burst = screen.getByRole("button", { name: /^Bash/ });
+    const row = burst.closest("[data-index]")!;
+    const pane = burst.closest<HTMLElement>(".overflow-y-auto")!;
+    const measure = (height = 60) => {
+      document.querySelectorAll("[data-index]").forEach((el) => resized(el, el === row ? height : 60));
+      // Shorter than it was scrolled to, it is moved to its end, and that is told.
+      if (top.get!.call(pane) <= end()) return;
+      pane.scrollTop = end();
+      fireEvent.scroll(pane);
+    };
+    measure();
+    return {
+      pane, place, end,
+      click: (height: number, name?: RegExp) => {
+        fireEvent.click(name ? screen.getByRole("button", { name }) : burst);
+        measure(height);
+      },
+      arrives: () => {
+        act(() => useChatStore.getState().applyBatch([msg(900, "the answer")]));
+        measure();
+      },
+      pill: () => screen.queryByRole("button", { name: "↓ Jump to latest" }),
+      restore: () => [full, seen, kept].forEach((spy) => spy.mockRestore()),
+    };
+  };
+
+  it("follows again once a fold leaves it at its end, and a row that arrives then comes into view", async () => {
+    const t = await folding(100);
+    try {
+      const closed = t.end();
+      expect(closed).toBeGreaterThan(0);
+      expect(t.pane.scrollTop).toBe(closed);
+      t.click(360);
+      // Opened, its line stays where it was clicked.
+      expect(t.pill()).toBeInTheDocument();
+      expect(t.pane.scrollTop).toBe(closed);
+      t.click(60);
+      expect(t.pane.scrollTop).toBe(closed);
+      expect(t.pill()).toBeNull();
+      expect(t.place.at).toBeNull();
+      t.arrives();
+      expect(t.end()).toBe(closed + 60);
+      expect(t.pane.scrollTop).toBe(t.end());
+    } finally {
+      t.restore();
+    }
+  });
+
+  it("goes on following when all of what was opened is in view, and leaves the reader where any of it is not", async () => {
+    const t = await folding(400);
+    try {
+      t.click(100);
+      expect(t.pill()).toBeNull();
+      t.click(60);
+      t.click(300);
+      expect(t.end()).toBeGreaterThan(0);
+      expect(t.end()).toBeLessThan(80);
+      expect(t.pill()).toBeInTheDocument();
+      t.arrives();
+      expect(t.pane.scrollTop).toBe(0);
+    } finally {
+      t.restore();
+    }
+  });
+
+  it("follows again once a call's raw text was folded at its end", async () => {
+    const t = await folding(400);
+    try {
+      t.click(300);
+      t.click(900, /^raw$/);
+      expect(t.pill()).toBeInTheDocument();
+      t.click(300, /^raw$/);
+      expect(t.pill()).toBeNull();
+      expect(t.pane.scrollTop).toBe(t.end());
+    } finally {
+      t.restore();
     }
   });
 

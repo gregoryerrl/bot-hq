@@ -188,6 +188,9 @@ export function ChatPane({
   // The burst the user just opened or closed, and when: its own growth must
   // not scroll the chat (see the virtualizer's size-change rule below).
   const toggled = useRef<{ key: number; at: number } | null>(null);
+  // What the user opened or folded, until its new height is known.
+  const changed = useRef<"opened" | "folded" | null>(null);
+  const onRaw = useCallback((open: boolean) => void (changed.current = open ? "opened" : "folded"), []);
   // Lifted tool-burst expand state (see doc comment).
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set());
   const onToggleExpand = useCallback((id: number) => {
@@ -197,13 +200,11 @@ export function ChatPane({
     // of view (seen in the rig).
     setStuck(false);
     toggled.current = { key: id, at: Date.now() };
-    setExpandedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
+    const next = new Set(expandedIds);
+    if (!next.delete(id)) next.add(id);
+    changed.current = next.has(id) ? "opened" : "folded";
+    setExpandedIds(next);
+  }, [expandedIds]);
 
   // Passes compacted (feedback #13): `pass_turn` call/result rows hidden and a
   // run of pass lines folded into one "passed — A · B" row. Tool rows folded
@@ -292,6 +293,22 @@ export function ChatPane({
   // read as the user's scroll, and the place would drift with it.
   if (place && !stuck) virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
   useLayoutEffect(pin, [messages.length, totalSize, stuck]);
+  // At the end means at the end, also when no scroll led there and none is
+  // left that could say so: after a fold by the distance a scroll goes by,
+  // after an opening only when all of it is in view.
+  const rowsRef = useRef<HTMLDivElement>(null);
+  const size = useRef(totalSize);
+  useLayoutEffect(() => {
+    const grew = totalSize - size.current;
+    size.current = totalSize;
+    const el = scrollRef.current;
+    if (!el || !rowsRef.current || !changed.current || (changed.current === "opened" ? grew <= 0 : grew >= 0)) return;
+    const near = changed.current === "folded" ? STICKY_THRESHOLD_PX : 2;
+    changed.current = null;
+    if (stuck || rowsRef.current.offsetTop + totalSize - el.scrollTop - el.clientHeight >= near) return;
+    if (place) place.at = null;
+    setStuck(true);
+  }, [totalSize, stuck, place]);
   // The row read last can be older than the page that opens the chat.
   const sought = place?.at?.row;
   const missing = sought !== undefined && rows.length > 0 && !stuck && !rows.some((r) => r.key === sought);
@@ -345,6 +362,7 @@ export function ChatPane({
           </div>
         )}
         <div
+          ref={rowsRef}
           className="relative w-full"
           style={{ height: `${totalSize}px` }}
         >
@@ -396,6 +414,7 @@ export function ChatPane({
                       pendingLabel={pendingToolLabel}
                       expanded={expandedIds.has(row.key)}
                       onToggle={() => onToggleExpand(row.key)}
+                      onRaw={onRaw}
                       onViewFile={onViewFile}
                     />
                   </article>
