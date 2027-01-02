@@ -194,6 +194,24 @@ describe("what belongs where", () => {
   });
 });
 
+it("places a session by the registry again once its folder is registered", async () => {
+  be.projects = [project("alpha", "s-drv")];
+  be.pending = [tray("s-b", "choice", "Which colour?")];
+  // The backend has no project for its folder before.
+  const others = mockInvoke.getMockImplementation()!;
+  mockInvoke.mockImplementation(async (cmd, args) =>
+    cmd === "get_session_project_info" && (args as { sessionId: string }).sessionId === "s-b" && be.projects.length === 1
+      ? { project: null, provenance: "none" }
+      : others(cmd, args));
+  const router = renderRelay("/relay/unassigned/queue");
+  expect(await view().findByRole("button", { name: /Which colour/ })).toBeInTheDocument();
+  be.projects = [project("alpha", "s-drv"), project("beta", null)];
+  await change();
+  await waitFor(() => expect(view().queryByRole("button", { name: /Which colour/ })).toBeNull());
+  await act(() => router.navigate("/relay/projects/beta/queue"));
+  expect(await view().findByRole("button", { name: /Which colour/ })).toBeInTheDocument();
+});
+
 describe("a session that moves to another project while another read is under way", () => {
   /** `s-1` becomes beta's; the project of a session that has just come stays unread. */
   const move = async () => {

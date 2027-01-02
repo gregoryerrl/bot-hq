@@ -200,6 +200,21 @@ describe("Providers — the slot-shaped runtime wire", () => {
     },
   );
 
+  // Registered, unregistered or given another folder: a session open there is another project's.
+  it.each(["project:changed", "cl:changed"])("reads whose each session is, and each project's documents, again on %s", async (event) => {
+    function Places() {
+      useTauriQuery("get_session_project_info", { sessionId: "one" });
+      useTauriQuery("list_project_documents", { project: "p" });
+      return null;
+    }
+    render(<Providers><Places /></Providers>);
+    const reads = () => ["get_session_project_info", "list_project_documents"].map((c) => mockInvoke.mock.calls.filter(([cmd]) => cmd === c).length);
+    await waitFor(() => expect(handlers.has(event)).toBe(true));
+    await waitFor(() => expect(reads()).toEqual([1, 1]));
+    emit(event, { project: "p" });
+    await waitFor(() => expect(reads()).toEqual([2, 2]), { timeout: 600 });
+  });
+
   it("queues one trailing list read when another burst arrives mid-refresh", async () => {
     let finish!: (rows: unknown[]) => void;
     const slow = new Promise<unknown[]>((resolve) => { finish = resolve; });

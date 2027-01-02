@@ -199,14 +199,19 @@ const CL_KEYS = [
   "list_projects",
   "cl_folder_search",
   "cl_read_file",
+  // A session's project follows from the registry and its folders, and the
+  // documents listed under a project follow from that.
+  "get_session_project_info",
+  "list_project_documents",
   // The policy editor's `prod_read` marker: a Raw YAML save, or an approved
   // `prod_read_configure` write, changes the file it reads.
   "get_project_prod_read_readiness",
 ] as const;
 // Project registry (register/unregister) and session creation (the dialog and
 // plugin-created sessions alike, `session:created`) are DB-only changes nothing
-// else refetches, so explicit `app.emit` events drive them.
-const PROJECT_KEYS = ["list_projects"] as const;
+// else refetches, so explicit `app.emit` events drive them. Which project a
+// session belongs to is read through the registry, and what a project lists by it.
+const PROJECT_KEYS = ["list_projects", "get_session_project_info", "list_project_documents"] as const;
 // Relay's Driver reads ride session creation: a new session may hold control,
 // and one a Driver made is directed by it from the start. A project's Driver is
 // such a session too, named in `list_projects`.
