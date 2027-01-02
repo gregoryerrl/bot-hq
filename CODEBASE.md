@@ -541,6 +541,18 @@ session present (`ask` → HTTP → exit code).
 
 ## F. Storage — `src/storage/`, `migrations/`
 
+Run the contention rig from the repository root with:
+
+```sh
+/usr/bin/lockf -k -t 1800 /tmp/bhq-build.flock env CARGO_PROFILE_DEV_DEBUG=0 cargo test --lib classic_contention_rig -- --ignored --nocapture
+```
+
+The command above uses the shared macOS build lock. The underlying Cargo test
+can run directly on a machine without that lock. Set `BHQ_CONTENTION_RIG_SMOKE=1`
+for a 12,000-message rehearsal. The rig accepts no database path and deletes
+its temporary database when the test returns. Rates label the replayed
+callers and the SQL statements observed during the same interval.
+
 **What it does.** The sole persistence layer: `Storage` owns one `SqlitePool`
 (8 connections, foreign keys on, WAL journal — readers never block writers); every other
 area reads/writes through it. `Storage::open` first rewrites `_sqlx_migrations`
@@ -556,6 +568,7 @@ applied migration again, add a forward no-op). One timestamp helper
 | path | role | size |
 |---|---|---|
 | `src/storage/mod.rs` | `Storage::open`/`memory`, pool, the LF-normalised `MIGRATOR` (the crate's one `sqlx::migrate!`) + `repair_crlf_migration_checksums`, generic CL search | M |
+| `src/storage/contention_rig.rs` | Ignored WAL, writer-lock and request-cadence rig. Generates a disposable classic database with 1.6 million messages and about 1,500 prompts, pins eight reads, times checkpoints and replays two working sessions. | M |
 | `src/storage/write_retry.rs` | Bounded retries for journal appends, output-pump channel rows and pump metadata, shared SQLite lock-error classification and machine-state counters | S |
 | `src/storage/memory_image.rs`, `src/storage/memory_image_tests.rs` | the tests' in-memory databases: `Storage::memory` / `memory_bare` migrate one database per process, keep its bytes (`Image`) and copy them into each caller's own `:memory:` database (serialize, a read-only deserialize, SQLite's backup); its test compares a copy with a database migrated by itself, and `TIMES` names the only columns that may differ | S |
 | `src/storage/row_types.rs` | shared `FromRow` structs/enums (Message, Session, Finding, …) | M |

@@ -49,6 +49,8 @@ pub use card_notes::{CardNote, CARD_NOTE};
 mod cl_atoms;
 mod cl_index;
 mod context_readings;
+#[cfg(test)]
+mod contention_rig;
 mod feedback;
 mod findings;
 mod gate_results;
