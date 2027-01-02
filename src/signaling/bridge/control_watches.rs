@@ -208,10 +208,12 @@ fn wake_lease_cutoff() -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// Whether `event` is one `watch` subscribes to. Pure; `controller_sessions`
-/// are the open sessions holding a controller, excluded from a `targets: null`
-/// watch.
+#[cfg(test)]
 pub fn watch_matches(watch: &ControlWatch, event: &ControlEvent, controller_sessions: &[String]) -> bool {
+    WatchScope { controllers: controller_sessions.to_vec(), ..Default::default() }.matches(watch, event)
+}
+
+fn watch_matches_target(watch: &ControlWatch, event: &ControlEvent, covered: bool) -> bool {
     // A condition watch matches its own ending and nothing else: the event
     // under `condition:<its request_id>` whose `ref_id` names this row and
     // its owner (two controllers sharing a request_id never cross). An event
@@ -235,7 +237,7 @@ pub fn watch_matches(watch: &ControlWatch, event: &ControlEvent, controller_sess
     {
         return false;
     }
-    if !watch_covers_session(watch, &event.session_id, controller_sessions) {
+    if !covered {
         return false;
     }
     // A line for a Driver is that Driver's: any other's watch lets it pass,
@@ -257,16 +259,77 @@ pub fn watch_matches(watch: &ControlWatch, event: &ControlEvent, controller_sess
     }
 }
 
-/// Whether an event watch's targets cover `session`: named, or — with no
-/// targets — any session but its own and those holding a controller. The
-/// one predicate `watch_matches` and `since`'s default mark share.
-pub fn watch_covers_session(watch: &ControlWatch, session: &str, controller_sessions: &[String]) -> bool {
-    if watch.condition.is_some() || session == watch.session_id {
-        return false;
+/// The current interpretation of a watch without explicit targets. Read once
+/// per matching batch, never saved with the watch's durable filter.
+#[derive(Default)]
+pub(super) struct WatchScope {
+    controllers: Vec<String>,
+    driver_projects: std::collections::HashMap<String, String>,
+    membership: std::collections::HashMap<String, String>,
+    directed: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+impl WatchScope {
+    pub(super) async fn read(
+        storage: &Storage, watches: &[ControlWatch], controllers: Vec<String>, only: Option<&[&str]>,
+    ) -> Result<Self> {
+        let mut scope = Self { controllers, ..Default::default() };
+        let defaults: Vec<&str> = watches.iter().filter(|w| w.targets.is_none() && w.condition.is_none())
+            .map(|w| w.session_id.as_str()).collect();
+        if defaults.is_empty() {
+            return Ok(scope);
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT d.session_id, d.project FROM project_drivers d
+             WHERE d.ended_at IS NULL
+             AND d.session_id IN (SELECT value FROM json_each(?))",
+        ).bind(serde_json::to_string(&defaults)?).fetch_all(storage.pool()).await?;
+        scope.driver_projects = rows.into_iter().collect();
+        if scope.driver_projects.is_empty() || only.is_some_and(|targets| targets.is_empty()) {
+            return Ok(scope);
+        }
+        scope.membership = crate::tauri_cmd::find::session_project_membership(storage, only).await?;
+        let creators: Vec<(String, String)> = sqlx::query_as(
+            "SELECT source_session, target_session FROM application_control_audit
+             WHERE operation = 'create' AND outcome = 'ok' AND target_session IS NOT NULL
+             AND source_session IN (SELECT value FROM json_each(?1))
+             AND (?2 IS NULL OR target_session IN (SELECT value FROM json_each(?2)))",
+        ).bind(serde_json::to_string(&scope.driver_projects.keys().collect::<Vec<_>>())?)
+            .bind(only.map(serde_json::to_string).transpose()?)
+            .fetch_all(storage.pool()).await?;
+        for (driver, target) in creators {
+            scope.directed.entry(driver).or_default().insert(target);
+        }
+        for row in storage.session_drivers_open_for(only).await? {
+            if scope.driver_projects.contains_key(&row.driver) {
+                scope.directed.entry(row.driver).or_default().insert(row.session_id);
+            }
+        }
+        Ok(scope)
     }
-    match &watch.targets {
-        Some(targets) => targets.iter().any(|t| t == session),
-        None => !controller_sessions.iter().any(|s| s == session),
+
+    pub(super) fn covers(&self, watch: &ControlWatch, session: &str) -> bool {
+        if watch.condition.is_some() || session == watch.session_id {
+            return false;
+        }
+        if let Some(targets) = &watch.targets {
+            return targets.iter().any(|target| target == session);
+        }
+        match self.driver_projects.get(&watch.session_id) {
+            Some(project) => self.membership.get(session) == Some(project)
+                || session == crate::storage::JOURNAL_SESSION
+                || session.strip_prefix(crate::storage::NATIVE_EVENT_PREFIX) == Some(project.as_str())
+                || self.directed.get(&watch.session_id).is_some_and(|targets| targets.contains(session)),
+            None => !self.controllers.iter().any(|id| id == session),
+        }
+    }
+
+    pub(super) fn matches(&self, watch: &ControlWatch, event: &ControlEvent) -> bool {
+        watch_matches_target(watch, event, self.covers(watch, &event.session_id))
+    }
+
+    fn project_default(&self, watch: &ControlWatch) -> bool {
+        watch.targets.is_none() && watch.condition.is_none() && self.driver_projects.contains_key(&watch.session_id)
     }
 }
 
@@ -405,6 +468,12 @@ impl WatchEngine {
         }
     }
 
+    async fn scope(
+        &self, storage: &Storage, watches: &[ControlWatch], targets: Option<&[&str]>,
+    ) -> Result<WatchScope> {
+        WatchScope::read(storage, watches, self.controller_sessions(storage).await, targets).await
+    }
+
     pub async fn forget_controller_sessions(&self) {
         *self.controller_sessions.lock().await = None;
     }
@@ -428,9 +497,12 @@ impl WatchEngine {
             }
             let engine = WatchEngine::new();
             let Ok(watches) = storage.all_control_watches().await else { return };
-            let controllers = engine.controller_sessions(&storage).await;
+            let scope = match engine.scope(&storage, &watches, Some(&[&card.session_id])).await {
+                Ok(scope) => scope,
+                Err(error) => { tracing::warn!(%error, "reading project watch scope for card"); return; }
+            };
             for w in watches {
-                if w.wake && w.pending_since.is_none() && w.cursor < event_id && watch_matches(&w, &card, &controllers)
+                if w.wake && w.pending_since.is_none() && w.cursor < event_id && scope.matches(&w, &card)
                     && storage.arm_control_watch(w.id, event_id, &card.kind).await.unwrap_or(false) {
                     engine.try_fire(&bridge, &storage, w.id).await;
                 }
@@ -450,8 +522,11 @@ impl WatchEngine {
             }
         };
         if !watches.is_empty() {
-            let controllers = self.controller_sessions(storage).await;
-            let due = if watches.iter().any(|w| w.wake && watch_matches(w, event, &controllers)) {
+            let scope = match self.scope(storage, &watches, Some(&[&event.session_id])).await {
+                Ok(scope) => scope,
+                Err(error) => { tracing::warn!(%error, "reading project watch scope for event"); return; }
+            };
+            let due = if watches.iter().any(|w| w.wake && scope.matches(w, event)) {
                 let standing = Standing::read(storage, Some(event)).await;
                 let due = standing.due(event, chrono::Utc::now());
                 if due == WakeDue::Later {
@@ -465,11 +540,11 @@ impl WatchEngine {
             };
             // A pending wake holds only one id. Later news still belongs to
             // this running turn. Age and standing are checked at the hook.
-            for watch in watches.iter().filter(|w| w.wake && watch_matches(w, event, &controllers)) {
+            for watch in watches.iter().filter(|w| w.wake && scope.matches(w, event)) {
                 bridge.offer_news(watch, event).await;
             }
             for watch in watches.iter().filter(|w| w.pending_since.is_none()) {
-                if (!watch.wake || due == WakeDue::Now) && watch_matches(watch, event, &controllers) {
+                if (!watch.wake || due == WakeDue::Now) && scope.matches(watch, event) {
                     // A passive watch has no fire to check its grant: it is
                     // checked here, before tracking.
                     if !watch.wake && !self.passive_may_track(storage, watch).await {
@@ -555,13 +630,24 @@ impl WatchEngine {
     /// fire.
     pub async fn rearm_from_cursor(&self, bridge: &SignalingBridge, storage: &Storage, watch_id: i64) -> Result<Option<ControlWatch>> {
         let Some(watch) = storage.control_watch_by_id(watch_id).await? else { return Ok(None) };
-        if watch.pending_since.is_some() {
-            return Ok(Some(watch));
+        if let Some(pending) = watch.pending_since {
+            if watch.wake || watch.woke_for.is_some() {
+                return Ok(Some(watch));
+            }
+            let event = storage.control_event_by_id(pending).await?;
+            let targets = event.as_ref().map(|row| [row.session_id.as_str()]);
+            let scope = self.scope(storage, std::slice::from_ref(&watch), Some(targets.as_ref().map(|ids| ids.as_slice()).unwrap_or(&[]))).await?;
+            if !scope.project_default(&watch)
+                || event.as_ref().is_some_and(|event| scope.matches(&watch, event))
+                || !storage.disarm_control_watch(watch_id, pending).await?
+            {
+                return Ok(Some(watch));
+            }
         }
         if !watch.wake && !self.passive_may_track(storage, &watch).await {
             return storage.control_watch_by_id(watch_id).await;
         }
-        let controllers = self.controller_sessions(storage).await;
+        let scope = self.scope(storage, std::slice::from_ref(&watch), None).await?;
         let mut from = watch.cursor;
         let mut standing = None;
         loop {
@@ -571,7 +657,7 @@ impl WatchEngine {
             }
             let now = chrono::Utc::now();
             if let Some(first) = page.iter().find(|e| {
-                watch_matches(&watch, e, &controllers) && standing.as_ref().is_none_or(|look| look.due(e, now) == WakeDue::Now)
+                scope.matches(&watch, e) && standing.as_ref().is_none_or(|look| look.due(e, now) == WakeDue::Now)
             }) {
                 if storage.arm_control_watch(watch.id, first.id, &first.kind).await? && watch.wake {
                     self.try_fire_inner(bridge, storage, watch.id, false).await;
@@ -602,6 +688,18 @@ impl WatchEngine {
         }
         if claimed && (current.woke_for != Some(pending) || current.wake_delivered_at.is_some()) {
             return Admission::Defer("the watch changed under the wake");
+        }
+        if claimed && current.targets.is_none() && current.condition.is_none() {
+            let Ok(event) = storage.control_event_by_id(pending).await else {
+                return Admission::Defer("pending event read failed");
+            };
+            let targets = event.as_ref().map(|row| [row.session_id.as_str()]);
+            let Ok(scope) = self.scope(storage, std::slice::from_ref(&current), Some(targets.as_ref().map(|ids| ids.as_slice()).unwrap_or(&[]))).await else {
+                return Admission::Defer("project watch scope unreadable");
+            };
+            if scope.project_default(&current) && !event.as_ref().is_some_and(|event| scope.matches(&current, event)) {
+                return Admission::Defer("pending event no longer belongs to the Driver's watch");
+            }
         }
         let actor = match storage.controller_actor(&watch.session_id, &watch.slug).await {
             Ok(actor) => actor,
@@ -705,11 +803,20 @@ impl WatchEngine {
                     || CONDITION_KINDS.contains(&event.kind.as_str()) {
                     early_target = Some(event.session_id.clone());
                 }
-                let controllers = self.controller_sessions(storage).await;
-                watch_matches(&watch, &event, &controllers)
+                let scope = match self.scope(storage, std::slice::from_ref(&watch), Some(&[&event.session_id])).await {
+                    Ok(scope) => scope,
+                    Err(_) => return FireOutcome::Deferred("project watch scope unreadable"),
+                };
+                scope.matches(&watch, &event)
                     && Standing::read(storage, Some(&event)).await.due(&event, chrono::Utc::now()) == WakeDue::Now
             }
-            Ok(None) => !(watch.kinds.is_none() && watch.pending_kind.as_deref() == Some("health")),
+            Ok(None) => {
+                let scope = match self.scope(storage, std::slice::from_ref(&watch), Some(&[])).await {
+                    Ok(scope) => scope,
+                    Err(_) => return FireOutcome::Deferred("project watch scope unreadable"),
+                };
+                !(scope.project_default(&watch) || watch.kinds.is_none() && watch.pending_kind.as_deref() == Some("health"))
+            }
             Err(_) => return FireOutcome::Deferred("pending event read failed"),
         };
         if !still_matches {
@@ -919,13 +1026,13 @@ impl WatchEngine {
 
     /// The system row in the controller's session, linked as the wake's.
     async fn write_notice(&self, bridge: &SignalingBridge, storage: &Storage, watch: &ControlWatch, pending: i64) -> Option<i64> {
-        let controllers = self.controller_sessions(storage).await;
+        let scope = self.scope(storage, std::slice::from_ref(watch), None).await.ok()?;
         let pending_row = storage.control_event_by_id(pending).await.ok().flatten();
         let mut waiting = 0usize;
         let mut from = watch.cursor;
         loop {
             let Ok(page) = storage.control_events_after(from, REARM_PAGE).await else { break };
-            waiting += page.iter().filter(|e| watch_matches(watch, e, &controllers)).count();
+            waiting += page.iter().filter(|e| scope.matches(watch, e)).count();
             match page.last() {
                 Some(last) if page.len() == REARM_PAGE => from = last.id,
                 _ => break,
@@ -1170,7 +1277,7 @@ impl SignalingBridge {
     ) -> Result<ControlWatch> {
         anyhow::ensure!(!request_id.trim().is_empty() && request_id.len() <= 120, "request_id must be 1–120 characters");
         if let Some(targets) = &targets {
-            anyhow::ensure!(!targets.is_empty(), "sessions must name at least one session, or be omitted for every other session");
+            anyhow::ensure!(!targets.is_empty(), "sessions must name at least one session, or be omitted for the default scope");
             anyhow::ensure!(
                 !targets.iter().any(|t| *t == actor.session_id),
                 "a watch never covers the controller's own session ({}): its own rows reach it as a participant",
@@ -1715,6 +1822,52 @@ mod tests {
         r.tracker.set_paused(false);
         r.bridge.retry_all_watches().await;
         assert_eq!(pump(&r.bridge, "c", &mut r.rx).await, [(r.hands, w.id, dead)]);
+    }
+
+    #[tokio::test]
+    async fn project_driver_watch_rechecks_old_pending_and_covers_its_project_and_directed_sessions() {
+        let mut r = rig().await;
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        let default = r.bridge.control_watch_upsert(&r.storage, &actor, "scope", None, None, true).await.unwrap();
+        r.tracker.set_paused(true);
+        let outside = r.storage.insert_control_event(&NewControlEvent {
+            session_id: "t".into(), kind: "health".into(), detail: Some("dead".into()), ..Default::default()
+        }).await.unwrap();
+        let event = r.storage.control_event_by_id(outside).await.unwrap().unwrap();
+        r.journal.watches().on_event(&r.bridge, &r.storage, &event).await;
+        assert_eq!(r.storage.control_watch_by_id(default.id).await.unwrap().unwrap().pending_since, Some(outside));
+
+        r.storage.upsert_project("alpha", "Alpha", Some("/fixtures/alpha"), None, None).await.unwrap();
+        r.storage.link_project_driver("alpha", "c").await.unwrap();
+        r.storage.create_session("inside", "Inside", Some("/fixtures/alpha")).await.unwrap();
+        r.storage.create_session("created", "Created", None).await.unwrap();
+        r.storage.create_session("instructed", "Instructed", None).await.unwrap();
+        for (source, at) in [("c", "2026-01-01"), ("other", "2026-01-02")] {
+            sqlx::query(
+                "INSERT INTO application_control_audit (source_session, source_participant, source_slug, target_session, operation, started_at, outcome)
+                 VALUES (?, 1, 'hands', 'created', 'create', ?, 'ok')",
+            ).bind(source).bind(at).execute(r.storage.pool()).await.unwrap();
+        }
+        let message_id = sqlx::query(
+            "INSERT INTO messages (session_id, origin, kind, content, author, created_at)
+             VALUES ('instructed', 'system', 'system_notice', 'direction', 'user', '2026-01-02')",
+        ).execute(r.storage.pool()).await.unwrap().last_insert_rowid();
+        sqlx::query(
+            "INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id)
+             VALUES ('c', ?, 'direction', 'instructed', 'digest', ?)",
+        ).bind(r.hands).bind(message_id).execute(r.storage.pool()).await.unwrap();
+        let scope = WatchScope::read(&r.storage, std::slice::from_ref(&default), vec!["c".into()], None).await.unwrap();
+        for target in ["inside", "created", "instructed", "native:alpha"] {
+            assert!(scope.covers(&default, target), "scope omitted {target}");
+        }
+        for target in ["c", "t", "native:beta"] {
+            assert!(!scope.covers(&default, target), "scope included {target}");
+        }
+        assert!(scope.covers(&watch("c", Some(&["t"]), None), "t"));
+        r.tracker.set_paused(false);
+        r.bridge.retry_all_watches().await;
+        assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty());
+        assert_eq!(r.storage.control_watch_by_id(default.id).await.unwrap().unwrap().pending_since, None);
     }
 
     /// #132/#135: omitted targets means every matching non-controller

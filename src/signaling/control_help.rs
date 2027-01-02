@@ -273,8 +273,10 @@ by (kind, session_id, ref_id)."#),
     ("events", r#"a call goes over at most 20000 rows: next_since_id is the last of them, more says whether any remain;
 truncated means rows before the oldest retained one were swept. A pure read: no cursor moves and nothing is
 delivered."#),
-    ("watch", r#"watch {request_id, sessions?, kinds?, wake} keeps a standing subscription (at most 8): sessions omitted =
-every other session that holds no controller (never your own); kinds omitted = decision_pending,
+    ("watch", r#"watch {request_id, sessions?, kinds?, wake} keeps a standing subscription (at most 8).
+With sessions omitted, a project's Driver watches other sessions in its project and sessions it created
+or last instructed. Other controllers watch every other session that holds no controller. Named sessions
+keep their explicit scope. Your own session is always excluded; kinds omitted = decision_pending,
 halt_declared, gate_urgent, session_closed, paused_usage, provider_limit, for_driver for a line written to
 you, decision_resolved for another's answer in a session you hold, and health only when a runtime is dead —
 name health to receive every transition (running, stalled, retrying, dead); message/activity wake only when

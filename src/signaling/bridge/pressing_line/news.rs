@@ -2,7 +2,7 @@
 //! and ids are offered. The ordinary deliveries and receipts are untouched.
 use super::*;
 use crate::signaling::bridge::{account_mask::AccountMask, control_inbox::clean_line,
-    control_watches::{card_stands, watch_matches, Standing, WakeDue, QUEUED_REVIEW, WAKE_MIN_GAP}};
+    control_watches::{card_stands, Standing, WakeDue, WatchScope, QUEUED_REVIEW, WAKE_MIN_GAP}};
 use crate::storage::{ControlEvent, ControlWatch};
 use std::collections::HashSet;
 use std::sync::Mutex as SyncMutex;
@@ -281,6 +281,8 @@ impl SignalingBridge {
              CASE WHEN kind IN ('health','decision_resolved','for_driver') THEN detail END AS detail \
              FROM control_events WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id"
         ).bind(serde_json::to_string(&ids)?).fetch_all(storage.pool()).await?;
+        let targets: Vec<_> = events.iter().map(|event| event.session_id.as_str()).collect();
+        let scope = WatchScope::read(&storage, &watches, controllers, Some(&targets)).await?;
         let standing = Standing::read(&storage, None).await;
         let card_key = |event: &ControlEvent| {
             let id = event.ref_id.as_ref()?;
@@ -291,7 +293,7 @@ impl SignalingBridge {
         let now = chrono::Utc::now();
         for event in events {
             let matches = |w: &ControlWatch| pending[&event.id].contains(&w.id) && w.wake && event.id > w.cursor &&
-                watch_matches(w, &event, &controllers);
+                scope.matches(w, &event);
             if !watches.iter().any(matches) || watches.iter().any(|w| matches(w) && marks.get(&w.request_id).is_some_and(|v| *v >= event.id)) {
                 continue;
             }

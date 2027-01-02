@@ -200,9 +200,22 @@ impl Storage {
 
     /// The same on a caller's connection, inside its transaction.
     pub(crate) async fn session_drivers_open_on(conn: &mut sqlx::SqliteConnection) -> Result<Vec<DrivenSession>> {
+        Self::session_drivers_open_matching_on(conn, None).await
+    }
+
+    pub(crate) async fn session_drivers_open_for(&self, targets: Option<&[&str]>) -> Result<Vec<DrivenSession>> {
+        Self::session_drivers_open_matching_on(&mut *self.pool.acquire().await?, targets).await
+    }
+
+    async fn session_drivers_open_matching_on(
+        conn: &mut sqlx::SqliteConnection, targets: Option<&[&str]>,
+    ) -> Result<Vec<DrivenSession>> {
+        let scope = targets.map(serde_json::to_string).transpose()?;
         sqlx::query_as(&format!(
             "WITH controllers AS (SELECT DISTINCT p.session_id AS id FROM {}), \
-                  led AS (SELECT id FROM sessions WHERE closed_at IS NULL AND archived = 0 AND id NOT IN (SELECT id FROM controllers)), \
+                  led AS (SELECT id FROM sessions WHERE closed_at IS NULL AND archived = 0
+                  AND id NOT IN (SELECT id FROM controllers)
+                  AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1)))), \
                   latest AS (SELECT target, session, MAX(at) FROM ({}) WHERE session IS NOT NULL GROUP BY target) \
              SELECT l.target AS session_id, l.session AS driver, substr(m.content, 1, 4096) AS message, m.created_at AS said_at \
                  FROM latest l LEFT JOIN messages m ON m.id = ( \
@@ -212,6 +225,7 @@ impl Storage {
             super::application_control::CONTROLLER_PARTICIPANTS,
             controller_instructions("IN (SELECT id FROM led)"),
         ))
+        .bind(scope)
         .fetch_all(&mut *conn)
         .await
         .context("reading which controller last instructed each open session")

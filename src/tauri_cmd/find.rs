@@ -294,6 +294,13 @@ pub(crate) async fn session_ids_in_project(storage: &Storage, project: &str) -> 
         .collect())
 }
 
+pub(crate) async fn session_project_membership(
+    storage: &Storage, only: Option<&[&str]>,
+) -> anyhow::Result<HashMap<String, String>> {
+    Ok(session_facts(storage, only).await?.into_iter()
+        .filter_map(|(id, facts)| facts.project.map(|project| (id, project))).collect())
+}
+
 fn source(row: i64, session: String, at: i64, by: Who, stands: Place, facts: &HashMap<String, SessionFacts>) -> Option<FindSource> {
     let (session, project) = match &stands {
         Place::Library { project, .. } => (None, Some(project.clone())),

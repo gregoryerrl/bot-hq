@@ -49,7 +49,8 @@ impl SignalingBridge {
         engine.on_event(self, &storage, &event).await;
         let controllers = engine.controller_sessions(&storage).await;
         let mut covering = storage.all_control_watches().await?;
-        covering.retain(|w| w.wake && w.session_id == driver && control_watches::watch_matches(w, &event, &controllers));
+        let scope = control_watches::WatchScope::read(&storage, &covering, controllers, Some(&[&event.session_id])).await?;
+        covering.retain(|w| w.wake && w.session_id == driver && scope.matches(w, &event));
         // A watch waits on one event: a later one wakes nobody by itself.
         let wakes = covering.iter().any(|w| w.pending_since == Some(event.id) || w.woke_for == Some(event.id));
         let note = if wakes {

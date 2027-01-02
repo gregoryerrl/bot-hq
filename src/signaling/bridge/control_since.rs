@@ -161,12 +161,11 @@ impl SignalingBridge {
                 // A watch's cursor marks the session only when that watch
                 // covers it, by the predicate its matching uses: a wildcard
                 // watch skips sessions holding a controller.
-                let controllers = storage.controller_sessions_open().await?;
-                let watch = storage
-                    .control_watches_for(actor.participant_id)
-                    .await?
-                    .into_iter()
-                    .filter(|w| super::control_watches::watch_covers_session(w, session_id, &controllers))
+                let watches = storage.control_watches_for(actor.participant_id).await?;
+                let scope = super::control_watches::WatchScope::read(
+                    storage, &watches, storage.controller_sessions_open().await?, Some(&[session_id]),
+                ).await?;
+                let watch = watches.into_iter().filter(|watch| scope.covers(watch, session_id))
                     .min_by_key(|w| w.cursor);
                 match watch {
                     Some(w) => (w.cursor.min(frontier), format!("watch:{}", w.request_id), None),

@@ -17,7 +17,7 @@
 //! lies above it; one pass over the journal serves every watch.
 use super::application_control::condition_row_visible;
 use super::control_since::{line, longest};
-use super::control_watches::{card_stands, watch_covers_session, watch_matches, QUEUED_REVIEW};
+use super::control_watches::{card_stands, WatchScope, QUEUED_REVIEW};
 use super::*;
 use crate::storage::{condition_event_session, ControlActor, ControlEvent, ControlWatch, SessionTrayEntry, ANSWERED_KIND, EVENT_DETAIL_BYTES, FOR_DRIVER_KIND, JOURNAL_SESSION};
 use anyhow::Context;
@@ -145,8 +145,8 @@ impl SignalingBridge {
 
     async fn inbox_page(&self, storage: &Storage, actor: &ControlActor, sessions: Option<&[String]>, frontier: i64, scan_rows: usize, whole: bool, ack: bool) -> Result<(Value, Vec<ControlWatch>)> {
         let watches = storage.control_watches_for(actor.participant_id).await?;
-        let controllers = storage.controller_sessions_open().await?;
-        let covered = |session: &str| watches.iter().any(|w| watch_covers_session(w, session, &controllers));
+        let scope = WatchScope::read(storage, &watches, storage.controller_sessions_open().await?, None).await?;
+        let covered = |session: &str| watches.iter().any(|w| scope.covers(w, session));
         if let Some(asked) = sessions {
             anyhow::ensure!(!asked.is_empty(), "sessions must name at least one session, or be omitted for all your watches cover");
             for session in asked {
@@ -185,7 +185,7 @@ impl SignalingBridge {
             let Some(last) = page.last().map(|e| e.id) else { break };
             rows += page.len();
             for event in page.into_iter().filter(|e| e.id <= frontier) {
-                let takes = |w: &ControlWatch| event.id > w.cursor && watch_matches(w, &event, &controllers);
+                let takes = |w: &ControlWatch| event.id > w.cursor && scope.matches(w, &event);
                 if event.session_id == JOURNAL_SESSION {
                     scan.markers.record(&event);
                     continue;
@@ -208,7 +208,7 @@ impl SignalingBridge {
                 } else if !by.is_empty()
                     || asked(&event.session_id)
                         && event.kind != "watch_wake"
-                        && watches.iter().any(|w| event.id > w.cursor && watch_covers_session(w, &event.session_id, &controllers))
+                        && watches.iter().any(|w| event.id > w.cursor && scope.covers(w, &event.session_id))
                 {
                     *scan.counts.entry(event.session_id).or_default().entry(event.kind).or_default() += 1;
                 }
