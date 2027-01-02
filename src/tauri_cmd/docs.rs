@@ -3,7 +3,7 @@
 
 use crate::core::AppState as CoreAppState;
 use crate::signaling::SignalingBridge;
-use crate::storage::{AgentConfig, SessionDocument, Storage};
+use crate::storage::{AgentConfig, ProjectDocumentRow, SessionDocument, Storage};
 use crate::tauri_cmd::error::AppError;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -37,6 +37,67 @@ impl From<SessionDocument> for SessionDocumentView {
             kind: d.kind,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
+pub struct ProjectDocumentsCursor {
+    pub updated_at: String,
+    pub id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Type, PartialEq)]
+pub struct ProjectDocumentsPage {
+    pub items: Vec<ProjectDocumentRow>,
+    pub next: Option<ProjectDocumentsCursor>,
+    /// All project documents, including older versions.
+    pub total: i64,
+    /// Pending FOR YOU documents, excluding older versions and closed or
+    /// archived sessions. A closed session's row can still be marked FOR YOU.
+    pub open_for_you: i64,
+}
+
+/// All session documents of a project, newest first, including closed sessions
+/// and older revisions. A rewrite can move a row up while paging; refresh the
+/// first page on a document change. Read bodies separately by document id.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_project_documents(
+    storage: tauri::State<'_, Arc<Storage>>,
+    project: String,
+    before: Option<ProjectDocumentsCursor>,
+    limit: Option<u32>,
+) -> Result<ProjectDocumentsPage, AppError> {
+    Ok(project_documents(&storage, &project, before.as_ref(), limit).await?)
+}
+
+async fn project_documents(
+    storage: &Storage,
+    project: &str,
+    before: Option<&ProjectDocumentsCursor>,
+    limit: Option<u32>,
+) -> anyhow::Result<ProjectDocumentsPage> {
+    let limit = limit.unwrap_or(50).clamp(1, 200) as usize;
+    let members = super::find::session_ids_in_project(storage, project).await?;
+    let (mut items, total, open_for_you) = storage.project_document_rows(
+        &members, before.map(|cursor| (cursor.updated_at.as_str(), cursor.id)), limit as i64 + 1,
+    ).await?;
+    let next = if items.len() > limit {
+        items.truncate(limit);
+        items.last().map(|row| ProjectDocumentsCursor { updated_at: row.updated_at.clone(), id: row.id })
+    } else {
+        None
+    };
+    Ok(ProjectDocumentsPage { items, next, total, open_for_you })
+}
+
+/// One document by its stable row id, including closed sessions and versions.
+#[tauri::command]
+#[specta::specta]
+pub async fn read_project_document(
+    storage: tauri::State<'_, Arc<Storage>>,
+    id: i64,
+) -> Result<Option<SessionDocumentView>, AppError> {
+    Ok(storage.project_document_body(id).await?.map(Into::into))
 }
 
 #[tauri::command]
@@ -568,6 +629,74 @@ mod tests {
         assert!(read_document(&bridge, session, "draft@3").await.unwrap().is_none());
         let error = read_document(&bridge, session, "draft@1").await.unwrap_err();
         assert!(error.to_string().contains("oldest kept is draft@2"));
+    }
+
+    #[tokio::test]
+    async fn project_inventory_paginates_metadata_across_session_states() {
+        let db = Storage::memory().await.unwrap();
+        for name in ["alpha", "beta"] {
+            db.upsert_project(name, name, Some("/projects/shared"), None, None).await.unwrap();
+        }
+        for (id, repo) in [
+            ("driver", Some("/projects/shared")), ("ordinary", Some("/projects/shared")),
+            ("closed", Some("/work/alpha")), ("open", Some("/work/alpha")),
+        ] {
+            db.create_session(id, id, repo).await.unwrap();
+        }
+        db.link_project_driver("alpha", "driver").await.unwrap();
+        let archive = db.upsert_session_document("driver", "plan@1", "é", Some("plan")).await.unwrap();
+        let settled = db.upsert_session_document("closed", "settled", "resolved", None).await.unwrap();
+        let done = db.upsert_session_document("open", "done", "read", None).await.unwrap();
+        let todo = db.upsert_session_document("open", "todo", "read", None).await.unwrap();
+        db.upsert_session_document("ordinary", "other", "outside alpha", None).await.unwrap();
+        sqlx::query("UPDATE session_documents SET updated_at = '2026-12-01T00:00:00Z'")
+            .execute(db.pool()).await.unwrap();
+        for (id, kind) in [(settled, "settled:1"), (done, "user_action"), (todo, "user_action")] {
+            sqlx::query("UPDATE session_documents SET kind = ? WHERE id = ?")
+                .bind(kind).bind(id).execute(db.pool()).await.unwrap();
+        }
+        db.set_user_action_done(done, true, Some("2026-12-01T00:00:00Z")).await.unwrap();
+        db.close_session("driver", true).await.unwrap();
+        db.close_session("closed", false).await.unwrap();
+        let driver = db.get_session("driver").await.unwrap().unwrap();
+        let (project, _) = crate::core::session::resolve_existing_session_project(&db, &driver).await.unwrap();
+        assert_eq!(project.as_deref(), Some("alpha"));
+        assert_eq!(driver.driver_of, None);
+
+        let first = project_documents(&db, "alpha", None, Some(2)).await.unwrap();
+        assert_eq!((first.total, first.open_for_you), (4, 1));
+        assert_eq!(first.items.iter().map(|row| row.id).collect::<Vec<_>>(), [todo, done]);
+        assert!(first.items.iter().all(|row| row.for_you && !row.session_closed));
+        assert!(!first.items[0].done && first.items[1].done);
+
+        let second = project_documents(&db, "alpha", first.next.as_ref(), Some(2)).await.unwrap();
+        assert_eq!((second.total, second.open_for_you), (4, 1));
+        assert_eq!(second.next, None);
+        assert_eq!(second.items.iter().map(|row| row.id).collect::<Vec<_>>(), [settled, archive]);
+        assert!(second.items.iter().all(|row| row.session_closed));
+        assert!(!second.items[0].session_archived && second.items[1].session_archived);
+        assert!(second.items[0].settled && !second.items[0].for_you);
+        assert!(second.items[1].archived_version);
+        assert_eq!(second.items[1].bytes, 2);
+        assert_eq!(second.items[1].phase.as_deref(), Some("plan"));
+        assert!(serde_json::to_value(&second.items[1]).unwrap().get("body").is_none());
+        assert_eq!(db.project_document_body(archive).await.unwrap().unwrap().body, "é");
+    }
+
+    #[tokio::test]
+    async fn project_inventory_caps_pages_at_two_hundred() {
+        let db = Storage::memory().await.unwrap();
+        db.create_session("bulk", "Bulk", Some("/work/alpha")).await.unwrap();
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 201)
+             INSERT INTO session_documents (session_id, slug, body, created_at, updated_at)
+             SELECT 'bulk', 'doc-' || i, 'text', 'now', 'now' FROM n",
+        ).execute(db.pool()).await.unwrap();
+        let first = project_documents(&db, "alpha", None, Some(u32::MAX)).await.unwrap();
+        assert_eq!((first.total, first.items.len()), (201, 200));
+        let second = project_documents(&db, "alpha", first.next.as_ref(), Some(u32::MAX)).await.unwrap();
+        assert_eq!((second.total, second.items.len()), (201, 1));
+        assert_eq!(second.next, None);
     }
 
     #[tokio::test]

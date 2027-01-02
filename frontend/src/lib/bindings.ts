@@ -44,8 +44,8 @@ async getSessionPause(sessionId: string) : Promise<Result<SessionPause | null, A
 /**
  * Resolve a session's project + how it was derived, so the gear tab can show
  * WHY the session inherited its policy (registered repo vs path basename vs
- * no project → general). Deterministic from the session's repo paths — no
- * persisted column needed.
+ * no project → general). A project Driver's recorded association takes
+ * precedence over its repository paths.
  */
 async getSessionProjectInfo(sessionId: string) : Promise<Result<SessionProjectInfo, AppError>> {
     try {
@@ -2156,6 +2156,30 @@ async listSessionFindings(sessionId: string) : Promise<Result<FindingView[], App
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * All session documents of a project, newest first, including closed sessions
+ * and older revisions. A rewrite can move a row up while paging; refresh the
+ * first page on a document change. Read bodies separately by document id.
+ */
+async listProjectDocuments(project: string, before: ProjectDocumentsCursor | null, limit: number | null) : Promise<Result<ProjectDocumentsPage, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_project_documents", { project, before, limit }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * One document by its stable row id, including closed sessions and versions.
+ */
+async readProjectDocument(id: number) : Promise<Result<SessionDocumentView | null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("read_project_document", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async sessionDocList(sessionId: string) : Promise<Result<SessionDocumentSummary[], AppError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("session_doc_list", { sessionId }) };
@@ -4166,6 +4190,18 @@ psql?: string | null }
  * the general policy's) is absent or filled.
  */
 export type ProdReadReadiness = { fields: string[]; path: string; start_line: number | null; end_line: number | null }
+export type ProjectDocumentRow = { id: number; session_id: string; session_title: string; session_closed: boolean; session_archived: boolean; slug: string; phase: string | null; for_you: boolean; done: boolean; settled: boolean; bytes: number; updated_at: string; archived_version: boolean }
+export type ProjectDocumentsCursor = { updated_at: string; id: number }
+export type ProjectDocumentsPage = { items: ProjectDocumentRow[]; next: ProjectDocumentsCursor | null;
+/**
+ * All project documents, including older versions.
+ */
+total: number;
+/**
+ * Pending FOR YOU documents, excluding older versions and closed or
+ * archived sessions. A closed session's row can still be marked FOR YOU.
+ */
+open_for_you: number }
 /**
  * What a pause of a project came to, for whoever asked for it
  * ([`crate::native::runner::Runner::pause`]).

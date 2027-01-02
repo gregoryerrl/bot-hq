@@ -254,9 +254,10 @@ struct SessionFacts {
 /// Title, open or closed, and project of each session, or of those in `only`.
 /// The project is the one every other page names.
 async fn session_facts(storage: &Storage, only: Option<&[&str]>) -> anyhow::Result<HashMap<String, SessionFacts>> {
-    type Row = (String, String, bool, Option<String>, Option<String>);
+    type Row = (String, String, bool, Option<String>, Option<String>, Option<String>);
     let sql = format!(
-        "SELECT id, title, closed_at IS NULL AND archived = 0, base_repo_path, working_repo_path FROM sessions {}",
+        "SELECT s.id, s.title, s.closed_at IS NULL AND s.archived = 0, s.base_repo_path, s.working_repo_path, d.project
+         FROM sessions s LEFT JOIN project_drivers d ON d.session_id = s.id {}",
         if only.is_some() { "WHERE id IN (SELECT value FROM json_each(?))" } else { "" }
     );
     let mut read = sqlx::query_as::<_, Row>(&sql);
@@ -265,20 +266,32 @@ async fn session_facts(storage: &Storage, only: Option<&[&str]>) -> anyhow::Resu
     }
     let mut projects: HashMap<(Option<String>, Option<String>), Option<String>> = HashMap::new();
     let mut out = HashMap::new();
-    for (id, title, open, base, working) in read.fetch_all(storage.pool()).await? {
+    for (id, title, open, base, working, driver_project) in read.fetch_all(storage.pool()).await? {
         // Of a worktree's session only the base folder counts.
         let folders = (base.clone(), working.filter(|_| base.is_none()));
-        let project = match projects.get(&folders) {
-            Some(project) => project.clone(),
-            None => {
-                let (project, _) = resolve_session_project(storage, folders.0.as_deref(), folders.1.as_deref().map(Path::new)).await;
-                projects.insert(folders, project.clone());
-                project
+        let project = if driver_project.is_some() {
+            driver_project
+        } else {
+            match projects.get(&folders) {
+                Some(project) => project.clone(),
+                None => {
+                    let (project, _) = resolve_session_project(storage, folders.0.as_deref(), folders.1.as_deref().map(Path::new)).await;
+                    projects.insert(folders, project.clone());
+                    project
+                }
             }
         };
         out.insert(id, SessionFacts { title, open, project });
     }
     Ok(out)
+}
+
+pub(crate) async fn session_ids_in_project(storage: &Storage, project: &str) -> anyhow::Result<Vec<String>> {
+    Ok(session_facts(storage, None)
+        .await?
+        .into_iter()
+        .filter_map(|(id, facts)| (facts.project.as_deref() == Some(project)).then_some(id))
+        .collect())
 }
 
 fn source(row: i64, session: String, at: i64, by: Who, stands: Place, facts: &HashMap<String, SessionFacts>) -> Option<FindSource> {

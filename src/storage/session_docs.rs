@@ -2,6 +2,8 @@
 //! with an IPAV phase for the session view's document tabs.
 
 use super::*;
+use serde::Serialize;
+use sqlx::FromRow;
 
 /// Automatic replacements of ordinary documents, including meeting notes.
 pub(crate) const MAX_UNTAGGED_DOC_ARCHIVES: u32 = 10;
@@ -48,6 +50,57 @@ const LIVE_DOCUMENTS: &str =
      substr(CAST(rtrim(slug, '0123456789') AS BLOB), -1) = x'40' AND \
      octet_length(slug) > octet_length(rtrim(slug, '0123456789')))";
 
+const PROJECT_DOCUMENT_PAGE: &str = "
+    WITH page AS MATERIALIZED (
+        SELECT d.id, d.updated_at
+        FROM json_each(?1) AS member
+        CROSS JOIN session_documents d INDEXED BY session_documents_project_page
+        ON d.session_id = member.value
+        WHERE (?2 IS NULL OR (d.updated_at, d.id) < (?2, ?3))
+        ORDER BY d.updated_at DESC, d.id DESC LIMIT ?4
+    )
+    SELECT d.id, d.session_id, s.title AS session_title,
+           s.closed_at IS NOT NULL AS session_closed, s.archived <> 0 AS session_archived,
+           d.slug, d.phase, COALESCE(d.kind = 'user_action', 0) AS for_you,
+           COALESCE(d.kind = 'user_action' AND d.dismissed_at IS NOT NULL, 0) AS done,
+           COALESCE(d.kind GLOB 'settled:*', 0) AS settled,
+           octet_length(d.body) AS bytes, page.updated_at
+    FROM page JOIN session_documents d ON d.id = page.id JOIN sessions s ON s.id = d.session_id
+    ORDER BY page.updated_at DESC, page.id DESC";
+
+const PROJECT_DOCUMENT_TOTALS: &str = "
+    SELECT (
+        SELECT COUNT(*) FROM json_each(?1) AS member
+        CROSS JOIN session_documents d INDEXED BY session_documents_project_page
+        ON d.session_id = member.value
+    ), (
+        SELECT COUNT(*) FROM json_each(?1) AS member
+        CROSS JOIN sessions s ON s.id = member.value
+        CROSS JOIN session_documents d INDEXED BY session_documents_open_for_you ON d.session_id = s.id
+        WHERE s.closed_at IS NULL AND s.archived = 0
+          AND d.kind = 'user_action' AND d.dismissed_at IS NULL
+          AND NOT (substr(CAST(rtrim(d.slug, '0123456789') AS BLOB), -1) = x'40'
+                   AND octet_length(d.slug) > octet_length(rtrim(d.slug, '0123456789')))
+    )";
+
+#[derive(Debug, Clone, FromRow, Serialize, specta::Type, PartialEq)]
+pub struct ProjectDocumentRow {
+    pub id: i64,
+    pub session_id: String,
+    pub session_title: String,
+    pub session_closed: bool,
+    pub session_archived: bool,
+    pub slug: String,
+    pub phase: Option<String>,
+    pub for_you: bool,
+    pub done: bool,
+    pub settled: bool,
+    pub bytes: i64,
+    pub updated_at: String,
+    #[sqlx(default)]
+    pub archived_version: bool,
+}
+
 /// The `app_settings` row that keeps, for the documents of a session that the
 /// user has saved, the participant that wrote each last.
 fn participant_writers_key(session_id: &str) -> String {
@@ -76,6 +129,32 @@ fn next_archive(versions: &[(u64, i64)]) -> Option<u64> {
 }
 
 impl Storage {
+    pub(crate) async fn project_document_rows(
+        &self, members: &[String], before: Option<(&str, i64)>, limit: i64,
+    ) -> Result<(Vec<ProjectDocumentRow>, i64, i64)> {
+        let mut tx = self.pool.begin().await?;
+        let members = serde_json::to_string(members)?;
+        let (total, open_for_you) = sqlx::query_as(PROJECT_DOCUMENT_TOTALS)
+            .bind(&members).fetch_one(&mut *tx).await?;
+        let mut rows: Vec<ProjectDocumentRow> = sqlx::query_as(PROJECT_DOCUMENT_PAGE)
+            .bind(members)
+            .bind(before.map(|(at, _)| at))
+            .bind(before.map(|(_, id)| id))
+            .bind(limit)
+            .fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        for row in &mut rows {
+            row.archived_version = crate::signaling::is_archive_slug(&row.slug);
+        }
+        Ok((rows, total, open_for_you))
+    }
+
+    pub(crate) async fn project_document_body(&self, id: i64) -> Result<Option<SessionDocument>> {
+        Ok(sqlx::query_as(&format!("SELECT {DOCUMENT_COLUMNS} FROM session_documents WHERE id = ?"))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
     /// Upsert a per-session document by (session_id, slug). On conflict the
     /// body is overwritten, `phase` is replaced, and `updated_at` is refreshed;
     /// `created_at` is preserved. `phase` is the IPAV phase tag — one of
@@ -926,6 +1005,22 @@ impl Storage {
 #[cfg(test)]
 mod session_doc_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn project_document_page_picks_ids_from_a_covering_index() {
+        use sqlx::Row;
+        let db = Storage::memory().await.unwrap();
+        let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {PROJECT_DOCUMENT_PAGE}"))
+            .bind("[\"one\",\"two\"]")
+            .bind(Some("now"))
+            .bind(7)
+            .bind(201)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        let details: Vec<String> = plan.iter().map(|row| row.get("detail")).collect();
+        assert!(details.iter().any(|line| line.contains("COVERING INDEX session_documents_project_page")), "{details:?}");
+    }
 
     async fn assert_index_filter(s: &Storage, sql: &str) {
         use sqlx::Row;

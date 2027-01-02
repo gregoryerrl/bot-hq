@@ -448,6 +448,22 @@ pub(crate) async fn resolve_session_project(
     }
 }
 
+/// An existing Driver's association takes precedence over its folder. An ended
+/// association still identifies the project's ordinary session and its record.
+pub(crate) async fn resolve_existing_session_project(
+    storage: &Storage,
+    session: &Session,
+) -> Result<(Option<String>, ProjectProvenance)> {
+    if let Some((project, _)) = storage.project_driver_association(&session.id).await? {
+        return Ok((Some(project), ProjectProvenance::Registered));
+    }
+    Ok(resolve_session_project(
+        storage,
+        session.base_repo_path.as_deref(),
+        session.working_repo_path.as_deref().map(Path::new),
+    ).await)
+}
+
 /// The spawn notice for an unfinished `prod_read` block (Stage B): when the
 /// session's freshly seeded policy has a block that still holds `<…>`
 /// placeholders, one system row in its channel names the file, its lines,

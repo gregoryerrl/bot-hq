@@ -1,6 +1,6 @@
 //! Session lifecycle commands.
 
-use crate::core::session::{resolve_session_project, ProjectProvenance};
+use crate::core::session::{resolve_existing_session_project, ProjectProvenance};
 use crate::core::AppState as CoreAppState;
 use crate::signaling::SignalingBridge;
 use crate::storage::{Session, SessionWithPreview, Storage};
@@ -81,8 +81,8 @@ pub struct SessionProjectInfo {
 
 /// Resolve a session's project + how it was derived, so the gear tab can show
 /// WHY the session inherited its policy (registered repo vs path basename vs
-/// no project → general). Deterministic from the session's repo paths — no
-/// persisted column needed.
+/// no project → general). A project Driver's recorded association takes
+/// precedence over its repository paths.
 #[tauri::command]
 #[specta::specta]
 pub async fn get_session_project_info(
@@ -94,15 +94,7 @@ pub async fn get_session_project_info(
         .await
         .map_err(|e| AppError::DbError(e.to_string()))?
         .ok_or_else(|| AppError::NotFound(format!("session {session_id}")))?;
-    if let Some(project) = session.driver_of {
-        return Ok(SessionProjectInfo { project: Some(project), provenance: ProjectProvenance::Registered });
-    }
-    let (project, provenance) = resolve_session_project(
-        &storage,
-        session.base_repo_path.as_deref(),
-        session.working_repo_path.as_deref().map(Path::new),
-    )
-    .await;
+    let (project, provenance) = resolve_existing_session_project(&storage, &session).await?;
     Ok(SessionProjectInfo { project, provenance })
 }
 

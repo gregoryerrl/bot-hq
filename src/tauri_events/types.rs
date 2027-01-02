@@ -421,10 +421,11 @@ mod tests {
         assert_eq!(am.created_at, m.created_at);
     }
 
-    /// The three subscriber-emitted names the frontend subscribes to by string
+    /// The session event names the frontend subscribes to by string
     /// (`Providers.tsx`) — pinned like their typed siblings.
     #[test]
     fn subscriber_event_names_match_the_frontend_listeners() {
+        assert_eq!(SESSION_LIST_CHANGED, "session:list_changed");
         assert_eq!(SESSION_RESYNC, "session:resync");
         assert_eq!(SESSION_HALT_CLEARED, "session:halt_cleared");
         assert_eq!(SESSION_STAGE_DELIVERED, "session:stage_delivered");
