@@ -8,7 +8,7 @@
 
 use crate::core::ipav::IpavPhase;
 use crate::signaling::SignalingBridge;
-use crate::storage::{Envelope, MessageKind, PersistedMessage, Storage};
+use crate::storage::{Envelope, MessageKind, PersistedMessage, Storage, WriteContentionLost};
 use anyhow::Result;
 
 /// Persist a HOST-authored row — a notice, a phase transition, an injected
@@ -49,6 +49,7 @@ pub async fn post_system_notice(
             }
             Some(persisted)
         }
+        Err(e) if e.is::<WriteContentionLost>() => None,
         Err(e) => {
             tracing::warn!(
                 session_id,

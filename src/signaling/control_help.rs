@@ -135,8 +135,10 @@ pub(super) fn help(topic: Option<&str>) -> anyhow::Result<Value> {
 const REFERENCE: &[(&str, &str)] = &[
     ("rules", r#"Control bot-hq across sessions as an explicitly delegated controller. Every reply carries now, the host's
 time in UTC; a refused call is a plain error text and carries none."#),
-    ("machine_state", r#"machine_state reads timestamped machine, account, session, native-task and last human activity metadata;
-unavailable sources carry a reason. machine_state {brief: true} is the short form, at most 4 KB: the running
+    ("machine_state", r#"machine_state reads timestamped machine, account, session, native-task and last human activity metadata.
+Both forms include database.writes_retried and database.writes_lost since the app started. Ordinary
+channel writes use a single SQLite attempt and contribute to the loss count on lock failure.
+Unavailable sources carry a reason. machine_state {brief: true} is the short form, at most 4 KB: the running
 build and free disk; each account with its sign-in, the limits marked on it and the newest meters its
 participants' streams reported (at = when; over = that window has reset since); each listed open session in one
 line; native tasks counted by state; cannot_be_woken, the controllers bot-hq cannot give a turn by itself,

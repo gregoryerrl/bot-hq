@@ -10,7 +10,7 @@ use crate::core::activity::{ActivityTracker, BackgroundWork, SessionActivity};
 use crate::core::ipav::{IpavPhase, IpavState};
 use crate::core::provider_limits::{instant, ProviderAccount};
 use crate::signaling::{FailingOn, SignalingBridge};
-use crate::storage::{MessageKind, Storage, WriteContentionExhausted};
+use crate::storage::{MessageKind, Storage, WriteContentionLost};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 // Test-only since Batch 6 removed the buffered-window timer (the sole non-test
@@ -1347,7 +1347,7 @@ async fn post_cli_line(storage: &Storage, cfg: &PumpConfig, text: &str) {
         .await
     {
         Ok(row) => cfg.notify_persisted(row.message_id()),
-        Err(e) if e.is::<WriteContentionExhausted>() => (),
+        Err(e) if e.is::<WriteContentionLost>() => (),
         Err(e) => warn!(?e, agent = %cfg.slug, "persisting a CLI notice failed"),
     }
 }
@@ -2052,7 +2052,7 @@ pub async fn pump_agent(
                 // so a pending wind-down can finish; it cannot settle a review.
                 if let AgentEvent::TurnComplete { context, .. } = &event {
                     if let Err(e) = storage.record_context_reading(&cfg.session_id, &cfg.slug, context).await {
-                        if !e.is::<WriteContentionExhausted>() {
+                        if !e.is::<WriteContentionLost>() {
                             warn!(?e, "persisting interrupted context reading");
                         }
                     }
@@ -2342,7 +2342,7 @@ pub async fn pump_agent(
                         }
                         cfg.notify_persisted(m.message_id());
                     }
-                    Err(e) if e.is::<WriteContentionExhausted>() => (),
+                    Err(e) if e.is::<WriteContentionLost>() => (),
                     Err(e) => warn!(?e, "persisting text"),
                 }
                 if limit_line.is_none() {
@@ -2515,7 +2515,7 @@ pub async fn pump_agent(
                         if let Some(liveness) = &cfg.liveness { liveness.visible(); }
                         cfg.notify_persisted(m.message_id());
                     }
-                    Err(e) if e.is::<WriteContentionExhausted>() => (),
+                    Err(e) if e.is::<WriteContentionLost>() => (),
                     Err(e) => warn!(?e, "persisting tool_use"),
                 }
             }
@@ -2576,7 +2576,7 @@ pub async fn pump_agent(
                         if let Some(liveness) = &cfg.liveness { liveness.visible(); }
                         cfg.notify_persisted(m.message_id());
                     }
-                    Err(e) if e.is::<WriteContentionExhausted>() => (),
+                    Err(e) if e.is::<WriteContentionLost>() => (),
                     Err(e) => warn!(?e, "persisting tool_result"),
                 }
             }
@@ -2694,7 +2694,7 @@ pub async fn pump_agent(
                     .record_context_reading(&cfg.session_id, &cfg.slug, &context)
                     .await
                 {
-                    if !e.is::<WriteContentionExhausted>() {
+                    if !e.is::<WriteContentionLost>() {
                         warn!(?e, agent = %cfg.slug, "persisting context reading");
                     }
                 }
@@ -3309,7 +3309,7 @@ pub async fn pump_agent(
                         .await
                     {
                         Ok(m) => cfg.notify_persisted(m.message_id()),
-                        Err(e) if e.is::<WriteContentionExhausted>() => (),
+                        Err(e) if e.is::<WriteContentionLost>() => (),
                         Err(e) => warn!(?e, agent = %cfg.slug, "persisting the pass row"),
                     }
                 }
@@ -3494,7 +3494,7 @@ pub async fn pump_agent(
                 // blank on every respawn.
                 if let (Some(claude_id), Some(pid)) = (session_id, cfg.participant_id) {
                     if let Err(e) = storage.set_participant_claude_id(&cfg.session_id, pid, &claude_id).await {
-                        if !e.is::<WriteContentionExhausted>() {
+                        if !e.is::<WriteContentionLost>() {
                             warn!(?e, agent = %cfg.slug, "persisting conversation id");
                         }
                     }

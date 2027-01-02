@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Serialize;
 use sqlx::query::Query;
 use sqlx::sqlite::{SqliteArguments, SqliteQueryResult};
@@ -33,11 +33,11 @@ pub(crate) struct DatabaseWrites {
 
 /// The loss was already logged at the storage boundary.
 #[derive(Debug)]
-pub(crate) struct WriteContentionExhausted;
+pub(crate) struct WriteContentionLost;
 
-impl std::fmt::Display for WriteContentionExhausted {
+impl std::fmt::Display for WriteContentionLost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("database write contention did not clear before the retry deadline")
+        f.write_str("database write lost to lock contention")
     }
 }
 
@@ -110,9 +110,47 @@ impl Storage {
             }
             pause = (pause * 2).min(MAX_PAUSE);
         }
+        Err(self.note_write_loss(table, kind, session_id, last_busy))
+    }
+
+    /// A channel caller with a session guard keeps its single SQLite attempt.
+    /// Report an exhausted lock wait the same way as exhausted retries.
+    pub(super) fn one_try_result(
+        &self,
+        table: &str,
+        kind: &str,
+        session_id: &str,
+        result: Result<SqliteQueryResult, sqlx::Error>,
+    ) -> Result<SqliteQueryResult> {
+        match result {
+            Err(error) if sqlite_is_busy(&error) => {
+                Err(self.note_write_loss(table, kind, session_id, error))
+            }
+            result => Ok(result?),
+        }
+    }
+
+    fn note_write_loss(
+        &self,
+        table: &str,
+        kind: &str,
+        session_id: &str,
+        error: sqlx::Error,
+    ) -> anyhow::Error {
         self.write_counters.lost.fetch_add(1, Relaxed);
-        tracing::warn!(table, kind, session_id, error = %last_busy, "database write lost after lock contention");
-        Err(last_busy).context(WriteContentionExhausted)
+        tracing::warn!(table, kind, session_id, %error, "database write lost to lock contention");
+        anyhow::Error::new(error).context(WriteContentionLost)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_write_retries(&self, expected: u64) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.database_writes().writes_retried < expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the write must reach its retry while the writer is held");
     }
 
     #[cfg(test)]
@@ -134,16 +172,33 @@ mod tests {
         let storage =
             Storage::open_waiting(&dir.path().join("classic.db"), Duration::from_millis(15))
                 .await
-                .unwrap()
-                .with_write_retry_window(Duration::from_secs(1));
+                .unwrap();
         storage.create_session("test", "Test", None).await.unwrap();
         storage.ensure_session_roster("test", 1).await.unwrap();
-        // Open two connections before taking the lock so neither statement is
-        // testing a fresh connection's initialization under a held writer.
+        // Warm the lock holder and both concurrent metadata writers.
         let first = storage.pool.acquire().await.unwrap();
         let second = storage.pool.acquire().await.unwrap();
-        drop((first, second));
+        let third = storage.pool.acquire().await.unwrap();
+        drop((first, second, third));
         (dir, storage)
+    }
+
+    async fn unlock_on_retry<T>(
+        storage: &Storage,
+        writer: sqlx::Transaction<'static, Sqlite>,
+        retries: u64,
+        write: impl std::future::Future<Output = T>,
+    ) -> T {
+        tokio::pin!(write);
+        let early = tokio::select! {
+            result = &mut write => Some(result),
+            () = storage.wait_for_write_retries(retries) => None,
+        };
+        writer.rollback().await.unwrap();
+        match early {
+            Some(result) => result,
+            None => write.await,
+        }
     }
 
     fn journal_event() -> NewControlEvent {
@@ -159,10 +214,8 @@ mod tests {
         let (_dir, storage) = fixture().await;
         let writer = storage.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         let event = journal_event();
-        let (posted, ()) = tokio::join!(storage.insert_control_event(&event), async {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            writer.rollback().await.unwrap();
-        });
+        let posted =
+            unlock_on_retry(&storage, writer, 1, storage.insert_control_event(&event)).await;
 
         let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM control_events")
             .fetch_all(&storage.pool)
@@ -183,23 +236,18 @@ mod tests {
             .unwrap()
             .remove(0);
         let bodies = ["one", "two", "three"];
-        let (ids, ()) = tokio::join!(
-            async {
-                let mut ids = Vec::new();
-                for text in bodies {
-                    let posted = storage
-                        .post_pump_row("test", Some(&participant.slug), "text", text)
-                        .await
-                        .unwrap();
-                    ids.push(posted.message_id());
-                }
-                ids
-            },
-            async {
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                writer.rollback().await.unwrap();
+        let ids = unlock_on_retry(&storage, writer, 1, async {
+            let mut ids = Vec::new();
+            for text in bodies {
+                let posted = storage
+                    .post_pump_row("test", Some(&participant.slug), "text", text)
+                    .await
+                    .unwrap();
+                ids.push(posted.message_id());
             }
-        );
+            ids
+        })
+        .await;
 
         let rows: Vec<(i64, String)> =
             sqlx::query_as("SELECT id, content FROM messages WHERE participant_id = ? ORDER BY id")
@@ -227,14 +275,13 @@ mod tests {
             .remove(0);
         let report = ContextReport::none(ContextVerdict::NoWindow);
         let writer = storage.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        let (reading, conversation, ()) = tokio::join!(
-            storage.record_context_reading("test", &participant.slug, &report),
-            storage.set_participant_claude_id("test", participant.id, "test-thread"),
-            async {
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                writer.rollback().await.unwrap();
-            }
-        );
+        let (reading, conversation) = unlock_on_retry(&storage, writer, 2, async {
+            tokio::join!(
+                storage.record_context_reading("test", &participant.slug, &report),
+                storage.set_participant_claude_id("test", participant.id, "test-thread"),
+            )
+        })
+        .await;
         conversation.unwrap();
         let rows = storage
             .context_readings_for_participant("test", &participant.slug, 10)
@@ -253,15 +300,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_channel_write_contention_counts_the_loss_without_retrying() {
+        let (_dir, storage) = fixture().await;
+        let storage = storage.with_write_retry_window(Duration::from_millis(500));
+        let writer = storage.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let result = storage
+            .post_to_channel_verbatim("test", "user", None, "text", "send", None)
+            .await;
+        writer.rollback().await.unwrap();
+        let error = result.unwrap_err();
+        assert!(error.is::<WriteContentionLost>(), "{error:#}");
+        assert!(sqlite_lock_contention(&error), "{error:#}");
+        assert_eq!(storage.database_writes().writes_retried, 0);
+        assert_eq!(storage.database_writes().writes_lost, 1);
+        assert_eq!(storage.latest_message_id("test").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn expired_write_contention_counts_the_loss_but_other_errors_do_not() {
         let (_dir, storage) = fixture().await;
-        let storage = storage.with_write_retry_window(Duration::from_millis(280));
+        let storage = storage.with_write_retry_window(Duration::from_secs(1));
         let writer = storage.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         let error = storage
             .insert_control_event(&journal_event())
             .await
             .unwrap_err();
-        assert!(error.is::<WriteContentionExhausted>(), "{error:#}");
+        assert!(error.is::<WriteContentionLost>(), "{error:#}");
         assert_eq!(storage.database_writes().writes_retried, 1);
         assert_eq!(storage.database_writes().writes_lost, 1);
         writer.rollback().await.unwrap();
@@ -279,7 +343,7 @@ mod tests {
             .retry_write("control_events", "test", "test", insert)
             .await
             .unwrap_err();
-        assert!(!error.is::<WriteContentionExhausted>(), "{error:#}");
+        assert!(!error.is::<WriteContentionLost>(), "{error:#}");
         assert_eq!(storage.database_writes().writes_retried, 1);
         assert_eq!(storage.database_writes().writes_lost, 1);
         let rows: Vec<i64> = sqlx::query_scalar("SELECT id FROM control_events")

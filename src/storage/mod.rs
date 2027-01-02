@@ -85,7 +85,7 @@ mod time;
 mod tray;
 mod user_words;
 mod write_retry;
-pub(crate) use write_retry::{sqlite_lock_contention, WriteContentionExhausted};
+pub(crate) use write_retry::{sqlite_lock_contention, WriteContentionLost};
 
 pub(crate) use account_marks::bills_its_folder;
 pub use account_marks::AccountMark;

@@ -3554,7 +3554,10 @@ impl Storage {
             .bind(&posted_at)
         };
         let id = match writer {
-            ChannelWriter::Ordinary => query().execute(&self.pool).await.map_err(anyhow::Error::from),
+            ChannelWriter::Ordinary => {
+                let result = query().execute(&self.pool).await;
+                self.one_try_result("messages", kind, &session_id, result)
+            }
             ChannelWriter::Pump => self.retry_write("messages", kind, &session_id, query).await,
             ChannelWriter::Fenced(connection) => query().execute(connection).await.map_err(anyhow::Error::from),
         }

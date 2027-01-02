@@ -8,8 +8,8 @@ and in `docs/rebuild-archive/`.
 ## [Unreleased]
 
 **Participant output and journal writes retry when SQLite is busy.** A contended write has
-time to finish before the next row proceeds. Machine state shows how many writes
-were retried and how many still failed because the lock held.
+time to finish before the next row proceeds. Machine state shows retry and loss
+counts, including lock failures on Send and other channel writes that get one try.
 
 **Project Drivers stay quiet across restarts.** Re-listed halts and decisions
 remain in the journal without waking a watch that already acknowledged the

@@ -668,7 +668,7 @@ impl ControlEventJournal {
     async fn insert(&self, storage: &Storage, row: NewControlEvent) {
         let id = match storage.insert_control_event(&row).await {
             Ok(id) => id,
-            Err(e) if e.is::<crate::storage::WriteContentionExhausted>() => return,
+            Err(e) if e.is::<crate::storage::WriteContentionLost>() => return,
             Err(e) => {
                 tracing::warn!(?e, kind = %row.kind, session_id = %row.session_id, "control-event journal insert failed");
                 return;
@@ -860,8 +860,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open_waiting(&dir.path().join("classic.db"), Duration::from_millis(15))
             .await
-            .unwrap()
-            .with_write_retry_window(Duration::from_secs(2));
+            .unwrap();
         let bridge = SignalingBridge::new();
         bridge.set_storage(storage.clone()).await;
         let first = storage.pool().acquire().await.unwrap();
@@ -877,7 +876,7 @@ mod tests {
             // still waiting to append the restart marker.
             tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        storage.wait_for_write_retries(1).await;
         writer.rollback().await.unwrap();
         ready.await.unwrap();
 
@@ -887,7 +886,7 @@ mod tests {
                 .await
                 .unwrap()
         }
-        let rows = tokio::time::timeout(Duration::from_secs(5), async {
+        let rows = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let rows = kinds(&storage).await;
                 if rows.last().is_some_and(|(_, agent)| agent.as_deref() == Some("agent-1099")) {
