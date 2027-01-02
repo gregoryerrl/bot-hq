@@ -1529,6 +1529,24 @@ describe("ChatPane", () => {
       }
     });
 
+    it("takes no older page that comes after the chat was left", async () => {
+      const t = browser(lines(1, 700));
+      try {
+        await t.draw();
+        await t.scroll(3000);
+        let answer = () => {};
+        t.asked.mockImplementation(() => new Promise((done) => void (answer = done)));
+        fireEvent.click(screen.getByRole("button", { name: /older$/ }));
+        await waitFor(() => expect(t.asked.mock.calls.flat()).toEqual([undefined, 401]));
+        t.leave();
+        answer();
+        await act(() => new Promise((done) => setTimeout(done, 20)));
+        expect(t.ids()).toEqual(Array.from({ length: 300 }, (_, i) => 401 + i));
+      } finally {
+        t.restore();
+      }
+    });
+
     it("joins nothing over what nobody heard, also when a read failed meanwhile", async () => {
       const stored = lines(1, 400);
       const t = browser(stored);

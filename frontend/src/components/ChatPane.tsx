@@ -174,10 +174,15 @@ export function ChatPane({
     const more = initialMsgs.length > CHAT_PAGE;
     setMessages(sessionId, more ? initialMsgs.slice(1) : initialMsgs, more, !!place?.at);
   }, [initialMsgs, answered, sessionId, setMessages, place]);
+  const drawn = useRef<string | null>(null);
   // After it, so that an earlier answer taken above counts as held.
   useEffect(() => {
+    drawn.current = sessionId;
     opened(sessionId);
-    return () => leftIt(sessionId);
+    return () => {
+      drawn.current = null;
+      leftIt(sessionId);
+    };
   }, [opened, leftIt, sessionId]);
   const prependOlder = useChatStore((s) => s.prependOlder);
   const loadOlder = useCallback(async () => {
@@ -192,6 +197,8 @@ export function ChatPane({
         beforeId: first.id,
         limit: CHAT_PAGE + 1,
       });
+      // The chat was left, and what stays of it is settled.
+      if (drawn.current !== sessionId) return;
       // A newer first page took the place of the one this was asked before:
       // the rows between the two would be in neither.
       if (useChatStore.getState().messages[sessionId]?.[0]?.id !== first.id) return;
