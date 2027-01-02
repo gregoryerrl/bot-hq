@@ -1,7 +1,7 @@
 import type { MutableRefObject } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { forgetLists, useKeptScroll } from "./useKeptScroll";
+import { forgetLists, grewAbove, useKeptScroll } from "./useKeptScroll";
 
 function List({ name, long }: { name: string; long: number }) {
   const { ref, ...on } = useKeptScroll(name);
@@ -46,6 +46,16 @@ describe("a list's kept place", () => {
     expect(list().scrollTop).toBe(700);
     second.rerender(<List name="b" long={900} />);
     expect(list().scrollTop).toBe(0);
+  });
+
+  it("is paid by a text that makes the list long enough, not moved on from where it stopped", () => {
+    const first = render(<List name="a" long={900} />);
+    scrollTo(700);
+    first.unmount();
+    render(<List name="a" long={100} />);
+    list().dataset.long = "900";
+    grewAbove(list(), 60, 20);
+    expect(list().scrollTop).toBe(700);
   });
 
   // By the wheel, by a key, and by what a click on it opens.

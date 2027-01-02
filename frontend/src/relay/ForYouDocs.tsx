@@ -191,7 +191,7 @@ function DocText({
   useLayoutEffect(() => onShown(`${read.status} ${read.dataUpdatedAt} ${rewritten}`), [onShown, read.status, read.dataUpdatedAt, rewritten]);
   useLayoutEffect(() => onRead(item.id, doc ?? undefined));
   return (
-    <section className="rl-doc" aria-label={item.slug} ref={text}>
+    <section className="rl-doc" aria-label={item.slug} data-rl-part={`text ${item.id}`} ref={text}>
       {read.isPending && <p className="rl-empty">Reading the document…</p>}
       {read.isError && (
         <p className="rl-alert" role="alert">

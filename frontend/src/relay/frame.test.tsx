@@ -660,12 +660,13 @@ describe("the way back to a list", () => {
     ["had failed", "what stands under it", 1234],
     ["had failed", "what stands over it", 100],
   ])("is where the user was also at a row whose read %s, with %s in view", async (read, _, left) => {
-    // The row stands 500 px down the list, and its text, once read, is 5000 px long.
-    const LONG = 5000, SHORT = 40;
+    // The row stands 500 px down the list, and its text, once read, is 5000 px
+    // long; the line that it could not be read is longer than the one it is read.
+    const LONG = 5000, SHORT = 40, FAILED = 60;
     const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       const text = this.classList.contains("rl-doc");
       const top = text || this.tagName === "LI" ? (text ? 530 : 500) - (this.closest(".rl-rscroll")?.scrollTop ?? 0) : 0;
-      const height = !text ? 0 : this.textContent!.includes("the whole of draft") ? LONG : SHORT;
+      const height = !text ? 0 : this.textContent!.includes("the whole of draft") ? LONG : this.textContent!.includes("Could not read") ? FAILED : SHORT;
       return { top, left: 0, width: 0, bottom: top + height, height } as DOMRect;
     });
     try {
@@ -690,18 +691,20 @@ describe("the way back to a list", () => {
       await act(() => router.navigate("/relay/projects/alpha/queue"));
       await act(() => router.navigate("/relay/projects/alpha/documents"));
       await view().findByText("Reading the document…");
-      expect(pane().scrollTop).toBe(left);
+      const reading = failing && left > 500 ? left - FAILED + SHORT : left;
+      expect(pane().scrollTop).toBe(reading);
       if (failing) {
         await failed();
+        expect(pane().scrollTop).toBe(left);
         failing = false;
         fireEvent.click(await view().findByRole("button", { name: "Try again" }));
         await view().findByText("Reading the document…");
-        expect(pane().scrollTop).toBe(left);
+        expect(pane().scrollTop).toBe(reading);
       }
       await act(async () => come());
       await view().findByText("the whole of draft");
       // What is seen stays where it is: a text that comes in over it takes the place along.
-      expect(pane().scrollTop).toBe(left > 500 ? left + LONG - SHORT : left);
+      expect(pane().scrollTop).toBe(left > 500 ? reading + LONG - SHORT : left);
     } finally {
       box.mockRestore();
     }
@@ -775,6 +778,53 @@ describe("the way back to a list", () => {
       await act(async () => come());
       await view().findByText("the whole of draft");
       expect(pane().scrollTop).toBe(120);
+    } finally {
+      box.mockRestore();
+    }
+  });
+
+  it("is each list's own also where a text above it came, or went, while the other list was shown", async () => {
+    // What both lists begin with is 600 px high, and as much more as the text
+    // that is open in it.
+    const LONG = 5000, SHORT = 40;
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const text = document.querySelector(".rl-tuned .rl-doc");
+      const open = !text ? 0 : text.textContent!.includes("the whole of draft") ? LONG : SHORT;
+      const [from, height] = this === text ? [530, open] : this.dataset.rlPart ? [0, 600 + open] : [this.tagName === "LI" ? 500 : 0, 0];
+      const top = this.closest(".rl-stationdocs") ? from - this.closest(".rl-rscroll")!.scrollTop : 0;
+      return { top, left: 0, width: 0, bottom: top + height, height } as DOMRect;
+    });
+    try {
+      let come = () => {};
+      be.docRead = new Promise((done) => (come = done));
+      be.forYou = [forYouDoc(9, "s-1", "draft")];
+      renderRelay("/relay/projects/alpha/documents");
+      const pane = () => document.querySelector<HTMLElement>(".rl-tuned .rl-rscroll")!;
+      const show = (name: RegExp) => fireEvent.click(view().getByRole("button", { name }));
+      const scrollTo = (top: number) => {
+        pane().scrollTop = top;
+        fireEvent.scroll(pane());
+      };
+      fireEvent.click(await view().findByRole("button", { name: /^draft/ }));
+      scrollTo(1234);
+      show(/^For you$/);
+      // Over that text, where nothing moves.
+      scrollTo(120);
+      await act(async () => come());
+      await view().findByText("the whole of draft");
+      expect(pane().scrollTop).toBe(120);
+      for (let i = 0; i < 2; i++) {
+        show(/^All/);
+        expect(pane().scrollTop).toBe(1234 + LONG - SHORT);
+        fireEvent.scroll(pane());
+        show(/^For you$/);
+        expect(pane().scrollTop).toBe(120);
+      }
+      // Closed here, it is gone there too.
+      fireEvent.click(view().getByRole("button", { name: /^draft/ }));
+      fireEvent.scroll(pane());
+      show(/^All/);
+      expect(pane().scrollTop).toBe(1234 - SHORT);
     } finally {
       box.mockRestore();
     }

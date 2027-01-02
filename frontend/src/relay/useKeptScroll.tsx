@@ -1,15 +1,42 @@
 import { useLayoutEffect, useRef, useState } from "react";
 
+/** A place in a list: how far down it is, and the last part (`data-rl-part`)
+ *  that ended over it, with where that ended then. */
+interface Place {
+  top: number;
+  part?: { name: string; end: number };
+}
 /** Where each list was scrolled to, by its address, for as long as the window lives. */
-const kept = new Map<string, number>();
+const kept = new Map<string, Place>();
 /** What of each list was open, or was read further, by its name, as long. */
 const stood = new Map<string, unknown>();
-/** Which list each pane shows, and the place it still owes it. */
+/** The place that each pane still owes the list it shows. */
 interface Pane {
-  name: string;
-  owed: number | null;
+  owed: Place | null;
 }
 const panes = new WeakMap<Element, Pane>();
+
+/** The parts of what `el` shows, each with where it ends in it. */
+const partsOf = (el: Element) =>
+  [...el.querySelectorAll<HTMLElement>("[data-rl-part]")].flatMap((part) => {
+    const box = part.getBoundingClientRect();
+    return box.height === 0 ? [] : [{ name: part.dataset.rlPart!, end: box.bottom - el.getBoundingClientRect().top + el.scrollTop }];
+  });
+const placeOf = (el: Element): Place => ({
+  top: el.scrollTop,
+  part: partsOf(el).filter((p) => p.end <= el.scrollTop).sort((a, b) => b.end - a.end)[0],
+});
+/** Puts `el` at the place it is owed. What ended over that place can end
+ *  elsewhere by now, changed while another list or page was shown: the place is
+ *  as far under it as it was. */
+function pay(el: Element, pane: Pane) {
+  if (!pane.owed) return;
+  const { top, part } = pane.owed;
+  const now = part && partsOf(el).find((p) => p.name === part.name);
+  const to = now ? top + now.end - part.end : top;
+  el.scrollTop = to;
+  if (Math.abs(el.scrollTop - to) <= 1) pane.owed = null;
+}
 /** For a test's start. */
 export function forgetLists() {
   kept.clear();
@@ -41,10 +68,9 @@ export function useKept<T>(name: string | undefined, first: T, asked: T | null =
  */
 export function useKeptScroll(name: string, asked: number | null = null) {
   const ref = useRef<HTMLDivElement>(null);
-  const pane = useRef<Pane>({ name, owed: null }).current;
+  const pane = useRef<Pane>({ owed: null }).current;
   useLayoutEffect(() => {
-    pane.name = name;
-    pane.owed = kept.get(name) ?? 0;
+    pane.owed = kept.get(name) ?? { top: 0 };
   }, [pane, name]);
   useLayoutEffect(() => {
     if (asked === null) return;
@@ -55,9 +81,7 @@ export function useKeptScroll(name: string, asked: number | null = null) {
     const el = ref.current;
     if (!el) return;
     panes.set(el, pane);
-    if (pane.owed === null) return;
-    el.scrollTop = pane.owed;
-    if (Math.abs(el.scrollTop - pane.owed) <= 1) pane.owed = null;
+    pay(el, pane);
   });
   const letGo = () => {
     pane.owed = null;
@@ -65,7 +89,7 @@ export function useKeptScroll(name: string, asked: number | null = null) {
   return {
     ref,
     onScroll: () => {
-      if (ref.current && pane.owed === null) kept.set(name, ref.current.scrollTop);
+      if (ref.current && pane.owed === null) kept.set(name, placeOf(ref.current));
     },
     onWheel: letGo,
     onPointerDown: letGo,
@@ -79,11 +103,6 @@ export function useKeptScroll(name: string, asked: number | null = null) {
  *  along, and the same lines are seen. */
 export function grewAbove(el: Element, end: number, by: number) {
   const pane = panes.get(el);
-  const place = pane?.owed ?? el.scrollTop;
-  if (end > place) return;
-  if (pane) {
-    kept.set(pane.name, place + by);
-    if (pane.owed !== null) pane.owed = place + by;
-  }
-  el.scrollTop = place + by;
+  if (pane?.owed) return pay(el, pane);
+  if (end <= el.scrollTop) el.scrollTop += by;
 }
