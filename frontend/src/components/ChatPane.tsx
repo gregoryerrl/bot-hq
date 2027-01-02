@@ -132,9 +132,10 @@ export function ChatPane({
     // presence is what says older rows exist (`channel_page`'s `limit+1`
     // idiom). Trimmed before the store sees it.
     { sessionId, sinceId: null, limit: CHAT_PAGE + 1 },
-    // Asked on every mount, however fresh the last answer is: nobody heard the
-    // rows that came while no chat was drawn.
-    { enabled: !!sessionId, refetchOnMount: "always" },
+    // Asked each time a chat is drawn, however fresh the last answer is, and
+    // never by a read that began before: nobody heard the rows that came while
+    // none was drawn.
+    { enabled: !!sessionId, staleTime: 0, endsUnused: true },
   );
 
   // rc3 D10: a message's stored `author` is a participant slug and is never

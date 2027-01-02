@@ -9,11 +9,20 @@ import type { AppError } from "../lib/bindings";
 export function useTauriQuery<T>(
   command: string,
   args: Record<string, unknown> = {},
-  options?: Omit<UseQueryOptions<T, AppError>, "queryKey" | "queryFn">,
+  {
+    endsUnused = false,
+    ...options
+  }: Omit<UseQueryOptions<T, AppError>, "queryKey" | "queryFn"> & {
+    /** A read that nobody waits for any more is given up, so that the next one
+     *  to ask gets a read of its own, not the answer of an earlier moment. */
+    endsUnused?: boolean;
+  } = {},
 ) {
   return useQuery<T, AppError>({
     queryKey: [command, args],
-    queryFn: async () => {
+    queryFn: async (context) => {
+      // Asking for the signal is what has the query library give it up.
+      if (endsUnused) void context.signal;
       try {
         return await invoke<T>(command, args);
       } catch (err) {

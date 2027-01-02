@@ -510,6 +510,46 @@ describe("ChatPane", () => {
     expect(useChatStore.getState().messages.s1.map((m) => m.id)).toEqual([1, 2, 3, 20, 21]);
   });
 
+  it.each([
+    ["under way, is closed and opened again", true, false],
+    ["under way, is left for another session's and drawn again", false, false],
+    ["answered a moment ago, is left for another session's and drawn again", false, true],
+  ])(
+    "has the rows that came while nobody listened when a chat whose read is %s",
+    async (_, closes, answered) => {
+      let stored = [...initialMessages];
+      const answers: (() => void)[] = [];
+      vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+        if (cmd !== "get_session_messages") return defaultInvoke(cmd);
+        if ((args as { sessionId: string }).sessionId !== "s1") return Promise.resolve([]);
+        // As it stood when it was asked for, and told later.
+        const snapshot = [...stored];
+        return new Promise((done) => void answers.push(() => done(snapshot)));
+      });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 5_000 } } });
+      const pane = (sessionId: string) => (
+        <QueryClientProvider client={client}>
+          <ChatPane sessionId={sessionId} />
+        </QueryClientProvider>
+      );
+      const first = render(pane("s1"));
+      await waitFor(() => expect(answers).toHaveLength(1));
+      if (answered) {
+        answers[0]();
+        await screen.findByText("hello one");
+      }
+      if (closes) first.unmount();
+      else first.rerender(pane("s2"));
+      stored = [...stored, msg(21, "came while nobody listened")];
+      if (closes) render(pane("s1"));
+      else first.rerender(pane("s1"));
+      await act(async () => answers[0]());
+      await waitFor(() => expect(answers).toHaveLength(2));
+      await act(async () => answers[1]());
+      expect(await screen.findByText("came while nobody listened")).toBeInTheDocument();
+    },
+  );
+
   it("keeps a row that comes live while its page is read", async () => {
     let answer!: (rows: AgentMessage[]) => void;
     vi.mocked(invoke).mockImplementation((cmd: string) =>
