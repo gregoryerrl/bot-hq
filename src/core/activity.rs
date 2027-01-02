@@ -1339,11 +1339,11 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
         // A stop is a signal: poll, bounded, until the process reads as
-        // stopped (`T`) rather than sample once after a fixed wait (#237: a
+        // stopped rather than sample once after a fixed wait (#237: a
         // slow runner had not applied it 150 ms later).
         let stopped = |pid: u32| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while !state(pid).starts_with('T') {
+            while !crate::agents::spawn::fixture_group_reads_stopped(pid) {
                 if std::time::Instant::now() > deadline {
                     return false;
                 }
@@ -1436,7 +1436,7 @@ mod tests {
         assert!(t.confirm_stops(&stops).await.is_empty());
         assert_eq!(t.pause_detail(), Some(PAUSE_AT_REST));
         assert_eq!(last_pause_detail(&mut events), Some(Some(PAUSE_AT_REST.to_string())), "the window hears of it");
-        assert!(state(hands.id()).starts_with('T'), "{}", state(hands.id()));
+        assert!(crate::agents::spawn::fixture_group_reads_stopped(hands.id()), "{}", state(hands.id()));
 
         // The supervisor's retry, started while the Pause stands: it registers
         // the moment it is spawned, and its first stop is lost.
@@ -1447,7 +1447,7 @@ mod tests {
         assert_eq!(t.pause_detail(), Some(PAUSE_STOPPING));
         lose_stops(&session, "hands", 0);
         assert!(t.confirm_stops(&stops).await.is_empty());
-        assert!(state(retry.id()).starts_with('T'), "{}", state(retry.id()));
+        assert!(crate::agents::spawn::fixture_group_reads_stopped(retry.id()), "{}", state(retry.id()));
         t.set_paused(false);
 
         lose_stops(&session, "hands", usize::MAX);

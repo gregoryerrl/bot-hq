@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Linux Pause can confirm a process stopped during launch.** When the kernel
+shows a parent is waiting for its stopped child to finish starting, Pause can
+recognize that the group is at rest.
+
 **Participant output and journal writes retry when SQLite is busy.** A contended write has
 time to finish before the next row proceeds. Machine state shows retry and loss
 counts, including lock failures on Send and other channel writes that get one try.

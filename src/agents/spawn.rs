@@ -397,6 +397,12 @@ impl Drop for ReapGroup {
     }
 }
 
+/// Check the fixture group with the same observer Pause uses.
+#[cfg(all(test, unix))]
+pub(crate) fn fixture_group_reads_stopped(pgid: u32) -> bool {
+    super::stop_state::running(&[pgid]).is_empty()
+}
+
 /// A test's stand-in runtime in a group of its own: it writes a line to `out`
 /// every 20 ms, and it has written one when this returns. macOS's `/bin/sh`
 /// starts by executing itself again as bash, and a stop that lands in that

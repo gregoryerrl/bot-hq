@@ -5292,7 +5292,7 @@ mod tests {
         .await;
         assert!(settled.is_ok(), "settled to Paused once stopped, the writer still held");
         // The stop is a signal: wait, bounded, until the ticker really reads
-        // as stopped (`T`) before taking the first count, so a tick in flight
+        // as stopped before taking the first count, so a tick in flight
         // when the signal was sent cannot land after it (#237's family: a
         // slow runner).
         let stat = || {
@@ -5300,7 +5300,7 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
         let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while !stat().starts_with('T') {
+            while !crate::agents::spawn::fixture_group_reads_stopped(runtime.id()) {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         })
