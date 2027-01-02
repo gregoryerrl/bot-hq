@@ -1,8 +1,8 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { Fragment, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
+import { errorMessage } from "../hooks/useInvoke";
 import type { ActionItemBodyView, ActionItemView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { docPreview } from "../lib/plainLine";
@@ -13,6 +13,10 @@ import { relayDocPath } from "./shellSetting";
 import { useAim } from "./useAim";
 import { useKept } from "./useKeptScroll";
 import { When } from "./When";
+
+/** Where a text is held: one that stays for a project's list stays apart, so
+ *  that Day reads the same document as it stands now. */
+const textKey = (id: number, keep: boolean) => ["read_action_item", { id }, ...(keep ? ["kept"] : [])];
 
 /**
  * FOR YOU documents, a row each, on Day and in a project's Documents: a row opens
@@ -44,7 +48,7 @@ export function DocRows({
   const [openId, setOpenId] = useKept<number | null>(keep, null, opened);
   const toggle = (id: number) => {
     // Closed by hand, a text is read anew when it is opened again.
-    if (keep && openId !== null) client.removeQueries({ queryKey: ["read_action_item", { id: openId }] });
+    if (keep && openId !== null) client.removeQueries({ queryKey: textKey(openId, true) });
     setOpenId(id === openId ? null : id);
   };
   const mark = useMutation({
@@ -152,11 +156,13 @@ function DocText({
   /** Which revision the text that stands here is; `null` while there is none. */
   onRead: (text: { id: number; at: string } | null) => void;
 }) {
-  const read = useTauriQuery<ActionItemBodyView | null>(
-    "read_action_item",
-    { id: item.id },
-    { staleTime: Infinity, gcTime: keep ? Infinity : 0, refetchOnWindowFocus: false },
-  );
+  const read = useQuery({
+    queryKey: textKey(item.id, keep),
+    queryFn: () => invoke<ActionItemBodyView | null>("read_action_item", { id: item.id }),
+    staleTime: Infinity,
+    gcTime: keep ? Infinity : 0,
+    refetchOnWindowFocus: false,
+  });
   const doc = read.data;
   const text = useRef<HTMLElement>(null);
   // Again once its text stands there: under a last row there was nothing yet

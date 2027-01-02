@@ -514,6 +514,19 @@ describe("the way back to a list", () => {
     }
   });
 
+  it("leaves Day its own read of a document that is kept open in its project", async () => {
+    be.forYou = [forYouDoc(9, "s-1", "draft")];
+    const router = renderRelay("/relay/projects/alpha/documents");
+    fireEvent.click(await view().findByRole("button", { name: /^draft/ }));
+    await view().findByText("the whole of draft");
+    be.forYou = be.forYou.map((d) => ({ ...d, body: "another text", updated_at: "2026-12-21T13:00:00Z" }));
+    await act(async () => fire("session:doc_changed", { session_id: "s-1", slug: "draft" }));
+    await act(() => router.navigate("/relay/day"));
+    fireEvent.click(await screen.findByRole("button", { name: /^draft/ }));
+    expect(await screen.findByText("another text")).toBeInTheDocument();
+    expect(screen.queryByText("the whole of draft")).toBeNull();
+  });
+
   it("opens the document an address asks for rather than the one that was open", async () => {
     be.forYou = [forYouDoc(9, "s-1", "first"), forYouDoc(8, "s-1", "second")];
     const router = renderRelay("/relay/projects/alpha/documents");
