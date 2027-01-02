@@ -388,7 +388,9 @@ describe("Day", () => {
     const tab = within(screen.getByRole("navigation", { name: "Relay pages" }));
     expect(tab.getByLabelText("2 documents for you")).toHaveTextContent("2");
     fireEvent.click(tab.getByRole("link", { name: "Desk" }));
-    fireEvent.click(await main().findByRole("link", { name: "2 documents for you" }));
+    const line = within(await main().findByRole("navigation", { name: "What waits for you" }));
+    expect(await line.findByRole("link", { name: "2 documents" })).toBeInTheDocument();
+    fireEvent.click(tab.getByRole("link", { name: /^Day/ }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/relay/day"));
     // None left: the number goes, and is not said as a zero on the tab.
     fireEvent.click(await main().findByRole("button", { name: "Done: deploy-command" }));

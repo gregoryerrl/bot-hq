@@ -1,213 +1,259 @@
-import { useEffect, type ReactNode } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { create } from "zustand";
-import { cardsWords, docsWords, haltStanding } from "../lib/standing";
-import { parseUtcMs } from "../lib/time";
-import { CardWhat } from "./CardRow";
-import { cardRow } from "./cards";
-import { CriticalStrip } from "./CriticalStrip";
-import { filterItems, type DeskFilter, type WorkItem } from "./model";
-import { projectTones } from "./pixelArt";
-import { RELAY_BASE, relayCardPath, relayChatPath, relayStationDocPath } from "./shellSetting";
-import { Icon } from "./Pixels";
-import { Tile } from "./Tile";
-import { STATION_DOCS_MAX, useCritical, useDesk, useOpenDocs, useStationDocs, useTaskDrivers } from "./useRelayData";
-import { Vista } from "./Vista";
+import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState, type FocusEvent } from "react";
+import { Link, useSearchParams } from "react-router-dom";
+import { RegisterProjectModal } from "../app/ContextLibraryRegisterModal";
+import { cn } from "../lib/cn";
+import { OnlyYouMark } from "./CardRow";
+import { CriticalStrip, STEP_PATH } from "./CriticalStrip";
+import "./desk.css";
+import {
+  deskCards,
+  heldOrder,
+  orderOf,
+  showOf,
+  standsUnder,
+  waitParts,
+  waitsOver,
+  WAIT_WORDS,
+  type DeskCard,
+  type DeskLink,
+  type DeskOrder,
+  type Need,
+  type Show,
+} from "./deskCards";
+import { ReadTrouble } from "./ProjectView";
+import { projectPath, RELAY_BASE, relaySessionPath } from "./shellSetting";
+import { When } from "./When";
+import { sawAll, useWorkspace, type Workspace } from "./workspace";
 
-const same = (a: DeskFilter, b: DeskFilter) =>
-  a.kind === b.kind && (a.kind !== "project" || (b.kind === "project" && a.project === b.project));
+const NEED: Record<Need, string> = { critical: "Critical", waiting: "Waiting for you", working: "Working", quiet: "Quiet" };
 
-const ALL: DeskFilter = { kind: "all" };
+const deskPath = (show: Show | null, name: string) => {
+  const query = new URLSearchParams({ ...(show && { show }), ...(name && { name }) }).toString();
+  return `${RELAY_BASE}${query && `?${query}`}`;
+};
 
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+/** The project opened last from the Desk: the focus is there on the way back. */
+let opened: string | null = null;
 
-/** The Desk's filter, for as long as bot-hq runs: the user leaves the Desk for
- *  a card or a session and comes back to what they were looking through. */
-export const useDeskFilter = create<{ kept: DeskFilter; keep: (f: DeskFilter) => void }>((set) => ({
-  kept: ALL,
-  keep: (kept) => set({ kept }),
-}));
-
-interface OwedRow {
-  key: string;
-  title: string;
-  what: ReactNode;
-  line: string;
-  to: string;
-}
-
-/** What waits on the user from the Drivers themselves, a row each. */
-function OfDrivers({ label, rows }: { label: string; rows: OwedRow[] }) {
-  if (rows.length === 0) return null;
-  return (
-    <ul className="rl-deskowed" aria-label={label}>
-      {rows.map((r) => (
-        <li key={r.key}>
-          <Link to={r.to}>
-            <small>
-              {r.title} · {r.what}
-            </small>
-            <span className="rl-clamp2">{r.line}</span>
-          </Link>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-/** The Desk: the vista, and the work items under it. */
+/**
+ * The Desk: every registered project, one card each, in the group of its
+ * highest need. It leads to what waits and answers nothing. `?show=` keeps it
+ * to one kind of what waits, `?name=` to a name.
+ */
 export function Desk() {
-  const desk = useDesk();
-  const critical = useCritical(desk);
-  const docs = useOpenDocs();
-  const forYou = useStationDocs();
-  const taskDriver = useTaskDrivers();
-  const said = [...desk.said].sort((a, b) => parseUtcMs(b.said_at!) - parseUtcMs(a.said_at!));
-  const navigate = useNavigate();
-  /** The open cards of an item's sessions, in queue order. */
-  const cardsIn = (ids: string[]) => desk.cards.filter((c) => ids.includes(c.session_id));
-  const { kept, keep } = useDeskFilter();
-  // A project still being read is no filter yet.
-  const shownProjects = [...new Set(desk.items.map((i) => i.project))].filter((p) => p !== undefined);
-  // One whose last item left the Desk has no button to be seen, or let go, by:
-  // it is let go for good, not taken up again when the project comes back.
-  const left = kept.kind === "project" && !shownProjects.some((p) => p === kept.project);
-  const filter = left ? ALL : kept;
-  const letGo = left && desk.reads.state === "ready";
+  const w = useWorkspace();
+  const client = useQueryClient();
+  const [params, setParams] = useSearchParams();
+  const show = showOf(params.get("show"));
+  const name = params.get("name") ?? "";
+  const [registering, setRegistering] = useState(false);
+  const [registered, setRegistered] = useState<string | null>(null);
+  const cards = deskCards({ ...w, critical: w.critical.rows });
+  const cardOf = (id: string) => cards.find((c) => c.id === id);
+  const { order, hold } = useHeldOrder(orderOf(cards.filter((c) => standsUnder(c, show, name))), `${show} ${name}`, (id) => !!cardOf(id));
+  const list = useRef<HTMLDivElement>(null);
+  const drawn = order.some(([, ids]) => ids.length > 0);
+
+  // Back from a project: its card has the focus again, and holds nothing by it.
+  const returning = useRef(opened);
   useEffect(() => {
-    if (letGo) keep(ALL);
-  }, [letGo, keep]);
-  const tones = projectTones(desk.projects, shownProjects.filter((p) => p !== null));
-  /** A project's colour here; no project is dim. */
-  const toneOf = (project: string | null | undefined) => (project ? tones[project] : "var(--dim)");
-  const filters: [DeskFilter, string][] = [
-    [ALL, "All"],
-    [{ kind: "yours" }, "Your move"],
-    ...shownProjects.map((p): [DeskFilter, string] => [{ kind: "project", project: p }, p ?? "No project"]),
-  ];
-  const idsOf = (item: WorkItem) => item.members.flatMap((m) => (m.kind === "session" ? [m.id] : []));
-  /** The open documents for the user of these sessions, the newest first. */
-  const docsIn = (ids: string[]) => (forYou.items ?? []).filter((d) => ids.includes(d.session_id));
-  const items = filterItems(desk.items, filter, (i) => docsIn(idsOf(i)).length > 0);
-  // A Driver is a station, not a tile: what itself waits on the user is counted
-  // in the headline and named here, by its cards or else its halt, and by its
-  // documents.
-  const asked = (id: string, title: string): OwedRow[] => {
-    const own = cardsIn([id]);
-    if (own.length > 0)
-      return own.map((c) => ({
-        key: c.choice_id,
-        title,
-        what: <CardWhat card={c} />,
-        line: cardRow(c).line,
-        to: relayCardPath(c.choice_id),
-      }));
-    if (haltStanding(desk.needs[id], true) !== "yours") return [];
-    return [{ key: id, title, what: "Halted", line: "Your move, in its chat", to: relayChatPath(id) }];
-  };
-  const drivers =
-    filter.kind !== "project"
-      ? desk.controllers.map(({ session_id: id }) => ({ id, title: desk.sessions.find((s) => s.id === id)?.title ?? id }))
-      : [];
-  // A document holds nothing up: none stands above anything that is asked, its
-  // own Driver's, another's or a work item's.
-  const owed = drivers.flatMap(({ id, title }) => asked(id, title));
-  const documents = filter.kind !== "yours" ? [] : drivers.flatMap(({ id, title }) => {
-    const own = docsIn([id]);
-    return own.length > 0
-      ? [{ key: id, title, what: docsWords(own.length), line: own[0].slug, to: relayStationDocPath(own[0].id) }]
-      : [];
-  });
-  const count = (of: WorkItem[], kind: "session" | "task") => of.flatMap((i) => i.members).filter((m) => m.kind === kind).length;
-  const tasks = count(desk.items, "task");
-  const sessions = count(desk.items, "session");
+    if (returning.current === null || !drawn) return;
+    const links = [...(list.current?.querySelectorAll<HTMLElement>("[data-rl-item]") ?? [])];
+    if (document.activeElement === document.body) links.find((el) => el.dataset.rlItem === returning.current)?.focus({ preventScroll: true });
+    returning.current = null;
+  }, [drawn]);
+
+  const { data, isError } = w.registry.read;
   return (
-    <div className="rl-desk">
-      <Vista waiting={desk.waiting} reads={desk.reads}>
-        {desk.reads.state === "ready" && (
-          <button type="button" className="rl-solid" onClick={() => navigate(`${RELAY_BASE}/queue`)}>
-            {desk.cards.length > 0 ? `Queue · ${cardsWords(desk.cards.length)}` : "Queue · no open card"} <Icon name="arrow" />
-          </button>
-        )}
-        {!!docs.count && (
-          <Link to={`${RELAY_BASE}/day`} className="rl-vlink">
-            {docsWords(docs.count)}
-          </Link>
-        )}
-      </Vista>
-      <CriticalStrip critical={critical} />
-      {desk.reads.state === "ready" ? (
-        <>
-          <div className="rl-deskbar">
-            <h2>Work items</h2>
-            {filters.map(([f, label]) => (
-              <button
-                key={label + (f.kind === "project" ? "|p" : "")}
-                type="button"
-                aria-pressed={same(f, filter)}
-                onClick={() => keep(f)}
-              >
-                {f.kind === "project" && <i style={{ background: toneOf(f.project) }} />}
-                {label}
-              </button>
-            ))}
-          </div>
-          <OfDrivers label="Asked by your Drivers" rows={owed} />
-          {items.length > 0 ? (
-            <div className="rl-tiles">
-              {items.map((item) => {
-                const ids = idsOf(item);
-                return (
-                  <Tile
-                    key={item.key}
-                    item={item}
-                    tone={toneOf(item.project)}
-                    cards={cardsIn(ids)}
-                    docs={docsIn(ids)}
-                    forDocs={filter.kind === "yours"}
-                    // The newest first.
-                    said={said.find((d) => ids.includes(d.session_id))}
-                    taskDriver={item.members
-                      .map((m) => (m.kind === "task" ? taskDriver(m.project, m.id)?.title : undefined))
-                      .find(Boolean)}
-                  />
-                );
-              })}
-            </div>
-          ) : owed.length + documents.length > 0 ? null : (
-            <p className="rl-empty">
-              {desk.items.length === 0 ? "No open sessions or running tasks." : "Nothing here under this filter."}
-            </p>
-          )}
-          <OfDrivers label="Documents of your Drivers" rows={documents} />
-          {filter.kind === "yours" && (!forYou.items || forYou.cut) && (
-            // The headline counts every document; this filter looks for whose.
-            <p className="rl-note">
-              {forYou.cut
-                ? `Only the ${STATION_DOCS_MAX} documents written last are looked through here; Day lists every one.`
-                : forYou.failed
-                  ? "The documents for you could not be read: what has one may be missing here."
-                  : "Reading the documents for you…"}
-            </p>
-          )}
-          <div className="rl-deskbase">
-            <span>
-              {filter.kind === "all"
-                ? `${plural(sessions, "session")} + ${plural(desk.controllers.length, "Driver")} · ${plural(tasks, "task")} started or held`
-                : `Under this filter: ${count(items, "session")} of ${plural(sessions, "session")} · ${count(items, "task")} of ${plural(tasks, "task")} started or held`}
-            </span>
-          </div>
-        </>
-      ) : (
-        // A missing read is not an empty one: without the Driver read a Driver
-        // would sit on the Desk, without the tray every tile would read as
-        // watched. Nothing is drawn from partial reads.
-        <p className="rl-empty">
-          {desk.reads.state === "loading"
-            ? "Reading the desk…"
-            : "The desk is not shown while a read it needs has no answer. The classic interface (Settings, Interface) reads the same records."}
+    <div className="rl-projects">
+      <CriticalStrip critical={w.critical} />
+      <Waiting w={w} show={show} name={name} />
+      <ReadTrouble w={w} />
+      <Unplaced w={w} />
+      <div className="rl-deskhead">
+        <Link to={RELAY_BASE} aria-current={show === null && !name ? "page" : undefined}>
+          All projects{data && ` (${w.registry.projects.length})`}
+        </Link>
+        <input
+          type="search"
+          className="rl-input"
+          aria-label="Find a project by its name"
+          placeholder="Project name…"
+          value={name}
+          onChange={(e) => {
+            const next = new URLSearchParams(params);
+            if (e.target.value) next.set("name", e.target.value);
+            else next.delete("name");
+            setParams(next, { replace: true });
+          }}
+        />
+        <button type="button" className="rl-soft" onClick={() => setRegistering(true)}>
+          Register a project
+        </button>
+      </div>
+      {registered && (
+        <p role="status" className="rl-note">
+          “{registered}” is registered.
         </p>
       )}
+      <div ref={list} className="rl-needs" {...hold(returning)}>
+        {order.map(
+          ([need, ids]) =>
+            ids.length > 0 && (
+              <section key={need} aria-label={`Projects: ${headOf(need, w)}`}>
+                <h2 className="rl-sect">
+                  {headOf(need, w)} · {ids.length}
+                </h2>
+                <ul className={cn("rl-pcards", need === "quiet" && "rl-pquiet")}>
+                  {ids.map((id) => (
+                    <ProjectCard key={id} card={cardOf(id)!} sessions={show === "sessions"} />
+                  ))}
+                </ul>
+              </section>
+            ),
+        )}
+      </div>
+      {!drawn && !isError && (
+        <p className="rl-empty">
+          {!data
+            ? "Reading the projects…"
+            : cards.length === 0
+              ? "No project is registered yet."
+              : w.stood
+                ? "No project here under this filter."
+                : "Reading what waits…"}
+        </p>
+      )}
+      <div className="rl-skin rl-over">
+        <RegisterProjectModal
+          open={registering}
+          onClose={() => setRegistering(false)}
+          onRegistered={(project) => {
+            setRegistered(project);
+            void client.invalidateQueries({ queryKey: ["list_projects"] });
+          }}
+        />
+      </div>
     </div>
   );
+}
+
+/** A project is called quiet only when everything that could say otherwise was read. */
+const headOf = (need: Need, w: Workspace) => (need === "quiet" && !sawAll(w) ? "Nothing known to wait" : NEED[need]);
+
+/** What waits over every project, each part a filter of the projects. */
+function Waiting({ w, show, name }: { w: Workspace; show: Show | null; name: string }) {
+  const parts = waitParts(waitsOver(w, { cards: w.desk.cards, docs: w.docs.items ?? [] }));
+  const whole = w.stood && !w.reading && w.missing.length === 0;
+  return (
+    <nav className="rl-waitline" aria-label="What waits for you">
+      <Link to={deskPath("waiting", name)} aria-current={show === "waiting" ? "page" : undefined}>
+        Waiting for you
+      </Link>
+      {parts.map(([kind, n]) => (
+        <Link key={kind} to={deskPath(show === kind ? null : kind, name)} aria-current={show === kind ? "page" : undefined}>
+          {WAIT_WORDS[kind](n)}
+        </Link>
+      ))}
+      {!whole && <span>{w.missing.length > 0 ? "not fully read" : "reading…"}</span>}
+      {whole && parts.length === 0 && <span>Nothing</span>}
+    </nav>
+  );
+}
+
+/** Sessions whose project gave no answer: they are in no card, and are not
+ *  called unassigned. */
+function Unplaced({ w }: { w: Workspace }) {
+  const sessions = w.unread.filter((m) => m.kind === "session");
+  if (sessions.length === 0 || w.reading) return null;
+  return (
+    <p role="alert" className="rl-alert rl-trouble">
+      Whose {sessions.length === 1 ? "this session is" : "these sessions are"} could not be read:{" "}
+      {sessions.map((m, i) => (
+        <span key={m.id}>
+          {i > 0 && ", "}
+          <Link to={relaySessionPath(m.id)}>{m.title || "Untitled session"}</Link>
+          {m.cards > 0 && ` (${WAIT_WORDS.cards(m.cards)})`}
+        </span>
+      ))}
+    </p>
+  );
+}
+
+function ProjectCard({ card, sessions }: { card: DeskCard; sessions: boolean }) {
+  const { id, project, label, state, critical, links, atWork, saidAt } = card;
+  return (
+    <li>
+      <article className={cn("rl-pcard", `rl-p${card.need}`)} aria-label={label}>
+        <h3>
+          <Link to={projectPath(project)} title={label} data-rl-item={id} onClick={() => (opened = id)}>
+            {label}
+          </Link>
+          <span className={cn("rl-stands", state && `rl-stands-${state.tone}`)}>{state ? state.words : "In no registered project"}</span>
+        </h3>
+        {critical.map((r) => {
+          const what = <span className="rl-clamp2">{r.what.charAt(0).toUpperCase() + r.what.slice(1)}</span>;
+          return (
+            <p key={r.key} className="rl-pcrit" title={r.what}>
+              {r.step ? <Link to={STEP_PATH[r.step.kind](r.step.id)}>{what}</Link> : what}
+            </p>
+          );
+        })}
+        {links.length > 0 && <Ways of={links} label={`What waits in ${label}`} />}
+        {sessions && <Ways of={card.sessions} label={`Sessions of ${label}`} />}
+        {card.need === "working" && !sessions && (atWork > 0 || saidAt) && (
+          <p className="rl-pwork">
+            {atWork > 0 && `${atWork} at work`}
+            {atWork > 0 && saidAt && " · "}
+            {saidAt && (
+              <>
+                its Driver wrote <When at={saidAt} age />
+              </>
+            )}
+          </p>
+        )}
+      </article>
+    </li>
+  );
+}
+
+function Ways({ of, label }: { of: DeskLink[]; label: string }) {
+  return (
+    <p className="rl-pways" role="group" aria-label={label}>
+      {of.map((l) => (
+        <Link key={l.kind} to={l.to}>
+          {l.words}
+          {l.urgent && <b className="rl-purgent"> · {l.urgent}</b>}
+          {l.only && (
+            <>
+              {" · "}
+              <OnlyYouMark words={l.only} />
+            </>
+          )}
+        </Link>
+      ))}
+    </p>
+  );
+}
+
+/** The order the cards are drawn in. While the pointer is over them or one has
+ *  the focus, none moves from under the hand: the order is made anew after. */
+function useHeldOrder(now: DeskOrder, of: string, is: (id: string) => boolean) {
+  const [pointer, setPointer] = useState(false);
+  const [focus, setFocus] = useState(false);
+  const last = useRef<{ of: string; order: DeskOrder } | null>(null);
+  const before = last.current;
+  const order = (pointer || focus) && before?.of === of ? heldOrder(before.order, now, is) : now;
+  last.current = { of, order };
+  return {
+    order,
+    /** `returning`: the focus that the page itself gives holds nothing. */
+    hold: (returning: { current: string | null }) => ({
+      onPointerEnter: () => setPointer(true),
+      onPointerLeave: () => setPointer(false),
+      onFocus: () => returning.current === null && setFocus(true),
+      onBlur: (e: FocusEvent) => !e.currentTarget.contains(e.relatedTarget) && setFocus(false),
+    }),
+  };
 }

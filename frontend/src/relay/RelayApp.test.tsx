@@ -97,8 +97,8 @@ describe("the headline", () => {
     ];
     renderRelay();
     // The file's first drawing, slow on a busy machine: it has the test's time.
-    const headline = { name: "3 open cards · 1 halted" };
-    expect(await screen.findByRole("heading", headline, { timeout: 4_000 })).toBeInTheDocument();
+    const line = screen.getByRole("navigation", { name: "What waits for you" });
+    await waitFor(() => expect(line).toHaveTextContent("Waiting for you3 cards1 reply"), { timeout: 4_000 });
   });
 });
 
@@ -107,7 +107,7 @@ describe("the frame", () => {
     renderRelay();
     expect(await screen.findByText("Nothing has happened since Relay opened")).toBeInTheDocument();
     await waitFor(() => expect(handlers.has("session:closed")).toBe(true));
-    await screen.findByRole("heading", { name: "Nothing waits on you" });
+    await screen.findByText("Nothing");
     // As in the app: the session leaves the open list, and the list refreshes.
     openSessions = [];
     act(() => handlers.get("session:closed")!({ session_id: "s-one" }));
@@ -130,7 +130,7 @@ describe("the frame", () => {
     renderRelay();
     await waitFor(() => expect(handlers.has("native:changed")).toBe(true));
     await waitFor(() => expect(mockInvoke.mock.calls.some(([c]) => c === "native_tasks")).toBe(true));
-    await screen.findByRole("heading", { name: "Nothing waits on you" });
+    await screen.findByText("Nothing");
     const reread = () => act(() => queryClient.invalidateQueries({ queryKey: ["native_tasks"] }));
     act(() => handlers.get("native:changed")!({ project: "sample" }));
     await reread();
@@ -155,7 +155,7 @@ describe("the frame", () => {
     renderRelay();
     await waitFor(() => expect(handlers.has("native:changed")).toBe(true));
     await waitFor(() => expect(mockInvoke.mock.calls.filter(([c]) => c === "native_tasks").length).toBeGreaterThan(1));
-    await screen.findByRole("heading", { name: "Nothing waits on you" });
+    await screen.findByText("Nothing");
     const reread = (project: string) => act(() => queryClient.invalidateQueries({ queryKey: ["native_tasks", { project }] }));
     const line = () => screen.getByLabelText("Latest event").textContent?.replace(/^\d\d:\d\d/, "");
     status["alpha"] = status["beta"] = "done";
@@ -196,7 +196,7 @@ describe("the frame", () => {
   it("names whose card left, when the window had it", async () => {
     pending = [{ ...tray("s-one", "choice"), choice_id: "c-9" }];
     renderRelay();
-    await screen.findByRole("heading", { name: "1 open card" });
+    await screen.findByRole("link", { name: "1 card" });
     pending = [];
     await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
     act(() => handlers.get("session:choice_resolved")!({ choice_id: "c-9", picked: "" }));
@@ -263,7 +263,7 @@ describe("Relay's Settings page", () => {
 describe("the page scroller", () => {
   it("starts a page at its top, and stays put when only the address's query changes", async () => {
     const router = renderRelay();
-    await screen.findByRole("heading", { name: "Nothing waits on you" });
+    await screen.findByText("Nothing");
     const scroller = document.querySelector(".rl-center > .rl-scroll")!;
     scroller.scrollTop = 300;
     fireEvent.click(screen.getByRole("link", { name: /^Day/ }));
@@ -280,7 +280,7 @@ describe("the keyboard", () => {
 
   it("goes to the Desk by open cards and by sessions with Q and G outside a project, home with H, and not while typing", async () => {
     const router = renderRelay();
-    await screen.findByRole("heading", { name: "Nothing waits on you" });
+    await screen.findByText("Nothing");
     key("q");
     await waitFor(() => expect(router.state.location).toMatchObject({ pathname: "/relay", search: "?show=cards" }));
     key("g");
@@ -299,7 +299,7 @@ describe("the keyboard", () => {
 
   it("opens the map with ? and closes it with Esc", async () => {
     renderRelay();
-    await screen.findByRole("heading", { name: "Nothing waits on you" });
+    await screen.findByText("Nothing");
     key("?");
     const map = await screen.findByRole("dialog", { name: "Keyboard map" });
     expect(map).toHaveTextContent("Approve / reject the focused gate");

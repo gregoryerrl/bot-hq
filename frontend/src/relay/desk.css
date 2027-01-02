@@ -1,0 +1,46 @@
+/*
+ * The Desk: every project, one card each. The colours are the palette of
+ * `relay.css`; `relayCss.test.ts` holds this sheet to the same rules.
+ */
+.relay .rl-projects { padding: 0 16px 16px; }
+.relay .rl-projects > .rl-critical { margin: 0 -16px; }
+.relay .rl-projects > .rl-trouble { padding-inline: 0; }
+.relay .rl-projects .rl-trouble a { color: var(--info); }
+.relay .rl-waitline { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 10px 0; font-size: 13.5px; }
+.relay .rl-waitline a { padding: 5px 10px; border-radius: 8px; color: var(--owner); font-weight: 600; text-decoration: none; }
+.relay .rl-waitline a:first-child { padding-left: 0; color: var(--ink); background: none; font-weight: 700; }
+.relay .rl-waitline a:first-child[aria-current="page"] { text-decoration: underline; }
+.relay .rl-waitline a:hover,
+.relay .rl-waitline a[aria-current="page"] { background: var(--owner-dim); }
+.relay .rl-waitline span { padding: 5px 10px; color: var(--dim); }
+.relay .rl-deskhead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.relay .rl-deskhead a { font-size: 15px; font-weight: 700; color: var(--ink); text-decoration: none; }
+.relay .rl-deskhead a:not([aria-current]) { color: var(--info); }
+.relay .rl-deskhead .rl-input { flex: 0 1 240px; width: auto; min-width: 0; }
+.relay .rl-deskhead .rl-soft { margin-left: auto; }
+.relay .rl-needs .rl-sect { padding: 16px 0 8px; }
+/* Three in a window of 1100, four in one of 1440, one in a narrow one. */
+.relay .rl-pcards { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 12px; }
+.relay .rl-pcards > li { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
+.relay .rl-pcard { min-width: 0; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surf); overflow-wrap: anywhere; }
+.relay .rl-pcard:focus-within,
+.relay .rl-pcard:hover { border-color: var(--line2); background: var(--surf2); }
+.relay .rl-pcritical { border-left: 3px solid var(--bad); }
+.relay .rl-pwaiting { border-left: 3px solid var(--owner); }
+.relay .rl-pworking { border-left: 3px solid var(--driver); }
+.relay .rl-pcards.rl-pquiet { gap: 8px 12px; }
+.relay .rl-pcards.rl-pquiet .rl-pcard { display: grid; grid-template-columns: minmax(0, 1fr); align-content: center; min-height: 52px; padding: 7px 14px; }
+.relay .rl-pcard h3 { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; margin: 0; font-size: 15px; }
+.relay .rl-pcard h3 a { min-width: 0; color: var(--ink); font-weight: 680; text-decoration: none; }
+.relay .rl-pcard h3 a:hover { text-decoration: underline; }
+.relay .rl-pcard h3 .rl-stands { font-weight: 400; }
+.relay .rl-pcard p { margin: 8px 0 0; font-size: 13px; }
+.relay .rl-pcrit,
+.relay .rl-pcrit a { color: var(--bad); }
+.relay .rl-pways { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.relay .rl-pways a { color: var(--owner); font-weight: 600; }
+.relay .rl-pways .rl-purgent { color: var(--bad); }
+.relay .rl-pwork { color: var(--mute); }
+@media (max-width: 700px) {
+  .relay .rl-deskhead .rl-soft { margin-left: 0; }
+}

@@ -1,12 +1,6 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { createMemoryRouter, RouterProvider } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { invoke } from "@tauri-apps/api/core";
-import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
-import { Providers } from "../Providers";
-import { useActivityStore } from "../stores/activity";
-import { useDeskFilter } from "./Desk";
-import RelayApp from "./RelayApp";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { be, calls, fire, forYouDoc, go, mockInvoke, project, renderRelay, session, tray, turnOf, view } from "./relayHarness";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -16,450 +10,270 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
   sendNotification: vi.fn(),
 }));
 
-const mockInvoke = vi.mocked(invoke);
-const mockListen = vi.mocked(listen);
-const handlers = new Map<string, ((payload: unknown) => void)[]>();
-const fire = (event: string, payload: unknown) => handlers.get(event)?.forEach((h) => h(payload));
-
-const session = (id: string, title: string) => ({
-  id,
-  title,
-  archived: false,
-  closed_at: null,
-  created_at: id === "s-1" ? "2026-12-21T10:00:00Z" : "2026-12-20T10:00:00Z",
-  last_message: lastLine,
-  last_author: "hands",
-});
-const tray = (session_id: string, kind: string) => ({
-  id: 1,
+const halt = (session_id: string, over: Record<string, unknown> = {}) => ({
   session_id,
-  choice_id: `c-${session_id}`,
-  agent: "hands",
-  kind,
-  prompt: "p",
-  options: kind === "approval" ? ["Approve", "Reject"] : ["Yes", "No"],
-  status: "pending",
-  asked_at: "2026-12-21T10:00:00Z",
-});
-
-let controllers: unknown[];
-let trayFails = false;
-let controllersFail = false;
-let lastLine = "working on it";
-let cards: unknown[];
-let halts: unknown[];
-let runtime: unknown[];
-let drivers: unknown[];
-let docs: unknown[];
-const halt = (session_id: string, declared_by = "hands") => ({
-  session_id,
-  declared_by,
+  declared_by: "hands",
   reason: "done with this part",
   declared_at: "2026-12-21T10:00:00Z",
   wake_at: null,
   at_rest: false,
-  driver: null as { session_id: string; held: boolean; cannot_be_woken: string | null } | null,
+  driver: null,
+  ...over,
 });
+const directed = (over: Record<string, unknown> = {}) => ({ driver: { session_id: "s-drv", held: false, cannot_be_woken: null, ...over } });
 
-beforeEach(() => {
-  useDeskFilter.getState().keep({ kind: "all" });
-  handlers.clear();
-  controllers = [{ session_id: "s-drv", slugs: ["driver"], last: [] }];
-  trayFails = false;
-  controllersFail = false;
-  lastLine = "working on it";
-  cards = [tray("s-1", "approval"), tray("s-drv", "choice")];
-  halts = [];
-  runtime = [];
-  drivers = [];
-  docs = [];
-  useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
-  mockInvoke.mockReset();
-  mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
-    const a = (args ?? {}) as Record<string, unknown>;
-    switch (command) {
-      case "list_sessions":
-        return [session("s-drv", "alpha driver"), session("s-1", "fix the parser #7"), session("s-2", "#7 tests")];
-      case "list_controller_sessions":
-        if (controllersFail) throw { kind: "DbError", message: "unreadable" };
-        return controllers;
-      case "get_session_project_info":
-        return { project: "alpha", provenance: "explicit" };
-      case "list_projects":
-        return [{ name: "alpha", registered: true, driver_session_id: "s-drv", driver_worked: true }];
-      case "list_pending_tray":
-        if (trayFails) throw { kind: "DbError", message: "unreadable" };
-        return cards;
-      case "list_session_halts":
-        return halts;
-      case "list_session_drivers":
-        return drivers;
-      case "list_task_drivers":
-        return [{ project: "alpha", task: 30, driver: "s-drv" }];
-      case "list_action_items":
-        return { items: docs, next: null, open_count: docs.length, done_count: 0 };
-      case "native_projects":
-        return [{ project: "alpha" }];
-      case "native_tasks":
-        return a["project"] === "alpha"
-          ? {
-              project: { project: "alpha" },
-              tasks: [
-                { id: 30, number: 3, title: "#7 in the planner", status: "running", hold: false, archived_at: null, run: { sight: "working", asking: null, last_line: null } },
-                { id: 40, number: 4, title: "an idea", status: "idea", hold: false, archived_at: null, run: null },
-              ],
-            }
-          : null;
-      case "get_session_runtime":
-        return runtime;
-      case "get_session_pause":
-        return { session_id: a["sessionId"], paused_at: "2026-12-21T09:00:00Z", paused_by: "controller", controller_session: "s-drv", controller_slug: "driver" };
-    }
-    if (command.startsWith("list_")) return [];
-    return null;
-  });
-  mockListen.mockReset();
-  mockListen.mockImplementation(async (event: string, cb: EventCallback<unknown>) => {
-    const list = handlers.get(event) ?? [];
-    list.push((payload) => cb({ event, id: 0, payload } as Event<unknown>));
-    handlers.set(event, list);
-    return () => {};
-  });
-});
-
-function renderDesk() {
-  const router = createMemoryRouter(
-    [
-      {
-        path: "relay/*",
-        element: (
-          <RelayApp
-            classicPages={[
-              { path: "sessions/:id", element: <p>a hosted session</p> },
-              { path: "projects/:project/tasks/:task", element: <p>a hosted task</p> },
-            ]}
-          />
-        ),
-      },
-    ],
-    { initialEntries: ["/relay"] },
-  );
-  render(
-    <Providers>
-      <RouterProvider router={router} />
-    </Providers>,
-  );
+const card = (name: string) => within(screen.getByRole("article", { name }));
+/** The Desk as it stands once everything behind it was read. */
+const desk = async (at = "/relay") => {
+  const router = renderRelay(at);
+  await screen.findAllByRole("article");
+  await waitFor(() => expect(screen.queryByText(/^reading/i)).toBeNull());
   return router;
-}
+};
+const waits = () => within(screen.getByRole("navigation", { name: "What waits for you" }));
+const shown = () => screen.queryAllByRole("article").map((a) => a.getAttribute("aria-label"));
+const parts = () => waits().getAllByRole("link").map((a) => a.textContent).slice(1);
 
 describe("the Desk", () => {
-  it("folds a number's sessions and task into one item on the user's move", async () => {
-    renderDesk();
-    // The reads land one by one; the tile settles once the tray has.
-    await waitFor(() =>
-      expect(within(screen.getByRole("article", { name: "fix the parser #7" })).getByText("Your move")).toBeInTheDocument(),
-    );
-    const tile = screen.getByRole("article", { name: "fix the parser #7" });
-    expect(within(tile).getByText("#7")).toBeInTheDocument();
-    // What the card asks, its kind kept in the hover.
-    expect(within(tile).getByText("p")).toHaveAttribute("title", "approval waiting: p");
-    await waitFor(() => expect(within(tile).getByRole("button", { name: "Task 3" })).toBeInTheDocument());
-    // Two sessions are told apart: numbered from the one opened first.
-    expect(within(tile).queryByRole("button", { name: "Session" })).toBeNull();
-    expect(within(tile).getByRole("button", { name: "Session 1" })).toHaveAttribute(
-      "title",
-      expect.stringMatching(/^#7 tests — .* \(opened .+\)$/),
-    );
-    expect(within(tile).getByRole("button", { name: "Session 2" })).toHaveAttribute(
-      "title",
-      expect.stringMatching(/^fix the parser #7 — /),
-    );
-    // A task is no session of a Driver's: whose it is, is said in words.
-    expect(await within(tile).findByText("Its task is directed by alpha driver")).toBeInTheDocument();
-    // The idea without a run is not on the Desk.
-    expect(screen.queryByText("an idea")).toBeNull();
+  it("has a card for each of 24 registrations, 21 of them never used, and reads no chat and no document for it", async () => {
+    const names = Array.from({ length: 21 }, (_, i) => `unused-${String(i).padStart(2, "0")}`);
+    be.projects = [project("alpha", "s-drv"), project("beta", null), project("gamma", "s-g"), ...names.map((n) => project(n, `d-${n}`, { driver_worked: false }))];
+    be.created = names.map((n) => session(`d-${n}`, `${n} driver`, ""));
+    await desk();
+    expect(await screen.findByRole("link", { name: "All projects (24)" })).toHaveAttribute("aria-current", "page");
+    expect(shown()).toHaveLength(24);
+    for (const n of names) {
+      expect(card(n).getByRole("link")).toHaveAttribute("href", `/relay/projects/${n}`);
+      // Ready, and nothing else.
+      expect(screen.getByRole("article", { name: n })).toHaveTextContent(new RegExp(`^${n}Ready$`));
+    }
+    const quiet = within(screen.getByRole("region", { name: "Projects: Quiet" }));
+    expect(quiet.getByRole("heading", { name: "Quiet · 23" })).toBeInTheDocument();
+    for (const read of ["get_session_messages", "get_driver_lines", "get_session_user_words", "session_doc_list", "session_doc_read", "read_action_item"]) {
+      expect(calls(read)).toHaveLength(0);
+    }
   });
 
-  it("says what its Driver last wrote and the newest document for the user, which opens in its project", async () => {
-    const doc = (id: number, slug: string, updated_at: string) => ({ id, session_id: "s-1", title: "t", slug, updated_at, done: false, first_line: "run this" });
-    docs = [doc(9, "deploy-command", "2026-12-21T12:00:00Z"), doc(8, "older", "2026-12-21T11:00:00Z")];
-    const told = (session_id: string, said: string | null, said_at: string | null) => ({ session_id, driver: "s-drv", said, said_at });
-    drivers = [told("s-1", "**Fix** it first", "2026-12-21T09:00:00Z"), told("s-2", null, null)];
-    const router = renderDesk();
-    const tile = within(await screen.findByRole("article", { name: "fix the parser #7" }));
-    expect(await tile.findByTitle("Fix it first")).toHaveTextContent(/^Its Driver, .+ ago: Fix it first$/);
-    // What the head cuts stands whole in its title.
-    expect(tile.getByTitle("alpha")).toHaveTextContent(/^alpha$/);
-    expect(tile.queryByText("older")).toBeNull();
-    // The name and the count apart: only the name gives way, and stands whole in the title.
-    expect(tile.getByText("and 1 more")).toBeInTheDocument();
-    expect(tile.getByTitle(/^deploy-command: run this/)).toBeInTheDocument();
-    fireEvent.click(tile.getByRole("button", { name: "Document for you: deploy-command and 1 more" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: /^deploy-command/ })).toHaveAttribute("aria-expanded", "true"));
-    expect(router.state.location.pathname).toBe("/relay/projects/alpha/documents");
+  it("groups by the highest need, each card with the way to what it counts", async () => {
+    be.projects = [project("alpha", "s-drv"), project("beta", null), project("delta", null), project("epsilon", null)];
+    be.created = ["delta", "epsilon"].map((p) => session(`s-${p}`, `${p} work`, "working"));
+    be.moved = { "s-delta": "delta", "s-epsilon": "epsilon" };
+    be.pending = [{ ...tray("s-1", "approval", "Stop it?"), urgent_reason: "it overruns", user_only_reason: "money" }, tray("s-drv", "choice", "Which?")];
+    be.halts = [halt("s-b")];
+    be.runtime = [turnOf("s-delta", 3)];
+    await desk();
+    const groups = () => screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
+    await waitFor(() => expect(groups()).toEqual(["Critical · 1", "Waiting for you · 1", "Working · 1", "Quiet · 1"]));
+    expect(shown()).toEqual(["alpha", "beta", "delta", "epsilon"]);
+    const waiting = within(card("alpha").getByRole("group", { name: "What waits in alpha" }));
+    expect(waiting.getByRole("link")).toHaveTextContent(/^2 cards · 1 urgent · 1 only you$/);
+    expect(waiting.getByRole("link")).toHaveAttribute("href", "/relay/projects/alpha/queue");
+    expect(card("alpha").getByRole("link", { name: /^Urgent approval, only you: it overruns$/ })).toBeInTheDocument();
+    expect(card("beta").getByRole("link", { name: "1 reply" })).toHaveAttribute("href", "/relay/sessions/s-b");
+    expect(screen.getByRole("article", { name: "delta" })).toHaveTextContent(/1 at work$/);
+    // Nothing is answered from here.
+    expect(within(document.querySelector<HTMLElement>(".rl-projects")!).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      expect.stringMatching(/^1 critical/), "Register a project",
+    ]);
   });
 
-  it("keeps its filter while the user is elsewhere, and lets go of a project that left it", async () => {
-    const router = renderDesk();
-    const on = (name: string) => screen.findByRole("button", { name, pressed: true });
-    await on("All");
-    fireEvent.click(screen.getByRole("button", { name: "alpha" }));
-    await act(() => router.navigate("/relay/day"));
-    expect(screen.queryByRole("button", { name: "alpha", pressed: true })).toBeNull();
-    await act(() => router.navigate("/relay"));
-    await on("alpha");
-    act(() => useDeskFilter.getState().keep({ kind: "project", project: "gone" }));
-    await on("All");
-    // For good: it does not come back by itself with the project's next item.
-    expect(useDeskFilter.getState().kept).toEqual({ kind: "all" });
-  });
-
-  it("says on a paused session's tile who paused it and since when", async () => {
-    cards = [];
-    runtime = [{ session_id: "s-1", activity: "paused", pause_detail: "at_rest", slot0_busy: false, slot1_busy: false, busy_slots: [], slot0_health: null, slot1_health: null, attention: null }];
-    renderDesk();
-    // Its foot says it as well.
-    await waitFor(() => expect(screen.getByRole("button", { name: "Session 2 · paused" })).toHaveAttribute("title", expect.stringMatching(/ — paused by the Driver “alpha driver” since /)));
-  });
-
-  it("opens a task's classic page by the task's id, which the route takes, not its number", async () => {
-    const router = renderDesk();
-    const tile = await screen.findByRole("article", { name: "fix the parser #7" });
-    fireEvent.click(await within(tile).findByRole("button", { name: "Task 3" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/tasks/alpha/30"));
-  });
-
-  it("counts cards in the queue's own number and words, a Driver's included, and keeps the Driver off the Desk", async () => {
-    renderDesk();
-    expect(await screen.findByRole("heading", { name: "2 open cards" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Queue · 2 open cards" })).toBeInTheDocument();
-    expect(screen.getByLabelText("2 open cards")).toHaveTextContent("2");
-    expect(screen.queryByRole("article", { name: "alpha driver" })).toBeNull();
-    // The sessions on the Desk and the Drivers beside them add up to every open one.
-    expect(screen.getByText("2 sessions + 1 Driver · 1 task started or held")).toBeInTheDocument();
-  });
-
-  it("counts under a filter what the filter shows, out of all", async () => {
-    cards = [];
-    renderDesk();
-    fireEvent.click(await screen.findByRole("button", { name: "alpha" }));
-    expect(screen.getByText("Under this filter: 2 of 2 sessions · 1 of 1 task started or held")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
-    expect(screen.getByText("Under this filter: 0 of 2 sessions · 0 of 1 task started or held")).toBeInTheDocument();
-  });
-
-  const driver = (over = {}) => ({ session_id: "s-drv", held: false, cannot_be_woken: null, ...over });
-
-  it("leaves a halted session with no card to the Driver that directs it, out of the count", async () => {
-    cards = [];
-    halts = ["s-1", "s-2"].map((id) => ({ ...halt(id), driver: driver() }));
-    renderDesk();
-    expect(await screen.findByRole("heading", { name: "Nothing waits on you" })).toBeInTheDocument();
-    expect(screen.getByTitle(/^fix the parser #7 — halted · its Driver's move — done with this part \(opened /)).toBeInTheDocument();
-    expect(screen.queryByText(/your move$/)).toBeNull();
-  });
-
-  it("opens the session its tile tells of, where two of one item halted: the newer halt's", async () => {
-    cards = [];
-    halts = [halt("s-1"), { ...halt("s-2"), reason: "the tests are written", declared_at: "2026-12-21T11:00:00Z" }];
-    const router = renderDesk();
-    const tile = within(await screen.findByRole("article", { name: "#7 tests" }));
-    expect(tile.getByText("the tests are written")).toBeInTheDocument();
-    fireEvent.click(tile.getByRole("button", { name: "Open" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/sessions/s-2"));
-  });
-
-  it("says a session is held at rest, and hands it back when its Driver cannot be woken", async () => {
-    cards = [];
-    halts = ["s-1", "s-2"].map((id) => ({ ...halt(id, "controller:s-drv/hands"), driver: driver({ held: true }) }));
-    renderDesk();
-    expect(await screen.findByRole("heading", { name: "Nothing waits on you" })).toBeInTheDocument();
-    expect(screen.getByTitle(/^fix the parser #7 — held at rest by its Driver — done with this part \(opened /)).toBeInTheDocument();
+  it("says how long a Driver works by the runtime's own start, over a reload too", async () => {
+    be.cardless = true;
+    be.runtime = [turnOf("s-drv", 3)];
+    await desk();
+    expect(await card("alpha").findByText("Working · 3 min")).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Projects: Working" })).toContainElement(screen.getByRole("article", { name: "alpha" }));
+    expect(card("alpha").getByText(/^its Driver wrote/)).toBeInTheDocument();
     cleanup();
-    halts = [{ ...halt("s-1", "controller:s-drv/hands"), driver: driver({ held: true, cannot_be_woken: "no runtime" }) }];
-    renderDesk();
-    expect(await screen.findByRole("heading", { name: "1 halted" })).toBeInTheDocument();
-    expect(
-      screen.getByText("held at rest — its Driver cannot be woken: no runtime — done with this part"),
-    ).toBeInTheDocument();
+    be.runtime = [{ ...turnOf("s-drv", 3), busy_turns: [] }];
+    await desk();
+    expect(await card("alpha").findByText("Working")).toBeInTheDocument();
   });
 
-  it("leaves a Driver at rest out of the count, and counts the halt it declared or a card", async () => {
-    cards = [];
-    halts = [{ ...halt("s-drv", "system"), at_rest: true }];
-    renderDesk();
-    expect(await screen.findByRole("heading", { name: "Nothing waits on you" })).toBeInTheDocument();
+  it("says that a provider refuses a Driver, under Critical, and never that it is ready", async () => {
+    be.cardless = true;
+    be.projects = [project("alpha", "s-drv", { driver_worked: false }), project("beta", null)];
+    const failing = [{ agent: "driver", since: "2026-12-21T09:00:00Z", on: "refused", line: "no", account: "claude ~/.claude", row: null }];
+    be.runtime = [{ ...turnOf("s-drv", 3), activity: "idle", slot0_busy: false, busy_slots: [], busy_turns: [], failing }];
+    await desk();
+    const critical = within(await screen.findByRole("region", { name: "Projects: Critical" }));
+    expect(await critical.findByText("Refused by its provider")).toBeInTheDocument();
+    expect(critical.getByText(/is refused by its provider since/)).toBeInTheDocument();
+    expect(screen.queryByText("Ready")).toBeNull();
+  });
+
+  it("calls nothing quiet, ready or none while a read behind it gave no answer, names it and asks again", async () => {
+    const others = mockInvoke.getMockImplementation()!;
+    let fails = true;
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "list_pending_tray" && fails) throw { kind: "DbError", message: "unreadable" };
+      return others(cmd, args);
+    });
+    be.projects = [project("alpha", "s-drv", { driver_worked: false }), project("beta", null)];
+    renderRelay("/relay");
+    expect(await screen.findByText(/^No answer from the tray/, {}, { timeout: 4000 })).toBeInTheDocument();
+    // Every project can be reached all the same.
+    expect(shown()).toEqual(["alpha", "beta"]);
+    expect(screen.getByRole("heading", { name: "Nothing known to wait · 2" })).toBeInTheDocument();
+    expect(screen.queryByText("Ready")).toBeNull();
+    expect(waits().getByText("not fully read")).toBeInTheDocument();
+    expect(waits().queryByText("Nothing")).toBeNull();
+    fails = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await waits().findByRole("link", { name: "2 cards" })).toBeInTheDocument();
+  });
+
+  it("says that the projects could not be read rather than that there are none", async () => {
+    be.projectsFail = true;
+    renderRelay("/relay");
+    expect(await screen.findByText(/^No answer from the projects/, {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(screen.queryByText("No project is registered yet.")).toBeNull();
+    expect(shown()).toEqual([]);
+  });
+
+  it("names a session whose project could not be read apart from what belongs to none, and counts its card", async () => {
+    be.projects = [project("alpha", "s-drv")];
+    be.pending = [tray("s-1", "choice", "Which?"), tray("s-b", "choice", "Which?")];
+    be.ownersFail = ["s-1"];
+    renderRelay("/relay");
+    const unread = await screen.findByText(/^Whose this session is could not be read/, {}, { timeout: 4000 });
+    expect(unread).toHaveTextContent(/fix the parser #7 \(1 card\)$/);
+    expect(waits().getByRole("link", { name: "2 cards" })).toBeInTheDocument();
+    expect(card("No project").getByRole("link", { name: "1 card" })).toHaveAttribute("href", "/relay/unassigned/queue?card=c-s-b");
+    expect(card("No project").getByRole("link", { name: "No project" })).toHaveAttribute("href", "/relay/unassigned");
+    // It is no registration.
+    expect(screen.getByRole("link", { name: "All projects (1)" })).toBeInTheDocument();
+  });
+});
+
+describe("what the Desk counts for the user", () => {
+  const only = async (halts: unknown[], pending: unknown[] = []) => {
     cleanup();
-    halts = [halt("s-drv", "driver")];
-    renderDesk();
-    expect(await screen.findByRole("heading", { name: "1 halted" })).toBeInTheDocument();
-    cleanup();
-    halts = [{ ...halt("s-drv", "system"), at_rest: true }];
-    cards = [tray("s-drv", "choice")];
-    renderDesk();
-    expect(await screen.findByRole("heading", { name: "1 open card" })).toBeInTheDocument();
+    be.halts = halts;
+    be.pending = pending;
+    await desk();
+    return parts();
+  };
+
+  it("leaves a halt to the Driver that directs the session, unless that one cannot be woken", async () => {
+    expect(await only([halt("s-1", directed())])).toEqual([]);
+    expect(waits().getByText("Nothing")).toBeInTheDocument();
+    expect(await only([halt("s-1", directed({ held: true }))])).toEqual([]);
+    expect(await only([halt("s-1", directed({ held: true, cannot_be_woken: "no runtime" }))])).toEqual(["1 reply"]);
+    expect(await only([halt("s-1")])).toEqual(["1 reply"]);
   });
 
-  it("counts the same halt as the user's when no Driver directs the session, though its project has one", async () => {
-    cards = [];
-    halts = [halt("s-1")];
-    renderDesk();
-    expect(await screen.findByRole("heading", { name: "1 halted" })).toBeInTheDocument();
-    // The tile says what the halt says; "Your move" is its mark.
-    expect(screen.getByText("done with this part")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Queue · no open card" })).toBeInTheDocument();
+  it("leaves a Driver at rest out, and counts the halt it declared, or its card once", async () => {
+    expect(await only([halt("s-drv", { declared_by: "system", at_rest: true })])).toEqual([]);
+    expect(await only([halt("s-drv")])).toEqual(["1 reply"]);
+    expect(card("alpha").getByRole("link", { name: "1 reply" })).toHaveAttribute("href", "/relay/projects/alpha");
+    expect(await only([halt("s-drv")], [tray("s-drv", "choice", "Which?")])).toEqual(["1 card"]);
+  });
+});
+
+describe("what the Desk is kept to", () => {
+  it("is kept by each part of what waits, and by a name, and is so again on the way back", async () => {
+    be.pending = [tray("s-1", "choice", "Which?")];
+    be.halts = [halt("s-b")];
+    be.forYou = [forYouDoc(9, "s-b", "a-note")];
+    const router = await desk();
+    expect(parts()).toEqual(["1 card", "1 reply", "1 document"]);
+    fireEvent.click(waits().getByRole("link", { name: "1 card" }));
+    expect(shown()).toEqual(["alpha"]);
+    expect(waits().getByRole("link", { name: "1 card" })).toHaveAttribute("aria-current", "page");
+    fireEvent.click(waits().getByRole("link", { name: "1 document" }));
+    expect(shown()).toEqual(["beta"]);
+    fireEvent.click(card("beta").getByRole("link", { name: "beta" }));
+    expect(await view().findByRole("heading", { level: 1, name: "beta" })).toBeInTheDocument();
+    fireEvent.click(view().getByRole("link", { name: "Desk" }));
+    expect(router.state.location.search).toBe("?show=documents");
+    expect(shown()).toEqual(["beta"]);
+    expect(card("beta").getByRole("link", { name: "beta" })).toHaveFocus();
+    fireEvent.click(screen.getByRole("link", { name: "All projects (2)" }));
+    fireEvent.change(screen.getByRole("searchbox", { name: "Find a project by its name" }), { target: { value: "ALP" } });
+    expect(shown()).toEqual(["alpha"]);
+    fireEvent.change(screen.getByRole("searchbox", { name: "Find a project by its name" }), { target: { value: "none such" } });
+    expect(screen.getByText("No project here under this filter.")).toBeInTheDocument();
   });
 
-  it("puts a session back on the Desk when its controller leaves the roster", async () => {
-    renderDesk();
-    await screen.findByRole("heading", { name: "2 open cards" });
-    await waitFor(() => expect(handlers.has("session:participant_changed")).toBe(true));
-    controllers = [];
-    act(() => fire("session:participant_changed", { session_id: "s-drv", agent: "driver" }));
-    expect(await screen.findByRole("article", { name: "alpha driver" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "2 open cards" })).toBeInTheDocument();
+  it("says for G how many sessions each project has, with the way to each group of them", async () => {
+    be.runtime = [turnOf("s-b", 3)];
+    const router = await desk("/relay/agents");
+    expect(router.state.location.search).toBe("?show=sessions");
+    expect(shown()).toHaveLength(2);
+    const of = (name: string) => within(card(name).getByRole("group", { name: `Sessions of ${name}` }));
+    expect(of("alpha").getByRole("link", { name: "1 session" })).toHaveAttribute("href", "/relay/projects/alpha/agents");
+    expect(of("alpha").getByRole("link", { name: "1 your move" })).toHaveAttribute("href", "/relay/projects/alpha/agents#yours");
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = function () {
+      scrolled((this as HTMLElement).dataset.state);
+    };
+    try {
+      fireEvent.click(await of("beta").findByRole("link", { name: "1 working" }));
+      await waitFor(() => expect(scrolled).toHaveBeenCalledWith("busy"));
+      expect(scrolled).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
   });
 
-  it("finds what has a document for the user under their move, where the headline counts it", async () => {
-    const doc = (id: number, session_id: string, slug: string) => ({ id, session_id, title: "t", slug, updated_at: "2026-12-21T12:00:00Z", done: false, first_line: "run this" });
-    cards = [];
-    halts = [];
-    docs = [doc(9, "s-2", "deploy-command"), doc(8, "s-drv", "a-draft"), doc(7, "s-drv", "an-older-one")];
-    renderDesk();
-    await screen.findByRole("heading", { name: "3 documents for you" });
-    const mark = (tile: HTMLElement) => tile.querySelector(".rl-tmeta b")!.textContent;
-    expect(screen.queryByRole("list", { name: "Documents of your Drivers" })).toBeNull();
-    const move = mark((await screen.findByRole("button", { name: "Document for you: deploy-command" })).closest("article")!);
-    expect(move).not.toMatch(/document|Your move/);
-    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
-    // Its mark says why it is here; its Driver's own stand in a row below.
-    const tiles = await screen.findAllByRole("article");
-    expect(tiles).toHaveLength(1);
-    expect(mark(tiles[0])).toBe("1 document");
-    expect(within(tiles[0]).getByRole("button", { name: "Document for you: deploy-command" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "alpha driver · 2 documents for you a-draft" })).toHaveAttribute("href", "/relay?doc=8");
-    expect(screen.queryByText(/documents written last/)).toBeNull();
+  it("moves no card while the pointer or the focus is on them, and says what is new at once", async () => {
+    be.cardless = true;
+    await desk();
+    expect(shown()).toEqual(["alpha", "beta"]);
+    const waiting = () => screen.queryByRole("region", { name: "Projects: Waiting for you" });
+    const ask = async () => {
+      be.cardless = false;
+      be.pending = [tray("s-b", "choice", "Which?")];
+      act(() => fire("session:pending_choice", { session_id: "s-b", choice_id: "c-s-b" }));
+      expect(await card("beta").findByRole("link", { name: "1 card" })).toBeInTheDocument();
+    };
+    fireEvent.pointerEnter(document.querySelector(".rl-needs")!);
+    await ask();
+    expect(waiting()).toBeNull();
+    expect(shown()).toEqual(["alpha", "beta"]);
+    card("alpha").getByRole("link", { name: "alpha" }).focus();
+    fireEvent.pointerLeave(document.querySelector(".rl-needs")!);
+    expect(waiting()).toBeNull();
+    act(() => (document.activeElement as HTMLElement).blur());
+    expect(waiting()).not.toBeNull();
+    expect(shown()).toEqual(["beta", "alpha"]);
   });
+});
 
-  it("puts no Driver's documents above a card or a halt, another Driver's or a work item's", async () => {
-    controllers = [
-      { session_id: "s-drv", slugs: ["driver"], last: [] },
-      { session_id: "s-2", slugs: ["driver"], last: [] },
-    ];
-    cards = [tray("s-1", "approval"), tray("s-2", "choice")];
-    docs = [{ id: 8, session_id: "s-drv", title: "t", slug: "a-draft", updated_at: "2026-12-21T12:00:00Z", done: false, first_line: "run this" }];
-    renderDesk();
-    await screen.findByRole("heading", { name: /^2 open cards/ });
-    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
-    const asked = await screen.findByRole("list", { name: "Asked by your Drivers" });
-    const tile = screen.getByRole("article");
-    const documents = screen.getByRole("list", { name: "Documents of your Drivers" });
-    expect(within(documents).getByRole("link", { name: "alpha driver · 1 document for you a-draft" })).toBeInTheDocument();
-    expect(asked.compareDocumentPosition(tile) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(tile.compareDocumentPosition(documents) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  });
+it("holds no card by the focus that the way back gives", async () => {
+  be.cardless = true;
+  await desk();
+  fireEvent.click(card("alpha").getByRole("link", { name: "alpha" }));
+  fireEvent.click(await view().findByRole("link", { name: "Desk" }));
+  expect(card("alpha").getByRole("link", { name: "alpha" })).toHaveFocus();
+  be.cardless = false;
+  be.pending = [tray("s-b", "choice", "Which?")];
+  act(() => fire("session:pending_choice", { session_id: "s-b", choice_id: "c-s-b" }));
+  expect(await screen.findByRole("region", { name: "Projects: Waiting for you" })).toBeInTheDocument();
+});
 
-  it("names Driver requests under All and Your move, where the headline counts them", async () => {
-    cards = [tray("s-drv", "choice")];
-    renderDesk();
-    await screen.findByRole("heading", { name: "1 open card" });
-    const all = within(screen.getByRole("list", { name: "Asked by your Drivers" }));
-    expect(all.getByRole("link", { name: /^alpha driver · Question/ })).toHaveAttribute("href", "/relay?open=c-s-drv");
-    fireEvent.click(screen.getByRole("button", { name: "alpha" }));
-    expect(screen.queryByRole("list", { name: "Asked by your Drivers" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
-    const asked = within(screen.getByRole("list", { name: "Asked by your Drivers" })).getByRole("link", { name: /^alpha driver · Question/ });
-    expect(screen.queryByText("Nothing here under this filter.")).toBeNull();
-    fireEvent.click(asked);
-    expect(await screen.findByRole("region", { name: /Question from/ })).toBeInTheDocument();
-    cleanup();
-    // Its halt, when no card stands; not a stop of its own ring.
-    cards = [];
-    halts = [halt("s-drv", "driver")];
-    renderDesk();
-    await screen.findByRole("heading", { name: "1 halted" });
-    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
-    expect(screen.getByRole("link", { name: /^alpha driver · Halted/ })).toHaveAttribute("href", "/relay?radio=s-drv&pane=chat");
-    cleanup();
-    halts = [{ ...halt("s-drv", "system"), at_rest: true }];
-    renderDesk();
-    await screen.findByRole("heading", { name: "Nothing waits on you" });
-    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
-    expect(screen.getByText("Nothing here under this filter.")).toBeInTheDocument();
+describe("a project that is registered from the Desk", () => {
+  it("opens the Library's own dialog and reads the projects again", async () => {
+    await desk();
+    fireEvent.click(screen.getByRole("button", { name: "Register a project" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    be.projects = [...be.projects, project("gamma", null)];
+    fireEvent.change(dialog.getByPlaceholderText(/name/i), { target: { value: "gamma" } });
+    fireEvent.click(dialog.getByRole("button", { name: /^(Create|Register)/ }));
+    expect(await screen.findByRole("article", { name: "gamma" })).toBeInTheDocument();
+    expect(screen.getByText("“gamma” is registered.")).toHaveAttribute("role", "status");
+    expect(calls("cl_create_project")).toHaveLength(1);
   });
+});
 
-  it("says on each row that leads to it which card only the user may answer", async () => {
-    const marked = { user_only_reason: "it spends money" };
-    cards = [{ ...tray("s-1", "approval"), ...marked }, { ...tray("s-drv", "choice"), ...marked }];
-    renderDesk();
-    await screen.findByRole("heading", { name: "2 open cards" });
-    const tile = () => screen.getByRole("article", { name: "fix the parser #7" });
-    expect(within(tile()).getByTitle("approval waiting: p")).toHaveTextContent("only you · p");
-    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
-    expect(screen.getByRole("link", { name: "alpha driver · Question · 2 options · only you p" })).toBeInTheDocument();
-    cleanup();
-    // A tile tells its first card; a marked one behind it is named too.
-    cards = [tray("s-1", "approval"), { ...tray("s-1", "choice"), choice_id: "c-2", ...marked }];
-    renderDesk();
-    await screen.findByRole("heading", { name: "2 open cards" });
-    expect(within(tile()).getByText("p")).toHaveTextContent(/^p$/);
-    expect(within(tile()).getByText("Another of its cards:")).toHaveTextContent("Another of its cards: only you");
-    cleanup();
-    cards = [tray("s-1", "approval"), tray("s-drv", "choice")];
-    renderDesk();
-    await screen.findByRole("heading", { name: "2 open cards" });
-    expect(screen.queryByText("only you")).toBeNull();
-  });
-
-  it("filters by the user's move, opens a member hosted inside Relay, and leads to the item's card", async () => {
-    const router = renderDesk();
-    await screen.findByRole("heading", { name: "2 open cards" });
-    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
-    expect(screen.getAllByRole("article")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Answer" }));
-    expect(await screen.findByRole("region", { name: /Approval from/ })).toHaveFocus();
-    expect(router.state.location.pathname).toBe("/relay/projects/alpha/queue");
-    await act(() => router.navigate("/relay"));
-    fireEvent.click((await screen.findAllByRole("button", { name: /^Session/ }))[0]);
-    await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/relay\/sessions\//));
-  });
-
-  it("says nothing is blocked only after the reads behind the count answer", async () => {
-    trayFails = true;
-    renderDesk();
-    expect(screen.getByRole("heading", { name: "Reading what waits on you…" })).toBeInTheDocument();
-    // Providers retries a failed read once (about a second) before it fails.
-    expect(
-      await screen.findByRole("heading", { name: "Could not read what waits on you" }, { timeout: 4000 }),
-    ).toBeInTheDocument();
-    // The radio says it too; this is the Desk's own.
-    expect(within(screen.getByRole("main")).getByRole("alert")).toHaveTextContent("No answer from the tray");
-    expect(screen.queryByRole("heading", { name: "Nothing waits on you" })).toBeNull();
-    expect(screen.queryAllByRole("article")).toHaveLength(0);
-  });
-
-  it("draws no tiles or counts from a failed Driver read", async () => {
-    controllersFail = true;
-    renderDesk();
-    expect(screen.getByText("Reading the desk…")).toBeInTheDocument();
-    expect(
-      await screen.findByText(/The desk is not shown while a read it needs has no answer/, {}, { timeout: 4000 }),
-    ).toBeInTheDocument();
-    expect(within(screen.getByRole("main")).getByRole("alert")).toHaveTextContent("the Driver sessions");
-    // Without the read the Driver would have sat on the Desk as an item.
-    expect(screen.queryByRole("article", { name: "alpha driver" })).toBeNull();
-    expect(screen.queryAllByRole("article")).toHaveLength(0);
-    expect(screen.queryByText(/Driver sessions?$/)).toBeNull();
-    expect(screen.queryByText(/0 Driver session/)).toBeNull();
-  });
-
-  it("re-reads the sessions' latest lines as messages arrive", async () => {
-    renderDesk();
-    await screen.findByRole("heading", { name: "2 open cards" });
-    expect(screen.getByTitle(/^#7 tests — working on it \(opened /)).toBeInTheDocument();
-    await waitFor(() => expect(handlers.has("agent:messages:batch")).toBe(true));
-    lastLine = "suite is green";
-    act(() => fire("agent:messages:batch", [{ session_id: "s-2" }]));
-    expect(await screen.findByTitle(/^#7 tests — suite is green \(opened /)).toBeInTheDocument();
-  });
+it("steps over the Desk's projects with J and opens the focused one", async () => {
+  await desk();
+  fireEvent.keyDown(document.body, { key: "j" });
+  expect(document.activeElement).toHaveTextContent("alpha");
+  fireEvent.keyDown(document.activeElement!, { key: "j" });
+  expect(document.activeElement).toHaveTextContent("beta");
+  fireEvent.click(document.activeElement!);
+  expect(await view().findByRole("heading", { level: 1, name: "beta" })).toBeInTheDocument();
+  go("Queue");
 });

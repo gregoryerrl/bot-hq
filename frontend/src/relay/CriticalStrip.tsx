@@ -10,7 +10,7 @@ const STEP_LABEL: Record<CriticalStep["kind"], string> = {
   session: "Open the session",
 };
 
-const STEP_PATH: Record<CriticalStep["kind"], (id: string) => string> = {
+export const STEP_PATH: Record<CriticalStep["kind"], (id: string) => string> = {
   card: (id) => relayCardPath(id),
   driver: relayChatPath,
   session: relaySessionPath,

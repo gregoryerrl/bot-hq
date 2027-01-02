@@ -1,5 +1,5 @@
-import { useContext, useState } from "react";
-import { Link } from "react-router-dom";
+import { useContext, useLayoutEffect, useRef, useState } from "react";
+import { Link, useLocation } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, TaskView } from "../lib/bindings";
 import { sightWords } from "../lib/nativeTasks";
@@ -134,6 +134,7 @@ export function Agents({ project }: { project: string | null }) {
   const w = useWorkspace();
   const openNew = useContext(NewSessionContext);
   const scroll = useKeptScroll(projectPath(project, "agents"));
+  const { hash } = useLocation();
   const driverId = w.list.find((p) => p.project === project)?.driverId;
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const runtimeRead = useRuntimes();
@@ -181,6 +182,15 @@ export function Agents({ project }: { project: string | null }) {
     .filter((b) => (w.registry.projects.some((p) => p.name === b.project.project) ? b.project.project : null) === project)
     .map((b) => ({ project: b.project.project, groups: taskGroups(b.tasks.filter((t) => !t.archived_at)) }))
     .filter((b) => b.groups.length > 0);
+
+  // A link can name one of the groups: it is at the top once it is drawn.
+  const sought = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (sought.current === hash || groups.length === 0) return;
+    sought.current = hash;
+    const drawn = [...(scroll.ref.current?.querySelectorAll<HTMLElement>("[data-state]") ?? [])];
+    drawn.find((el) => `#${el.dataset.state}` === hash)?.scrollIntoView({ block: "start" });
+  });
 
   return (
     <div className="rl-rscroll" {...scroll}>
