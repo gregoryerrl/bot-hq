@@ -114,6 +114,7 @@ impl SignalingBridge {
                 ),
                 accounts::logins(&self.machine_auth, accounts.as_deref().unwrap_or_default())
             );
+            let not_started = sessions.as_ref().ok().map(|s| s.not_started.len());
             let sessions = match sessions {
                 Ok(s) => s.project(&records),
                 Err(_) => Sample::missing("classic.sessions", Utc::now(), "unreadable"),
@@ -121,15 +122,17 @@ impl SignalingBridge {
             (
                 accounts::project(storage, accounts, &records, &logins).await,
                 sessions,
+                not_started,
             )
         };
-        let ((accounts, sessions), (app, native), last_user, power) = tokio::join!(
+        let ((accounts, sessions, not_started), (app, native), last_user, power) = tokio::join!(
             classic,
             host::read(self, storage),
             classic::last_user(storage),
             self.machine_power.read()
         );
-        json!({"version":1,"generated_at":Utc::now(),"app":app,"power":power,"accounts":accounts,"sessions":sessions,"native":native,"last_user":last_user})
+        json!({"version":1,"generated_at":Utc::now(),"app":app,"power":power,"accounts":accounts,"sessions":sessions,
+            "project_drivers_not_started":not_started,"native":native,"last_user":last_user})
     }
 }
 

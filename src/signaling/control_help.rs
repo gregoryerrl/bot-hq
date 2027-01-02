@@ -138,9 +138,11 @@ time in UTC; a refused call is a plain error text and carries none."#),
     ("machine_state", r#"machine_state reads timestamped machine, account, session, native-task and last human activity metadata;
 unavailable sources carry a reason. machine_state {brief: true} is the short form, at most 4 KB: the running
 build and free disk; each account with its sign-in, the limits marked on it and the newest meters its
-participants' streams reported (at = when; over = that window has reset since); each open session in one
+participants' streams reported (at = when; over = that window has reset since); each listed open session in one
 line; native tasks counted by state; cannot_be_woken, the controllers bot-hq cannot give a turn by itself,
-each with why; and last_user, when and in which session the user last wrote. cut counts what did not fit."#),
+each with why; and last_user, when and in which session the user last wrote. Both forms count untouched
+project Drivers with no runtime, halt, Pause or open card in project_drivers_not_started and omit their
+rows. cut counts what did not fit."#),
     ("rules", r#"Every call records the authenticated source and target in the application audit. The grant is rechecked
 against the current role; human Pause and revocation stop new calls."#),
     ("sessions", r#"Available actions: sessions (paged inventory),"#),
@@ -485,9 +487,9 @@ mod tests {
     fn the_control_reference_preserves_its_published_text() {
         use sha2::{Digest, Sha256};
         let original = REFERENCE.iter().map(|(_, text)| text.replace('\n', " ")).collect::<Vec<_>>().join(" ");
-        // Original reference without the capability prefix, with the project
-        // Driver scope as the one intentional watch help change.
-        assert_eq!(format!("{:x}", Sha256::digest(original)), "69a2982c01a7a7137fa75d39679ea6be9a641f8f9a58d5922b6faad02a88c987");
+        // Original reference without the capability prefix, with intentional topic edits
+        // for project Driver watch scope and machine-state omission.
+        assert_eq!(format!("{:x}", Sha256::digest(original)), "c50d9a687dd1ab0c10ecf4a1a8d936a093771b0bca5a74cc7f5d57330cbaec1f");
     }
 
     #[test]

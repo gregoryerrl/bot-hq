@@ -19,7 +19,7 @@ impl SignalingBridge {
             let logins = accounts::logins(&self.machine_auth, &slots).await;
             anyhow::Ok(accounts::lines(storage, &slots, &logins, self.provider_meters().await).await)
         };
-        let ((sessions, not_listed), accounts, native, controllers, power) = tokio::try_join!(
+        let ((sessions, not_listed, not_started), accounts, native, controllers, power) = tokio::try_join!(
             async { anyhow::Ok(classic::sessions(self, storage, caller).await?.lines()) },
             accounts,
             async { anyhow::Ok(host::native_counts(self).await) },
@@ -28,6 +28,9 @@ impl SignalingBridge {
         )?;
         let mut unwakeable = Vec::new();
         for (session, slug) in controllers {
+            if not_started.contains(&session) {
+                continue;
+            }
             if let Some(why) = self.controller_cannot_be_woken(storage, &session, &slug).await {
                 unwakeable.push(json!({"session": label(&session), "agent": safe(&slug, 40), "why": why}));
             }
@@ -44,6 +47,7 @@ impl SignalingBridge {
         let mut reply = json!({
             "version": 1, "brief": true, "at": crate::core::provider_limits::instant(Utc::now()),
             "app": host::app_line(self), "power": power, "last_user": last_user, "cannot_be_woken": unwakeable, "accounts": accounts, "sessions": sessions, "native": native,
+            "project_drivers_not_started": not_started.len(),
         });
         if not_listed > 0 {
             reply["cut"] = json!({"sessions": not_listed});
@@ -95,6 +99,98 @@ mod tests {
     use super::*;
     use crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
     use crate::core::provider_limits::{MeterReading, ProviderAccount};
+
+    #[tokio::test]
+    async fn project_driver_machine_state_counts_untouched_drivers_without_displacing_workers() {
+        let r = rig().await;
+        let db = &r.storage;
+        db.close_session("d", true).await.unwrap();
+        let workers: Vec<_> = std::iter::once("t".to_string())
+            .chain((1..10).map(|index| format!("worker-{index}"))).collect();
+        for id in &workers {
+            if id != "t" {
+                db.create_session(id, "Worker", None).await.unwrap();
+            }
+            db.declare_session_halt(id, "hands", "Waiting").await.unwrap();
+        }
+        sqlx::query("UPDATE sessions SET created_at = '2026-01-01'").execute(db.pool()).await.unwrap();
+        let drivers: Vec<_> = (0..25).map(|index| format!("cold-{index:02}")).collect();
+        for id in &drivers {
+            db.upsert_project(id, id, None, None, None).await.unwrap();
+            db.create_session(id, "Cold Driver", None).await.unwrap();
+            db.ensure_session_roster(id, 1).await.unwrap();
+            db.link_project_driver(id, id).await.unwrap();
+        }
+
+        let brief_ids = |state: &Value| state["sessions"].as_array().unwrap().iter()
+            .map(|row| row["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let whole_ids = |state: &Value| state["sessions"]["value"]["items"].as_array().unwrap().iter()
+            .map(|row| row["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let read = || async {
+            (r.bridge.machine_state_brief(db, "c").await.unwrap(), r.bridge.machine_state(db, "c").await)
+        };
+        let (brief, whole) = read().await;
+        assert_eq!(brief["project_drivers_not_started"], 25);
+        assert_eq!(whole["project_drivers_not_started"], 25);
+        let brief_sessions = brief_ids(&brief);
+        let whole_sessions = whole_ids(&whole);
+        for ids in [&brief_sessions, &whole_sessions] {
+            assert_eq!(ids.len(), 11, "{ids:?}");
+            assert!(ids.iter().any(|id| id == "c"));
+            assert!(workers.iter().all(|id| ids.contains(id)), "{ids:?}");
+            assert!(drivers.iter().all(|id| !ids.contains(id)), "{ids:?}");
+        }
+        assert!(brief["cannot_be_woken"].as_array().unwrap().iter()
+            .all(|row| !drivers.iter().any(|id| row["session"].as_str() == Some(id.as_str()))));
+
+        let mut seen = Vec::new();
+        let mut before = Value::Null;
+        loop {
+            let reply = r.bridge.app_control("c", "hands", json!({"action":"sessions","before_id": before}), r.proof.as_ref())
+                .await.unwrap();
+            let page = &reply["result"];
+            for row in page["sessions"].as_array().unwrap() {
+                if row["driver_of"].as_str().is_some() {
+                    seen.push(row["id"].as_str().unwrap().to_string());
+                }
+            }
+            before = page["next_before_id"].clone();
+            if before.is_null() { break; }
+        }
+        seen.sort();
+        assert_eq!(seen, drivers, "machine-state omission changed the session inventory");
+
+        db.set_current_turn("cold-00", Some(1)).await;
+        db.set_current_turn("cold-00", None).await;
+        let (brief, whole) = read().await;
+        assert_eq!(brief["project_drivers_not_started"], 24);
+        assert_eq!(whole["project_drivers_not_started"], 24);
+        assert!(brief_ids(&brief).iter().any(|id| id == "cold-00"));
+        assert!(whole_ids(&whole).iter().any(|id| id == "cold-00"));
+
+        sqlx::query("UPDATE sessions SET halt_declared_at = '2026-01-02' WHERE id = 'cold-01'")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query(
+            "INSERT INTO session_pauses (session_id, paused_at, paused_by, state, state_at)
+             VALUES ('cold-02', '2026-01-02', 'user', 'at_rest', '2026-01-02')",
+        ).execute(db.pool()).await.unwrap();
+        db.insert_tray_entry("cold-03", "choose", "hands", crate::storage::QuestionKind::Choice,
+            "Proceed?", Some(&["yes".into(), "no".into()]), None, None).await.unwrap();
+        let saved = db.participants_for_session("cold-04").await.unwrap()[0].id;
+        db.set_participant_claude_id(saved, "saved-thread").await.unwrap();
+        db.post_to_channel("cold-05", "participant", Some("hands"), "text", "legacy turn output", None).await.unwrap();
+        let live = crate::core::ActivityTracker::new(
+            "cold-06", Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::clone(&r.bridge), vec!["hands".into()],
+        );
+        r.bridge.register_session_activity("cold-06".into(), Arc::downgrade(&live)).await;
+        let (brief, whole) = read().await;
+        assert_eq!(brief["project_drivers_not_started"], 18);
+        assert_eq!(whole["project_drivers_not_started"], 18);
+        for id in ["cold-01", "cold-02", "cold-03", "cold-04", "cold-05", "cold-06"] {
+            assert!(brief_ids(&brief).iter().any(|visible| visible == id), "{brief}");
+            assert!(whole_ids(&whole).iter().any(|visible| visible == id), "{whole}");
+        }
+    }
 
     #[tokio::test]
     async fn restart_requirement_is_in_the_brief_app_line_when_measurable() {

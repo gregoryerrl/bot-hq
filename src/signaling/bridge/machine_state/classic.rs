@@ -2,7 +2,7 @@ use super::{
     accounts::{Records, Slot},
     *,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(sqlx::FromRow)]
 struct SessionRow {
@@ -47,6 +47,7 @@ pub(super) struct Sessions {
     rows: Vec<Session>,
     at: Time,
     totals: [usize; 3],
+    pub(super) not_started: HashSet<String>,
 }
 
 pub(super) async fn sessions(
@@ -87,13 +88,28 @@ pub(super) async fn sessions(
             }
         }
     }
+    // Count untouched Driver records before they can spend the session
+    // limit or the brief byte budget. Both reads share the same snapshot.
+    let mut tx = db.pool().begin().await?;
+    let not_started: HashSet<String> = sqlx::query_scalar(
+        "SELECT s.id FROM project_drivers d JOIN sessions s ON s.id = d.session_id
+         WHERE d.ended_at IS NULL AND s.closed_at IS NULL AND s.archived = 0
+           AND s.id <> ?1 AND s.id NOT IN (SELECT value FROM json_each(?2))
+           AND s.has_worked = 0 AND s.halt_reason IS NULL AND s.halt_declared_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM session_participants p WHERE p.session_id = s.id AND p.claude_session_id IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id
+               AND m.participant_id IS NOT NULL AND m.kind IN ('text', 'tool_use', 'tool_result'))
+           AND NOT EXISTS (SELECT 1 FROM session_pauses p WHERE p.session_id = s.id)
+           AND NOT EXISTS (SELECT 1 FROM session_tray t WHERE t.session_id = s.id AND t.status IN ('pending','queued'))",
+    ).bind(caller).bind(&live_ids).fetch_all(&mut *tx).await?.into_iter().collect();
     let rows=sqlx::query_as::<_,SessionRow>(
         "WITH open AS (SELECT id,working_repo_path,created_at,halt_declared_by,substr(halt_reason,1,4097) AS halt_reason,halt_declared_at,halt_wake_at,
          CASE WHEN id=? THEN 0 WHEN id IN (SELECT value FROM json_each(?)) THEN 1 ELSE 2 END AS priority
-         FROM sessions WHERE closed_at IS NULL AND archived=0)
+         FROM sessions WHERE closed_at IS NULL AND archived=0 AND id NOT IN (SELECT value FROM json_each(?)))
          SELECT *,sum(priority=0) OVER () AS callers,sum(priority=1) OVER () AS running,sum(priority=2) OVER () AS dormant
          FROM open ORDER BY priority,created_at DESC,id LIMIT 32")
-        .bind(caller).bind(live_ids).fetch_all(db.pool()).await?;
+        .bind(caller).bind(live_ids).bind(json!(not_started).to_string()).fetch_all(&mut *tx).await?;
+    tx.commit().await?;
     let totals = rows.first().map_or([0; 3], |r| {
         [r.callers as usize, r.running as usize, r.dormant as usize]
     });
@@ -116,6 +132,7 @@ pub(super) async fn sessions(
         rows: sessions,
         at,
         totals,
+        not_started,
     })
 }
 
@@ -168,7 +185,7 @@ impl Sessions {
 
     /// Each session in one line for the brief read, and how many the read
     /// did not list. A session with no runtime says `dormant`.
-    pub(super) fn lines(self) -> (Vec<Value>, usize) {
+    pub(super) fn lines(self) -> (Vec<Value>, usize, HashSet<String>) {
         let total: usize = self.totals.iter().sum();
         let lines: Vec<Value> = self
             .rows
@@ -210,7 +227,7 @@ impl Sessions {
             })
             .collect();
         let missing = total.saturating_sub(lines.len());
-        (lines, missing)
+        (lines, missing, self.not_started)
     }
 
     pub(super) fn project(self, records: &Records) -> Sample {
