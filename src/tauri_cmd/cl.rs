@@ -595,14 +595,11 @@ pub async fn cl_register_project(
 #[tauri::command]
 #[specta::specta]
 pub async fn cl_unregister_project(
-    storage: tauri::State<'_, Arc<Storage>>,
     core: tauri::State<'_, Arc<CoreAppState>>,
     app: tauri::AppHandle,
     name: String,
 ) -> Result<(), AppError> {
-    let _guard = core.project_driver_gate.lock().await;
-    storage.unregister_project(&name).await?;
-    core.reconcile_project_drivers_locked().await;
+    core.unregister_project_and_driver(&name).await?;
     emit_project_and_cl_changed(&app, &name);
     Ok(())
 }
@@ -810,7 +807,7 @@ pub async fn cl_delete_project(
 
     let deleted = delete_project_after_guard(&storage, &bridge, &proj, delete_cl_dir, async {
         if let Some(driver) = &driver {
-            core.close_driver_for_project_removal(driver).await?;
+            core.close_driver_for_project_removal(driver, None).await?;
         }
         Ok(())
     }).await;

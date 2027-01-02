@@ -191,7 +191,14 @@ mod tests {
             let body = &file[at..];
             let end = body[1..].find("\n#[tauri::command]").map_or(body.len(), |n| n + 1);
             let body = &body[..end];
-            let start = body.find("core.ensure_session_started(&session_id)").unwrap_or_else(|| panic!("{name} waits for the roster"));
+            let body = if name == "send_user_response" {
+                let (command, helper) = body.split_once("pub(crate) async fn send_user_response_from_window").unwrap();
+                assert!(command.contains("send_user_response_from_window("));
+                helper
+            } else {
+                body
+            };
+            let start = body.find("core.ensure_session_started(").unwrap_or_else(|| panic!("{name} waits for the roster"));
             let sends = body.find(send).unwrap_or_else(|| panic!("{name} sends"));
             assert!(start < sends, "{name}: the roster is started before the send");
         }

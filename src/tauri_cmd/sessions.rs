@@ -1433,7 +1433,7 @@ pub async fn respawn_session(
     session_id: String,
 ) -> Result<(), AppError> {
     let _admission = core.bridge.restart_barrier.admit()?;
-    core.ensure_session_started(&session_id).await?;
+    core.ensure_session_started_for_view(&session_id).await?;
     Ok(())
 }
 

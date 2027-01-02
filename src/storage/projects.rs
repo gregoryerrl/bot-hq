@@ -94,11 +94,28 @@ impl Storage {
     /// folder reverts to "just a folder" in the tree but its descriptions
     /// stay so the user can re-register without losing context.
     pub async fn unregister_project(&self, name: &str) -> Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        Self::unregister_project_on(&mut conn, name).await
+    }
+
+    async fn unregister_project_on(conn: &mut sqlx::SqliteConnection, name: &str) -> Result<()> {
         sqlx::query("UPDATE projects SET cl_path = NULL, working_repo_path = NULL, unregistered = 1 WHERE name = ?")
             .bind(name)
-            .execute(&self.pool)
+            .execute(conn)
             .await
             .with_context(|| format!("unregistering project {name}"))?;
+        Ok(())
+    }
+
+    /// The runtime has already stopped. Publish the end of its designation
+    /// and, for an unregister, the registry change together.
+    pub(crate) async fn close_project_driver_after_stop(&self, id: &str, unregister: Option<&str>) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::close_session_on(&mut tx, id, true).await?;
+        if let Some(project) = unregister {
+            Self::unregister_project_on(&mut tx, project).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -164,6 +181,30 @@ impl Storage {
     pub(crate) async fn current_project_driver(&self, project: &str) -> Result<Option<String>> {
         Ok(sqlx::query_scalar("SELECT session_id FROM project_drivers WHERE project = ? AND ended_at IS NULL")
             .bind(project).fetch_optional(&self.pool).await?)
+    }
+
+    pub(crate) async fn has_unworked_project_driver(&self, session_id: &str) -> Result<bool> {
+        let worked: Option<bool> = sqlx::query_scalar(&format!(
+            "SELECT driver_worked FROM ({PROJECT_SELECT}) WHERE driver_session_id = ?"
+        )).bind(session_id).fetch_optional(&self.pool).await?;
+        Ok(worked == Some(false))
+    }
+
+    /// Reconcile the direct checkout before a runtime can use it. Isolated
+    /// sessions keep their worktree placement and base for eventual cleanup.
+    pub(crate) async fn sync_project_driver_repo(&self, session_id: &str) -> Result<bool> {
+        let change = sqlx::query(
+            "UPDATE sessions AS s SET working_repo_path = repo.path
+             FROM (
+                 SELECT CASE WHEN trim(p.working_repo_path, ' ' || char(9, 10, 11, 12, 13)) <> ''
+                             THEN p.working_repo_path END AS path
+                 FROM project_drivers d JOIN projects p ON p.name = d.project
+                 WHERE d.session_id = ?1 AND d.ended_at IS NULL AND p.unregistered = 0
+             ) repo
+             WHERE s.id = ?1 AND s.base_repo_path IS NULL AND s.closed_at IS NULL
+               AND s.archived = 0 AND s.working_repo_path IS NOT repo.path",
+        ).bind(session_id).execute(&self.pool).await?;
+        Ok(change.rows_affected() != 0)
     }
 
     /// Current Drivers and their historical associations share this lookup.

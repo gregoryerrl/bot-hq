@@ -31,7 +31,9 @@ impl AppState {
     async fn reconcile_project_driver(&self, project: &Project) -> Result<()> {
         if let Some(id) = self.storage.current_project_driver(&project.name).await? {
             if !project.registered {
-                self.close_driver_for_project_removal(&id).await?;
+                self.close_driver_for_project_removal(&id, None).await?;
+            } else {
+                self.sync_dormant_project_driver_repo(&id).await?;
             }
             return Ok(());
         }
@@ -60,6 +62,7 @@ impl AppState {
             }
             if self.storage.link_project_driver(&project.name, &id).await? {
                 self.notify_project_driver_changed();
+                self.sync_dormant_project_driver_repo(&id).await?;
                 return Ok(());
             }
         }
@@ -96,10 +99,38 @@ impl AppState {
         Ok(())
     }
 
+    pub(crate) async fn unregister_project_and_driver(&self, name: &str) -> Result<()> {
+        let _guard = self.project_driver_gate.lock().await;
+        if let Some(id) = self.storage.current_project_driver(name).await? {
+            self.close_driver_for_project_removal(&id, Some(name)).await?;
+        } else {
+            self.storage.unregister_project(name).await?;
+        }
+        self.reconcile_project_drivers_locked().await;
+        Ok(())
+    }
+
     pub(crate) fn notify_project_driver_changed(&self) {
         if let Some(app) = self.app_handle.get() {
             crate::tauri_cmd::cl::emit_project_driver_changed(app);
         }
+    }
+
+    async fn sync_dormant_project_driver_repo(&self, id: &str) -> Result<()> {
+        let lifecycle = self.lifecycle_lock(id);
+        let _guard = lifecycle.lock().await;
+        if !self.sessions.lock().await.contains_key(id) {
+            self.sync_project_driver_repo_for_start(id).await?;
+        }
+        Ok(())
+    }
+
+    /// The caller owns this session's lifecycle and no old handle is running.
+    pub(super) async fn sync_project_driver_repo_for_start(&self, id: &str) -> Result<()> {
+        if self.storage.sync_project_driver_repo(id).await? {
+            self.notify_project_driver_changed();
+        }
+        Ok(())
     }
 
     pub async fn respawn_project_drivers(&self) {
@@ -110,7 +141,7 @@ impl AppState {
                 return;
             }
         };
-        for id in projects.into_iter().filter(|row| row.driver_worked).filter_map(|row| row.driver_session_id) {
+        for id in projects.into_iter().filter(|row| row.registered && row.driver_worked).filter_map(|row| row.driver_session_id) {
             if self.stays_paused_at_boot(&id).await {
                 continue;
             }
@@ -129,7 +160,7 @@ mod tests {
 
     async fn fixture() -> (Arc<AppState>, tempfile::TempDir) {
         let temp = tempfile::tempdir().unwrap();
-        let storage = Storage::memory().await.unwrap();
+        let storage = Storage::memory().await.unwrap().with_handoff_dir(temp.path().join("handoffs"));
         let bridge = crate::signaling::SignalingBridge::new();
         bridge.set_storage(storage.clone()).await;
         let server = crate::signaling::start_signaling_server(bridge).await.unwrap();
@@ -317,5 +348,170 @@ mod tests {
         assert!(storage.staged_message("staged").await.unwrap().is_none());
         core.ensure_session_started("cold").await.unwrap();
         assert_eq!(started.lock().unwrap().last().map(|(id, quiet)| (id.as_str(), *quiet)), Some(("cold", false)));
+    }
+
+    #[tokio::test]
+    async fn project_driver_view_keeps_a_cold_driver_down_until_explicit_input() {
+        use crate::tauri_cmd::tray::{send_user_response_from_window, StagedPick};
+        let (core, _temp) = fixture().await;
+        let storage = &core.storage;
+        for id in ["typed", "answered", "ordinary"] {
+            storage.create_session(id, id, None).await.unwrap();
+            if id != "ordinary" {
+                register(storage, id, None).await;
+                storage.link_project_driver(id, id).await.unwrap();
+            }
+        }
+        storage.insert_tray_entry("answered", "pick", "hands", crate::storage::QuestionKind::Choice,
+            "Proceed?", Some(&["yes".into(), "no".into()]), None, None).await.unwrap();
+        let kicks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        core.set_session_starter(Arc::new({
+            let kicks = Arc::clone(&kicks);
+            let inputs = Arc::clone(&inputs);
+            let bridge = Arc::clone(&core.bridge);
+            move |id| {
+                let inputs = Arc::clone(&inputs);
+                let bridge = Arc::clone(&bridge);
+                kicks.lock().unwrap().push(id.clone());
+                Box::pin(async move {
+                    let (handle, input) = crate::core::session::stub_session_for_tests(&id, &bridge).await;
+                    inputs.lock().unwrap().push(input);
+                    Ok(handle)
+                })
+            }
+        }));
+        core.ensure_session_started_for_view("typed").await.unwrap();
+        core.ensure_session_started_for_view("answered").await.unwrap();
+        assert!(kicks.lock().unwrap().is_empty(), "mount spent a first start on a cold Driver");
+        send_user_response_from_window(&core, "typed", "first instruction", Vec::new()).await.unwrap();
+        send_user_response_from_window(&core, "answered", "", vec![StagedPick {
+            choice_id: "pick".into(), picked: "yes".into(),
+        }]).await.unwrap();
+        core.ensure_session_started_for_view("ordinary").await.unwrap();
+        assert_eq!(*kicks.lock().unwrap(), ["typed", "answered", "ordinary"]);
+        assert_eq!(storage.get_tray_entry("pick").await.unwrap().unwrap().status, "answered");
+        assert_eq!(storage.count_user_messages("typed").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn project_driver_syncs_direct_repo_without_moving_a_live_runtime_or_worktree() {
+        let (core, _temp) = fixture().await;
+        let storage = &core.storage;
+        register(storage, "alpha", Some("/fixtures/old")).await;
+        register(storage, "beta", Some("/fixtures/old")).await;
+        for (project, id) in [("alpha", "driver"), ("beta", "isolated")] {
+            storage.create_session(id, id, Some("/fixtures/old")).await.unwrap();
+            storage.link_project_driver(project, id).await.unwrap();
+        }
+        storage.set_session_base_repo("isolated", Some("/fixtures/base")).await.unwrap();
+        register(storage, "alpha", Some("/fixtures/next")).await;
+        core.reconcile_project_drivers().await;
+        let working = |id: &'static str| async move { storage.get_session(id).await.unwrap().unwrap().working_repo_path };
+        assert_eq!(working("driver").await.as_deref(), Some("/fixtures/next"));
+        assert_eq!(working("isolated").await.as_deref(), Some("/fixtures/old"));
+
+        let (handle, _input) = crate::core::session::stub_session_for_tests("driver", &core.bridge).await;
+        handle.activity.mark_busy_for_epoch("hands", 1);
+        core.sessions.lock().await.insert("driver".into(), handle);
+        register(storage, "alpha", Some("")).await;
+        core.reconcile_project_drivers().await;
+        assert_eq!(working("driver").await.as_deref(), Some("/fixtures/next"), "the live checkout moved");
+        let inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        core.set_session_starter(Arc::new({
+            let storage = storage.clone();
+            let bridge = Arc::clone(&core.bridge);
+            move |id| {
+                let storage = storage.clone();
+                let bridge = Arc::clone(&bridge);
+                let inputs = Arc::clone(&inputs);
+                Box::pin(async move {
+                    assert_eq!(storage.get_session(&id).await.unwrap().unwrap().working_repo_path, None);
+                    let (handle, input) = crate::core::session::stub_session_for_tests(&id, &bridge).await;
+                    inputs.lock().unwrap().push(input);
+                    Ok(handle)
+                })
+            }
+        }));
+        core.restart_session("driver").await.unwrap();
+        assert_eq!(working("driver").await, None);
+    }
+
+    #[tokio::test]
+    async fn project_driver_failed_registry_stop_leaves_the_original_link_visible() {
+        let (core, _temp) = fixture().await;
+        let storage = &core.storage;
+        controller(storage, "Driver").await;
+        register(storage, "alpha", Some("/fixtures/checkout")).await;
+        core.reconcile_project_drivers().await;
+        let id = storage.current_project_driver("alpha").await.unwrap().unwrap();
+        let (mut handle, _input) = crate::core::session::stub_session_for_tests(&id, &core.bridge).await;
+        let (kill, killed) = tokio::sync::oneshot::channel();
+        let (receipt, observer) = tokio::sync::watch::channel(None);
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel(1);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel(1);
+        let (_event_tx, event_rx) = tokio::sync::mpsc::channel(1);
+        handle.participants[0].handle = crate::agents::AgentHandle::from_parts(
+            "hands".into(), id.as_str(), event_rx, input_tx, control_tx, kill,
+        ).with_stop_observer(observer);
+        handle.activity.mark_busy_for_epoch("hands", 1);
+        core.sessions.lock().await.insert(id.clone(), handle);
+        let unregister = tokio::spawn({
+            let core = Arc::clone(&core);
+            async move { core.unregister_project_and_driver("alpha").await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), killed).await.unwrap().unwrap();
+        let project = storage.get_project("alpha").await.unwrap().unwrap();
+        assert!(project.registered, "unregister committed before the Driver's stop was confirmed");
+        assert_eq!(project.driver_session_id.as_deref(), Some(id.as_str()), "shutdown concealed a live Driver");
+        assert!(core.ensure_session_started(&id).await.unwrap_err().to_string().contains("is closing"));
+        receipt.send_replace(Some(Err("fixture could not confirm exit".into())));
+        assert!(unregister.await.unwrap().unwrap_err().to_string().contains("fixture could not confirm exit"));
+        let project = storage.get_project("alpha").await.unwrap().unwrap();
+        assert!(project.registered);
+        assert_eq!(project.working_repo_path.as_deref(), Some("/fixtures/checkout"));
+        assert_eq!(project.driver_session_id.as_deref(), Some(id.as_str()));
+        assert!(storage.session_halt(&id).await.unwrap().is_none());
+        assert_eq!(storage.turn_cuts(&id, "hands"), [crate::agents::turn_cut::TurnCut::SessionRestart]);
+
+        assert!(core.close_driver_for_project_removal(&id, None).await.is_err());
+        core.reconcile_project_drivers().await;
+        assert_eq!(storage.current_project_driver("alpha").await.unwrap().as_deref(), Some(id.as_str()));
+        assert_eq!(storage.list_active_sessions().await.unwrap().len(), 1);
+        receipt.send_replace(Some(Ok(())));
+        core.unregister_project_and_driver("alpha").await.unwrap();
+        assert!(!storage.get_project("alpha").await.unwrap().unwrap().registered);
+        assert!(storage.get_session(&id).await.unwrap().unwrap().closed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn project_driver_failed_registry_write_after_stop_leaves_it_startable() {
+        let (core, _temp) = fixture().await;
+        let storage = &core.storage;
+        controller(storage, "Driver").await;
+        register(storage, "alpha", None).await;
+        core.reconcile_project_drivers().await;
+        let id = storage.current_project_driver("alpha").await.unwrap().unwrap();
+        let (handle, _input) = crate::core::session::stub_session_for_tests(&id, &core.bridge).await;
+        core.sessions.lock().await.insert(id.clone(), handle);
+        sqlx::query(
+            "CREATE TRIGGER refuse_unregister BEFORE UPDATE OF unregistered ON projects
+             WHEN NEW.unregistered = 1 BEGIN SELECT RAISE(ABORT, 'registry fixture refusal'); END",
+        ).execute(storage.pool()).await.unwrap();
+        assert!(core.unregister_project_and_driver("alpha").await.is_err());
+        assert!(storage.get_project("alpha").await.unwrap().unwrap().registered);
+        assert_eq!(storage.current_project_driver("alpha").await.unwrap(), Some(id.clone()));
+        assert!(storage.get_session(&id).await.unwrap().unwrap().closed_at.is_none());
+        assert!(!core.sessions.lock().await.contains_key(&id));
+        let bridge = Arc::clone(&core.bridge);
+        core.set_session_starter(Arc::new(move |sid| {
+            let bridge = Arc::clone(&bridge);
+            Box::pin(async move {
+                let (handle, _input) = crate::core::session::stub_session_for_tests(&sid, &bridge).await;
+                Ok(handle)
+            })
+        }));
+        core.ensure_session_started(&id).await.expect("a failed registry write left the closing mark set");
+        assert!(core.sessions.lock().await.contains_key(&id));
     }
 }

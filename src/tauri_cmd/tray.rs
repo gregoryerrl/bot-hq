@@ -146,14 +146,20 @@ pub async fn send_user_response(
     text: String,
     picks: Vec<StagedPick>,
 ) -> Result<(), AppError> {
+    send_user_response_from_window(&core, &session_id, &text, picks).await
+}
+
+pub(crate) async fn send_user_response_from_window(
+    core: &CoreAppState, session_id: &str, text: &str, picks: Vec<StagedPick>,
+) -> Result<(), AppError> {
     let _admission = core.bridge.restart_barrier.admit()?;
     // Startup BEFORE any pick resolves (EYES U2): the picks record first and
     // the message posts last, so a send that failed on a dormant session
     // would already have applied its answers. Idempotent; refuses a closed row.
-    core.ensure_session_started(&session_id).await?;
+    core.ensure_session_started(session_id).await?;
     core.send_user_response(
-        &session_id,
-        &text,
+        session_id,
+        text,
         picks.into_iter().map(|p| (p.choice_id, p.picked)).collect(),
         // The user pressed Send — the immediate path, which preempts. The other
         // caller is `deliver_staged`, and it passes `Staged`.

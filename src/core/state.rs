@@ -455,6 +455,14 @@ fn halt_wake_due(halt: &crate::storage::HaltSnapshot) -> bool {
     at.is_some_and(|at| at <= chrono::Utc::now())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionStart { Explicit, View, QuietDriver }
+
+enum RegistryDriverClose<'a> {
+    Unregister(&'a str),
+    DeleteOrReconcile,
+}
+
 pub struct AppState {
     pub paths: Paths,
     pub storage: Storage,
@@ -797,11 +805,15 @@ impl AppState {
     /// Idempotent — safe to call repeatedly.
     /// Logs and returns Err if spawn fails, but does NOT poison the AppState.
     pub async fn ensure_session_started(&self, session_id: &str) -> Result<()> {
-        self.ensure_session_started_inner(session_id, None, false, None, None, false).await.map(drop)
+        self.ensure_session_started_inner(session_id, None, false, None, None, SessionStart::Explicit).await.map(drop)
+    }
+
+    pub(crate) async fn ensure_session_started_for_view(&self, session_id: &str) -> Result<()> {
+        self.ensure_session_started_inner(session_id, None, false, None, None, SessionStart::View).await.map(drop)
     }
 
     pub(crate) async fn ensure_project_driver_started_quietly(&self, session_id: &str) -> Result<()> {
-        self.ensure_session_started_inner(session_id, None, false, None, None, true).await.map(drop)
+        self.ensure_session_started_inner(session_id, None, false, None, None, SessionStart::QuietDriver).await.map(drop)
     }
 
     /// [`Self::ensure_session_started`] for a start the HOST decided on
@@ -810,7 +822,7 @@ impl AppState {
     /// what made the start owed — and may have changed while it queued (an
     /// unwatch, a revoked grant) — is read again before anything spawns.
     pub(crate) async fn ensure_session_started_rechecked(&self, session_id: &str, recheck: &(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)) -> Result<()> {
-        self.ensure_session_started_inner(session_id, None, false, None, Some(recheck), false).await.map(drop)
+        self.ensure_session_started_inner(session_id, None, false, None, Some(recheck), SessionStart::Explicit).await.map(drop)
     }
 
     async fn spawn_existing_for_start(&self, session_id: &str, start_paused: Option<String>, quiet_driver_start: bool) -> Result<SessionHandle> {
@@ -847,7 +859,7 @@ impl AppState {
 
     /// The receipt, when this call started the runtime.
     pub(crate) async fn ensure_session_started_controlled(&self, session_id: &str, claim: &crate::signaling::ControlClaim) -> Result<Option<crate::signaling::StartedRuntime>> {
-        self.ensure_session_started_inner(session_id, Some(claim), false, None, None, false).await
+        self.ensure_session_started_inner(session_id, Some(claim), false, None, None, SessionStart::Explicit).await
     }
 
     /// Whether the session runs: a runtime is in the map and has not died.
@@ -860,9 +872,10 @@ impl AppState {
     /// starts the session it is about to release (#199) — the release lowers
     /// it. It is the time that Pause was taken. A stale handle that was paused
     /// passes its Pause on the same way, when the release names no time.
-    async fn ensure_session_started_inner(&self, session_id: &str, claim: Option<&crate::signaling::ControlClaim>, allow_paused_restart: bool, start_paused: Option<String>, recheck: Option<&(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)>, quiet_driver_start: bool) -> Result<Option<crate::signaling::StartedRuntime>> {
+    async fn ensure_session_started_inner(&self, session_id: &str, claim: Option<&crate::signaling::ControlClaim>, allow_paused_restart: bool, start_paused: Option<String>, recheck: Option<&(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)>, start: SessionStart) -> Result<Option<crate::signaling::StartedRuntime>> {
         let _admission = self.bridge.restart_barrier.admit()?;
         if let Some(claim) = claim { self.bridge.authorize_control_effect(claim).await?; }
+        anyhow::ensure!(!self.is_closing(session_id), "session {session_id} is closing; retry once it has closed");
         // Fast path: already running AND healthy. A handle whose supervisor has
         // terminated (permanent API error / exhausted retry budget) lingers in
         // the map but is stale — fall through to evict + re-spawn so the
@@ -890,6 +903,10 @@ impl AppState {
         if let Some(claim) = claim { self.bridge.authorize_control_effect(claim).await?; }
         // So may a start the host decided on: what owed it is read again here.
         if let Some(recheck) = recheck { recheck().await?; }
+        let quiet_driver_start = start == SessionStart::QuietDriver;
+        if start == SessionStart::View && self.storage.has_unworked_project_driver(session_id).await? {
+            return Ok(None);
+        }
         // **A stored Pause holds a session that is not running** (#199): a
         // view, a tray answer or a boot pass leaves it down, and a start on
         // someone's behalf (a controller's, a condition's) is refused. Only a
@@ -965,6 +982,7 @@ impl AppState {
         // Read here rather than in the Tauri command so the auto-heal in
         // `broadcast_as` and `restart_session` inherit the refusal — a plugin
         // broadcast into a closed session must not revive it either.
+        self.sync_project_driver_repo_for_start(session_id).await?;
         let row = self.storage.get_session(session_id).await?
             .ok_or_else(|| anyhow::anyhow!("session {session_id} does not exist"))?;
         refuse_closed(session_id, row.closed_at.as_deref())?;
@@ -1945,8 +1963,9 @@ impl AppState {
         outcome
     }
 
-    pub(crate) async fn close_driver_for_project_removal(&self, id: &str) -> Result<()> {
-        self.teardown_session(id, Some(true), DeleteWord::None, None).await?;
+    pub(crate) async fn close_driver_for_project_removal(&self, id: &str, unregister: Option<&str>) -> Result<()> {
+        let registry_close = unregister.map_or(RegistryDriverClose::DeleteOrReconcile, RegistryDriverClose::Unregister);
+        self.teardown_session(id, None, DeleteWord::None, None, Some(registry_close)).await?;
         Ok(())
     }
 
@@ -1997,7 +2016,7 @@ impl AppState {
         // has to be a compile error, not a silently inert feature.
         match close_learnings::plan(decision, claimed, in_flight) {
             close_learnings::ClosePlan::TearDownNow => {
-                self.teardown_session(id, Some(archive), word, control).await
+                self.teardown_session(id, Some(archive), word, control, None).await
             }
             close_learnings::ClosePlan::JoinInFlight => {
                 if let Some((claim, audit)) = control {
@@ -2053,7 +2072,7 @@ impl AppState {
                     // `archive` is already applied — the row closed before the
                     // turn. Retain ownership through teardown: otherwise a
                     // reopen in the gap could be killed by this old close.
-                    if let Err(e) = this.teardown_session(&sid, None, word, None).await {
+                    if let Err(e) = this.teardown_session(&sid, None, word, None, None).await {
                         tracing::warn!(?e, session_id = %sid, "close epilogue: teardown failed");
                     }
                     // Release on both success and failure, without stranding
@@ -2294,7 +2313,7 @@ impl AppState {
     /// and `None` when [`Self::close_session`]'s D15 epilogue arm already
     /// closed it — the row is closed once, before the epilogue, so the UI never
     /// waits on a learnings turn.
-    async fn teardown_session(&self, id: &str, archive: Option<bool>, word: DeleteWord, control: Option<(&crate::signaling::ControlClaim, i64)>) -> Result<WorktreeFate> {
+    async fn teardown_session(&self, id: &str, archive: Option<bool>, word: DeleteWord, control: Option<(&crate::signaling::ControlClaim, i64)>, registry_close: Option<RegistryDriverClose<'_>>) -> Result<WorktreeFate> {
         let lifecycle = self.lifecycle_lock(id);
         let _lifecycle = lifecycle.lock().await;
         let mut retired_handle = None;
@@ -2356,8 +2375,14 @@ impl AppState {
             }
             if let Some(mut handle) = handle {
                 if let Some(run) = &handle.change_run { run.cancel(); }
-                for agent in handle.agents_mut() {
-                    agent.handle.kill();
+                if registry_close.is_some() {
+                    // The row stays open until exit is confirmed. Fence the
+                    // current epoch so the pump doesn't report a ghost halt.
+                    self.stop_roster_for_restart(&handle, TurnCut::SessionRestart);
+                } else {
+                    for agent in handle.agents_mut() {
+                        agent.handle.kill();
+                    }
                 }
                 retired_handle = Some(handle);
             }
@@ -2367,6 +2392,18 @@ impl AppState {
                 // Keep prompt/config files owned while shutdown is unproven.
                 // Do not remove the worktree under a possibly live process.
                 self.sessions.lock().await.insert(id.to_string(), handle);
+                self.mark_closing(id, false);
+                return Err(error);
+            }
+        }
+        if let Some(registry_close) = registry_close {
+            let project = match registry_close {
+                RegistryDriverClose::Unregister(name) => Some(name),
+                RegistryDriverClose::DeleteOrReconcile => None,
+            };
+            if let Err(error) = self.storage.close_project_driver_after_stop(id, project).await {
+                // No process remains, but the transaction did not close the
+                // row. A later explicit start may create a fresh runtime.
                 self.mark_closing(id, false);
                 return Err(error);
             }
@@ -2875,7 +2912,7 @@ impl AppState {
                     // Started paused when this release lifts a stored Pause:
                     // nothing deals before the latch is lowered below.
                     let since = release.deleted_row().map(|pause| pause.paused_at.clone());
-                    let started = self.ensure_session_started_inner(session_id, bound.as_ref().or(claim), true, since, None, false).await?;
+                    let started = self.ensure_session_started_inner(session_id, bound.as_ref().or(claim), true, since, None, SessionStart::Explicit).await?;
                     if let (Some(claim), Some(started)) = (claim, &started) {
                         bound = Some(bound.as_ref().unwrap_or(claim).with_started_target(started)?);
                     }
@@ -5511,14 +5548,14 @@ mod tests {
         assert!(held.to_string().contains("paused (stored)"), "{held}");
         // A release's start, with the row still there (one given up put it
         // back): it comes up, and paused.
-        let started = state.ensure_session_started_inner("s1", None, true, None, None, false).await.unwrap();
+        let started = state.ensure_session_started_inner("s1", None, true, None, None, SessionStart::Explicit).await.unwrap();
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         let activity = Arc::clone(&state.sessions.lock().await["s1"].activity);
         assert!(activity.is_paused(), "seeded from the stored Pause");
         // Its receipt names the runtime it inserted (#234); a second start
         // finds that runtime running and hands back none.
         assert!(Arc::ptr_eq(started.expect("a receipt").tracker(), &activity));
-        assert!(state.ensure_session_started_inner("s1", None, true, None, None, false).await.unwrap().is_none());
+        assert!(state.ensure_session_started_inner("s1", None, true, None, None, SessionStart::Explicit).await.unwrap().is_none());
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         activity.set_paused(false);
         inputs.lock().unwrap().clear();
@@ -6075,7 +6112,7 @@ mod tests {
 
         // ensure_session_started: read inside the re-check, under the sessions
         // lock taken beneath the spawn gate.
-        assert!(body_of("ensure_session_started").contains("self.ensure_session_started_inner(session_id, None, false, None, None, false)"), "the human entry must use the shared guarded body");
+        assert!(body_of("ensure_session_started").contains("self.ensure_session_started_inner(session_id, None, false, None, None, SessionStart::Explicit)"), "the human entry must use the shared guarded body");
         let es = body_of("ensure_session_started_inner");
         let gate = es
             .find("self.spawn_gate.lock().await")
