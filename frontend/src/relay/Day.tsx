@@ -58,6 +58,7 @@ export function Day() {
       <h2>While you were away</h2>
       <section aria-labelledby="rl-day-projects" data-rl-list>
         <h3 id="rl-day-projects">Projects</h3>
+        <p className="rl-note">Those whose Driver has worked, and those with an open card. Every project is on the Desk.</p>
         <Projects w={w} titleOf={titleOf} />
       </section>
       <section aria-labelledby="rl-day-foryou">

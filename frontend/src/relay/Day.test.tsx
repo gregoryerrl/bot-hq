@@ -568,6 +568,7 @@ describe("Day", () => {
     const alpha = within(main().getByRole("listitem", { name: "Project alpha" }));
     expect(alpha.getByText("No open cards in this project.")).toBeInTheDocument();
     expect(alpha.getByRole("link", { name: "Open its Log" })).toBeInTheDocument();
+    expect(main().getByText("Those whose Driver has worked, and those with an open card. Every project is on the Desk.")).toBeInTheDocument();
   });
 
   it("names the cards of sessions without a project, each opening where it can be answered", async () => {

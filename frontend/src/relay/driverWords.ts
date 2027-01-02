@@ -28,7 +28,7 @@ function howLong(ms: number): string {
 }
 
 export function driverState(
-  { driverId, driver, worked, at }: Pick<Place, "driverId" | "driver" | "worked" | "at">,
+  { driverId, driver, worked }: Pick<Place, "driverId" | "driver" | "worked">,
   {
     run,
     stuck,
@@ -65,5 +65,6 @@ export function driverState(
   if (wakes) return plain(`${halt?.at_rest ? "At rest" : "Halted"}, ${wakes}`);
   if (driver.haltWords) return plain(driver.haltWords.charAt(0).toUpperCase() + driver.haltWords.slice(1));
   if (!whole || run === undefined) return plain("Not fully read");
-  return plain(!worked && at.counts.yours === 0 ? "Ready" : "At rest");
+  // What waits in its project is said by what counts it, not of the Driver.
+  return plain(worked ? "At rest" : "Ready");
 }

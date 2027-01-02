@@ -54,6 +54,13 @@ describe("the Desk", () => {
     }
   });
 
+  it("says Ready of a Driver that never worked, beside what waits in its project", async () => {
+    be.projects = [project("alpha", "s-drv", { driver_worked: false }), project("beta", "s-b")];
+    await desk();
+    expect(screen.getByRole("article", { name: "alpha" })).toHaveTextContent(/^alphaReady2 cards$/);
+    expect(screen.getByRole("article", { name: "beta" })).toHaveTextContent(/^betaAt rest$/);
+  });
+
   it("groups by the highest need, each card with the way to what it counts", async () => {
     be.projects = [project("alpha", "s-drv"), project("beta", null), project("delta", null), project("epsilon", null)];
     be.created = ["delta", "epsilon"].map((p) => session(`s-${p}`, `${p} work`, "working"));

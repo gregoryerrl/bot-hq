@@ -10,23 +10,21 @@ const HALT = {
   session_id: "d", declared_by: "driver", reason: "waiting", declared_at: "2027-01-02T11:00:00Z", wake_at: null, at_rest: false, driver: null,
 } as OpenSessionHalt;
 type Reads = Parameters<typeof driverState>[1];
-const says = (driver: Partial<Station> | null, reads: Partial<Reads> = {}, { yours = 0, worked = true, id = "d" as string | null } = {}) =>
+const says = (driver: Partial<Station> | null, reads: Partial<Reads> = {}, { worked = true, id = "d" as string | null } = {}) =>
   driverState(
     {
       driverId: id,
       driver: driver && ({ state: "open", halt: null, haltWords: null, ...driver } as Station),
       worked,
-      at: { counts: { yours, watching: 0, parked: 0 } } as Station,
     },
     { run: RUN, stuck: undefined, working: false, whole: true, now: NOW, ...reads },
   );
 const stuck = (kind: StuckDriverView["kind"]) => ({ session_id: "d", kind, why: "" });
 
 describe("how a project's Driver stands", () => {
-  it("says Ready only of an untouched, healthy Driver with nothing waiting, and only from whole reads", () => {
+  it("says Ready only of a healthy Driver that never worked, and only from whole reads", () => {
     expect(says({}, {}, { worked: false })).toEqual({ words: "Ready", tone: "plain" });
     expect(says({}).words).toBe("At rest");
-    expect(says({}, {}, { worked: false, yours: 1 }).words).toBe("At rest");
     expect(says({}, { whole: false }, { worked: false }).words).toBe("Not fully read");
     expect(says({}, { run: undefined }, { worked: false }).words).toBe("Not fully read");
   });
