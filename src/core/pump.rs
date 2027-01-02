@@ -1520,7 +1520,7 @@ pub async fn pump_agent(
         run_pump(cfg, event_rx, storage, ipav_state, None).await;
         return;
     };
-    let (progress, observed) = tokio::sync::watch::channel(None);
+    let (progress, observed) = tokio::sync::watch::channel(PumpProgress::default());
     // Both futures run on this task. No detached observer can outlive the
     // pump or hold the session's deferral after its incarnation retires.
     tokio::select! {
@@ -1531,17 +1531,34 @@ pub async fn pump_agent(
 
 const SLOW_EVENT: Duration = Duration::from_millis(200);
 
+#[derive(Clone, Copy, Default)]
+struct PumpProgress {
+    started_at: Option<tokio::time::Instant>,
+    slow_since_drain: bool,
+}
+
+impl PumpProgress {
+    fn start(&mut self, now: tokio::time::Instant) {
+        // The pump can start another queued event before the observer is
+        // polled. Carry the completed event's elapsed time across that start.
+        self.slow_since_drain |= self.started_at.is_some_and(|at| now - at >= SLOW_EVENT);
+        self.started_at = Some(now);
+    }
+}
+
 async fn protect_pump_backlog(
     work: Arc<crate::core::AtomicWork>,
-    mut progress: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+    mut progress: tokio::sync::watch::Receiver<PumpProgress>,
 ) {
     let mut backlog = None;
     loop {
-        let started_at = *progress.borrow_and_update();
-        if started_at.is_none() {
+        let current = *progress.borrow_and_update();
+        if current.started_at.is_none() {
             backlog = None;
+        } else if current.slow_since_drain && backlog.is_none() {
+            backlog = Some(work.hold());
         }
-        match (started_at, &backlog) {
+        match (current.started_at, &backlog) {
             (Some(at), None) => {
                 // Prefer a reported completion or a different event over an
                 // obsolete timer if both become ready together.
@@ -1567,7 +1584,7 @@ async fn run_pump(
     mut event_rx: mpsc::Receiver<AgentEvent>,
     storage: Storage,
     ipav_state: Arc<Mutex<IpavState>>,
-    progress: Option<&tokio::sync::watch::Sender<Option<tokio::time::Instant>>>,
+    progress: Option<&tokio::sync::watch::Sender<PumpProgress>>,
 ) {
     // A replacement inherits the session/slug, never the retired process's
     // cached health. Publish startup once, without relying on a model event
@@ -1738,8 +1755,8 @@ async fn run_pump(
         if let Some(progress) = progress {
             // The previous event has been processed, including its write
             // receipt. Seeing an empty queue here retires the backlog hold.
-            if event_rx.is_empty() && progress.borrow().is_some() {
-                progress.send_replace(None);
+            if event_rx.is_empty() && progress.borrow().started_at.is_some() {
+                progress.send_replace(PumpProgress::default());
             }
         }
         // A retirement wakes the pump on its own: a quiet stream may send no
@@ -1750,7 +1767,7 @@ async fn run_pump(
             () = cfg.recovered_epoch.retired() => None,
         };
         if let Some(progress) = progress {
-            progress.send_replace(Some(tokio::time::Instant::now()));
+            progress.send_modify(|state| state.start(tokio::time::Instant::now()));
         }
         let Some(_incarnation_lease) = cfg.incarnation.enter().await else { return };
 
@@ -3940,6 +3957,44 @@ mod tests {
         for spoke in [true, false] {
             assert_eq!(newer_page_behind_an_interrupted_turn(spoke, true).await, [1, 2],
                 "the first turn spoke before the interrupt: {spoke}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_event_keeps_backlog_protection_across_queued_starts() {
+        use std::future::{poll_fn, Future};
+        use std::pin::Pin;
+        use std::task::Poll;
+        use tokio::time::{advance, Instant};
+
+        async fn poll_once(mut monitor: Pin<&mut impl Future<Output = ()>>) {
+            poll_fn(|cx| {
+                assert!(monitor.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }).await;
+        }
+
+        for timer_armed in [true, false] {
+            let work = Arc::new(crate::core::AtomicWork::default());
+            let (progress, observed) = tokio::sync::watch::channel(PumpProgress::default());
+            let monitor = protect_pump_backlog(work.clone(), observed);
+            tokio::pin!(monitor);
+
+            progress.send_modify(|state| state.start(Instant::now()));
+            if timer_armed {
+                poll_once(monitor.as_mut()).await;
+            }
+            assert!(!work.pending());
+
+            advance(SLOW_EVENT).await;
+            progress.send_modify(|state| state.start(Instant::now()));
+            progress.send_modify(|state| state.start(Instant::now()));
+            poll_once(monitor.as_mut()).await;
+            assert!(work.pending(), "the slow event still protects queued events");
+
+            progress.send_replace(PumpProgress::default());
+            poll_once(monitor.as_mut()).await;
+            assert!(!work.pending(), "observing an empty queue releases the hold");
         }
     }
 
