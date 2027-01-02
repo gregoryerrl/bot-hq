@@ -116,7 +116,7 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
           {mine.length === 0 && (
             <p className="rl-empty">{isWhole(w) ? "No open FOR YOU documents." : w.reading ? "Reading the documents…" : "Not fully read."}</p>
           )}
-          <DocRows key={arrival.current} list={keptTo(only)} keep={`${over} read in place`} items={mine} done={false} undo opened={asked} above={[above, taken, w.docs.isError].join(" ")} />
+          <DocRows key={arrival.current} place={list} list={keptTo(only)} keep={`${over} read in place`} items={mine} done={false} undo opened={asked} above={[above, taken, w.docs.isError].join(" ")} />
           {project === null ? (
             <p className="rl-note">A document that is not for you stands on its session&apos;s page: no list holds those of sessions without a project.</p>
           ) : (

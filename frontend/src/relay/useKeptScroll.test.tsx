@@ -48,12 +48,13 @@ describe("a list's kept place", () => {
     expect(list().scrollTop).toBe(0);
   });
 
-  it("leaves the user's own scroll alone while the list still fills", () => {
+  // By the wheel, by a key, and by what a click on it opens.
+  it.each(["wheel", "keyDown", "click"] as const)("leaves the user's own place alone while the list still fills: %s", (by) => {
     const first = render(<List name="a" long={900} />);
     scrollTo(700);
     first.unmount();
     const again = render(<List name="a" long={100} />);
-    fireEvent.wheel(list());
+    fireEvent[by](list());
     scrollTo(40);
     again.rerender(<List name="a" long={900} />);
     expect(list().scrollTop).toBe(40);

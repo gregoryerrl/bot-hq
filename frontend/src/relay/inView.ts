@@ -1,4 +1,8 @@
 import { useLayoutEffect, useRef, type RefObject } from "react";
+import { grewAbove } from "./useKeptScroll";
+
+/** What scrolls: a page, or a list in it. */
+const PANE = ".rl-rscroll, .rl-scroll";
 
 /**
  * The one open row under `list`: when it opens (`id`) it is shown from its own
@@ -30,10 +34,38 @@ export function useRowStays(list: RefObject<HTMLElement>, id: string | null) {
   });
 }
 
+/**
+ * A row's `text` that is read while it stands open. Either the row or the list
+ * it is in has the scroll place, never both. `opened` in this visit: the row is
+ * brought to the top, and again once its text stands there, as under a last row
+ * there was nothing yet to scroll to. Otherwise it stood open when the user came
+ * back: the place is the one the list was left at (`grewAbove`).
+ */
+export function useTextPlace(text: RefObject<HTMLElement>, opened: boolean, reading: boolean) {
+  const height = useRef(0);
+  useLayoutEffect(() => {
+    const pane = opened ? null : text.current?.closest<HTMLElement>(PANE);
+    if (!pane) return;
+    pane.style.overflowAnchor = "none"; // As above: moved once, in every browser.
+    return () => {
+      pane.style.overflowAnchor = "";
+    };
+  }, [text, opened]);
+  useLayoutEffect(() => {
+    const pane = text.current?.closest(PANE);
+    if (!text.current || !pane) return;
+    const box = text.current.getBoundingClientRect();
+    const before = height.current;
+    height.current = box.height;
+    if (opened) rowToTop(text.current.closest("li")?.previousElementSibling);
+    else if (before) grewAbove(pane, box.top - pane.getBoundingClientRect().top + pane.scrollTop + before, box.height - before);
+  }, [reading]);
+}
+
 /** Scrolls its pane so that a row that has just opened stands at the top, its
  *  name over what opened under it. */
 export function rowToTop(row: Element | null | undefined) {
-  const pane = row?.closest(".rl-rscroll, .rl-scroll");
+  const pane = row?.closest(PANE);
   if (row && pane) pane.scrollTop += row.getBoundingClientRect().top - pane.getBoundingClientRect().top;
 }
 

@@ -29,7 +29,7 @@ sessions and older versions, and a document is read when you open it.
 conversation opens at the newest row and scrolls. A reviewer's notes open at
 themselves, above the document they are about. The way back from a document, a
 session or a task finds the list as you left it, with its filter and what you
-had opened. For you says how many documents match among those read so far. A
+had opened. A document for you that could not be read offers Try again. For you says how many documents match among those read so far. A
 Driver that has never worked reads Ready whatever waits in its project, Day says
 which projects it lists, and the whole head of a Desk card opens its project.
 An old link to a Driver's session that names no readable place in the record now

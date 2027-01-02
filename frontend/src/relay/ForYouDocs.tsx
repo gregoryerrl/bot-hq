@@ -6,7 +6,7 @@ import { errorMessage } from "../hooks/useInvoke";
 import type { ActionItemBodyView, ActionItemView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { docPreview } from "../lib/plainLine";
-import { rowToTop } from "./inView";
+import { useTextPlace } from "./inView";
 import { once } from "./once";
 import { NEWEST_CHARS, RelayMarkdown } from "./RelayMarkdown";
 import { relayDocPath } from "./shellSetting";
@@ -26,6 +26,7 @@ type Open = { id: number; doc?: ActionItemBodyView };
  * the user picked to come here. `above`: what stands above the rows and moves
  * them when it changes. `list`: what a project's list they stand in is kept to.
  * `keep`: the name under which the open one is found again, text and all.
+ * `place`: the list whose kept place they are found at.
  */
 export function DocRows({
   items,
@@ -35,6 +36,7 @@ export function DocRows({
   above = "",
   list,
   keep,
+  place,
 }: {
   items: ActionItemView[];
   done: boolean;
@@ -43,12 +45,20 @@ export function DocRows({
   above?: string;
   list?: Record<string, string>;
   keep?: string;
+  place?: string;
 }) {
   const client = useQueryClient();
   const [open, setOpen] = useKept<Open | null>(keep, null, opened === null ? null : { id: opened });
   const openId = open?.id ?? null;
+  // Opened in this visit, by an address or by hand, a row is brought to the top.
+  // One that stands open as it was left is not, nor in the other list.
+  const visit = useRef({ place, opened: opened !== null });
+  if (visit.current.place !== place) visit.current = { place, opened: false };
   // Opened without its text, a row reads it anew.
-  const toggle = (id: number) => setOpen(id === openId ? null : { id });
+  const toggle = (id: number) => {
+    visit.current.opened = true;
+    setOpen(id === openId ? null : { id });
+  };
   const hold = (id: number, doc?: ActionItemBodyView) => {
     if (open?.id === id && open.doc !== doc) setOpen({ id, doc });
   };
@@ -130,7 +140,7 @@ export function DocRows({
             </li>
             {d.id === openId && (
               <li>
-                <DocText item={d} done={done} list={list} kept={open?.doc} onShown={setShown} onRead={hold} />
+                <DocText item={d} done={done} list={list} kept={open?.doc} opened={visit.current.opened} onShown={setShown} onRead={hold} />
               </li>
             )}
           </Fragment>
@@ -148,6 +158,7 @@ function DocText({
   done,
   list,
   kept,
+  opened,
   onShown,
   onRead,
 }: {
@@ -157,6 +168,8 @@ function DocText({
   /** Its text as it was read before another page was open. On the way back it
    *  is there at once, and the place the page was left at is found over it. */
   kept?: ActionItemBodyView;
+  /** In this visit, by an address or by hand. */
+  opened: boolean;
   onShown: (what: string) => void;
   /** The text that stands here; none while there is none. */
   onRead: (id: number, doc?: ActionItemBodyView) => void;
@@ -172,9 +185,7 @@ function DocText({
   });
   const doc = read.data;
   const text = useRef<HTMLElement>(null);
-  // Again once its text stands there: under a last row there was nothing yet
-  // to scroll to.
-  useLayoutEffect(() => rowToTop(text.current?.closest("li")?.previousElementSibling), [read.isPending]);
+  useTextPlace(text, opened, read.isPending);
   // What it shows moves the rows under it: told each time that changes.
   const rewritten = !!doc && item.updated_at > doc.updated_at;
   useLayoutEffect(() => onShown(`${read.status} ${read.dataUpdatedAt} ${rewritten}`), [onShown, read.status, read.dataUpdatedAt, rewritten]);
@@ -184,7 +195,10 @@ function DocText({
       {read.isPending && <p className="rl-empty">Reading the document…</p>}
       {read.isError && (
         <p className="rl-alert" role="alert">
-          Could not read the document: {errorMessage(read.error)}
+          Could not read the document: {errorMessage(read.error)}{" "}
+          <button type="button" className="rl-soft" disabled={read.isFetching} onClick={() => void read.refetch()}>
+            Try again
+          </button>
         </p>
       )}
       {doc === null && <p className="rl-empty">It is not a document for you any more.</p>}

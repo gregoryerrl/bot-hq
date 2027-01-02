@@ -654,6 +654,132 @@ describe("the way back to a list", () => {
     }
   });
 
+  it.each([
+    ["had not ended", "what stands under it", 1234],
+    ["had not ended", "what stands over it", 100],
+    ["had failed", "what stands under it", 1234],
+    ["had failed", "what stands over it", 100],
+  ])("is where the user was also at a row whose read %s, with %s in view", async (read, _, left) => {
+    // The row stands 500 px down the list, and its text, once read, is 5000 px long.
+    const LONG = 5000, SHORT = 40;
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const text = this.classList.contains("rl-doc");
+      const top = text || this.tagName === "LI" ? (text ? 530 : 500) - (this.closest(".rl-rscroll")?.scrollTop ?? 0) : 0;
+      const height = !text ? 0 : this.textContent!.includes("the whole of draft") ? LONG : SHORT;
+      return { top, left: 0, width: 0, bottom: top + height, height } as DOMRect;
+    });
+    try {
+      let failing = read === "had failed", come = () => {};
+      const comes = new Promise<void>((done) => (come = done));
+      be.forYou = [forYouDoc(9, "s-1", "draft")];
+      const others = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation(async (cmd, args) => {
+        if (cmd === "read_action_item" && failing) throw new Error("no answer");
+        if (cmd === "read_action_item") await comes;
+        return others(cmd, args);
+      });
+      // A read is tried a second time by itself.
+      const failed = () => view().findByText(/^Could not read the document/, {}, { timeout: 4000 });
+      const router = renderRelay("/relay/projects/alpha/documents");
+      const pane = () => document.querySelector<HTMLElement>(".rl-tuned .rl-rscroll")!;
+      fireEvent.click(await view().findByRole("button", { name: /^draft/ }));
+      expect(pane().scrollTop).toBe(500);
+      if (failing) await failed();
+      pane().scrollTop = left;
+      fireEvent.scroll(pane());
+      await act(() => router.navigate("/relay/projects/alpha/queue"));
+      await act(() => router.navigate("/relay/projects/alpha/documents"));
+      await view().findByText("Reading the document…");
+      expect(pane().scrollTop).toBe(left);
+      if (failing) {
+        await failed();
+        failing = false;
+        fireEvent.click(await view().findByRole("button", { name: "Try again" }));
+        await view().findByText("Reading the document…");
+        expect(pane().scrollTop).toBe(left);
+      }
+      await act(async () => come());
+      await view().findByText("the whole of draft");
+      // What is seen stays where it is: a text that comes in over it takes the place along.
+      expect(pane().scrollTop).toBe(left > 500 ? left + LONG - SHORT : left);
+    } finally {
+      box.mockRestore();
+    }
+  });
+
+  it("is the end of the list again, where its text takes the place of a longer line that it could not be read", async () => {
+    // As a browser does: no further than what stands in the pane is long.
+    const text = () => document.querySelector(".rl-foryou .rl-doc")?.textContent ?? "";
+    const height = () => (text().includes("the whole of draft") ? 5000 : text().includes("Could not read") ? 60 : 40);
+    const tops = new WeakMap<Element, number>();
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const doc = this.classList.contains("rl-doc");
+      const top = doc ? 530 - (this.closest(".rl-rscroll")?.scrollTop ?? 0) : 0;
+      return { top, left: 0, width: 0, bottom: top + (doc ? height() : 0), height: doc ? height() : 0 } as DOMRect;
+    });
+    const from = vi.spyOn(Element.prototype, "scrollTop", "get").mockImplementation(function (this: Element) {
+      return tops.get(this) ?? 0;
+    });
+    const to = vi.spyOn(Element.prototype, "scrollTop", "set").mockImplementation(function (this: Element, top: number) {
+      tops.set(this, Math.min(top, 2000 + height()));
+    });
+    try {
+      let failing = true;
+      be.forYou = [forYouDoc(9, "s-1", "draft")];
+      const others = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation(async (cmd, args) => {
+        if (cmd === "read_action_item" && failing) throw new Error("no answer");
+        return others(cmd, args);
+      });
+      const router = renderRelay("/relay/projects/alpha/documents");
+      const pane = () => document.querySelector<HTMLElement>(".rl-tuned .rl-rscroll")!;
+      const goAndReturn = async () => {
+        await act(() => router.navigate("/relay/projects/alpha/queue"));
+        await act(() => router.navigate("/relay/projects/alpha/documents"));
+        await view().findByText("the whole of draft");
+        // Whatever draws the page again leaves it there.
+        await act(async () => fire("project:changed", {}));
+        expect(pane().scrollTop).toBe(7000);
+      };
+      fireEvent.click(await view().findByRole("button", { name: /^draft/ }));
+      await view().findByText(/^Could not read the document/, {}, { timeout: 4000 });
+      pane().scrollTop = 9999;
+      fireEvent.scroll(pane());
+      expect(pane().scrollTop).toBe(2060);
+      failing = false;
+      await goAndReturn();
+      await goAndReturn();
+    } finally {
+      for (const spy of [box, from, to]) spy.mockRestore();
+    }
+  });
+
+  it("is the other list's own after the filter was switched, whenever a text arrives", async () => {
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return { top: this.tagName === "LI" ? 500 - (this.closest(".rl-rscroll")?.scrollTop ?? 0) : 0, left: 0, width: 0, bottom: 0, height: 0 } as DOMRect;
+    });
+    try {
+      let come = () => {};
+      be.docRead = new Promise((done) => (come = done));
+      be.forYou = [forYouDoc(9, "s-1", "draft")];
+      renderRelay("/relay/projects/alpha/documents?show=foryou");
+      const pane = () => document.querySelector<HTMLElement>(".rl-tuned .rl-rscroll")!;
+      await view().findByRole("button", { name: /^draft/ });
+      pane().scrollTop = 120;
+      fireEvent.scroll(pane());
+      fireEvent.click(view().getByRole("button", { name: /^All/ }));
+      fireEvent.click(view().getByRole("button", { name: /^draft/ }));
+      expect(pane().scrollTop).toBe(500);
+      fireEvent.click(view().getByRole("button", { name: "For you" }));
+      expect(pane().scrollTop).toBe(120);
+      await act(async () => come());
+      await view().findByText("the whole of draft");
+      expect(pane().scrollTop).toBe(120);
+    } finally {
+      box.mockRestore();
+    }
+  });
+
   it("still has the older documents that were read, however long one of them was read", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {

@@ -4,6 +4,12 @@ import { useLayoutEffect, useRef, useState } from "react";
 const kept = new Map<string, number>();
 /** What of each list was open, or was read further, by its name, as long. */
 const stood = new Map<string, unknown>();
+/** Which list each pane shows, and the place it still owes it. */
+interface Pane {
+  name: string;
+  owed: number | null;
+}
+const panes = new WeakMap<Element, Pane>();
 /** For a test's start. */
 export function forgetLists() {
   kept.clear();
@@ -29,36 +35,55 @@ export function useKept<T>(name: string | undefined, first: T, asked: T | null =
 
 /**
  * Opens a list again where it was left. It can still be filling: the place is
- * owed until the list is long enough, or the user scrolls by hand. `asked`:
- * what of it an address asks for. That is brought to the top where it stands,
- * and where the list was left counts no more.
+ * owed until the list is long enough, or the user scrolls or opens something by
+ * hand. `asked`: what of it an address asks for. That is brought to the top
+ * where it stands, and where the list was left counts no more.
  */
 export function useKeptScroll(name: string, asked: number | null = null) {
   const ref = useRef<HTMLDivElement>(null);
-  const owed = useRef<number | null>(null);
+  const pane = useRef<Pane>({ name, owed: null }).current;
   useLayoutEffect(() => {
-    owed.current = kept.get(name) ?? 0;
-  }, [name]);
+    pane.name = name;
+    pane.owed = kept.get(name) ?? 0;
+  }, [pane, name]);
   useLayoutEffect(() => {
     if (asked === null) return;
     kept.delete(name);
-    owed.current = null;
-  }, [name, asked]);
+    pane.owed = null;
+  }, [pane, name, asked]);
   useLayoutEffect(() => {
     const el = ref.current;
-    if (!el || owed.current === null) return;
-    el.scrollTop = owed.current;
-    if (Math.abs(el.scrollTop - owed.current) <= 1) owed.current = null;
+    if (!el) return;
+    panes.set(el, pane);
+    if (pane.owed === null) return;
+    el.scrollTop = pane.owed;
+    if (Math.abs(el.scrollTop - pane.owed) <= 1) pane.owed = null;
   });
   const letGo = () => {
-    owed.current = null;
+    pane.owed = null;
   };
   return {
     ref,
     onScroll: () => {
-      if (ref.current && owed.current === null) kept.set(name, ref.current.scrollTop);
+      if (ref.current && pane.owed === null) kept.set(name, ref.current.scrollTop);
     },
     onWheel: letGo,
     onPointerDown: letGo,
+    onKeyDown: letGo,
+    onClick: letGo,
   };
+}
+
+/** What ended at `end` in the list that `el` shows has grown by `by`. Where that
+ *  is above the place of the list, also one that is still owed, the place moves
+ *  along, and the same lines are seen. */
+export function grewAbove(el: Element, end: number, by: number) {
+  const pane = panes.get(el);
+  const place = pane?.owed ?? el.scrollTop;
+  if (end > place) return;
+  if (pane) {
+    kept.set(pane.name, place + by);
+    if (pane.owed !== null) pane.owed = place + by;
+  }
+  el.scrollTop = place + by;
 }
