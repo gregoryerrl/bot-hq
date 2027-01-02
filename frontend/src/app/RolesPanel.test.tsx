@@ -122,6 +122,9 @@ type RejectionHub = {
 };
 
 const prose = () => screen.getByRole("textbox", { name: /role instruction/i });
+/** The first role stands open. The list is drawn before it, and a busy machine
+ *  can find its rows while nothing is open yet. */
+const opened = () => screen.findByRole("textbox", { name: /role instruction/i });
 const nameField = () => screen.getByRole("textbox", { name: /display name/i });
 const modeSelect = () =>
   screen.getByRole("combobox", { name: /participation mode/i });
@@ -144,7 +147,7 @@ describe("RolesPanel", () => {
     // false is `no_role_is_flagged_builtin_after_0048` on the Rust side.
     expect(screen.queryByText("built-in")).toBeNull();
     // ...and the first is open in the detail pane, prose and all.
-    expect(prose()).toHaveValue("You are the hands.");
+    expect(await opened()).toHaveValue("You are the hands.");
     expect(mockInvoke).toHaveBeenCalledWith("list_roles", {
       includeArchived: false,
     });
@@ -153,7 +156,7 @@ describe("RolesPanel", () => {
   it("re-lists with archived rows when the toggle is ticked", async () => {
     mockBackend();
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     fireEvent.click(screen.getByRole("checkbox", { name: /show archived/i }));
 
@@ -167,7 +170,7 @@ describe("RolesPanel", () => {
   it("creates a role from the draft the form built", async () => {
     mockBackend();
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     fireEvent.click(screen.getByRole("button", { name: /\+ new role/i }));
     fireEvent.change(nameField(), { target: { value: "Code Reviewer" } });
@@ -198,7 +201,7 @@ describe("RolesPanel", () => {
   it("saves an edited instruction through update_role, keeping the slug", async () => {
     mockBackend();
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     fireEvent.change(prose(), { target: { value: "You are the HANDS, rewritten." } });
     fireEvent.click(screen.getByRole("button", { name: /save role/i }));
@@ -229,7 +232,7 @@ describe("RolesPanel", () => {
       return undefined;
     });
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     fireEvent.change(prose(), { target: { value: "edited" } });
     fireEvent.click(screen.getByRole("button", { name: /save role/i }));
@@ -245,7 +248,7 @@ describe("RolesPanel", () => {
   it("asks before archiving, and archives only once confirmed", async () => {
     mockBackend();
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     fireEvent.click(screen.getByRole("button", { name: /archive role/i }));
 
@@ -281,7 +284,7 @@ describe("RolesPanel", () => {
       return undefined;
     });
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     // Both halves of the defect are asserted, because they are separate: the
     // rejection escaping is what "unhandled" means, and the missing alert is
@@ -325,7 +328,7 @@ describe("RolesPanel", () => {
     // deleted from the view entirely (Batch 6 D2).
     mockBackend([role()]);
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     // Nothing shouts while there is prose in the box.
     expect(screen.queryByText(/empty means empty/i)).toBeNull();
@@ -351,7 +354,7 @@ describe("RolesPanel", () => {
   it("offers exactly two participation modes, and both of them do something", async () => {
     mockBackend();
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     const options = within(modeSelect()).getAllByRole("option");
     expect(options.map((o) => o.getAttribute("value"))).toEqual([
@@ -373,7 +376,7 @@ describe("RolesPanel", () => {
     // it, and a database written before that can still hold one.
     mockBackend([role({ participation_mode: "observer" })]);
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     expect(modeSelect()).toHaveValue("observer");
     const stored = within(modeSelect()).getByRole("option", {
@@ -398,7 +401,7 @@ describe("RolesPanel", () => {
       role({ capabilities: ["read_channel", "route_gated_command"] }),
     ]);
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     expect(
       screen.getByText(/no longer recognises/i),
@@ -435,7 +438,7 @@ describe("RolesPanel", () => {
       return undefined;
     });
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     fireEvent.change(prose(), { target: { value: "half-written" } });
     fireEvent.click(screen.getByRole("checkbox", { name: /show archived/i }));
@@ -497,7 +500,7 @@ describe("RolesPanel", () => {
       return undefined;
     });
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     fireEvent.click(screen.getByRole("button", { name: /\+ new role/i }));
     fireEvent.change(nameField(), { target: { value: "Code Reviewer" } });
@@ -522,7 +525,7 @@ describe("RolesPanel", () => {
       return undefined;
     });
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     const save = screen.getByRole("button", { name: /save role/i });
     expect(save).toBeDisabled();
@@ -533,7 +536,7 @@ describe("RolesPanel", () => {
   it("renders the checklist from the backend, dependencies included", async () => {
     mockBackend();
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     // Grouped headings + one box per capability the command returned.
     expect(screen.getByText("Channel")).toBeInTheDocument();
@@ -554,7 +557,7 @@ describe("default effort (no-inherit, 2026-08-25)", () => {
   it("shows the role's stored default with no Inherit option, and writes the decomposed pair", async () => {
     mockBackend();
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     // HANDS carries a stored per-role effort.
     const select = (await screen.findByLabelText(
@@ -614,7 +617,7 @@ describe("default effort (no-inherit, 2026-08-25)", () => {
       EYES,
     ]);
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
 
     const select = (await screen.findByLabelText(
       "Default effort",
@@ -817,7 +820,7 @@ describe("MCP servers per role (feedback #141)", () => {
   it("tells an editing role that Inherit forwards", async () => {
     mockBackendWithServers([role({ capabilities: ["read_channel", "edit_files"] }), EYES], { per_role: {}, _all: {} });
     renderPanel();
-    await screen.findByText("HANDS");
+    await opened();
     const discord = (await screen.findByLabelText("MCP server discord")) as HTMLSelectElement;
     await waitFor(() => expect(Array.from(discord.options)[0]?.textContent).toMatch(/Inherit \(forwarded/));
   });
