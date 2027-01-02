@@ -134,11 +134,9 @@ impl Storage {
         Ok(())
     }
 
-    /// Remove what a clean turn begun at `began` disproves: the mark of the
-    /// model that answered, and the refusal of the whole account (an empty
-    /// model), whatever model answered. In one statement, so that a mark set
-    /// meanwhile stays. A refusal is also over where either side does not know
-    /// the organisation. Returns when each was set.
+    /// Remove the marks a clean turn disproves. The predicate is shared by
+    /// the read-only fast path and the delete, so a newer mark still stands
+    /// if another writer changes the account between them.
     pub async fn clear_account_marks_before(
         &self,
         config_dir: &str,
@@ -146,23 +144,32 @@ impl Storage {
         model_name: &str,
         began: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<String>> {
+        const MATCH: &str = "config_dir = ?1 AND marked_at < ?4 AND ( \
+            (model_name = ?3 AND org_id = ?2) \
+            OR (model_name = '' AND (org_id = ?2 OR org_id = '' OR ?2 = '')))";
+        let began = began.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let present: bool = sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM account_marks WHERE {MATCH})"))
+            .bind(config_dir).bind(org_id).bind(model_name).bind(&began)
+            .fetch_one(&self.pool).await.context("checking for a mark a clean turn clears")?;
+        if !present {
+            return Ok(Vec::new());
+        }
+
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        Self::keep_recorded_addresses(&mut tx).await?;
-        let cleared = sqlx::query_scalar::<_, String>(
-            "DELETE FROM account_marks WHERE config_dir = ?1 AND marked_at < ?4 AND ( \
-                (model_name = ?3 AND org_id = ?2) \
-                OR (model_name = '' AND (org_id = ?2 OR org_id = '' OR ?2 = ''))) \
-             RETURNING marked_at",
+        let cleared: Vec<(String, Option<String>)> = sqlx::query_as(
+            &format!("DELETE FROM account_marks WHERE {MATCH} RETURNING marked_at, email"),
         )
-        .bind(config_dir)
-        .bind(org_id)
-        .bind(model_name)
-        .bind(began.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-        .fetch_all(&mut *tx)
-        .await
-        .context("clearing an account's marks after a clean turn")?;
+        .bind(config_dir).bind(org_id).bind(model_name).bind(&began)
+        .fetch_all(&mut *tx).await.context("clearing an account's marks after a clean turn")?;
+        // Only these rows can lose their recorded address. Keep it atomically
+        // with the delete; a failed retention write rolls the marks back too.
+        for (_, address) in &cleared {
+            if let Some(address) = address {
+                Self::note_address(&mut *tx, address).await?;
+            }
+        }
         tx.commit().await?;
-        Ok(cleared)
+        Ok(cleared.into_iter().map(|(marked_at, _)| marked_at).collect())
     }
 
     /// Remove the mark. Returns whether one was there.
@@ -191,6 +198,53 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_clean_turn_without_a_matching_mark_does_not_take_the_writer() {
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = Storage::open_waiting(&temp.path().join("classic.db"), Duration::from_millis(25))
+            .await.unwrap();
+        let writer = db.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let result = db.clear_account_marks_before("", "org", "model", chrono::Utc::now()).await;
+        writer.rollback().await.unwrap();
+        assert!(result.expect("a clean turn without a matching mark must not wait for the writer").is_empty());
+    }
+
+    async fn mark_to_clear(db: &Storage) {
+        sqlx::query(
+            "INSERT INTO account_marks (config_dir, org_id, model_name, email, limited_text, marked_at)
+             VALUES ('', 'org', 'model', 'cleared@example.invalid', 'test limit', '2026-01-01T00:00:00.000Z')",
+        ).execute(db.pool()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_clean_turn_keeps_only_the_addresses_of_its_removed_marks() {
+        let db = Storage::memory().await.unwrap();
+        db.create_session("worker", "Worker", None).await.unwrap();
+        db.ensure_session_roster("worker", 1).await.unwrap();
+        sqlx::query("UPDATE session_participants SET account_email_at_spawn = 'unrelated@example.invalid' WHERE session_id = 'worker'")
+            .execute(db.pool()).await.unwrap();
+        mark_to_clear(&db).await;
+        let cleared = db.clear_account_marks_before("", "org", "model", chrono::Utc::now()).await.unwrap();
+        assert_eq!(cleared, ["2026-01-01T00:00:00.000Z"]);
+        let kept: Vec<String> = serde_json::from_str(&db.get_setting("account_addresses").await.unwrap().unwrap()).unwrap();
+        assert_eq!(kept, ["cleared@example.invalid"]);
+        assert!(db.recorded_account_emails().await.unwrap().contains(&"unrelated@example.invalid".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_clean_turn_keeps_a_mark_when_its_address_cannot_be_retained() {
+        let db = Storage::memory().await.unwrap();
+        mark_to_clear(&db).await;
+        sqlx::query("CREATE TRIGGER test_refuse_address BEFORE INSERT ON app_settings
+                    WHEN NEW.key = 'account_addresses' BEGIN SELECT RAISE(ABORT, 'fixture refuses address'); END")
+            .execute(db.pool()).await.unwrap();
+        let error = db.clear_account_marks_before("", "org", "model", chrono::Utc::now()).await.unwrap_err();
+        assert!(format!("{error:#}").contains("fixture refuses address"), "{error:#}");
+        assert!(db.get_account_mark("", "org", "model").await.unwrap().is_some());
+    }
 
     #[tokio::test]
     async fn a_mark_round_trips_replaces_and_clears() {

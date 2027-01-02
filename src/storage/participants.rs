@@ -1786,9 +1786,9 @@ impl Storage {
     /// Keep the addresses that only a participant's row or a limit mark holds:
     /// what a build before the list wrote. Both can lose them, by a model switch
     /// or a mark that is cleared, and the notices that name them stay. Called at
-    /// a start, and in each transaction that clears or replaces one: a copy that
-    /// fails leaves them where they are. Nothing is written when the list has
-    /// them all.
+    /// startup and the account/mark replacement paths that can lose them. The
+    /// clean-turn path instead keeps only the addresses from its removed marks.
+    /// Nothing is written when the list has them all.
     pub(super) async fn keep_recorded_addresses(conn: &mut sqlx::SqliteConnection) -> Result<()> {
         let missing: Vec<String> = sqlx::query_scalar(
             "SELECT account_email_at_spawn FROM session_participants WHERE account_email_at_spawn IS NOT NULL \
@@ -1811,7 +1811,7 @@ impl Storage {
         Self::note_address(&self.pool, address).await
     }
 
-    async fn note_address(to: impl sqlx::SqliteExecutor<'_>, address: &str) -> Result<()> {
+    pub(super) async fn note_address(to: impl sqlx::SqliteExecutor<'_>, address: &str) -> Result<()> {
         sqlx::query(
             "INSERT INTO app_settings (key, value) VALUES (?1, json_array(?2)) \
              ON CONFLICT(key) DO UPDATE SET value = json_insert(app_settings.value, '$[#]', ?2) \
