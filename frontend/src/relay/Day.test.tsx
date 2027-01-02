@@ -468,7 +468,7 @@ describe("Day", () => {
     };
     move();
     tray = [...tray, question("s-1", "c-1", "Which parser?")];
-    fire("session:pending_choice", { session_id: "s-1", choice_id: "c-1" });
+    fire("session:pending_choice", { session_id: "s-1", choice_id: "c-1", question: "A question." });
     await main().findByText("Which parser?");
     fireEvent.click(done, { detail: 1, clientX: 300, clientY: y });
     expect(main().getByText("Move the mouse first")).toBeInTheDocument();
@@ -481,7 +481,7 @@ describe("Day", () => {
   it.each([
     ["a card above says more", () => {
       tray = tray.map((t) => ({ ...(t as object), prompt: "Which slice next, of all those that are left to do?" }));
-      fire("session:pending_choice", { session_id: "s-drv", choice_id: "c-drv", prompt: "p" });
+      fire("session:pending_choice", { session_id: "s-drv", choice_id: "c-drv", question: "A question." });
       return waitFor(() => expect(main().getAllByText(/of all those that are left/).length).toBeGreaterThan(0));
     }],
     ["the session a card above names has another title", () => {
@@ -576,7 +576,7 @@ describe("Day", () => {
     await main().findByText("Which slice next?");
     expect(main().queryByRole("listitem", { name: "Project beta" })).toBeNull();
     tray = [question("s-beta", "c-beta", "Which shape?")];
-    fire("session:pending_choice", { session_id: "s-beta", choice_id: "c-beta" });
+    fire("session:pending_choice", { session_id: "s-beta", choice_id: "c-beta", question: "A question." });
     const beta = within(await main().findByRole("listitem", { name: "Project beta" }));
     expect(beta.getByRole("button", { name: /Which shape\?$/ })).toBeInTheDocument();
     // The one that worked stays, with the way to its Log.
@@ -603,7 +603,7 @@ describe("Day", () => {
     await main().findByText("No open cards in this project.");
     // The next read of the cards fails: what stood before is no proof of now.
     lost = "list_pending_tray";
-    fire("session:pending_choice", { session_id: "s-1", choice_id: "c-1" });
+    fire("session:pending_choice", { session_id: "s-1", choice_id: "c-1", question: "A question." });
     expect(await main().findByText(/^No answer from .*What is shown can be short or old\./)).toBeInTheDocument();
     expect(main().queryByText("No open cards in this project.")).toBeNull();
     expect(main().getByText("No open card that could be read.")).toBeInTheDocument();

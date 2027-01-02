@@ -20,7 +20,11 @@ import { forgetLists } from "./useKeptScroll";
 export const mockInvoke = vi.mocked(invoke);
 export const mockListen = vi.mocked(listen);
 export const handlers = new Map<string, ((payload: unknown) => void)[]>();
-export const fire = (event: string, payload: unknown) => handlers.get(event)?.forEach((h) => h(payload));
+/** What these events always carry. Without it the notification of one, due a
+ *  second and a half later, throws in whatever test then still runs. */
+const WORDS: Record<string, object> = { "session:pending_choice": { question: "A question." }, "session:awaiting_user": { agent: "driver", reason: "A halt." } };
+export const fire = (event: string, payload: unknown) =>
+  handlers.get(event)?.forEach((h) => h(event in WORDS ? { ...WORDS[event], ...(payload as object) } : payload));
 
 export const session = (id: string, title: string, last: string) => ({
   id,
