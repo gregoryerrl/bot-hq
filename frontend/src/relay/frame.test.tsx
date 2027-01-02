@@ -837,45 +837,103 @@ describe("the way back to a list", () => {
     }
   });
 
-  it.each([
-    ["closed", "draft", 0],
-    ["changed for one above it", "plan", 3000],
-    ["changed for one below it", "letter", 0],
-  ])("is between the rows for the user where it was, a text above it %s in the other list", async (_, name, over) => {
-    // Rows of 100 px, and a text under the one that is open: of 3000 px under
-    // the first, else of 5000.
-    const LONG = 5000, names = ["plan", "draft", "note", "last", "letter"];
-    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+  // Five rows for the user of 100 px each, and a text under the one that is
+  // open: of 3000 px under the first, else of 5000.
+  const LONG = 5000;
+  const fiveRows = () => {
+    const names = ["plan", "draft", "note", "last", "letter"];
+    be.forYou = names.map((n, i) => forYouDoc(20 - i, "s-1", n));
+    return vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       const text = document.querySelector(".rl-tuned .rl-doc");
-      const open = text ? names.indexOf(text.getAttribute("aria-label")!) : -1;
+      const open = text ? be.forYou.findIndex((d) => d.slug === text.getAttribute("aria-label")) : -1;
       const long = open === 0 ? 3000 : LONG;
-      const row = names.findIndex((n) => this.tagName === "LI" && this.querySelector(".rl-atitle")?.textContent === n);
+      const row = be.forYou.findIndex((d) => this.tagName === "LI" && this.querySelector(".rl-atitle")?.textContent === d.slug);
       const from = this === text ? 100 * (open + 1) : row < 0 ? 0 : 100 * row + (open >= 0 && row > open ? long : 0);
       const height = this === text ? long : this.dataset.rlPart === "in both" ? 500 + (text ? long : 0) : 0;
       const top = this.closest(".rl-stationdocs") ? from - this.closest(".rl-rscroll")!.scrollTop : 0;
       return { top, left: 0, width: 0, bottom: top + height, height } as DOMRect;
     });
+  };
+  const docsPane = () => document.querySelector<HTMLElement>(".rl-tuned .rl-rscroll")!;
+  const clickRow = async (n: string) => fireEvent.click(await view().findByRole("button", { name: new RegExp(`^${n}`) }));
+  const leaveAt = (top: number) => {
+    docsPane().scrollTop = top;
+    fireEvent.scroll(docsPane());
+  };
+
+  it.each([
+    ["closed", "draft", 0],
+    ["changed for one above it", "plan", 3000],
+    ["changed for one below it", "letter", 0],
+  ])("is between the rows for the user where it was, a text above it %s in the other list", async (_, name, over) => {
+    const box = fiveRows();
     try {
-      be.forYou = names.map((n, i) => forYouDoc(20 - i, "s-1", n));
       renderRelay("/relay/projects/alpha/documents");
-      const pane = () => document.querySelector<HTMLElement>(".rl-tuned .rl-rscroll")!;
-      const click = async (n: string) => fireEvent.click(await view().findByRole("button", { name: new RegExp(`^${n}`) }));
-      await click("draft");
+      await clickRow("draft");
       await view().findByText("the whole of draft");
       // At the third row, under the text of the second.
-      pane().scrollTop = 230 + LONG;
-      fireEvent.scroll(pane());
-      await click("For you$");
-      await click(name);
+      leaveAt(230 + LONG);
+      await clickRow("For you$");
+      await clickRow(name);
       if (name !== "draft") await view().findByText(`the whole of ${name}`);
-      fireEvent.scroll(pane());
-      await click("All");
-      expect(pane().scrollTop).toBe(230 + over);
+      fireEvent.scroll(docsPane());
+      await clickRow("All");
+      expect(docsPane().scrollTop).toBe(230 + over);
       // And under the one that has come over it, back in the other list and here.
-      fireEvent.scroll(pane());
-      await click("For you$");
-      await click("All");
-      expect(pane().scrollTop).toBe(230 + over);
+      fireEvent.scroll(docsPane());
+      await clickRow("For you$");
+      await clickRow("All");
+      expect(docsPane().scrollTop).toBe(230 + over);
+    } finally {
+      box.mockRestore();
+    }
+  });
+
+  it.each([
+    ["All", "For you$", "closed", "draft", 100],
+    ["For you$", "All", "closed", "draft", 100],
+    ["All", "For you$", "changed for one above it", "plan", 3100],
+    ["All", "For you$", "changed for one below it", "letter", 100],
+  ])("is at the row of the text it stood in, in %s, when the other list (%s) has it %s", async (here, there, _, name, top) => {
+    const box = fiveRows();
+    try {
+      renderRelay("/relay/projects/alpha/documents");
+      await clickRow(here);
+      await clickRow("draft");
+      await view().findByText("the whole of draft");
+      // Near the end of the text, which begins at 200.
+      leaveAt(4900);
+      await clickRow(there);
+      await clickRow(name);
+      if (name !== "draft") await view().findByText(`the whole of ${name}`);
+      await clickRow(here);
+      expect(docsPane().scrollTop).toBe(top);
+    } finally {
+      box.mockRestore();
+    }
+  });
+
+  it("is in the text it stood in when that is open again, and where its row stood when that is gone too", async () => {
+    const box = fiveRows();
+    try {
+      renderRelay("/relay/projects/alpha/documents");
+      await clickRow("draft");
+      await view().findByText("the whole of draft");
+      leaveAt(4900);
+      await clickRow("For you$");
+      await clickRow("draft");
+      await clickRow("draft");
+      await view().findByText("the whole of draft");
+      await clickRow("All");
+      expect(docsPane().scrollTop).toBe(4900);
+      fireEvent.scroll(docsPane());
+      await clickRow("For you$");
+      await waitFor(() => expect(view().getByRole("button", { name: "Done: draft" })).toBeEnabled());
+      fireEvent.click(view().getByRole("button", { name: "Done: draft" }));
+      await waitFor(() => expect(view().queryByRole("button", { name: /^draft/ })).toBeNull());
+      // The next row stands there now.
+      await clickRow("All");
+      expect(docsPane().scrollTop).toBe(100);
     } finally {
       box.mockRestore();
     }

@@ -111,7 +111,7 @@ export function DocRows({
       <ul className="rl-foryou" data-rl-list>
         {items.map((d) => (
           <Fragment key={d.id}>
-            <li>
+            <li data-rl-head={`text ${d.id}`}>
               <button
                 type="button"
                 className="rl-arow rl-opens"
