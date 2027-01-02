@@ -805,7 +805,7 @@ impl SignalingBridge {
     ) -> Result<Value> {
         let core = self.app_state.get().and_then(Weak::upgrade)
             .context("application control is not connected to the runtime")?;
-        let session = crate::tauri_cmd::sessions::create_session_record(&core, input, Some(claim)).await?;
+        let session = crate::tauri_cmd::sessions::create_session_record(&core, input, Some(claim), false).await?;
         let startup = match self.control_start(&session.id, claim).await {
             Ok(result) => result,
             Err(error) => json!({"status":"failed", "error":crate::policy::secret_scan::redact_string(error.to_string())}),
@@ -916,10 +916,11 @@ impl SignalingBridge {
                 before_id,
                 include_closed,
             } => {
-                let rows: Vec<(String, String, Option<String>, bool)> = sqlx::query_as(
-                    "SELECT id, title, closed_at, archived <> 0 FROM sessions \
-                     WHERE (? OR (closed_at IS NULL AND archived = 0)) AND (? IS NULL OR id < ?) \
-                     ORDER BY id DESC LIMIT 20",
+                let rows: Vec<(String, String, Option<String>, bool, Option<String>)> = sqlx::query_as(
+                    "SELECT s.id, s.title, s.closed_at, s.archived <> 0, d.project FROM sessions s
+                     LEFT JOIN project_drivers d ON d.session_id = s.id AND d.ended_at IS NULL
+                     WHERE (? OR (s.closed_at IS NULL AND s.archived = 0)) AND (? IS NULL OR s.id < ?)
+                     ORDER BY s.id DESC LIMIT 20",
                 )
                 .bind(include_closed)
                 .bind(&before_id)
@@ -927,7 +928,12 @@ impl SignalingBridge {
                 .fetch_all(storage.pool())
                 .await?;
                 let next = (rows.len() == 20).then(|| rows.last().unwrap().0.clone());
-                json!({"sessions": rows.into_iter().map(|(id,title,closed_at,archived)| json!({"id":id,"title":title,"closed_at":closed_at,"archived":archived})).collect::<Vec<_>>(), "next_before_id": next})
+                let sessions = rows.into_iter().map(|(id, title, closed_at, archived, driver_of)| {
+                    let mut row = json!({"id": id, "title": title, "closed_at": closed_at, "archived": archived});
+                    if let Some(project) = driver_of { row["driver_of"] = json!(project); }
+                    row
+                }).collect::<Vec<_>>();
+                json!({"sessions": sessions, "next_before_id": next})
             }
             ActionItems { before_id } => {
                 const PAGE: usize = 20;

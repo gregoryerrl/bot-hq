@@ -16,7 +16,7 @@ mod spawn_drafts {
             s.prepare_participant_change("s1", "change").await.unwrap();
             let bridge = SignalingBridge::new(); bridge.set_storage(s.clone()).await;
             if conflict { s.set_participant_model(p.id, Some("external")).await.unwrap(); }
-            let result = recover_participant_change_before_spawn(&s, &bridge, "s1").await;
+            let result = recover_participant_change_before_spawn(&s, &bridge, "s1", false).await;
             let now = s.participant_by_id(p.id).await.unwrap().unwrap();
             if conflict {
                 assert!(result.is_err());
@@ -29,12 +29,12 @@ mod spawn_drafts {
                 assert_eq!(s.participant_change("s1", "change").await.unwrap().unwrap().status, "failed");
                 let count = s.messages_for_session("s1", None).await.unwrap().len();
                 assert_eq!(count, 1);
-                recover_participant_change_before_spawn(&s, &bridge, "s1").await.unwrap();
+                recover_participant_change_before_spawn(&s, &bridge, "s1", false).await.unwrap();
                 assert_eq!(s.messages_for_session("s1", None).await.unwrap().len(), count);
                 s.request_participant_change("s1", "pending", s.roster_revision("s1").await.unwrap(),
                     ParticipantChangeRequest::SwitchModel { participant_id: p.id, model_id: "new".into() },
                     ParticipantChangeOrigin::User).await.unwrap();
-                recover_participant_change_before_spawn(&s, &bridge, "s1").await.unwrap();
+                recover_participant_change_before_spawn(&s, &bridge, "s1", false).await.unwrap();
                 assert_eq!(s.participant_change("s1", "pending").await.unwrap().unwrap().status, "pending");
             }
         }
@@ -44,8 +44,8 @@ mod spawn_drafts {
     fn every_spawn_recovers_before_project_setup_or_roster_reads() {
         let source = include_str!("session.rs");
         let spawn = &source[source.find("async fn spawn_session_handle(").unwrap()..];
-        let recovery = spawn.find("recover_participant_change_before_spawn(&storage, &bridge, &session.id).await?").unwrap();
-        assert!(recovery < spawn.find("resolve_session_project(").unwrap());
+        let recovery = spawn.find("recover_participant_change_before_spawn(&storage, &bridge, &session.id, !startup.announce).await?").unwrap();
+        assert!(recovery < spawn.find("resolve_existing_session_project(").unwrap());
         assert!(recovery < spawn.find(".ensure_session_roster(").unwrap());
         assert!(recovery < spawn.find(".participants_for_session(").unwrap());
     }
@@ -411,5 +411,33 @@ mod spawn_drafts {
                 .any(|m| m.content.contains("now@example.com")),
             "ordinary startup still announces the mismatch"
         );
+    }
+
+    #[test]
+    fn quiet_project_driver_spawn_suppresses_boot_side_effects() {
+        let quiet = StartupEffects::for_start(true);
+        assert!(!quiet.orients(false), "a missing resume ID must not send an orientation prompt");
+        assert!(!quiet.orients(true));
+        assert!(!quiet.announce, "startup notices stay out of the Driver's channel");
+        assert!(!quiet.restore_idle_nudges, "historical input cannot arm a new idle nudge");
+        let ordinary = StartupEffects::for_start(false);
+        assert!(ordinary.orients(false));
+        assert!(!ordinary.orients(true));
+        assert!(ordinary.announce && ordinary.restore_idle_nudges);
+    }
+
+    #[tokio::test]
+    async fn quiet_project_driver_spawn_writes_metadata_without_posting_a_spawn_notice() {
+        let storage = Storage::memory().await.unwrap();
+        storage.create_session("driver", "Driver", None).await.unwrap();
+        let bridge = SignalingBridge::new();
+        let mut deferred = Vec::new();
+        let quiet = SpawnPersistence::QuietImmediate;
+        assert!(quiet.is_immediate(), "quiet startup still commits spawn metadata");
+        spawn_notice(&storage, &bridge, "driver", "account notice".into(), quiet, &mut deferred).await;
+        assert_eq!(storage.latest_message_id("driver").await.unwrap(), 0);
+        assert!(deferred.is_empty());
+        spawn_notice(&storage, &bridge, "driver", "ordinary notice".into(), SpawnPersistence::Immediate, &mut deferred).await;
+        assert!(storage.latest_message_id("driver").await.unwrap() > 0);
     }
 }

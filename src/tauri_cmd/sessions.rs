@@ -876,7 +876,7 @@ pub async fn create_session(
     let session = create_session_record(&core, SessionCreateInput {
         id: id.clone(), title, repo_path, project, multi_participant,
         slot0_model_id, slot1_model_id, options,
-    }, None).await?;
+    }, None, false).await?;
     // Spawn the roster in the background so the session primes (boot,
     // orientation) without the user having to open it. Not awaited: worktree
     // materialization can take seconds and the create dialog shouldn't block
@@ -915,6 +915,7 @@ pub(crate) async fn create_session_record(
     core: &CoreAppState,
     input: SessionCreateInput,
     claim: Option<&crate::signaling::ControlClaim>,
+    project_driver: bool,
 ) -> Result<SessionInfo, AppError> {
     let SessionCreateInput { id, title, repo_path, project, multi_participant,
         slot0_model_id, slot1_model_id, options } = input;
@@ -935,6 +936,18 @@ pub(crate) async fn create_session_record(
         Some(picks) => Some(resolve_participant_picks(storage, picks, &options).await?),
         None => None,
     };
+    if project_driver {
+        let project = project.as_deref().ok_or_else(|| AppError::Validation("a Driver needs a project".into()))?;
+        let draft = match roster.as_ref().map(|r| r.drafts.as_slice()) {
+            Some([draft]) => draft,
+            _ => return Err(AppError::Validation("a project Driver needs exactly one participant".into())),
+        };
+        let working_repo = repo_path.as_deref().filter(|path| !path.trim().is_empty());
+        storage.create_project_driver_record(project, &id, &title, working_repo, draft).await?;
+        let session = storage.get_session(&id).await?
+            .ok_or_else(|| AppError::DbError("Driver vanished after create".into()))?;
+        return Ok(session.into());
+    }
     // With a roster, the solo/multi flag is DERIVED from it. The two model
     // arguments now reach the participant ROWS (spawn reads those), so they are
     // only written to `sessions` on the legacy path, where they are the caller's

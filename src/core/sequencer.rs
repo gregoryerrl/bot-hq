@@ -5405,9 +5405,14 @@ async fn hand_turn_to(deps: &SequencerDeps, next: Option<&Participant>, epoch: u
     // Say who holds it. The ring has always known; the column that exists to
     // report it was never written, so the UI could not tell a participant
     // waiting its turn from one that had died.
-    deps.storage
+    let first_driver_turn = deps.storage
         .set_current_turn(&deps.session_id, next.map(|p| p.id))
         .await;
+    if first_driver_turn {
+        if let Some(bridge) = &deps.bridge {
+            bridge.notify_project_driver_worked();
+        }
+    }
     if let (Some(activity), Some(p)) = (&deps.activity, next) {
         activity.mark_busy_for_epoch(&p.slug, epoch);
     }

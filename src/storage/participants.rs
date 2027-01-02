@@ -1260,6 +1260,19 @@ impl Storage {
         roles: &[Role],
         enabled: Option<&[bool]>,
     ) -> Result<Vec<i64>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let ids = Self::insert_roster_on(&mut tx, session_id, drafts, roles, enabled).await?;
+        tx.commit().await.context("committing the roster")?;
+        Ok(ids)
+    }
+
+    pub(crate) async fn insert_roster_on(
+        conn: &mut sqlx::SqliteConnection,
+        session_id: &str,
+        drafts: &[ParticipantDraft],
+        roles: &[Role],
+        enabled: Option<&[bool]>,
+    ) -> Result<Vec<i64>> {
         debug_assert_eq!(drafts.len(), roles.len());
         // `joined_at` is the SESSION's `created_at`, not `datetime('now')` — the
         // value 0044's backfill wrote. The double duty is why: it is also the
@@ -1269,7 +1282,7 @@ impl Storage {
         let created_at: Option<(String,)> =
             sqlx::query_as("SELECT created_at FROM sessions WHERE id = ?")
                 .bind(session_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .with_context(|| format!("reading session {session_id}"))?;
         let (created_at,) =
@@ -1277,7 +1290,7 @@ impl Storage {
         let (existing,): (i64,) =
             sqlx::query_as("SELECT count(*) FROM session_participants WHERE session_id = ?")
                 .bind(session_id)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *conn)
                 .await
                 .with_context(|| format!("counting the roster of {session_id}"))?;
         if existing > 0 {
@@ -1309,7 +1322,7 @@ impl Storage {
             let name: Option<String> = match id {
                 Some(id) => sqlx::query_scalar("SELECT display_name FROM models WHERE id = ?")
                     .bind(id)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut *conn)
                     .await
                     .with_context(|| format!("reading model {id}"))?,
                 None => None,
@@ -1330,11 +1343,6 @@ impl Storage {
                 .collect::<Vec<_>>(),
         );
 
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("opening the roster transaction")?;
         let mut ids = Vec::with_capacity(drafts.len());
         for (slot, (draft, role)) in drafts.iter().zip(roles).enumerate() {
             let slug = slugs[slot].clone();
@@ -1369,7 +1377,7 @@ impl Storage {
             .bind(&created_at)
             .bind(draft.color.as_deref())
             .bind(labels[slot].as_deref())
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await
             .with_context(|| format!("seeding participant {slug} into {session_id}"))?
             .last_insert_rowid();
@@ -1383,12 +1391,11 @@ impl Storage {
             )
             .bind(id)
             .bind(crate::storage::now_utc())
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await
             .context("seeding participant cursor")?;
             ids.push(id);
         }
-        tx.commit().await.context("committing the roster")?;
         Ok(ids)
     }
 
@@ -1430,17 +1437,24 @@ impl Storage {
     ///
     /// Best-effort: a failed write costs a reading, never a turn, so it warns
     /// and moves on rather than propagating.
-    pub async fn set_current_turn(&self, session_id: &str, participant_id: Option<i64>) {
-        if let Err(e) = sqlx::query(
-            "UPDATE sessions SET current_turn_participant_id = ?1, \
-             has_worked = has_worked OR ?1 IS NOT NULL WHERE id = ?2",
+    pub async fn set_current_turn(&self, session_id: &str, participant_id: Option<i64>) -> bool {
+        match sqlx::query_scalar(
+            "WITH prior AS MATERIALIZED (SELECT id, has_worked FROM sessions WHERE id = ?2)
+             UPDATE sessions SET current_turn_participant_id = ?1, has_worked = has_worked OR ?1 IS NOT NULL
+             WHERE id IN (SELECT id FROM prior)
+             RETURNING ?1 IS NOT NULL AND NOT (SELECT has_worked FROM prior)
+               AND EXISTS(SELECT 1 FROM project_drivers WHERE session_id = ?2 AND ended_at IS NULL)",
         )
         .bind(participant_id)
         .bind(session_id)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         {
-            tracing::warn!(session_id, ?e, "recording the turn holder failed");
+            Ok(worked) => worked.unwrap_or(false),
+            Err(e) => {
+                tracing::warn!(session_id, ?e, "recording the turn holder failed");
+                false
+            }
         }
     }
 

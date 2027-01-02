@@ -376,6 +376,7 @@ pub async fn spawn_existing_session(
     bridge: Arc<SignalingBridge>,
     signaling_addr: SocketAddr,
     start_paused: Option<String>,
+    quiet_driver_start: bool,
 ) -> Result<SessionHandle> {
     let session = storage
         .get_session(session_id)
@@ -391,6 +392,7 @@ pub async fn spawn_existing_session(
         bridge,
         signaling_addr,
         start_paused,
+        quiet_driver_start,
     )
     .await
 }
@@ -432,7 +434,7 @@ pub(crate) async fn resolve_session_project(
     match storage.project_by_repo_path(repo).await {
         Ok(Some(name)) => {
             if basename.as_deref() != Some(name.as_str()) {
-                info!(
+                tracing::debug!(
                     project = %name,
                     repo = %repo.display(),
                     "project resolved from registered working repo (basename differs)"
@@ -502,14 +504,11 @@ async fn spawn_session_handle(
     bridge: Arc<SignalingBridge>,
     signaling_addr: SocketAddr,
     start_paused: Option<String>,
+    quiet_driver_start: bool,
 ) -> Result<SessionHandle> {
-    recover_participant_change_before_spawn(&storage, &bridge, &session.id).await?;
-    let (project, _provenance) = resolve_session_project(
-        &storage,
-        session.base_repo_path.as_deref(),
-        working_repo_path.as_deref(),
-    )
-    .await;
+    let startup = StartupEffects::for_start(quiet_driver_start);
+    recover_participant_change_before_spawn(&storage, &bridge, &session.id, !startup.announce).await?;
+    let (project, _provenance) = resolve_existing_session_project(&storage, &session).await?;
 
     // Register session→project with the bridge so policy-aware MCP tools can
     // resolve `<data_dir>/projects/<project>/policy.yaml` per-call.
@@ -626,7 +625,7 @@ async fn spawn_session_handle(
                         // The seed is the session's first: an unfinished
                         // `prod_read` block is said ONCE, here — a re-spawn or
                         // a restart finds the snapshot and posts nothing.
-                        Ok(()) => {
+                        Ok(()) if startup.announce => {
                             post_prod_read_notice(
                                 &storage,
                                 &bridge,
@@ -638,6 +637,7 @@ async fn spawn_session_handle(
                             )
                             .await;
                         }
+                        Ok(()) => {}
                     }
                 }
                 Err(err) => tracing::warn!(
@@ -801,7 +801,7 @@ async fn spawn_session_handle(
     // this flag was removed in round 12: D29 made boot unconditional on a
     // first spawn, so `!booted && is_first_spawn` was unsatisfiable and the
     // nudge had been dead since — the boot primer is what pages the CL.)
-    let is_first_spawn = live.iter().all(|p| p.claude_session_id.is_none());
+    let is_first_spawn = startup.orients(live.iter().any(|p| p.claude_session_id.is_some()));
 
     // Second element: the prompt file this slot spawned with, kept because the
     // `SpawnConfig` that names it is consumed by the spawn one line later and
@@ -879,7 +879,7 @@ async fn spawn_session_handle(
             &bridge,
             &*auth_probe,
             &*codex_probe,
-            SpawnPersistence::Immediate,
+            if startup.announce { SpawnPersistence::Immediate } else { SpawnPersistence::QuietImmediate },
             None,
         )
         .await?;
@@ -913,7 +913,7 @@ async fn spawn_session_handle(
             |cfg| spawn_supervised_agent(cfg, RetryPolicy::default())).await?;
         spawned.push((handle, system_prompt_path, draft.mcp_token, config_snapshot));
     }
-    if let Some(text) = account_straddle_notice(&accounts) {
+    if let Some(text) = account_straddle_notice(&accounts).filter(|_| startup.announce) {
         crate::core::post_system_notice(
             &storage,
             Some(&bridge),
@@ -1353,7 +1353,7 @@ async fn spawn_session_handle(
     // mid-task would otherwise disarm the watchdog until the user's next TYPED
     // message (the d61d277 live smoke hit exactly this). Race-free — the read
     // completes before the watchdog task exists.
-    let user_broadcasts = Arc::new(std::sync::atomic::AtomicU64::new(
+    let user_count = if startup.restore_idle_nudges {
         match storage.count_user_messages(&session.id).await {
             Ok(n) => n,
             // Silence here re-introduces the bug this count exists to fix: a
@@ -1368,8 +1368,11 @@ async fn spawn_session_handle(
                 );
                 0
             }
-        },
-    ));
+        }
+    } else {
+        0
+    };
+    let user_broadcasts = Arc::new(std::sync::atomic::AtomicU64::new(user_count));
     // The idle nudge is addressed to the participant that can act on it — the
     // first one holding `edit_files` — and falls back to slot 0 when nobody
     // does: a review-only session still deserves the nudge, and the fallback
@@ -1445,13 +1448,33 @@ async fn spawn_session_handle(
     })
 }
 
+struct StartupEffects {
+    orient_fresh_runtime: bool,
+    announce: bool,
+    restore_idle_nudges: bool,
+}
+
+impl StartupEffects {
+    fn for_start(quiet_driver_start: bool) -> Self {
+        Self {
+            orient_fresh_runtime: !quiet_driver_start,
+            announce: !quiet_driver_start,
+            restore_idle_nudges: !quiet_driver_start,
+        }
+    }
+
+    fn orients(&self, has_resume_id: bool) -> bool {
+        self.orient_fresh_runtime && !has_resume_id
+    }
+}
+
 /// Every cold/restart/temporary-halt spawn reaches this before roster selection
 /// or subprocess setup. Recovery never replays an interrupted mutation.
 async fn recover_participant_change_before_spawn(
-    storage: &Storage, bridge: &Arc<SignalingBridge>, session: &str,
+    storage: &Storage, bridge: &Arc<SignalingBridge>, session: &str, quiet: bool,
 ) -> Result<()> {
     match storage.recover_interrupted_participant_change(session).await {
-        Ok(Some(change)) => {
+        Ok(Some(change)) if !quiet => {
             let reason = change.error.as_deref().unwrap_or("An interrupted agent change was recovered before startup.");
             crate::core::post_system_notice(storage, Some(bridge), session,
                 crate::storage::MessageKind::SystemNotice,
@@ -1459,10 +1482,16 @@ async fn recover_participant_change_before_spawn(
                 None).await;
             Ok(())
         }
+        Ok(Some(change)) => {
+            tracing::info!(session_id = %session, change_id = %change.id, "recovered an interrupted agent change at quiet Driver startup");
+            Ok(())
+        }
         Ok(None) => Ok(()),
         Err(error) => {
-            bridge.declare_host_halt(session,
-                format!("A previous agent change could not be recovered. Session startup stopped: {error}. Review the change before retrying.")).await;
+            if !quiet {
+                bridge.declare_host_halt(session,
+                    format!("A previous agent change could not be recovered. Session startup stopped: {error}. Review the change before retrying.")).await;
+            }
             Err(error.context("recovering participant change before startup"))
         }
     }
@@ -1836,7 +1865,13 @@ where
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SpawnPersistence { Immediate, Deferred }
+enum SpawnPersistence { Immediate, QuietImmediate, Deferred }
+
+impl SpawnPersistence {
+    fn is_immediate(self) -> bool {
+        self != Self::Deferred
+    }
+}
 
 async fn resolve_participant_account_with_persistence<F, Fut>(
     storage: &Storage, p: &crate::storage::Participant, cfg: &AgentConfig,
@@ -1929,7 +1964,7 @@ where
     // none yet (a backfilled row records at its first resume, G2). A failed
     // write must not fail the spawn — same posture as `set_spawn_knobs`.
     let record = first_spawn || (p.account_email_at_spawn.is_none() && email.is_some());
-    if record && persistence == SpawnPersistence::Immediate {
+    if record && persistence.is_immediate() {
         if let Err(e) = storage
             .set_account_at_spawn(p.id, &dir, email.as_deref(), org.as_deref())
             .await
@@ -1937,7 +1972,7 @@ where
             warn!(participant = %p.slug, ?e, "recording the account at spawn failed");
         }
     }
-    if !recorded_here && persistence == SpawnPersistence::Immediate {
+    if !recorded_here && persistence.is_immediate() {
         if let Err(e) = storage
             .set_runtime_at_spawn(p.id, crate::agents::runtime::Runtime::ClaudeCode, "")
             .await
@@ -2155,13 +2190,13 @@ async fn resolve_codex_account_with_persistence(
     // Record, as the Claude path does: the home at the first spawn, the
     // identity whenever the row has none yet, the runtime pin with the
     // connector's version.
-    if persistence == SpawnPersistence::Immediate
+    if persistence.is_immediate()
         && (first_spawn || (p.account_email_at_spawn.is_none() && email.is_some())) {
         if let Err(e) = storage.set_account_at_spawn(p.id, &home, email.as_deref(), org.as_deref()).await {
             warn!(participant = %p.slug, ?e, "recording the Codex account at spawn failed");
         }
     }
-    if first_spawn && persistence == SpawnPersistence::Immediate {
+    if first_spawn && persistence.is_immediate() {
         if let Err(e) = storage.set_runtime_at_spawn(p.id, Runtime::Codex, &probed.version).await {
             warn!(participant = %p.slug, ?e, "recording the runtime at spawn failed");
         }
@@ -2397,18 +2432,20 @@ async fn spawn_notice(
     persistence: SpawnPersistence,
     notices: &mut Vec<String>,
 ) {
-    if persistence == SpawnPersistence::Immediate {
-        crate::core::post_system_notice(
-            storage,
-            Some(bridge),
-            session,
-            crate::storage::MessageKind::SystemNotice,
-            text,
-            None,
-        )
-        .await;
-    } else {
-        notices.push(text);
+    match persistence {
+        SpawnPersistence::Immediate => {
+            crate::core::post_system_notice(
+                storage,
+                Some(bridge),
+                session,
+                crate::storage::MessageKind::SystemNotice,
+                text,
+                None,
+            )
+            .await;
+        }
+        SpawnPersistence::QuietImmediate => {}
+        SpawnPersistence::Deferred => notices.push(text),
     }
 }
 
@@ -2452,7 +2489,7 @@ async fn build_participant_spawn(
     let runtime = config.runtime();
     let resolved = match runtime {
         crate::agents::runtime::Runtime::Codex => {
-            let result = if persistence == SpawnPersistence::Immediate {
+            let result = if persistence.is_immediate() {
                 resolve_codex_account(
                     storage,
                     p,
@@ -2501,7 +2538,7 @@ async fn build_participant_spawn(
             != crate::agents::runtime::Runtime::ClaudeCode;
     let account = match &codex_account {
         Some(c) => c.account.clone(),
-        None => match if persistence == SpawnPersistence::Immediate {
+        None => match if persistence.is_immediate() {
             resolve_participant_account(storage, p, &config, auth_probe).await
         } else {
             resolve_participant_account_with_persistence(
@@ -2628,7 +2665,7 @@ async fn build_participant_spawn(
     // applied readback is recorded by spawn_observed (or candidate publication).
     // Clear an older confirmation before preparing this new process.
     crate::agents::reconcile_spawn_knobs(&mut overrides, p.effort.as_deref(), p.ultracode);
-    if persistence == SpawnPersistence::Immediate {
+    if persistence.is_immediate() {
         storage.set_observed_spawn_knobs(p.id, None).await?;
     }
     // A Codex participant's prompt carries the connector's notes: the tool
@@ -2666,7 +2703,7 @@ async fn build_participant_spawn(
     // the live DB. It also becomes the measurement rail for the prompt-size
     // work: real spawns report real bytes. This prompt audit is non-fatal;
     // effort confirmation, in contrast, must persist before model work starts.
-    if persistence == SpawnPersistence::Immediate {
+    if persistence.is_immediate() {
         if let Err(e) = storage.store_participant_prompt(p.id, &system_prompt).await {
             warn!(participant = %p.slug, ?e, "persisting the composed prompt failed");
         }
@@ -2690,7 +2727,7 @@ async fn build_participant_spawn(
     // per spawn — it is only meaningful while this subprocess is alive, and a
     // respawn writes a new config anyway.
     let mcp_token = uuid::Uuid::new_v4().to_string();
-    if persistence == SpawnPersistence::Immediate {
+    if persistence.is_immediate() {
         bridge.register_mcp_token(session_id, agent_name, &mcp_token);
     }
     // A Codex participant gets no claude mcp-config file: its MCP wiring is
@@ -2753,7 +2790,7 @@ async fn build_participant_spawn(
     // The file the post-compaction hook prints (`agents::handoff`), rendered
     // from the participant's handoff doc as it stands — so it exists from the
     // first spawn (as the "no handoff doc" text) and again after a relaunch.
-    if persistence == SpawnPersistence::Immediate {
+    if persistence.is_immediate() {
         storage
             .sync_handoff_file(session_id, &crate::agents::handoff::doc_slug(agent_name))
             .await;
@@ -2830,7 +2867,7 @@ async fn build_participant_spawn(
         codex,
         forwarded_mcp,
     };
-    if persistence == SpawnPersistence::Immediate {
+    if persistence.is_immediate() {
         storage.untold_at_start(session_id, agent_name, config.resume_session_id.as_deref());
     }
     metadata.resume_id = config.resume_session_id.clone();

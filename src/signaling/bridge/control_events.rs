@@ -761,6 +761,12 @@ impl SignalingBridge {
     /// reconciliation and the watch re-arm — has run, so the boot respawn can
     /// read the watches' pending state after it, not beside it.
     pub fn spawn_control_event_journal(self: &Arc<Self>) -> tokio::sync::oneshot::Receiver<()> {
+        self.spawn_control_event_journal_after(None)
+    }
+
+    pub fn spawn_control_event_journal_after(
+        self: &Arc<Self>, driver_links: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> tokio::sync::oneshot::Receiver<()> {
         let journal = ControlEventJournal::new(self);
         let mut events = self.subscribe();
         // The strict requests come into this same task: every journal insert stays one at a time.
@@ -768,6 +774,11 @@ impl SignalingBridge {
         let _ = self.journal_requests.set(requests_tx);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
+            if let Some(links) = driver_links {
+                if !matches!(tokio::time::timeout(std::time::Duration::from_secs(15), links).await, Ok(Ok(()))) {
+                    tracing::warn!("boot: starting the journal without a completed project Driver pass");
+                }
+            }
             journal.start().await;
             let _ = ready_tx.send(());
             loop {

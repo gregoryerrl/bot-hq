@@ -1,6 +1,7 @@
 //! Context Library commands. Wrap the bridge's CL helpers so the frontend
 //! Context-Library tab + plugin manager + audit views all hit one surface.
 
+use crate::core::AppState as CoreAppState;
 use crate::signaling::SignalingBridge;
 use crate::storage::{ClFolder, ClIndexEntry, Project, RetrievalStats, Storage};
 use crate::tauri_cmd::error::AppError;
@@ -546,6 +547,7 @@ pub async fn cl_delete_folder_description(
 #[specta::specta]
 pub async fn cl_register_project(
     storage: tauri::State<'_, Arc<Storage>>,
+    core: tauri::State<'_, Arc<CoreAppState>>,
     app: tauri::AppHandle,
     name: String,
     display_name: Option<String>,
@@ -571,6 +573,7 @@ pub async fn cl_register_project(
         }
     }
     let display = display_name.unwrap_or_else(|| name.clone());
+    let _guard = core.project_driver_gate.lock().await;
     storage
         .upsert_project(
             &name,
@@ -581,6 +584,7 @@ pub async fn cl_register_project(
         )
         .await?;
     storage.mark_project_registered(&name).await?;
+    core.reconcile_project_drivers_locked().await;
     emit_project_and_cl_changed(&app, &name);
     Ok(())
 }
@@ -592,10 +596,13 @@ pub async fn cl_register_project(
 #[specta::specta]
 pub async fn cl_unregister_project(
     storage: tauri::State<'_, Arc<Storage>>,
+    core: tauri::State<'_, Arc<CoreAppState>>,
     app: tauri::AppHandle,
     name: String,
 ) -> Result<(), AppError> {
+    let _guard = core.project_driver_gate.lock().await;
     storage.unregister_project(&name).await?;
+    core.reconcile_project_drivers_locked().await;
     emit_project_and_cl_changed(&app, &name);
     Ok(())
 }
@@ -657,13 +664,17 @@ fn validate_project_name(name: &str) -> Result<(), AppError> {
 pub async fn cl_create_project(
     storage: tauri::State<'_, Arc<Storage>>,
     bridge: tauri::State<'_, Arc<SignalingBridge>>,
+    core: tauri::State<'_, Arc<CoreAppState>>,
     app: tauri::AppHandle,
     name: String,
     working_repo_path: Option<String>,
     description: Option<String>,
 ) -> Result<(), AppError> {
     let name = name.trim().to_string();
-    create_project(&storage, &bridge, &name, working_repo_path.as_deref(), description.as_deref()).await?;
+    let _guard = core.project_driver_gate.lock().await;
+    let created = create_project(&storage, &bridge, &name, working_repo_path.as_deref(), description.as_deref()).await;
+    core.reconcile_project_drivers_locked().await;
+    created?;
     emit_project_and_cl_changed(&app, &name);
     Ok(())
 }
@@ -782,6 +793,7 @@ fn seed_project_starters(root: &std::path::Path, seed_name: &str) -> Result<(), 
 pub async fn cl_delete_project(
     storage: tauri::State<'_, Arc<Storage>>,
     bridge: tauri::State<'_, Arc<SignalingBridge>>,
+    core: tauri::State<'_, Arc<CoreAppState>>,
     app: tauri::AppHandle,
     name: String,
     delete_cl_dir: bool,
@@ -789,31 +801,42 @@ pub async fn cl_delete_project(
     if name == Project::GLOBALS || name == "projects" {
         return Err(AppError::Validation(format!("'{name}' cannot be deleted")));
     }
+    let _guard = core.project_driver_gate.lock().await;
     let Some(proj) = storage.get_project(&name).await? else {
         return Ok(()); // already gone — idempotent
     };
-    refuse_while_sessions_run(&bridge, &name, "deleted").await?;
+    let driver = storage.current_project_driver(&name).await?;
+    refuse_while_sessions_run(&bridge, &name, "deleted", driver.as_deref()).await?;
 
-    // Only remove disk for a managed (default-convention) project. A custom
-    // cl_path points at the user's own folder/repo; never rm that.
-    let managed = proj.cl_path.as_deref().unwrap_or("").trim().is_empty();
+    let deleted = delete_project_after_guard(&storage, &bridge, &proj, delete_cl_dir, async {
+        if let Some(driver) = &driver {
+            core.close_driver_for_project_removal(driver).await?;
+        }
+        Ok(())
+    }).await;
+    core.reconcile_project_drivers_locked().await;
+    deleted?;
+    emit_project_and_cl_changed(&app, &name);
+    Ok(())
+}
+
+async fn delete_project_after_guard(
+    storage: &Storage, bridge: &SignalingBridge, project: &Project, delete_cl_dir: bool,
+    close_driver: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> Result<(), AppError> {
+    // Keep the registry and CL intact if the Driver cannot be stopped.
+    close_driver.await?;
+    let managed = project.cl_path.as_deref().unwrap_or("").trim().is_empty();
     if delete_cl_dir && managed {
-        if let Some(root) = bridge.cl_project_root(&name).await {
-            // remove_dir_all on a populated managed dir is the heaviest fs op
-            // here — keep it off the async runtime. Best-effort (the DB purge is
-            // the source of truth).
+        if let Some(root) = bridge.cl_project_root(&project.name).await {
             tokio::task::spawn_blocking(move || {
                 if root.is_dir() {
                     let _ = std::fs::remove_dir_all(&root);
                 }
-            })
-            .await
-            .map_err(|e| AppError::Internal(format!("delete project dir task panicked: {e}")))?;
+            }).await.map_err(|error| AppError::Internal(format!("delete project dir task panicked: {error}")))?;
         }
     }
-
-    storage.delete_project(&name).await?;
-    emit_project_and_cl_changed(&app, &name);
+    storage.delete_project(&project.name).await?;
     Ok(())
 }
 
@@ -826,6 +849,7 @@ pub async fn cl_delete_project(
 pub async fn cl_rename_project(
     storage: tauri::State<'_, Arc<Storage>>,
     bridge: tauri::State<'_, Arc<SignalingBridge>>,
+    core: tauri::State<'_, Arc<CoreAppState>>,
     app: tauri::AppHandle,
     name: String,
     new_name: String,
@@ -838,6 +862,7 @@ pub async fn cl_rename_project(
     if new_name == name {
         return Ok(());
     }
+    let _guard = core.project_driver_gate.lock().await;
     let Some(proj) = storage.get_project(&name).await? else {
         return Err(AppError::NotFound(format!("project '{name}' not found")));
     };
@@ -846,16 +871,56 @@ pub async fn cl_rename_project(
             "a project named '{new_name}' already exists"
         )));
     }
-    refuse_while_sessions_run(&bridge, &name, "renamed").await?;
+    let driver = storage.current_project_driver(&name).await?;
+    refuse_while_sessions_run(&bridge, &name, "renamed", driver.as_deref()).await?;
+    let lifecycle = driver.as_deref().map(|id| core.lifecycle_lock(id));
+    let driver_guard = match &lifecycle {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let restart = match driver.as_deref() {
+        Some(id) => core.quiesce_driver_for_rename(id).await?,
+        None => false,
+    };
+    let renamed = rename_project_storage(&storage, &bridge, &proj, &new_name).await;
+    if let Some(id) = &driver {
+        if restart || bridge.project_for_session(id).await.is_some() {
+            let project = if renamed.is_ok() { &new_name } else { &name };
+            bridge.register_session(id.clone(), Some(project.clone())).await;
+        }
+    }
+    drop(driver_guard);
+    if let Some(id) = driver.filter(|_| restart) {
+        let core = Arc::clone(core.inner());
+        tokio::spawn(async move {
+            if let Err(error) = core.ensure_project_driver_started_quietly(&id).await {
+                tracing::warn!(%error, session_id = %id, "restarting a renamed project Driver failed");
+            }
+        });
+    }
+    renamed?;
+    core.reconcile_project_drivers_locked().await;
+    if proj.driver_session_id.is_some() {
+        emit_project_driver_changed(&app);
+        emit_cl_changed(&app, Some(&new_name));
+    } else {
+        emit_project_and_cl_changed(&app, &new_name);
+    }
+    Ok(())
+}
 
+async fn rename_project_storage(
+    storage: &Storage, bridge: &SignalingBridge, proj: &Project, new_name: &str,
+) -> Result<(), AppError> {
+    let name = &proj.name;
     // Managed dir move (default convention only). Done BEFORE the DB repoint so
     // a disk failure aborts without leaving the row pointing at a missing dir;
     // on a later DB failure we roll the dir back.
     let managed = proj.cl_path.as_deref().unwrap_or("").trim().is_empty();
     let mut moved: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
     if managed {
-        let old_root = bridge.cl_project_root(&name).await;
-        let new_root = bridge.cl_project_root(&new_name).await;
+        let old_root = bridge.cl_project_root(name).await;
+        let new_root = bridge.cl_project_root(new_name).await;
         if let (Some(old_root), Some(new_root)) = (old_root, new_root) {
             // Move the managed dir on the blocking pool, BEFORE the DB repoint so
             // a disk failure aborts without leaving the row pointing at a missing
@@ -878,7 +943,7 @@ pub async fn cl_rename_project(
         }
     }
 
-    if let Err(e) = storage.rename_project(&name, &new_name, &new_name).await {
+    if let Err(e) = storage.rename_project(name, new_name, new_name).await {
         if let Some((old_root, new_root)) = moved {
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = std::fs::rename(&new_root, &old_root); // best-effort rollback
@@ -888,12 +953,6 @@ pub async fn cl_rename_project(
         return Err(e.into());
     }
 
-    if proj.driver_session_id.is_some() {
-        emit_project_driver_changed(&app);
-        emit_cl_changed(&app, Some(&new_name));
-    } else {
-        emit_project_and_cl_changed(&app, &new_name);
-    }
     Ok(())
 }
 
@@ -901,8 +960,9 @@ pub async fn cl_rename_project(
 /// #49): the session's project binding, its CL root and its working folder
 /// would all point at a name that no longer exists, mid-turn. The refusal
 /// names the sessions to close first.
-async fn refuse_while_sessions_run(bridge: &SignalingBridge, name: &str, verb: &str) -> Result<(), AppError> {
-    let live = bridge.live_sessions_of_project(name).await;
+async fn refuse_while_sessions_run(bridge: &SignalingBridge, name: &str, verb: &str, driver: Option<&str>) -> Result<(), AppError> {
+    let mut live = bridge.live_sessions_of_project(name).await;
+    live.retain(|id| Some(id.as_str()) != driver);
     if live.is_empty() {
         return Ok(());
     }
@@ -1093,19 +1153,48 @@ mod tests {
         bridge.register_session("s-aaaa".to_string(), Some("linear-lode".to_string())).await;
         bridge.register_session("s-bbbb".to_string(), Some("linear-lode".to_string())).await;
         bridge.register_session("s-cccc".to_string(), Some("other".to_string())).await;
-        let err = refuse_while_sessions_run(&bridge, "linear-lode", "renamed").await.unwrap_err();
+        let err = refuse_while_sessions_run(&bridge, "linear-lode", "renamed", None).await.unwrap_err();
         assert!(
             err.to_string().ends_with(
                 "'linear-lode' cannot be renamed while 2 sessions of it are open (s-aaaa, s-bbbb): close them first"
             ),
             "{err}"
         );
+        let err = refuse_while_sessions_run(&bridge, "linear-lode", "deleted", Some("s-bbbb")).await.unwrap_err();
+        assert!(err.to_string().contains("(s-aaaa)"), "{err}");
         bridge.unregister_session("s-aaaa").await;
-        let err = refuse_while_sessions_run(&bridge, "linear-lode", "deleted").await.unwrap_err();
+        refuse_while_sessions_run(&bridge, "linear-lode", "renamed", Some("s-bbbb")).await.unwrap();
+        let err = refuse_while_sessions_run(&bridge, "linear-lode", "deleted", None).await.unwrap_err();
         assert!(err.to_string().contains("while 1 session of it is open (s-bbbb): close it first"), "{err}");
         bridge.unregister_session("s-bbbb").await;
-        refuse_while_sessions_run(&bridge, "linear-lode", "deleted").await.unwrap();
-        refuse_while_sessions_run(&bridge, "nobody", "renamed").await.unwrap();
+        refuse_while_sessions_run(&bridge, "linear-lode", "deleted", None).await.unwrap();
+        refuse_while_sessions_run(&bridge, "nobody", "renamed", None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn project_delete_keeps_the_folder_and_row_when_the_driver_cannot_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let bridge = SignalingBridge::with_policy(crate::policy::ViolationsLog::new(temp.path()), temp.path().to_path_buf());
+        let storage = Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        storage.upsert_project("alpha", "Alpha", None, None, None).await.unwrap();
+        let project = storage.get_project("alpha").await.unwrap().unwrap();
+        let folder = bridge.cl_project_root("alpha").await.unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("notes.md");
+        std::fs::write(&file, "saved").unwrap();
+        let error = delete_project_after_guard(&storage, &bridge, &project, true, async {
+            anyhow::bail!("shutdown was unconfirmed")
+        }).await.unwrap_err();
+        assert!(error.to_string().contains("shutdown was unconfirmed"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "saved");
+        assert!(storage.get_project("alpha").await.unwrap().unwrap().registered);
+        delete_project_after_guard(&storage, &bridge, &project, true, async {
+            assert!(file.exists(), "the library disappears only after the close succeeds");
+            Ok(())
+        }).await.unwrap();
+        assert!(!folder.exists());
+        assert!(storage.get_project("alpha").await.unwrap().is_none());
     }
 
     #[tokio::test]

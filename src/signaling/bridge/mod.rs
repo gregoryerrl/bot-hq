@@ -2981,6 +2981,13 @@ impl SignalingBridge {
         let _ = self.event_tx.send(SignalingEvent::PauseStored { session_id });
     }
 
+    pub(crate) fn notify_project_driver_worked(&self) {
+        if let Some(app) = self.app_handle.get() {
+            use tauri::Emitter;
+            let _ = app.emit(crate::tauri_events::types::PROJECT_CHANGED, ());
+        }
+    }
+
     /// Fire a `SessionClosed` event after a session finished closing, so the UI
     /// can leave the closed session view + refresh its lists. An ended Driver
     /// changes the project list too, even before its replacement is made.

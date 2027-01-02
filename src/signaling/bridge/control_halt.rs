@@ -77,10 +77,12 @@ impl SignalingBridge {
             .bind(&session.id)
             .fetch_one(storage.pool())
             .await?;
-        Ok(json!({
+        let mut read = json!({
             "session_id": session.id, "title": session.title, "state": state_of(session), "runtime": runtime,
             "halt": halt, "held_by": held_by, "phase": storage.persisted_ipav_phase(&session.id).await?, "open_cards": open_cards,
-        }))
+        });
+        if let Some(project) = &session.driver_of { read["driver_of"] = json!(project); }
+        Ok(read)
     }
 
     /// The `halt` read: the halt `halt_id`, or the session's newest.

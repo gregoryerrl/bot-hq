@@ -21,6 +21,7 @@ pub mod loopback;
 pub mod sequencer;
 pub mod roster_boundary;
 pub mod session;
+mod project_drivers;
 pub mod participant_runtime;
 pub(crate) mod pause_record;
 mod participant_effort;

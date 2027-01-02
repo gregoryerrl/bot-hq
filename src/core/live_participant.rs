@@ -74,12 +74,7 @@ impl CandidateDraft {
             .get_session(&p.session_id)
             .await?
             .context("session disappeared")?;
-        let (project, _) = resolve_session_project(
-            storage,
-            session.base_repo_path.as_deref(),
-            context.working_dir.as_deref(),
-        )
-        .await;
+        let (project, _) = resolve_existing_session_project(storage, &session).await?;
         let project_root = match project.as_deref() {
             Some(project) => storage
                 .cl_path_for_project(&paths.data_dir, project)

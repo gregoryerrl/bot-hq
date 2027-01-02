@@ -281,7 +281,7 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
         .build()?;
     let rt = runtime.handle().clone();
 
-    let (core, storage_arc, bridge_arc, journal_ready): (Arc<CoreAppState>, Arc<Storage>, Arc<SignalingBridge>, tokio::sync::oneshot::Receiver<()>) =
+    let (core, storage_arc, bridge_arc, journal_ready, driver_links_ready) =
         runtime.block_on(async {
             let storage = Storage::open(&paths.db_path).await?;
             // A Pause the last run stored outlived it (#199): marked carried,
@@ -421,7 +421,8 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
             // The control-event journal a Driver pages with `app_control
             // events` (Plan 5c): the restart marker, the reconciliation of
             // pending decisions and standing halts, then every broadcast.
-            let journal_ready = bridge.spawn_control_event_journal();
+            let (driver_links_ready, driver_links) = tokio::sync::oneshot::channel();
+            let journal_ready = bridge.spawn_control_event_journal_after(Some(driver_links));
             if let Err(e) = cl_startup_init(&storage, &bridge, &paths.data_dir).await {
                 tracing::warn!(?e, "cl startup init failed — index may be partial");
             }
@@ -504,7 +505,7 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                 });
             }
             let core = CoreAppState::new_shared(paths.clone(), storage, server).await;
-            Ok::<_, anyhow::Error>((core, storage_arc, bridge_arc, journal_ready))
+            Ok::<_, anyhow::Error>((core, storage_arc, bridge_arc, journal_ready, driver_links_ready))
         })?;
     // Panic capture (hashes only, gated on the opt-in atomic) chains onto the
     // reaper hook installed above — capture first, then reap + print.
@@ -966,8 +967,17 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
             // this is what `scripts/relaunch.sh` (a relaunch from inside a
             // session) comes back through.
             let core_for_wakes = Arc::clone(&core_for_setup);
+            let (timers_ready, timers_wait) = tokio::sync::oneshot::channel();
+            let core_for_timers = Arc::clone(&core_for_setup);
             tokio::spawn(async move {
-                core_for_wakes.respawn_temporarily_halted_sessions().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(15), timers_wait).await;
+                core_for_timers.respawn_temporarily_halted_sessions().await;
+            });
+            tokio::spawn(async move {
+                core_for_wakes.reconcile_project_drivers().await;
+                let _ = driver_links_ready.send(());
+                let _ = timers_ready.send(());
+                core_for_wakes.respawn_project_drivers().await;
             });
             // The controllers holding an armed watch (Plan 5c-2) come back
             // once the control-event journal has started — its re-arm from

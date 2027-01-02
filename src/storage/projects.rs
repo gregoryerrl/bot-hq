@@ -66,13 +66,17 @@ impl Storage {
         Ok(())
     }
 
-    /// Make a project's row only if no project has that name: one statement,
-    /// so of two registrations of one name exactly one makes the row, and
-    /// the other changes nothing of it. `false`: the name was taken.
+    /// Register a new or explicitly unregistered project in one statement.
+    /// Concurrent registrations cannot replace the winner's metadata.
+    /// `false` means the name is already registered.
     pub async fn claim_project(&self, name: &str, working_repo_path: Option<&str>, description: Option<&str>) -> Result<bool> {
         let made = sqlx::query(
             "INSERT INTO projects (name, display_name, working_repo_path, description, created_at) VALUES (?, ?, ?, ?, ?) \
-             ON CONFLICT(name) DO NOTHING",
+             ON CONFLICT(name) DO UPDATE SET
+                working_repo_path = excluded.working_repo_path,
+                description = COALESCE(excluded.description, projects.description),
+                unregistered = 0
+             WHERE projects.unregistered = 1",
         )
         .bind(name)
         .bind(name)
@@ -134,6 +138,32 @@ impl Storage {
         .await
         .with_context(|| format!("linking Driver {session_id} to project {project}"))?;
         Ok(result.rows_affected() != 0)
+    }
+
+    /// Keep the session, snapshot, and designation together. A losing or
+    /// failed attempt must not leave an extra ordinary controller behind.
+    pub(crate) async fn create_project_driver_record(
+        &self, project: &str, id: &str, title: &str, working_repo_path: Option<&str>,
+        draft: &ParticipantDraft,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let role = Self::role_by_id_on(&mut tx, draft.role_id).await?
+            .context("the Driver role no longer exists")?;
+        let grants: Vec<String> = serde_json::from_str(&role.capabilities)?;
+        anyhow::ensure!(!role.archived && role.participation_mode == MODE_ACTIVE
+            && grants.iter().any(|grant| grant == CONTROL_GRANT),
+            "the Driver role must be active and hold application control");
+        Self::insert_session_on(&mut tx, id, title, working_repo_path).await?;
+        Self::insert_roster_on(&mut tx, id, std::slice::from_ref(draft), &[role], None).await?;
+        anyhow::ensure!(Self::link_project_driver_on(&mut tx, project, id).await?,
+            "the project is no longer eligible for a Driver");
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn current_project_driver(&self, project: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT session_id FROM project_drivers WHERE project = ? AND ended_at IS NULL")
+            .bind(project).fetch_optional(&self.pool).await?)
     }
 
     /// Current Drivers and their historical associations share this lookup.

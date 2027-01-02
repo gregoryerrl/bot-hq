@@ -681,6 +681,11 @@ impl SignalingBridge {
                     Some(_) => anyhow::bail!("`description` is text"),
                 };
                 nothing_left(&args, operation)?;
+                let core = self.app_state.get().and_then(std::sync::Weak::upgrade);
+                let _project_guard = match &core {
+                    Some(core) => Some(core.project_driver_gate.lock().await),
+                    None => None,
+                };
                 let path = Path::new(&repo);
                 anyhow::ensure!(path.is_absolute(), "`repo_path` is the absolute path of an existing checkout");
                 let found = tokio::fs::symlink_metadata(path).await.with_context(|| format!("`{repo}` could not be read"))?;
@@ -717,6 +722,9 @@ impl SignalingBridge {
                     },
                 };
                 storage.mark_project_registered(&project).await?;
+                if let Some(core) = &core {
+                    core.reconcile_project_drivers_locked().await;
+                }
                 if let Some(app) = self.app_handle.get() {
                     crate::tauri_cmd::cl::emit_project_and_cl_changed(app, &project);
                 }

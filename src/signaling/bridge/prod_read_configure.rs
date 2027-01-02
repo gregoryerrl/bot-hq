@@ -972,12 +972,13 @@ impl SignalingBridge {
             if session.closed_at.is_some() {
                 continue;
             }
-            let (session_project, _) = crate::core::session::resolve_session_project(
-                &storage,
-                session.base_repo_path.as_deref(),
-                session.working_repo_path.as_deref().map(Path::new),
-            )
-            .await;
+            let session_project = match crate::core::session::resolve_existing_session_project(&storage, &session).await {
+                Ok((project, _)) => project,
+                Err(error) => {
+                    done.failed.push(format!("{sid} (project unreadable: {error:#})"));
+                    continue;
+                }
+            };
             if session_project.as_deref() != Some(project) {
                 continue;
             }
