@@ -59,6 +59,22 @@ the end of a chat, it follows what comes next again. Before, "Jump to latest"
 stayed there and new lines did not come into view. This holds in both
 interfaces.
 
+**A chat opened again at once misses no message.** One that arrived within
+seconds of the chat's first read could be missing when you closed the chat and
+opened it again. This holds in both interfaces.
+
+**A group of tools stays open when older messages load.** You stay at the
+passage you were reading in it, also when earlier calls join the group or the
+output you read moves to its call.
+
+**One Driver that could not be read no longer clouds the whole Desk.** Its own
+project's card says "not fully read" and stands apart, and the others say what
+they are. bot-hq asks again within seconds instead of half a minute.
+
+**Rescan all projects means all of them.** In the Library it takes every project
+whatever you have typed into the search, and waits until the file index has
+loaded.
+
 **Registered projects get a built-in Driver.** Existing controllers can keep
 their conversations as project Drivers. Drivers that have worked return when
 the app starts, while a new Driver runs when it receives its first input.
