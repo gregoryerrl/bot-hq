@@ -28,7 +28,12 @@ const useInventory = (project: string | null) =>
     queryFn: ({ pageParam }) => invoke<ProjectDocumentsPage>("list_project_documents", { project, before: pageParam, limit: PAGE }),
     getNextPageParam: (last) => last.next ?? undefined,
     enabled: project !== null,
+    // The pages read stay, however long one of the documents is read.
+    gcTime: Infinity,
   });
+
+/** What the list is kept to, as its address says it. */
+const keptTo = (only: boolean): Record<string, string> => (only ? { show: "foryou" } : {});
 
 /** The rows of each session, in the order of its newest. */
 export function bySession(rows: ProjectDocumentRow[]): ProjectDocumentRow[][] {
@@ -40,12 +45,12 @@ export function bySession(rows: ProjectDocumentRow[]): ProjectDocumentRow[][] {
 /** What a document is for the user: nothing for one that never was. */
 const forUser = (r: ProjectDocumentRow) => (!r.for_you ? null : r.settled ? "For you, taken off" : r.done ? "For you, done" : "For you");
 
-function Rows({ project, rows }: { project: string | null; rows: ProjectDocumentRow[] }) {
+function Rows({ project, only, rows }: { project: string | null; only: boolean; rows: ProjectDocumentRow[] }) {
   return (
     <ul className="rl-docrows">
       {rows.map((r) => (
         <li key={r.id}>
-          <Link className="rl-arow" data-rl-item to={projectDocPath(project, r.session_id, r.slug)}>
+          <Link className="rl-arow" data-rl-item to={projectDocPath(project, r.session_id, r.slug, keptTo(only))}>
             <span className="rl-atitle">{r.slug}</span>
             <span className="rl-anote">
               {[r.phase, forUser(r)].filter(Boolean).map((words) => `${words} · `)}
@@ -69,8 +74,9 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
   const { key } = useLocation();
   const [params, setParams] = useSearchParams();
   const only = params.get("show") === "foryou";
+  const list = projectPath(project, "documents", keptTo(only));
   const asked = Number(params.get("doc")) || null;
-  const scroll = useKeptScroll(projectPath(project, "documents", only ? { show: "foryou" } : {}));
+  const scroll = useKeptScroll(list);
   const [taken, setTaken] = useState("");
   const mine = docsOf(place, w.docs.items ?? []);
   const settled = docsOf(place, useSettlements());
@@ -85,7 +91,7 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
         <button type="button" aria-pressed={!only} onClick={() => setParams({}, { replace: true })}>
           All{project !== null && all.data && ` · ${total}`}
         </button>
-        <button type="button" aria-pressed={only} onClick={() => setParams({ show: "foryou" }, { replace: true })}>
+        <button type="button" aria-pressed={only} onClick={() => setParams(keptTo(true), { replace: true })}>
           For you
         </button>
       </div>
@@ -128,10 +134,16 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
                       {session_closed && <span className="rl-achip">Closed</span>}
                       {session_archived && <span className="rl-achip">Archived</span>}
                     </h4>
-                    <Rows project={project} rows={live} />
+                    <Rows {...{ project, only }} rows={live} />
                     {old.length > 0 && (
-                      <Fold name="History" holds={`${old.length} older version${old.length === 1 ? "" : "s"}`} label={`Older versions in ${session_title}`}>
-                        <Rows project={project} rows={old} />
+                      <Fold
+                        key={list}
+                        name="History"
+                        holds={`${old.length} older version${old.length === 1 ? "" : "s"}`}
+                        label={`Older versions in ${session_title}`}
+                        keep={`${list} history ${session_id}`}
+                      >
+                        <Rows {...{ project, only }} rows={old} />
                       </Fold>
                     )}
                   </section>
@@ -156,7 +168,8 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
 /** One document over the page's whole width, read and edited as on its
  *  session's page, by its session and its name there. */
 export function ProjectDoc({ project, session, slug }: { project: string | null; session: string; slug: string }) {
-  const { key, state } = useLocation();
+  const { key, state, search } = useLocation();
+  const only = new URLSearchParams(search).get("show") === "foryou";
   const { owner, failed, retry } = useOwner(session);
   const label = useWorkspace().registry.projects.find((p) => p.name === owner)?.label ?? "no project";
   const of = useTauriQuery<SessionInfo | null>("get_session", { sessionId: session });
@@ -164,7 +177,7 @@ export function ProjectDoc({ project, session, slug }: { project: string | null;
   return (
     <section className="rl-full" aria-label={`Document ${slug}`}>
       <p className="rl-note">
-        <Link className="rl-backlink" to={projectPath(project, "documents")}>
+        <Link className="rl-backlink" to={projectPath(project, "documents", keptTo(only))}>
           <Icon name="back" /> Back to the documents
         </Link>{" "}
         of {of.data?.title || session}

@@ -15,6 +15,7 @@ import { useRelayDrafts } from "../stores/relayDrafts";
 import { forgetChatPlaces } from "./chatPlaces";
 import RelayApp from "./RelayApp";
 import { haltsSeen } from "./useDriverWakes";
+import { forgetLists } from "./useKeptScroll";
 
 export const mockInvoke = vi.mocked(invoke);
 export const mockListen = vi.mocked(listen);
@@ -214,6 +215,7 @@ beforeEach(() => {
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {}, startedBySession: {} });
   haltsSeen.clear();
   forgetChatPlaces();
+  forgetLists();
   Object.assign(be, fresh());
   resize(1440);
   mockInvoke.mockReset();
@@ -310,6 +312,8 @@ beforeEach(() => {
       case "list_stuck_drivers":
         if (be.stuckFail) throw { kind: "DbError", message: "unreadable" };
         return be.stuck;
+      case "cl_index_search":
+        return [];
       case "list_settled_documents":
         return be.takenDocs;
       case "list_action_items":

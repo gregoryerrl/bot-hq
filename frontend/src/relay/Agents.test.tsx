@@ -6,6 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
 import RelayApp from "./RelayApp";
 import { useActivityStore } from "../stores/activity";
+import { forgetLists } from "./useKeptScroll";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -52,6 +53,7 @@ let driverRun: object;
 let driverLast: object;
 
 beforeEach(() => {
+  forgetLists();
   driverRun = live("s-drv", "idle");
   driverLast = { id: 5, session_id: "s-drv", author: "driver", kind: "text", content: "Installed and checked.", created_at: "2026-12-21T10:00:00Z" };
   openDocs = 0;

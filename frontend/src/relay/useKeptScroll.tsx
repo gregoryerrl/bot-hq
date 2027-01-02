@@ -1,8 +1,27 @@
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 /** Where each list was scrolled to, by its address, for as long as the window lives. */
 const kept = new Map<string, number>();
-export const forgetScrolls = () => kept.clear();
+/** What of each list was open, or was read further, by its name, as long. */
+const stood = new Map<string, unknown>();
+/** For a test's start. */
+export function forgetLists() {
+  kept.clear();
+  stood.clear();
+}
+
+/** A state of a list that is as it was left when the user comes back to it.
+ *  `name`: whose list it is and what of it; without one it is the page's own. */
+export function useKept<T>(name: string | undefined, first: T): [T, (next: T) => void] {
+  const [value, setValue] = useState(() => (name !== undefined && stood.has(name) ? (stood.get(name) as T) : first));
+  return [
+    value,
+    (next) => {
+      if (name !== undefined) stood.set(name, next);
+      setValue(next);
+    },
+  ];
+}
 
 /**
  * Opens a list again where it was left. It can still be filling: the place is

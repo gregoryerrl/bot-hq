@@ -1,7 +1,7 @@
 import type { MutableRefObject } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { forgetScrolls, useKeptScroll } from "./useKeptScroll";
+import { forgetLists, useKeptScroll } from "./useKeptScroll";
 
 function List({ name, long }: { name: string; long: number }) {
   const { ref, ...on } = useKeptScroll(name);
@@ -28,7 +28,7 @@ const scrollTo = (top: number) => {
 
 afterEach(() => {
   cleanup();
-  forgetScrolls();
+  forgetLists();
 });
 
 describe("a list's kept place", () => {

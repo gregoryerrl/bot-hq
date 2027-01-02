@@ -1,4 +1,4 @@
-import { useContext, useLayoutEffect, useRef, useState } from "react";
+import { useContext, useLayoutEffect, useRef } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, TaskView } from "../lib/bindings";
@@ -25,7 +25,7 @@ import {
   useSilences,
   useTaskDrivers,
 } from "./useRelayData";
-import { useKeptScroll } from "./useKeptScroll";
+import { useKept, useKeptScroll } from "./useKeptScroll";
 import { useDriverWakes } from "./useDriverWakes";
 import { When } from "./When";
 import { isWhole, useWorkspace } from "./workspace";
@@ -115,7 +115,7 @@ function Finished({ project, heading, tasks }: { project: string; heading: strin
         </div>
       )}
       {rest.length > 0 && (
-        <Fold name={heading} holds={finishedWords(rest)} label={`${heading} in ${project}`}>
+        <Fold name={heading} holds={finishedWords(rest)} label={`${heading} in ${project}`} keep={`${projectPath(project, "agents")} ${heading}`}>
           <TaskRows project={project} tasks={rest} />
         </Fold>
       )}
@@ -283,7 +283,7 @@ export function Agents({ project }: { project: string | null }) {
 /** The project's closed and archived sessions, read once the fold is opened. */
 function ClosedSessions({ project }: { project: string | null }) {
   return (
-    <Fold name="Closed sessions" holds="ended or archived" label="Closed sessions">
+    <Fold name="Closed sessions" holds="ended or archived" label="Closed sessions" keep={`${projectPath(project, "agents")} closed`}>
       <ClosedRows project={project} />
     </Fold>
   );
@@ -295,7 +295,7 @@ const CLOSED_STEP = 60;
 
 function ClosedRows({ project }: { project: string | null }) {
   const { registry } = useWorkspace();
-  const [through, setThrough] = useState(CLOSED_STEP);
+  const [through, setThrough] = useKept(`${projectPath(project, "agents")} looked through`, CLOSED_STEP);
   const read = useTauriQuery<SessionInfo[]>("list_closed_sessions");
   const closed = read.data ?? [];
   const ids = closed.slice(0, through).map((s) => s.id);

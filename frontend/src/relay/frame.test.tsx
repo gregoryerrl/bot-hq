@@ -51,7 +51,7 @@ describe("one destination for a project's Driver", () => {
   ])("leaves %s session %s%s on its own page, as its %s", async (_, id, search, page) => {
     const others = mockInvoke.getMockImplementation()!;
     mockInvoke.mockImplementation(async (cmd, args) =>
-      cmd === "cl_index_search" ? [] : cmd === "get_session" ? session(id, "its title", "working") : cmd === "read_record_around" ? { lines: [], older: false, newer: false } : others(cmd, args),
+      cmd === "get_session" ? session(id, "its title", "working") : cmd === "read_record_around" ? { lines: [], older: false, newer: false } : others(cmd, args),
     );
     const router = renderRelay(`/relay/sessions/${id}${search}`);
     await (page === "record"
@@ -417,6 +417,77 @@ describe("the inventory of documents", () => {
     fails = false;
     fireEvent.click(view().getByRole("button", { name: "Try again" }));
     expect(await view().findByRole("link", { name: /^the-first/ })).toBeInTheDocument();
+  });
+});
+
+describe("the way back to a list", () => {
+  const where = (router: ReturnType<typeof renderRelay>) => router.state.location.pathname + router.state.location.search;
+  const fold = (name: RegExp) => view().findByRole("button", { name });
+
+  it("finds the documents as they stood: what they are kept to, History open, each project's own", async () => {
+    be.workerDocs = [{ ...doc("plan@1", "the text of a version"), session_id: "s-1" }];
+    be.inventory = [inventoried(1, "plan", { for_you: true }), inventoried(2, "plan@1", { archived_version: true, for_you: true })];
+    const router = renderRelay("/relay/projects/alpha/documents");
+    fireEvent.click(await fold(/^History/));
+    fireEvent.click(view().getByRole("button", { name: "For you" }));
+    // The other list of the two is another one.
+    expect(await fold(/^History/)).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(await fold(/^History/));
+    fireEvent.click(view().getByRole("link", { name: /^plan@1/ }));
+    expect(await screen.findByText("the text of a version")).toBeInTheDocument();
+    expect(where(router)).toBe("/relay/projects/alpha/documents?session=s-1&slug=plan%401&show=foryou");
+    fireEvent.click(view().getByRole("link", { name: "Back to the documents" }));
+    expect(where(router)).toBe("/relay/projects/alpha/documents?show=foryou");
+    expect(await view().findByRole("link", { name: /^plan@1/ })).toBeInTheDocument();
+    expect(view().getByRole("button", { name: "For you" })).toHaveAttribute("aria-pressed", "true");
+    // Closed by hand it stays closed.
+    fireEvent.click(await fold(/^History/));
+    fireEvent.click(view().getByRole("link", { name: /^plan/ }));
+    fireEvent.click(await view().findByRole("link", { name: "Back to the documents" }));
+    expect(await fold(/^History/)).toHaveAttribute("aria-expanded", "false");
+    await act(() => router.navigate("/relay/projects/beta/documents"));
+    expect(await fold(/^History/)).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("still has the older documents that were read, however long one of them was read", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const others = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation(async (cmd, args) => {
+        if (cmd !== "list_project_documents") return others(cmd, args);
+        const before = (args as { before: unknown }).before;
+        return { items: [inventoried(before ? 1 : 2, before ? "the-first" : "the-last")], next: before ? null : { updated_at: "x", id: 2 }, total: 2, open_for_you: 0 };
+      });
+      renderRelay("/relay/projects/alpha/documents");
+      fireEvent.click(await view().findByRole("button", { name: /^Older/ }));
+      fireEvent.click(await view().findByRole("link", { name: /^the-first/ }));
+      const back = await view().findByRole("link", { name: "Back to the documents" });
+      await act(() => vi.advanceTimersByTimeAsync(20 * 60_000));
+      fireEvent.click(back);
+      expect(await view().findByRole("link", { name: /^the-first/ })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("finds the finished tasks and the closed sessions open, and as many of these looked through", async () => {
+    be.tasks = [{ id: 31, number: 3, title: "a finished one", status: "done", hold: false, archived_at: null, run: null }];
+    const closed = Array.from({ length: 61 }, (_, i) => ({ ...session(`s-old-${i}`, `old work ${i}.`, "done"), closed_at: "2026-12-21T12:00:00Z" }));
+    const others = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd, args) => (cmd === "list_closed_sessions" ? closed : cmd === "get_session" ? closed[60] : others(cmd, args)));
+    const router = renderRelay("/relay/projects/alpha/agents");
+    fireEvent.click(await fold(/^Done/));
+    fireEvent.click(await fold(/^Closed sessions/));
+    fireEvent.click(await view().findByRole("button", { name: "Look further back" }));
+    fireEvent.click(await view().findByRole("link", { name: /^old work 60\./ }));
+    await waitFor(() => expect(where(router)).toBe("/relay/sessions/s-old-60"));
+    fireEvent.click(await screen.findByRole("link", { name: "Back to alpha" }));
+    expect(where(router)).toBe("/relay/projects/alpha/agents");
+    expect(await view().findByRole("link", { name: /^old work 60\./ })).toBeInTheDocument();
+    fireEvent.click(await view().findByRole("link", { name: /a finished one/ }));
+    await waitFor(() => expect(where(router)).toBe("/relay/tasks/alpha/31"));
+    fireEvent.click(await screen.findByRole("link", { name: "Back to alpha" }));
+    expect(await view().findByRole("link", { name: /a finished one/ })).toBeInTheDocument();
   });
 });
 

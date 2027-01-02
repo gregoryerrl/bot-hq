@@ -133,6 +133,7 @@ export function projectAt(pathname: string): { project: string | null; section: 
 }
 
 /** One of a project's documents, whole, by its session and its name there:
- *  two sessions can each have one of the same name. */
-export const projectDocPath = (project: string | null, session: string, slug: string) =>
-  projectPath(project, "documents", { session, slug });
+ *  two sessions can each have one of the same name. `list`: what the list it
+ *  was chosen from is kept to, for the way back. */
+export const projectDocPath = (project: string | null, session: string, slug: string, list: Record<string, string> = {}) =>
+  projectPath(project, "documents", { session, slug, ...list });
