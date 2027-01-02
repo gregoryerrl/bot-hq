@@ -1922,7 +1922,7 @@ impl AppState {
                     let lifecycle = self.lifecycle_lock(id);
                     let _guard = lifecycle.lock().await;
                     self.bridge.close_controlled_session_row(claim, id, archive, audit).await?;
-                    self.bridge.notify_session_closed(id.to_string());
+                    self.bridge.notify_session_closed(id.to_string()).await;
                     return Ok(WorktreeFate::Later);
                 }
                 // The other close owns the teardown; doing it here kills the
@@ -1935,7 +1935,7 @@ impl AppState {
                 if archive {
                     match self.storage.archive_session(id).await {
                         Ok(true) => {
-                            self.bridge.notify_session_closed(id.to_string());
+                            self.bridge.notify_session_closed(id.to_string()).await;
                         }
                         Ok(false) => {}
                         Err(e) => {
@@ -1963,7 +1963,7 @@ impl AppState {
                     self.epilogue_in_flight.lock().await.remove(id);
                     return Err(error);
                 }
-                self.bridge.notify_session_closed(id.to_string());
+                self.bridge.notify_session_closed(id.to_string()).await;
                 let this = Arc::clone(self);
                 let sid = id.to_string();
                 tokio::spawn(async move {
@@ -2368,7 +2368,7 @@ impl AppState {
         }
         // Tell the UI the session is closed so it can navigate away from the
         // (now-closed) session view + refresh its session lists.
-        self.bridge.notify_session_closed(id.to_string());
+        self.bridge.notify_session_closed(id.to_string()).await;
         // Tail done: the session may be respawned again (Archive panel,
         // "reopen for review").
         self.mark_closing(id, false);

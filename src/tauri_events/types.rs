@@ -320,6 +320,10 @@ impl PluginAssetsChangedEvent {
 /// `list_projects`. No payload.
 pub const PROJECT_CHANGED: &str = "project:changed";
 
+/// A session's project association changed. Refresh the session list without
+/// reporting a session lifecycle event in the activity feed.
+pub const SESSION_LIST_CHANGED: &str = "session:list_changed";
+
 /// Emitted (direct `app.emit`, `AppState::notify_session_created`) once a
 /// created session's row is committed and its spawn attempted — from BOTH
 /// create paths (the dialog's `create_session` and the plugin proxy's

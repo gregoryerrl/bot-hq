@@ -2982,8 +2982,19 @@ impl SignalingBridge {
     }
 
     /// Fire a `SessionClosed` event after a session finished closing, so the UI
-    /// can leave the closed session view + refresh its lists. Fire-and-forget.
-    pub fn notify_session_closed(&self, session_id: String) {
+    /// can leave the closed session view + refresh its lists. An ended Driver
+    /// changes the project list too, even before its replacement is made.
+    pub async fn notify_session_closed(&self, session_id: String) {
+        if let Some(app) = self.app_handle.get() {
+            let storage = self.storage.lock().await.clone();
+            if let Some(storage) = storage {
+                match storage.project_driver_association(&session_id).await {
+                    Ok(Some((_, false))) => crate::tauri_cmd::cl::emit_project_driver_changed(app),
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(%error, %session_id, "reading closed Driver association"),
+                }
+            }
+        }
         let _ = self
             .event_tx
             .send(SignalingEvent::SessionClosed { session_id });

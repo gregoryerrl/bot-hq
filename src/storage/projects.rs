@@ -6,7 +6,16 @@ use std::path::PathBuf;
 
 /// Full column projection for a `Project` — shared by every read so they can't
 /// drift (mirrors `sessions.rs::SESSION_COLUMNS`).
-const PROJECT_COLUMNS: &str = "name, display_name, working_repo_path, description, created_at, cl_path";
+const PROJECT_SELECT: &str = "SELECT p.name, p.display_name, p.working_repo_path, p.description, p.created_at, p.cl_path,
+    p.unregistered = 0 AND p.name NOT IN ('_globals', 'projects') AS registered,
+    d.session_id AS driver_session_id,
+    CASE WHEN d.session_id IS NULL THEN 0 WHEN s.has_worked THEN 1 ELSE EXISTS(
+        SELECT 1 FROM messages m WHERE m.session_id = d.session_id
+        AND m.participant_id IS NOT NULL AND m.kind IN ('text', 'tool_use', 'tool_result')
+    ) END AS driver_worked
+    FROM projects p
+    LEFT JOIN project_drivers d ON d.project = p.name AND d.ended_at IS NULL AND p.unregistered = 0
+    LEFT JOIN sessions s ON s.id = d.session_id";
 
 impl Storage {
     /// Supply the index's FK parent for a discovered CL folder, without
@@ -81,12 +90,59 @@ impl Storage {
     /// folder reverts to "just a folder" in the tree but its descriptions
     /// stay so the user can re-register without losing context.
     pub async fn unregister_project(&self, name: &str) -> Result<()> {
-        sqlx::query("UPDATE projects SET cl_path = NULL, working_repo_path = NULL WHERE name = ?")
+        sqlx::query("UPDATE projects SET cl_path = NULL, working_repo_path = NULL, unregistered = 1 WHERE name = ?")
             .bind(name)
             .execute(&self.pool)
             .await
             .with_context(|| format!("unregistering project {name}"))?;
         Ok(())
+    }
+
+    /// Only an explicit registration clears the unregistered marker.
+    pub async fn mark_project_registered(&self, name: &str) -> Result<()> {
+        sqlx::query("UPDATE projects SET unregistered = 0 WHERE name = ?")
+            .bind(name)
+            .execute(&self.pool)
+            .await
+            .with_context(|| format!("marking project {name} registered"))?;
+        Ok(())
+    }
+
+    /// Attach an open session to its project. Both uniqueness constraints are
+    /// enforced by SQLite. An ended association can only be revived in place.
+    pub async fn link_project_driver(&self, project: &str, session_id: &str) -> Result<bool> {
+        let mut conn = self.pool.acquire().await?;
+        Self::link_project_driver_on(&mut conn, project, session_id).await
+    }
+
+    pub(crate) async fn link_project_driver_on(
+        conn: &mut sqlx::SqliteConnection,
+        project: &str,
+        session_id: &str,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT INTO project_drivers (project, session_id)
+             SELECT p.name, s.id FROM projects p CROSS JOIN sessions s
+             WHERE p.name = ? AND p.unregistered = 0 AND p.name NOT IN ('_globals', 'projects')
+             AND s.id = ? AND s.closed_at IS NULL AND s.archived = 0
+             ON CONFLICT(session_id) DO UPDATE SET ended_at = NULL
+             WHERE project_drivers.project = excluded.project AND project_drivers.ended_at IS NOT NULL",
+        )
+        .bind(project)
+        .bind(session_id)
+        .execute(conn)
+        .await
+        .with_context(|| format!("linking Driver {session_id} to project {project}"))?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    /// Current Drivers and their historical associations share this lookup.
+    /// A historical association supplies project membership, never authority.
+    pub async fn project_driver_association(&self, session_id: &str) -> Result<Option<(String, bool)>> {
+        Ok(sqlx::query_as("SELECT project, ended_at IS NULL FROM project_drivers WHERE session_id = ?")
+            .bind(session_id)
+            .fetch_optional(&self.pool)
+            .await?)
     }
 
     /// Hard-delete a project: removes the `projects` row, which CASCADES (FK
@@ -258,7 +314,7 @@ impl Storage {
 
     pub async fn list_projects(&self) -> Result<Vec<Project>> {
         let rows = sqlx::query_as::<_, Project>(&format!(
-            "SELECT {PROJECT_COLUMNS} FROM projects ORDER BY name ASC"
+            "{PROJECT_SELECT} ORDER BY p.name ASC"
         ))
         .fetch_all(&self.pool)
         .await?;
@@ -267,7 +323,7 @@ impl Storage {
 
     pub async fn get_project(&self, name: &str) -> Result<Option<Project>> {
         let row = sqlx::query_as::<_, Project>(&format!(
-            "SELECT {PROJECT_COLUMNS} FROM projects WHERE name = ?"
+            "{PROJECT_SELECT} WHERE p.name = ?"
         ))
         .bind(name)
         .fetch_optional(&self.pool)
@@ -279,6 +335,123 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tauri_cmd::{cl::ProjectView, sessions::SessionInfo};
+
+    #[tokio::test]
+    async fn project_driver_constraints_and_history() {
+        let storage = seeded().await;
+        for id in ["first", "second"] {
+            storage.create_session(id, id, None).await.unwrap();
+        }
+        assert!(storage.link_project_driver("alpha", "first").await.unwrap());
+        assert!(!storage.link_project_driver("alpha", "first").await.unwrap());
+
+        for (project, session) in [("alpha", "second"), ("beta", "first")] {
+            let error = sqlx::query("INSERT INTO project_drivers (project, session_id) VALUES (?, ?)")
+                .bind(project)
+                .bind(session)
+                .execute(storage.pool())
+                .await
+                .unwrap_err();
+            assert!(error.as_database_error().unwrap().is_unique_violation(), "{error}");
+        }
+
+        storage.rename_project("alpha", "renamed", "Renamed").await.unwrap();
+        let session = storage.get_session("first").await.unwrap().unwrap();
+        assert_eq!(session.driver_of.as_deref(), Some("renamed"));
+        storage.close_session("first", true).await.unwrap();
+        assert_eq!(
+            storage.project_driver_association("first").await.unwrap(),
+            Some(("renamed".into(), false)),
+        );
+        assert!(storage.link_project_driver("renamed", "second").await.unwrap());
+        assert!(storage.reopen_session("first").await.unwrap());
+        assert_eq!(storage.get_session("first").await.unwrap().unwrap().driver_of, None);
+        storage.delete_project("renamed").await.unwrap();
+        for id in ["first", "second"] {
+            assert_eq!(storage.project_driver_association(id).await.unwrap(), None);
+            assert!(storage.get_session(id).await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn project_driver_fields_distinguish_registration_and_first_turn() {
+        let storage = seeded().await;
+        storage.ensure_project(Project::GLOBALS).await.unwrap();
+        storage.create_session("first", "First", None).await.unwrap();
+        assert!(!storage.link_project_driver(Project::GLOBALS, "first").await.unwrap());
+        assert!(storage.link_project_driver("beta", "first").await.unwrap());
+
+        let project = |p| serde_json::to_value(ProjectView::from(p)).unwrap();
+        let rows = storage.list_projects().await.unwrap();
+        let globals = project(rows.into_iter().find(|row| row.name == Project::GLOBALS).unwrap());
+        assert_eq!(globals["registered"], false);
+        assert!(globals["driver_session_id"].is_null());
+        let beta = project(storage.get_project("beta").await.unwrap().unwrap());
+        assert_eq!(beta["registered"], true);
+        assert_eq!(beta["driver_session_id"], "first");
+        assert_eq!(beta["driver_worked"], false);
+        let preview = storage.list_active_sessions_with_preview().await.unwrap().pop().unwrap();
+        assert_eq!(serde_json::to_value(SessionInfo::from(preview)).unwrap()["driver_of"], "beta");
+
+        storage.set_current_turn("first", Some(1)).await;
+        storage.set_current_turn("first", None).await;
+        assert!(storage.get_project("beta").await.unwrap().unwrap().driver_worked);
+        storage.unregister_project("beta").await.unwrap();
+        // Simulate the startup and indexing writes of a surviving CL folder.
+        storage.upsert_project("beta", "beta", None, None, None).await.unwrap();
+        storage.ensure_project("beta").await.unwrap();
+        let beta = project(storage.get_project("beta").await.unwrap().unwrap());
+        assert_eq!(beta["registered"], false);
+        assert!(beta["driver_session_id"].is_null());
+        assert_eq!(beta["driver_worked"], false);
+        storage.mark_project_registered("beta").await.unwrap();
+        assert!(storage.get_project("beta").await.unwrap().unwrap().registered);
+    }
+
+    #[tokio::test]
+    async fn project_driver_migration_upgrades_the_bp_schema() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("upgrade.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect_with(options).await.unwrap();
+        let all = &super::super::MIGRATOR;
+        let bp = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(all.iter().filter(|m| m.version <= 121).cloned().collect()),
+            ignore_missing: all.ignore_missing,
+            locking: all.locking,
+            no_tx: all.no_tx,
+        };
+        bp.run(&pool).await.unwrap();
+        let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(version, 121);
+        sqlx::query("INSERT INTO projects (name, display_name, created_at) VALUES ('archive', 'Archive', 'now')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions (id, title, created_at, current_turn_participant_id) VALUES ('old', 'Old', 'now', 7)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO session_documents (session_id, slug, body, created_at, updated_at) VALUES ('old', 'work', 'saved text', 'now', 'now')")
+            .execute(&pool).await.unwrap();
+        pool.close().await;
+
+        let storage = Storage::open(&path).await.unwrap();
+        let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(storage.pool()).await.unwrap();
+        assert!(version >= 122);
+        let project = storage.get_project("archive").await.unwrap().unwrap();
+        assert!(project.registered);
+        assert_eq!(project.driver_session_id, None);
+        assert!(storage.link_project_driver("archive", "old").await.unwrap());
+        assert!(storage.get_project("archive").await.unwrap().unwrap().driver_worked);
+        assert_eq!(
+            storage.session_document_by_slug("old", "work").await.unwrap().unwrap().body,
+            "saved text",
+        );
+    }
 
     async fn seeded() -> Storage {
         let s = Storage::memory().await.unwrap();

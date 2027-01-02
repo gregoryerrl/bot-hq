@@ -324,6 +324,10 @@ function GlobalEventSync() {
     () => invalidate([...SESSION_LIST_KEYS, "get_session"]),
     [invalidate],
   );
+  const onSessionListChanged = useCallback(
+    () => invalidate([...SESSION_LIST_KEYS, "get_session", "get_session_project_info"]),
+    [invalidate],
+  );
   const onModel = useCallback(() => invalidate(MODEL_KEYS), [invalidate]);
   const onPlugin = useCallback(() => invalidate(PLUGIN_KEYS), [invalidate]);
   const onNative = useCallback(() => invalidate(NATIVE_KEYS), [invalidate]);
@@ -472,6 +476,7 @@ function GlobalEventSync() {
   useTauriEvent("cl:changed", onCl, [onCl]);
   useTauriEvent("project:changed", onProject, [onProject]);
   useTauriEvent("session:created", onSessionCreated, [onSessionCreated]);
+  useTauriEvent("session:list_changed", onSessionListChanged, [onSessionListChanged]);
   useTauriEvent("model:changed", onModel, [onModel]);
   useTauriEvent("configuration:changed", onConfiguration, [onConfiguration]);
   useTauriEvent("session:closed", onClose, [onClose]);

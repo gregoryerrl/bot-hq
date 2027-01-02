@@ -7,6 +7,7 @@ import type { SessionInfo } from "../lib/bindings";
 const session: SessionInfo = {
   id: "s-abcd1234",
   title: "Refactor auth flow",
+  driver_of: null,
   working_repo_path: null,
   base_repo_path: null,
   archived: false,

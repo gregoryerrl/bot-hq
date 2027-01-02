@@ -47,6 +47,9 @@ const registered = (name: string, repo: string | null): ProjectView => ({
   working_repo_path: repo,
   description: null,
   cl_path: null,
+  registered: true,
+  driver_session_id: null,
+  driver_worked: false,
 });
 
 /** What each command answers with; a function is called with the command's arguments. */

@@ -4230,7 +4230,7 @@ export type ProjectView = { name: string; display_name: string; working_repo_pat
  * `<data_dir>/projects/<name>/`. Lets the folder-view show whether a
  * project was registered at an arbitrary on-disk location.
  */
-cl_path: string | null }
+cl_path: string | null; registered: boolean; driver_session_id: string | null; driver_worked: boolean }
 /**
  * `git push` gate. Set per tier (global/project/session); a session inherits
  * the resolved value at spawn then can flip it in the gear tab. No per-branch
@@ -4666,7 +4666,7 @@ multi_participant: boolean;
  * `list_sessions` command populates them (via
  * `list_active_sessions_with_preview`).
  */
-last_message: string | null; last_author: string | null; last_message_at: string | null }
+last_message: string | null; last_author: string | null; last_message_at: string | null; driver_of: string | null }
 export type SessionParticipantControls = { revision: number; closed: boolean; max_participants: number; selections: ParticipantSelectionView[]; latest_change: ParticipantChangeView | null }
 /**
  * The stored Pause of one session.

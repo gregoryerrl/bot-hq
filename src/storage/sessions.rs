@@ -21,7 +21,8 @@ pub struct HaltSnapshot {
 /// fails `query_as` at runtime, not compile time.
 const SESSION_COLUMNS: &str = "id, title, working_repo_path, created_at, closed_at, \
     archived, slot0_model_at_spawn, slot1_model_at_spawn, base_repo_path, created_by_plugin, \
-    reopened_at, \
+    reopened_at, (SELECT project FROM project_drivers d \
+                  WHERE d.session_id = sessions.id AND d.ended_at IS NULL) AS driver_of, \
     (SELECT COUNT(*) > 1 FROM session_participants p \
      WHERE p.session_id = sessions.id AND p.enabled <> 0) AS multi_participant";
 
@@ -628,6 +629,15 @@ impl Storage {
         .execute(&mut *conn)
         .await
         .with_context(|| format!("closing session {id}"))?;
+        sqlx::query(
+            "UPDATE project_drivers SET ended_at = (SELECT closed_at FROM sessions WHERE id = ?) \
+             WHERE session_id = ? AND ended_at IS NULL",
+        )
+        .bind(id)
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .with_context(|| format!("ending the project Driver for {id}"))?;
         // A closed session is not paused (#199): a close is not a row delete,
         // so the Pause row's cascade does not fire.
         sqlx::query("DELETE FROM session_pauses WHERE session_id = ?")

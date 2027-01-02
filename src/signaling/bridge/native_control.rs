@@ -716,6 +716,7 @@ impl SignalingBridge {
                         }
                     },
                 };
+                storage.mark_project_registered(&project).await?;
                 if let Some(app) = self.app_handle.get() {
                     crate::tauri_cmd::cl::emit_project_and_cl_changed(app, &project);
                 }

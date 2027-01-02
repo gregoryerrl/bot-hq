@@ -65,6 +65,9 @@ pub struct ProjectView {
     /// `<data_dir>/projects/<name>/`. Lets the folder-view show whether a
     /// project was registered at an arbitrary on-disk location.
     pub cl_path: Option<String>,
+    pub registered: bool,
+    pub driver_session_id: Option<String>,
+    pub driver_worked: bool,
 }
 
 impl From<Project> for ProjectView {
@@ -75,6 +78,9 @@ impl From<Project> for ProjectView {
             working_repo_path: p.working_repo_path,
             description: p.description,
             cl_path: p.cl_path,
+            registered: p.registered,
+            driver_session_id: p.driver_session_id,
+            driver_worked: p.driver_worked,
         }
     }
 }
@@ -574,6 +580,7 @@ pub async fn cl_register_project(
             cl_path.as_deref(),
         )
         .await?;
+    storage.mark_project_registered(&name).await?;
     emit_project_and_cl_changed(&app, &name);
     Ok(())
 }
@@ -601,6 +608,12 @@ pub(crate) fn emit_project_and_cl_changed(app: &tauri::AppHandle, project: &str)
     use crate::tauri_events::types::PROJECT_CHANGED;
     let _ = app.emit(PROJECT_CHANGED, ());
     emit_cl_changed(app, Some(project));
+}
+
+pub(crate) fn emit_project_driver_changed(app: &tauri::AppHandle) {
+    use crate::tauri_events::types::{PROJECT_CHANGED, SESSION_LIST_CHANGED};
+    let _ = app.emit(PROJECT_CHANGED, ());
+    let _ = app.emit(SESSION_LIST_CHANGED, ());
 }
 
 fn emit_cl_changed(app: &tauri::AppHandle, project: Option<&str>) {
@@ -875,7 +888,12 @@ pub async fn cl_rename_project(
         return Err(e.into());
     }
 
-    emit_project_and_cl_changed(&app, &new_name);
+    if proj.driver_session_id.is_some() {
+        emit_project_driver_changed(&app);
+        emit_cl_changed(&app, Some(&new_name));
+    } else {
+        emit_project_and_cl_changed(&app, &new_name);
+    }
     Ok(())
 }
 

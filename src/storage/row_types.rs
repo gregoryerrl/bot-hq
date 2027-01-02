@@ -105,6 +105,10 @@ pub struct Session {
     #[serde(default)]
     #[sqlx(default)]
     pub reopened_at: Option<String>,
+    /// The project this session currently serves as its built-in Driver.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub driver_of: Option<String>,
 }
 
 /// `Session` plus a cheap latest-text-message preview, for the dashboard
@@ -661,6 +665,9 @@ pub struct Project {
     pub description: Option<String>,
     pub created_at: String,
     pub cl_path: Option<String>,
+    pub registered: bool,
+    pub driver_session_id: Option<String>,
+    pub driver_worked: bool,
 }
 
 impl Project {

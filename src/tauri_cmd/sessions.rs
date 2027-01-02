@@ -37,12 +37,14 @@ pub struct SessionInfo {
     pub last_message: Option<String>,
     pub last_author: Option<String>,
     pub last_message_at: Option<String>,
+    pub driver_of: Option<String>,
 }
 
 impl From<Session> for SessionInfo {
     fn from(s: Session) -> Self {
         Self {
             id: s.id,
+            driver_of: s.driver_of,
             title: s.title,
             working_repo_path: s.working_repo_path,
             base_repo_path: s.base_repo_path,
@@ -92,6 +94,9 @@ pub async fn get_session_project_info(
         .await
         .map_err(|e| AppError::DbError(e.to_string()))?
         .ok_or_else(|| AppError::NotFound(format!("session {session_id}")))?;
+    if let Some(project) = session.driver_of {
+        return Ok(SessionProjectInfo { project: Some(project), provenance: ProjectProvenance::Registered });
+    }
     let (project, provenance) = resolve_session_project(
         &storage,
         session.base_repo_path.as_deref(),

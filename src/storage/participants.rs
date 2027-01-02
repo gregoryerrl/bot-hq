@@ -1432,7 +1432,8 @@ impl Storage {
     /// and moves on rather than propagating.
     pub async fn set_current_turn(&self, session_id: &str, participant_id: Option<i64>) {
         if let Err(e) = sqlx::query(
-            "UPDATE sessions SET current_turn_participant_id = ? WHERE id = ?",
+            "UPDATE sessions SET current_turn_participant_id = ?1, \
+             has_worked = has_worked OR ?1 IS NOT NULL WHERE id = ?2",
         )
         .bind(participant_id)
         .bind(session_id)

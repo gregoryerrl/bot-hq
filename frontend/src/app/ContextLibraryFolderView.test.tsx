@@ -27,6 +27,9 @@ const proj = (over: Partial<ProjectView>): ProjectView => ({
   working_repo_path: null,
   description: null,
   cl_path: null,
+  registered: true,
+  driver_session_id: null,
+  driver_worked: false,
   ...over,
 });
 
