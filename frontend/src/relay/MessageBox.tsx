@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type SyntheticEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode, type SyntheticEvent } from "react";
 import { stationDraft, useRelayDraft } from "../stores/relayDrafts";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
@@ -82,6 +82,8 @@ export function MessageBox({
   placeholder,
   effect,
   onSent,
+  more = <Link to={relaySessionPath(sessionId)}>Open the whole session</Link>,
+  stopped = null,
 }: {
   sessionId: string;
   /** The session as its notes name it: "This Driver", "This session". */
@@ -93,11 +95,15 @@ export function MessageBox({
   effect: string | null;
   /** Told once a message was sent; not when it was staged. */
   onSent?: () => void;
+  /** The way to what else the session holds. */
+  more?: ReactNode;
+  /** Why it takes no message any more: what was typed, staged or under way is
+   *  still told, and nothing here sends, stages or takes back. */
+  stopped?: string | null;
 }) {
   const queryClient = useQueryClient();
   const draft = useRelayDraft(stationDraft(sessionId));
-  const { text, busy } = draft;
-  const [error, setError] = useState<string | null>(null);
+  const { text, busy, error } = draft;
   const working = useWorking(sessionId);
   const { staged, known, failed, retry, stage, takeBack } = useStaged(sessionId);
   // A message joins the answers that are staged, never another message; and
@@ -123,11 +129,11 @@ export function MessageBox({
 
   const act = async (what: string, run: () => Promise<void>) => {
     if (!draft.begin(what)) return;
-    setError(null);
+    draft.fail(null);
     try {
       await run();
     } catch (e) {
-      setError(`${what}: ${errorMessage(e)}`);
+      draft.fail(`${what}: ${errorMessage(e)}`);
     } finally {
       draft.end();
     }
@@ -135,7 +141,7 @@ export function MessageBox({
 
   const send = (e: SyntheticEvent) => {
     e.preventDefault();
-    if (!text.trim() || held) return;
+    if (!text.trim() || held || stopped !== null) return;
     // `/` promptcodes as in the session's composer; `#` documents stay there
     // (that read brings every document of the session whole).
     const body = expandComposerTokens(text.trim(), [], promptcodes);
@@ -160,7 +166,7 @@ export function MessageBox({
       {/* Above the field, and with no link in it: it comes and goes with the
           focus, which must never move what is being clicked
           (`useHelpWhileFocused`). */}
-      {helping && (
+      {helping && stopped === null && (
         <small id={helpId} className="rl-help">
           Enter {working ? "stages" : "sends"}, Shift+Enter starts a new line; a /promptcode is sent as its prompt. Only a card&apos;s own
           controls answer a card; a message never does. Sending starts the session if it is not running. Drafts are lost on restart.
@@ -178,7 +184,7 @@ export function MessageBox({
           working={working}
           busy={busy}
           onTakeBack={
-            staged.text.trim()
+            staged.text.trim() && stopped === null
               ? () =>
                   void act("Not taken back", async () => {
                     await takeBack(null, draft.restore);
@@ -199,13 +205,13 @@ export function MessageBox({
           }}
           onFocus={onFocus}
           onBlur={onBlur}
-          aria-describedby={helping ? helpId : undefined}
-          placeholder={placeholder}
+          aria-describedby={helping && stopped === null ? helpId : undefined}
+          placeholder={stopped === null ? placeholder : "Takes no message any more"}
           aria-label={label}
           // Not `disabled`: that would drop the focus with every message sent.
-          readOnly={busy}
+          readOnly={busy || stopped !== null}
         />
-        <button
+        {stopped === null && <button
           type="submit"
           className="rl-solid rl-onewide"
           disabled={busy || !text.trim() || held}
@@ -217,7 +223,7 @@ export function MessageBox({
           )}
           {/* As wide as its longest word, so a turn's end moves nothing. */}
           <span aria-hidden="true">{sendLabel}</span>
-        </button>
+        </button>}
       </div>
       {error && (
         <p className="rl-alert" role="alert">
@@ -228,7 +234,12 @@ export function MessageBox({
           the field and the button stay where they are when a turn ends. */}
       <small className="rl-boxline">
         <span role="status">
-          {working ? (
+          {stopped !== null ? (
+            <>
+              {stopped}
+              {busy && " What you sent before is still under way."}
+            </>
+          ) : working ? (
             <span className="rl-claim">
               {whose} is working. If you stage a message now, it waits until the turn ends, so it cuts nothing.
             </span>
@@ -237,7 +248,7 @@ export function MessageBox({
           )}
         </span>{" "}
         {text && !helping && "Drafts are lost on restart. "}
-        <Link to={relaySessionPath(sessionId)}>Open the whole session</Link>
+        {more}
       </small>
     </form>
   );

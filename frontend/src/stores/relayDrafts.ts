@@ -15,9 +15,16 @@ export const stationDraft = (id: string) => "station:" + id;
 
 type Draft = { text: string; restoredBy?: Lock };
 type Lock = { label: string; settled: boolean };
-export const useRelayDrafts = create<{ drafts: Map<string, Draft>; locks: Map<string, Lock> }>(() => ({
+export const useRelayDrafts = create<{
+  drafts: Map<string, Draft>;
+  locks: Map<string, Lock>;
+  /** What the last change under a key answered, when it failed: it can settle
+   *  after its box is gone. */
+  errors: Map<string, string>;
+}>(() => ({
   drafts: new Map(),
   locks: new Map(),
+  errors: new Map(),
 }));
 const state = useRelayDrafts.getState;
 
@@ -36,7 +43,16 @@ export function useCardDraft(card: SessionTrayView) {
 export function useRelayDraft(key: string, lockKey = key) {
   const current = useRelayDrafts((s) => s.drafts.get(key));
   const lock = useRelayDrafts((s) => s.locks.get(lockKey));
+  const error = useRelayDrafts((s) => s.errors.get(key));
+  const fail = (words: string | null) => {
+    const errors = new Map(state().errors);
+    if (words === null) errors.delete(key);
+    else errors.set(key, words);
+    useRelayDrafts.setState({ errors });
+  };
   return {
+    error,
+    fail,
     text: current?.text ?? "",
     busy: !!lock,
     label: lock?.label,
