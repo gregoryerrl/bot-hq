@@ -134,9 +134,11 @@ impl Storage {
         Ok(())
     }
 
-    /// Remove the marks a clean turn disproves. The predicate is shared by
-    /// the read-only fast path and the delete, so a newer mark still stands
-    /// if another writer changes the account between them.
+    /// Remove what a clean turn disproves: an older limit for its model and
+    /// matching organisation, or a whole-account refusal (empty model).
+    /// A refusal also clears when either side does not know the organisation.
+    /// The fast path and delete use the same predicate, so a newer mark stays.
+    /// Returns when each removed mark was set.
     pub async fn clear_account_marks_before(
         &self,
         config_dir: &str,

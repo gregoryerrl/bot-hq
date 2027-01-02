@@ -144,6 +144,10 @@ impl DriverLog {
                 .bind(why).bind(outcome).bind(self.audit).execute(&mut *tx).await?;
             Ok::<_, anyhow::Error>(tx)
         };
+        let dropped = |cause| {
+            storage.note_driver_log_drop(&actor.session_id, self.audit, cause);
+            format!("driver-log line dropped before commit for audit {}. Do not repeat the act for this.", self.audit)
+        };
         let warning = match tokio::time::timeout(std::time::Duration::from_millis(500), prepare).await {
             Ok(Ok(tx)) => match tx.commit().await {
                 Ok(()) => return true,
@@ -151,10 +155,8 @@ impl DriverLog {
                 // An error here does not prove that the line was lost.
                 Err(_) => format!("driver-log write unconfirmed for audit {}. Do not repeat the act for this.", self.audit),
             },
-            _ => {
-                storage.note_driver_log_drop(&actor.session_id, self.audit);
-                format!("driver-log line dropped before commit for audit {}. Do not repeat the act for this.", self.audit)
-            }
+            Ok(Err(_)) => dropped("error"),
+            Err(_) => dropped("timeout"),
         };
         match result {
             Ok(reply) => reply["log_warning"] = json!(warning),

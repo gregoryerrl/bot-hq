@@ -44,7 +44,7 @@ const removeTestRunFolder: Plugin = {
 // App code and the generated command bindings import the same public SDK
 // entry. Observe that boundary without changing the native IPC bootstrap or
 // intercepting calls made internally by third-party Tauri plugins.
-const windowCommandErrors: Plugin = {
+export const windowCommandErrors = {
   name: "window-command-errors",
   enforce: "pre",
   apply: (_config, { mode }) => mode !== "test",
@@ -55,7 +55,7 @@ const windowCommandErrors: Plugin = {
     const from = normalizePath(importer.split("?", 1)[0]);
     if (from.startsWith(source) && from !== wrapper) return wrapper;
   },
-};
+} satisfies Plugin;
 
 export default defineConfig({
   plugins: [react(), removeTestRunFolder, windowCommandErrors],

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { isTestRunFolder, removeRunFolder } from "./vite.config";
+import { isTestRunFolder, removeRunFolder, windowCommandErrors } from "./vite.config";
 
 it("takes for a test run's folder only what vitest makes: its own name, directly in the temp folder", () => {
   const name = "V1StGXR8_Z5jdHi6B-myT";
@@ -70,3 +70,11 @@ it("leaves nothing of a test run in the temp folder", () => {
     rmSync(tmp, { recursive: true, force: true });
   }
 }, 120_000);
+
+it("routes app IPC imports through the window warning wrapper", () => {
+  const wrap = join(import.meta.dirname, "src", "lib", "windowInvoke.ts");
+  const resolve = (from: string) => windowCommandErrors.resolveId("@tauri-apps/api/core", from);
+  expect(resolve(join(import.meta.dirname, "src", "app", "Projects.tsx"))).toBe(wrap.split("\\").join("/"));
+  expect(resolve(wrap)).toBeUndefined();
+  expect(resolve(join(import.meta.dirname, "node_modules", "plugin", "index.js"))).toBeUndefined();
+});
