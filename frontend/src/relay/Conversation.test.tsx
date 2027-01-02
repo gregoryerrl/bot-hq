@@ -272,6 +272,32 @@ describe("the conversation with a project's Driver", () => {
     }
   });
 
+  it("gives the whole transcript the height it has, so that it scrolls itself", async () => {
+    // jsdom has no layout: that each box up to the conversation hands its height on is what can be held here.
+    const sheets = import.meta.glob("./{relay,project}.css", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+    const style = document.head.appendChild(Object.assign(document.createElement("style"), { textContent: Object.values(sheets).join("\n") }));
+    try {
+      be.transcript = [msg(1, "driver", "text", "I read the two.")];
+      renderRelay();
+      await view().findByLabelText("Message this Driver");
+      fireEvent.click(view().getByRole("button", { name: "Everything" }));
+      const all = await view().findByRole("region", { name: "The whole transcript" });
+      const scroller = all.querySelector(".overflow-y-auto")!;
+      expect(scroller).toHaveClass("flex-1", "min-h-0");
+      const above: Element[] = [];
+      for (let el = scroller.parentElement!; !el.matches(".rl-project"); el = el.parentElement!) above.push(el);
+      expect(above).toContain(all);
+      expect(above).toContain(document.querySelector(".rl-conversation"));
+      for (const el of above) {
+        const { display, flexDirection, minHeight } = getComputedStyle(el);
+        if (!el.matches(".rl-columns")) expect([el.className, display, flexDirection]).toEqual([el.className, "flex", "column"]);
+        expect([el.className, parseFloat(minHeight)]).toEqual([el.className, 0]);
+      }
+    } finally {
+      style.remove();
+    }
+  });
+
   it("keeps a draft per Driver across sections, projects and remounts, separate from the session composer", async () => {
     be.controllers.push({ session_id: "s-b", slugs: ["driver"], last: [] });
     be.projects = [project("alpha", "s-drv"), project("beta", "s-b")];

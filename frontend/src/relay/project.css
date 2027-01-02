@@ -28,7 +28,8 @@
 .relay .rl-project .rl-airchat { padding-inline: max(18px, calc((100% - 640px) / 2)); font-size: 15px; }
 .relay .rl-chatmodes { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 8px 16px; border-bottom: 1px solid var(--line); }
 .relay .rl-chatmodes small { color: var(--dim); font-size: 12px; }
-.relay .rl-everything { flex: 1; min-width: 0; overflow: hidden; }
+/* A flex column: `ChatPane` takes its height, and so scrolls, only in one. */
+.relay .rl-everything { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 .relay .rl-inplace { padding: 0; font: inherit; color: var(--info); background: none; border: 0; cursor: pointer; }
 .relay .rl-inplace:hover { text-decoration: underline; }
 .relay .rl-queuetabs { flex: none; padding: 10px 16px; }
