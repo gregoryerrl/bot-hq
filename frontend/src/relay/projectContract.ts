@@ -5,6 +5,7 @@
  */
 import { useMemo } from "react";
 import { useTauriQuery } from "../hooks/useInvoke";
+import { HALT_REFRESH_MS } from "../hooks/useSessionHalts";
 import type { ProjectView } from "../lib/bindings";
 
 /** One registered project. Its name is its identity; `label` is what it is called. */
@@ -27,9 +28,10 @@ export const registeredOf = (rows: readonly ProjectView[]): Registered[] =>
       worked: r.driver_worked,
     }));
 
-/** The registered projects, as last read. */
+/** The registered projects, as last read. No event tells of a Driver's first
+ *  turn, so it is read like the halts. */
 export function useRegistry() {
-  const read = useTauriQuery<ProjectView[]>("list_projects");
+  const read = useTauriQuery<ProjectView[]>("list_projects", {}, { refetchInterval: HALT_REFRESH_MS });
   const projects = useMemo(() => registeredOf(read.data ?? []), [read.data]);
   return { projects, read };
 }

@@ -171,6 +171,35 @@ describe("Providers — the slot-shaped runtime wire", () => {
     expect(calls).toBe(2);
   });
 
+  it.each(["session:doc_changed", "session:closed", "session:created", "session:list_changed", "session:resync"])(
+    "reads a project's document list again on %s",
+    async (event) => {
+      function Inventory() {
+        useTauriQuery("list_project_documents", { project: "p" });
+        return null;
+      }
+      render(<Providers><Inventory /></Providers>);
+      const reads = () => mockInvoke.mock.calls.filter(([cmd]) => cmd === "list_project_documents").length;
+      await waitFor(() => expect(handlers.has(event)).toBe(true));
+      await waitFor(() => expect(reads()).toBe(1));
+      emit(event, { session_id: "one" });
+      await waitFor(() => expect(reads()).toBe(2), { timeout: 600 });
+    },
+  );
+
+  it.each(["session:closed", "session:created", "session:list_changed", "project:changed"])(
+    "reads which Driver each project has again on %s",
+    async (event) => {
+      let client: import("@tanstack/react-query").QueryClient | undefined;
+      function Probe() { client = useQueryClient(); return null; }
+      render(<Providers><Probe /></Providers>);
+      await waitFor(() => expect(handlers.has(event)).toBe(true));
+      client!.setQueryData(["list_projects", {}], []);
+      emit(event, { session_id: "one" });
+      expect(client!.getQueryState(["list_projects", {}])?.isInvalidated).toBe(true);
+    },
+  );
+
   it("queues one trailing list read when another burst arrives mid-refresh", async () => {
     let finish!: (rows: unknown[]) => void;
     const slow = new Promise<unknown[]>((resolve) => { finish = resolve; });

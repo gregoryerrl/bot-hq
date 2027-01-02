@@ -81,6 +81,7 @@ export function refreshDocuments(client: QueryClient, sessionId?: string) {
     ...lists,
     ...cache.findAll({ queryKey: ["list_action_items"] }),
     ...cache.findAll({ queryKey: ["list_settled_documents"] }),
+    ...cache.findAll({ queryKey: ["list_project_documents"] }),
   ].map((query) => schedule(client, query)));
 }
 
