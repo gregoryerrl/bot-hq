@@ -89,8 +89,13 @@ impl Storage {
             if Instant::now() >= deadline {
                 break;
             }
+            pause = (pause * 2).min(MAX_PAUSE);
             let mut connection = match timeout_at(deadline, self.pool.acquire()).await {
                 Ok(Ok(connection)) => connection,
+                Ok(Err(error)) if sqlite_is_busy(&error) => {
+                    last_busy = error;
+                    continue;
+                }
                 // Pool saturation after the initial BUSY belongs to the same
                 // retry window. A first-attempt pool error takes its usual path.
                 Ok(Err(sqlx::Error::PoolTimedOut)) => continue,
@@ -108,7 +113,6 @@ impl Storage {
                 Err(error) if sqlite_is_busy(&error) => last_busy = error,
                 result => return Ok(result?),
             }
-            pause = (pause * 2).min(MAX_PAUSE);
         }
         Err(self.note_write_loss(table, kind, session_id, last_busy))
     }
@@ -314,6 +318,61 @@ mod tests {
         assert_eq!(storage.database_writes().writes_retried, 0);
         assert_eq!(storage.database_writes().writes_lost, 1);
         assert_eq!(storage.latest_message_id("test").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn replacement_connection_write_contention_uses_the_full_retry_window() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+        use sqlx::{Connection, SqliteConnection};
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let (dir, storage) = fixture().await;
+        let retire = Arc::new(AtomicBool::new(false));
+        let options = SqliteConnectOptions::new()
+            .filename(dir.path().join("classic.db"))
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_millis(15));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .after_release({
+                let retire = retire.clone();
+                move |_, _| {
+                    let keep = !retire.swap(false, Relaxed);
+                    Box::pin(async move { Ok(keep) })
+                }
+            })
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let writer = storage.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+
+        // This PRAGMA runs while establishing a new connection. Verify that
+        // it really gives a lock error with the other connection's writer held.
+        let replacement = options.pragma("user_version", "1");
+        let error = SqliteConnection::connect_with(&replacement)
+            .await
+            .err()
+            .expect("the replacement cannot take the writer");
+        assert!(sqlite_is_busy(&error), "{error}");
+
+        let window = Duration::from_millis(500);
+        let mut storage = storage.with_write_retry_window(window);
+        pool.set_connect_options(replacement);
+        retire.store(true, Relaxed);
+        storage.pool = pool;
+        let started = Instant::now();
+        let result = storage.insert_control_event(&journal_event()).await;
+        let elapsed = started.elapsed();
+        writer.rollback().await.unwrap();
+        let error = result.unwrap_err();
+        assert!(error.is::<WriteContentionLost>(), "{error:#}");
+        assert!(elapsed >= window, "ended early after {elapsed:?}");
+        assert!(
+            !retire.load(Relaxed),
+            "the warm connection was used and retired"
+        );
+        assert_eq!(storage.database_writes().writes_retried, 0);
+        assert_eq!(storage.database_writes().writes_lost, 1);
     }
 
     #[tokio::test]
