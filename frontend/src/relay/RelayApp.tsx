@@ -164,7 +164,6 @@ function Frame({ classicPages }: { classicPages: RouteObject[] }) {
         calm={calm}
         onCalm={() => setCalm((c) => !c)}
         onHelp={() => setHelp((h) => !h)}
-        onNewSession={() => setCreating({ project: projectAt(pathname)?.project ?? null })}
         settingsPath={settingsPath}
         settingsOpen={pathname === SETTINGS_PATH} />
       <div className="rl-main">

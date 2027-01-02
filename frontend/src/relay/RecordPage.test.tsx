@@ -59,6 +59,7 @@ beforeEach(() => {
     if (command === "read_record_around") return around(a["spot"] as RecordSpot);
     if (command === "list_session_tray") return tray;
     if (command === "list_session_participants") return roster;
+    if (command === "list_action_items") return { items: [], next: null, open_count: 0, done_count: 0 };
     if (command.startsWith("list_") || command === "session_doc_list" || command === "cl_index_search" || command === "get_session_messages") return [];
     return null;
   });

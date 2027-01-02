@@ -42,7 +42,7 @@
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --mono: "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --r: 9px;
-  --top: 66px;
+  --top: 44px;
   --radio-width: clamp(365px, 28vw, 460px);
   --ticker-height: 34px;
 }
@@ -121,10 +121,9 @@
   background: var(--bg2);
   border-bottom: 1px solid var(--line);
   box-shadow: 0 2px 6px var(--shadow);
-  z-index: 2;
-  overflow: hidden;
+  z-index: 4;
 }
-.relay .rl-logo { padding: 0; margin-right: 24px; font-size: 21px; font-weight: 800; letter-spacing: -1px; gap: 10px; }
+.relay .rl-logo { padding: 0; margin-right: 14px; font-size: 18px; font-weight: 800; letter-spacing: -1px; gap: 10px; }
 .relay .rl-top nav { display: flex; gap: 3px; color: var(--mute); }
 .relay .rl-nav { color: var(--mute); }
 .relay .rl-nav[aria-current="page"],
@@ -136,26 +135,35 @@
 }
 .relay .rl-nav b { padding: 1px 6px; border-radius: 6px; background: var(--owner-dim); color: var(--owner); font-size: 12px; }
 .relay .rl-topsp { flex: 1; }
-.relay .rl-hostednav { margin-left: 10px; padding-left: 10px; border-left: 1px solid var(--line); }
 .relay .rl-backlink { display: inline-flex; align-items: center; gap: 5px; justify-self: start; font-size: 12px; color: var(--info); text-decoration: none; }
 .relay .rl-backlink:hover { text-decoration: underline; }
 .relay .rl-backlink .rl-icon { width: 13px; height: 13px; }
-/* The window opens at 1400: the bar closes up first, so every page keeps its
-   word there; then the classic pages keep their icons only. */
 .relay .rl-top > * { flex-shrink: 0; }
-.relay .rl-top > .rl-hostednav { flex-shrink: 1; min-width: 0; overflow: hidden; }
-@media (max-width: 1520px) {
+.relay .rl-top > nav { flex-shrink: 1; min-width: 0; }
+.relay .rl-top .rl-nav { padding: 7px 10px; white-space: nowrap; }
+.relay .rl-top .rl-logo { padding: 0; }
+.relay .rl-top .rl-logo svg { width: auto; height: 26px; }
+.relay .rl-waits { min-width: 0; }
+.relay .rl-waits b { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.relay .rl-nav .rl-unsure { background: none; color: var(--dim); }
+.relay .rl-more { position: relative; }
+.relay .rl-morelist { position: absolute; top: calc(100% + 6px); right: 0; z-index: 5; display: grid; gap: 2px; width: 210px; max-width: calc(100vw - 24px); padding: 8px; border: 1px solid var(--line2); border-radius: 12px; background: var(--surf2); box-shadow: 0 12px 24px var(--bg); }
+.relay .rl-morelist .rl-nav { justify-content: flex-start; }
+/* What waits becomes a mark first, then the pages lose their icons; the words
+   stay for a reader and on hover. */
+@media (max-width: 1099px) {
   .relay .rl-top { padding: 0 12px; gap: 4px; }
-  .relay .rl-top .rl-nav { padding: 9px; }
-  .relay .rl-top .rl-logo { padding: 0; margin-right: 8px; }
+  .relay .rl-top .rl-nav { padding: 7px; }
+  .relay .rl-top .rl-logo { padding: 0; margin-right: 6px; font-size: 0; gap: 0; }
+  .relay .rl-waits b { flex: none; width: 8px; height: 8px; padding: 0; border-radius: 50%; background: var(--owner); font-size: 0; }
+  .relay .rl-waits .rl-unsure { background: var(--dim); }
 }
-@media (max-width: 1370px) {
-  .relay .rl-hostednav .rl-nav span { position: absolute; left: -9999px; }
-}
-@media (max-width: 1140px) {
-  /* The word goes, the mark stays; the button keeps its name for a reader. */
-  .relay .rl-logo { font-size: 0; gap: 0; }
-  .relay .rl-top nav .rl-nav { padding: 9px 5px; }
+@media (max-width: 620px) {
+  .relay .rl-top { padding: 0 6px; gap: 0; }
+  .relay .rl-top .rl-nav { padding: 7px 5px; }
+  .relay .rl-top .rl-icon { display: none; }
+  .relay .rl-top .rl-waits .rl-icon { display: block; }
+  .relay .rl-waits span { font-size: 0; }
 }
 
 /* ---- the vista ---- */
@@ -786,7 +794,6 @@
 .relay .rl-meter { margin: 4px 0; color: var(--text); }
 .relay .rl-meter .rl-reading { display: block; background: none; }
 .relay .rl-reading > span { margin-left: 0; font-weight: 700; }
-.relay .rl-newsession { margin-left: 10px; }
 
 /* Day and the journal. */
 .relay .rl-day section > .rl-soft { margin: 10px 8px 0 0; }

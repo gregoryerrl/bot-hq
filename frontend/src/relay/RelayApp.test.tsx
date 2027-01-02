@@ -162,9 +162,10 @@ describe("the frame", () => {
     act(() => handlers.get("native:changed")!({ project: "alpha" }));
     act(() => handlers.get("native:changed")!({ project: "beta" }));
     await reread("alpha");
+    await waitFor(() => expect(useTicker.getState().events[0]?.task).toBe("write the export"));
     expect(line()).toBe("something in the planner changed · beta");
     await reread("beta");
-    expect(line()).toBe("planner task 4 changed · trim the log");
+    await waitFor(() => expect(line()).toBe("planner task 4 changed · trim the log"));
     const said = useTicker.getState().events.map((e) => [e.project, e.task]);
     expect(said).toEqual([["alpha", "write the export"], ["beta", "trim the log"]]);
   });
@@ -205,7 +206,8 @@ describe("the frame", () => {
 
   it("calms the motion on request", async () => {
     renderRelay();
-    const toggle = await screen.findByRole("button", { name: "Calm motion" });
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    const toggle = screen.getByRole("button", { name: "Calm motion" });
     const root = toggle.closest(".relay")!;
     expect(root).not.toHaveClass("rl-calm");
     fireEvent.click(toggle);
@@ -318,14 +320,14 @@ describe("the keyboard", () => {
 
   it("links the classic pages it hosts", async () => {
     const router = renderRelay();
-    const nav = await screen.findByRole("navigation", { name: "Classic pages" });
     for (const [name, path, page] of [
-      ["Sessions", "/relay/classic", "classic sessions page"],
+      ["Every session", "/relay/classic", "classic sessions page"],
       ["Planner", "/relay/classic/projects", "classic planner page"],
-      ["Library", "/relay/classic/cl", "classic library page"],
+      ["The whole Library", "/relay/classic/cl", "classic library page"],
       ["Plugins", "/relay/classic/plugins", "classic plugins page"],
     ]) {
-      fireEvent.click(within(nav).getByRole("link", { name }));
+      fireEvent.click(screen.getByRole("button", { name: "More" }));
+      fireEvent.click(within(screen.getByRole("group", { name: "More" })).getByRole("link", { name }));
       expect(await screen.findByText(page)).toBeInTheDocument();
       expect(router.state.location.pathname).toBe(path);
     }

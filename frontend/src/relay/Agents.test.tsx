@@ -301,7 +301,7 @@ describe("Agents", () => {
 
   it("opens the classic New session dialog from \"+ Session\" over the page, which stays when it is cancelled", async () => {
     const router = renderAgents();
-    fireEvent.click(screen.getByRole("button", { name: "+ Session" }));
+    fireEvent.click(await main().findByRole("button", { name: "+ Session" }));
     const dialog = within(await screen.findByRole("dialog", { name: "New session" }));
     expect(router.state.location.pathname).toBe("/relay/projects/alpha/agents");
     // The dialog alone: no second list of the sessions under it.
@@ -334,7 +334,7 @@ describe("Agents", () => {
 
   it("opens the page of a session it created", async () => {
     const router = renderAgents();
-    fireEvent.click(screen.getByRole("button", { name: "+ Session" }));
+    fireEvent.click(await main().findByRole("button", { name: "+ Session" }));
     const dialog = within(await screen.findByRole("dialog", { name: "New session" }));
     fireEvent.change(dialog.getByRole("textbox", { name: "Title" }), { target: { value: "a new one" } });
     await dialog.findByRole("option", { name: "HANDS" });

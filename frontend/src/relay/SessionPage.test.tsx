@@ -115,6 +115,7 @@ beforeEach(() => {
         }
         return { kind: "resolved" };
     }
+    if (command === "list_action_items") return { items: [], next: null, open_count: 0, done_count: 0 };
     if (command.startsWith("list_")) return [];
     return null;
   });

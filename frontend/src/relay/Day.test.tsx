@@ -386,7 +386,7 @@ describe("Day", () => {
     // The first page ends before the last one: the number of all stands there too.
     expect(await main().findByRole("heading", { name: "For you · 2 open, the newest 1 shown" })).toBeInTheDocument();
     const tab = within(screen.getByRole("navigation", { name: "Relay pages" }));
-    expect(tab.getByLabelText("2 documents for you")).toHaveTextContent("2");
+    expect(await tab.findByRole("link", { name: /^Waiting for you: .*2 documents$/ })).toBeInTheDocument();
     fireEvent.click(tab.getByRole("link", { name: "Desk" }));
     const line = within(await main().findByRole("navigation", { name: "What waits for you" }));
     expect(await line.findByRole("link", { name: "2 documents" })).toBeInTheDocument();
@@ -395,7 +395,7 @@ describe("Day", () => {
     // None left: the number goes, and is not said as a zero on the tab.
     fireEvent.click(await main().findByRole("button", { name: "Done: deploy-command" }));
     expect(await main().findByRole("heading", { name: "For you · 0 open" })).toBeInTheDocument();
-    expect(screen.queryByLabelText(/documents? for you$/)).toBeNull();
+    await waitFor(() => expect(tab.queryByRole("link", { name: /document/ })).toBeNull());
   });
 
   it("pages the FOR YOU documents back from the last one read", async () => {

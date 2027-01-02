@@ -100,6 +100,7 @@ function answer(command: string, args: Record<string, unknown> | undefined): unk
     return null;
   }
   if (command === "get_session_runtime") return [];
+  if (command === "list_action_items") return { items: [], next: null, open_count: 0, done_count: 0 };
   if (command.startsWith("list_") || command === "native_projects") return [];
   return null;
 }
