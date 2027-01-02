@@ -113,8 +113,8 @@ function Frame({ classicPages }: { classicPages: RouteObject[] }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
-      // An open dialog keeps its keys, as a hosted page does.
-      const action = keyAction(e, hosted || !!creating || finding);
+      // An open dialog keeps its keys, as a hosted page does but for the map over it.
+      const action = keyAction(e, (hosted && !help) || !!creating || finding);
       if (!action) return;
       if (action === "escape") {
         if (help) {
@@ -142,16 +142,22 @@ function Frame({ classicPages }: { classicPages: RouteObject[] }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [hosted, help, creating, finding, openFind, navigate, queuePath, agentsPath]);
   // Nothing of the page acts behind the open map, a card's own keys included:
-  // it takes every key before they do, but for those that close it. A field and
-  // an open dialog keep theirs.
+  // it takes every key before they do, but for those that close it, and lets
+  // Enter and Space press nothing but its own button. A field and an open dialog
+  // keep theirs.
   useEffect(() => {
-    if (!help || hosted) return;
+    if (!help) return;
     const keep = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" && e.key !== "?" && !typingIn(e.target) && !inDialog(e.target)) e.stopPropagation();
+      if (e.key === "Escape" || e.key === "?" || typingIn(e.target) || inDialog(e.target)) return;
+      e.stopPropagation();
+      const ours = e.target instanceof Element && e.target.closest(".rl-keyhelp");
+      if (!ours && (e.key === "Enter" || e.key === " ")) e.preventDefault();
     };
-    window.addEventListener("keydown", keep, true);
-    return () => window.removeEventListener("keydown", keep, true);
-  }, [help, hosted]);
+    // A button is pressed by Enter going down and by Space coming up.
+    const on = ["keydown", "keyup"] as const;
+    on.forEach((type) => window.addEventListener(type, keep, true));
+    return () => on.forEach((type) => window.removeEventListener(type, keep, true));
+  }, [help]);
   const page = useRoutes([
     { index: true, element: <Desk /> },
     { path: "projects/:project/*", element: <ProjectPage /> },

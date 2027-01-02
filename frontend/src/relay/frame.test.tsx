@@ -427,6 +427,31 @@ describe("the page-wide keys", () => {
     await waitFor(() => expect(answers()).toEqual([expect.objectContaining(sent)]));
   });
 
+  it.each(["Enter", " "])("presses nothing behind the open map with the key '%s', but the map's own button", async (k) => {
+    /** As a browser does: the key clicks what has the focus, unless it was taken. */
+    const press = () => {
+      const on = document.activeElement as HTMLElement;
+      const down = fireEvent.keyDown(on, { key: k });
+      const up = fireEvent.keyUp(on, { key: k });
+      if (down && up) fireEvent.click(on, { detail: 0 });
+    };
+    renderRelay("/relay/projects/alpha/queue");
+    fireEvent.click(await view().findByRole("button", { name: /Push the branch/ }));
+    const approve = await view().findByRole("button", { name: /^Approve/ });
+    await waitFor(() => expect(approve).toBeEnabled());
+    key("?");
+    approve.focus();
+    press();
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(calls("resolve_choice")).toHaveLength(0);
+    within(screen.getByRole("dialog", { name: "Keyboard map" })).getByRole("button", { name: "Close" }).focus();
+    press();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    approve.focus();
+    press();
+    await waitFor(() => expect(calls("resolve_choice")).toHaveLength(1));
+  });
+
   it("does nothing over a dialog, in the box of the Driver or on a hosted page", async () => {
     const router = renderRelay("/relay/projects/alpha/agents");
     fireEvent.click(await view().findByRole("button", { name: "+ Session" }));
@@ -448,5 +473,21 @@ describe("the page-wide keys", () => {
     for (const k of ["h", "q", "j", "?"]) fireEvent.keyDown(document.body, { key: k });
     expect(at(second)).toBe("/relay/classic/sessions/s-1");
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("holds a hosted page's keys too while the map is open over it, and closes by Escape", async () => {
+    const router = renderRelay("/relay/classic/sessions/s-1");
+    const page = await screen.findByText("a hosted session");
+    const heard = vi.fn();
+    page.addEventListener("keydown", heard);
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    fireEvent.click(screen.getByRole("button", { name: "Keyboard map" }));
+    for (const k of ["a", "Enter", "h"]) fireEvent.keyDown(page, { key: k });
+    expect(heard).not.toHaveBeenCalled();
+    expect(at(router)).toBe("/relay/classic/sessions/s-1");
+    key("Escape");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.keyDown(page, { key: "a" });
+    expect(heard).toHaveBeenCalledTimes(1);
   });
 });
