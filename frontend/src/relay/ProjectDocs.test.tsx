@@ -152,6 +152,19 @@ describe("a project's documents", () => {
     await waitFor(() => expect(marked()).toEqual([8, 7]));
   });
 
+  it("marks no document done by a mouse that stood still while a line came that not all could be read", async () => {
+    be.forYou = [forYouDoc(9, "s-1", "deploy-command")];
+    renderRelay("/relay/projects/alpha/documents");
+    const done = await view().findByRole("button", { name: "Done: deploy-command" });
+    moveMouse();
+    be.forYouMore = true;
+    act(() => fire("session:doc_changed", { session_id: "s-1", slug: "deploy-command" }));
+    expect(await view().findByText("The documents for you could not all be read.")).toBeInTheDocument();
+    click(done);
+    expect(view().getByText("Move the mouse first")).toBeInTheDocument();
+    expect(calls("set_action_item_done")).toHaveLength(0);
+  });
+
   it("marks no document done by a mouse that stood still while another one's text came, or its rewrite was told", async () => {
     let come = () => {};
     be.docRead = new Promise((done) => (come = done));

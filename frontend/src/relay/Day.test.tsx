@@ -89,6 +89,7 @@ const project = (name: string, driver: string, worked: boolean) => ({
 });
 let tray: unknown[];
 let opened: unknown[];
+let titleOfOne: string;
 let projects: unknown[];
 let lost: string | null;
 
@@ -96,6 +97,7 @@ beforeEach(() => {
   trusted = false;
   taken = [];
   opened = [];
+  titleOfOne = "fix the parser";
   projects = [project("alpha", "s-drv", true)];
   lost = null;
   tray = [question("s-drv", "c-drv", "Which slice next?")];
@@ -116,7 +118,7 @@ beforeEach(() => {
         taken = [];
         return null;
       case "list_sessions":
-        return [session("s-drv", "alpha driver"), session("s-1", "fix the parser"), ...opened];
+        return [session("s-drv", "alpha driver"), session("s-1", titleOfOne), ...opened];
       case "list_closed_sessions":
         return [{ ...session("s-old", "the closed one"), closed_at: "2026-12-21T11:30:00Z" }];
       case "list_session_participants":
@@ -459,6 +461,36 @@ describe("Day", () => {
     move();
     fireEvent.click(done, { detail: 1, clientX: 300, clientY: y });
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("set_action_item_done", expect.objectContaining({ id: 9, done: true })));
+  });
+
+  it.each([
+    ["a card above says more", () => {
+      tray = tray.map((t) => ({ ...(t as object), prompt: "Which slice next, of all those that are left to do?" }));
+      fire("session:pending_choice", { session_id: "s-drv", choice_id: "c-drv", prompt: "p" });
+      return waitFor(() => expect(main().getAllByText(/of all those that are left/).length).toBeGreaterThan(0));
+    }],
+    ["the session a card above names has another title", () => {
+      titleOfOne = "a much longer title than it had";
+      fire("session:list_changed", {});
+      return main().findByText(/a much longer title/);
+    }],
+    ["the cards above are being read anew", () => {
+      opened = [session("s-new", "a new one")];
+      fire("session:created", { id: "s-new" });
+      return waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("get_session_project_info", { sessionId: "s-new" }));
+    }],
+  ])("marks nothing done by a still mouse once %s", async (_, change) => {
+    tray = [...tray, question("s-1", "c-1", "Which parser?")];
+    renderDay();
+    const done = await main().findByRole("button", { name: "Done: deploy-command" });
+    await main().findByText("Which parser?");
+    await main().findByRole("heading", { name: /^For you/ });
+    const move = () => [50, 100, 150].forEach((y) => fireEvent.mouseMove(window, { clientX: 300, clientY: y }));
+    move();
+    await change();
+    fireEvent.click(done, { detail: 1, clientX: 300, clientY: 150 });
+    expect(main().getByText("Move the mouse first")).toBeInTheDocument();
+    expect(mockInvoke).not.toHaveBeenCalledWith("set_action_item_done", expect.anything());
   });
 
   it("says so when an item could not be marked, and leaves it where it is", async () => {

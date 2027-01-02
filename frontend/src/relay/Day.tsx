@@ -5,7 +5,7 @@ import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { LastUserActivityView, SessionInfo } from "../lib/bindings";
 import { formatShort } from "../lib/time";
 import { CardRow } from "./CardRow";
-import type { Card } from "./cards";
+import { cardRow, type Card } from "./cards";
 import { DocRows } from "./ForYouDocs";
 import { JournalView, useJournal, type JournalSpan } from "./Journal";
 import { UNASSIGNED_LABEL } from "./places";
@@ -43,12 +43,15 @@ export function Day() {
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const titleOf = (id: string) => sessionRead.data?.find((s) => s.id === id)?.title || undefined;
   const w = useWorkspace();
-  // What the projects' part draws, by which it grows or shrinks and moves the documents.
+  // What the projects' part draws, by which it grows, shrinks or wraps anew and moves the documents.
+  const words = (cards: Card[]) =>
+    cards.map((c) => [c.choice_id, cardRow(c).what, cardRow(c).line, !!c.user_only_reason, titleOf(c.session_id)].join());
   const above = [
     w.missing.join(),
     w.stood,
-    ...w.list.flatMap((p) => [p.label, p.worked, ...p.at.yours.cards.map((c) => c.choice_id)]),
-    ...(w.rest?.yours.cards ?? []).map((c) => c.choice_id),
+    w.reading,
+    ...w.list.flatMap((p) => [p.label, p.worked, ...words(p.at.yours.cards)]),
+    ...words(w.rest?.yours.cards ?? []),
   ].join(" ");
   return (
     <div className="rl-agents rl-day">
