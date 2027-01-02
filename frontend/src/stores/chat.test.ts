@@ -77,6 +77,19 @@ describe("chat store", () => {
       expect(ids()).toEqual(to(255, 295));
     });
 
+    it("may have older ones before them where no read has said so", () => {
+      const { setMessages, prependOlder, opened, applyBatch } = useChatStore.getState();
+      // The first read failed, and all that is held came live.
+      opened("s1");
+      applyBatch(rows(101, 200));
+      opened("s1");
+      setMessages("s1", rows(150, 210), true, true);
+      expect(ids()).toEqual(to(101, 210));
+      expect(useChatStore.getState().hasOlder.s1).toBe(true);
+      prependOlder("s1", []);
+      expect(useChatStore.getState().hasOlder.s1).toBe(false);
+    });
+
     it("stay up to a bound once the chat is left, and the older ones can be read again", () => {
       const { setMessages, left } = useChatStore.getState();
       const last = CHAT_KEPT + 500;

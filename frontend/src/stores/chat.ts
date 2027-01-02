@@ -24,7 +24,8 @@ interface ChatState {
   /** Take the newest page, read from the backend, as the session's list.
    *  `hasOlder`: there are rows before it. Rows held that are newer than its
    *  last one came live after that read, and stay. With `keepOlder` so do those
-   *  before its first one, where none is missing between. */
+   *  before its first one, where none is missing between; where no read has
+   *  said whether there are rows before those, there may be. */
   setMessages: (sessionId: string, msgs: AgentMessage[], hasOlder?: boolean, keepOlder?: boolean) => void;
   /** Apply a batch of new messages, advancing the watermark. */
   applyBatch: (msgs: AgentMessage[]) => void;
@@ -71,7 +72,7 @@ export const useChatStore = create<ChatState>((set) => ({
       return {
         messages: { ...s.messages, [sessionId]: older.concat(msgs, since) },
         watermarks: { ...s.watermarks, [sessionId]: since[since.length - 1]?.id ?? last },
-        hasOlder: { ...s.hasOlder, [sessionId]: older.length > 0 ? !!s.hasOlder[sessionId] : hasOlder },
+        hasOlder: { ...s.hasOlder, [sessionId]: older.length > 0 ? (s.hasOlder[sessionId] ?? true) : hasOlder },
         wholeTo: others,
       };
     }),
