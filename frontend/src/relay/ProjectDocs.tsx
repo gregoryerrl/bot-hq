@@ -181,6 +181,7 @@ export function ProjectDoc({ project, session, slug }: { project: string | null;
             openDocAt={key}
             openDocPlace={docPlaceIn(state)}
             documents="menu"
+            openNewest
           />
         </div>
       ) : owner !== undefined ? (

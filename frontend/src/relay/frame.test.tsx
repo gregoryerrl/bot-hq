@@ -297,6 +297,26 @@ describe("a document's own page", () => {
     expect(router.state.location.pathname).toBe("/relay/projects/beta/documents");
   });
 
+  it("keeps the phase document its address names, whatever phase the session is in or comes to", async () => {
+    be.workerDocs = ["plan", "apply", "verify"].map((of, i) => ({ ...doc(of, `the text of ${of}`), id: i + 1, session_id: "s-1", phase: of }) as never);
+    let phase = "apply";
+    let answer = () => {};
+    const late = new Promise<void>((done) => (answer = done));
+    const others = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd, args) => (cmd === "get_session_phase" ? late.then(() => phase) : others(cmd, args)));
+    renderRelay(page("alpha", "s-1"));
+    expect(await screen.findByText("the text of plan")).toBeInTheDocument();
+    await act(async () => answer());
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(text()).toHaveTextContent("the text of plan");
+    phase = "verify";
+    const asked = calls("get_session_phase").length;
+    act(() => fire("session:phase_changed", { session_id: "s-1", phase }));
+    await waitFor(() => expect(calls("get_session_phase").length).toBeGreaterThan(asked));
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(text()).toHaveTextContent("the text of plan");
+  });
+
   it("asks whose a closed session is, and says when that could not be read", async () => {
     be.workerDocs = [{ ...doc("plan", "the text of a worker's"), session_id: "s-old" }];
     be.ownersFail = ["s-old"];
