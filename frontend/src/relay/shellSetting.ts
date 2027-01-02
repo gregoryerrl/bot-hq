@@ -101,3 +101,40 @@ export function gateTarget(shell: UiShell, loc: GateLocation): string | null {
 export function hosted(classicPath: string): string {
   return `${HOSTED_BASE}${classicPath.startsWith("/") ? classicPath : `/${classicPath}`}`;
 }
+
+/** The parts of a project's view: its Driver, what stands beside the Driver,
+ *  and its lists. Each has an address. */
+export const SECTIONS = ["driver", "standing", "log", "watches", "control", "queue", "agents", "documents", "library"] as const;
+export type Section = (typeof SECTIONS)[number];
+
+const PROJECTS_BASE = `${RELAY_BASE}/projects`;
+/** What belongs to no registered project. A path of its own: a project can have any name. */
+export const UNASSIGNED_BASE = `${RELAY_BASE}/unassigned`;
+
+/** A project's view at one of its sections; `null` is what belongs to none. */
+export function projectPath(project: string | null, section: Section = "driver", query: Record<string, string> = {}): string {
+  const base = project === null ? UNASSIGNED_BASE : `${PROJECTS_BASE}/${encodeURIComponent(project)}`;
+  const search = new URLSearchParams(query).toString();
+  return `${base}${section === "driver" ? "" : `/${section}`}${search && `?${search}`}`;
+}
+
+/** The project and section an address names, or `null` for any other page.
+ *  A section that does not exist is read as the Driver's. */
+export function projectAt(pathname: string): { project: string | null; section: Section } | null {
+  const none = under(pathname, UNASSIGNED_BASE);
+  if (!none && !pathname.startsWith(`${PROJECTS_BASE}/`)) return null;
+  const parts = pathname.slice(none ? UNASSIGNED_BASE.length + 1 : PROJECTS_BASE.length + 1).split("/");
+  const name = none ? null : parts.shift();
+  if (name === "") return null;
+  const section = SECTIONS.find((s) => s === parts[0]) ?? "driver";
+  try {
+    return { project: name == null ? null : decodeURIComponent(name), section };
+  } catch {
+    return null;
+  }
+}
+
+/** One of a project's documents, whole, by its session and its name there:
+ *  two sessions can each have one of the same name. */
+export const projectDocPath = (project: string | null, session: string, slug: string) =>
+  projectPath(project, "documents", { session, slug });
