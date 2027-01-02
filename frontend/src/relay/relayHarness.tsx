@@ -14,7 +14,7 @@ import { useContextStore } from "../stores/context";
 import { useRelayDrafts } from "../stores/relayDrafts";
 import { forgetChatPlaces } from "./chatPlaces";
 import RelayApp from "./RelayApp";
-import { haltsSeen } from "./useStations";
+import { haltsSeen } from "./useDriverWakes";
 
 export const mockInvoke = vi.mocked(invoke);
 export const mockListen = vi.mocked(listen);
@@ -178,6 +178,8 @@ const fresh = () => ({
   /** The FOR YOU documents, as the backend holds them. */
   forYou: [] as ReturnType<typeof forYouDoc>[],
   forYouFail: false,
+  /** There is a further page of them, which cannot be read. */
+  forYouMore: false,
   /** The Drivers bot-hq cannot give a turn. */
   stuck: [] as unknown[],
   stuckFail: false,
@@ -309,7 +311,8 @@ beforeEach(() => {
         return be.takenDocs;
       case "list_action_items":
         if (be.forYouFail) throw { kind: "DbError", message: "unreadable" };
-        return { items: be.forYou.filter((d) => !d.done), next: null, open_count: 0, done_count: 0 };
+        if (a["before"]) throw { kind: "DbError", message: "unreadable" };
+        return { items: be.forYou.filter((d) => !d.done), next: be.forYouMore ? { updated_at: "x", id: 1 } : null, open_count: 0, done_count: 0 };
       case "read_action_item": {
         await be.docRead;
         const d = be.forYou.find((x) => x.id === a["id"]);

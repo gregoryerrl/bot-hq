@@ -15,27 +15,27 @@ import { MOVE_LABEL, newestHaltFirst, refLabel, rowWords, sessionNumbers, type M
 import { once } from "./once";
 import { waitingAt, wakesLater, type Station, type Undriven } from "./stations";
 import { relaySessionPath, relayTaskPath } from "./shellSetting";
-import { STATION_DOCS_MAX, type Desk, type StationDocsRead } from "./useRelayData";
+import type { Desk, ItemsRead } from "./useRelayData";
 import { useStagedCards } from "./useStaged";
 import { RowReason, When } from "./When";
 import { WorkerDetail, type SessionMember } from "./WorkerDetail";
 import type { Workspace } from "./workspace";
 
-export const MOVES: Move[] = ["yours", "watching", "parked"];
+const MOVES: Move[] = ["yours", "watching", "parked"];
 
 const capitalized = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 /** Where a member opens: its Relay page (a session's, or a planner task's). */
 const memberPath = (m: Member) => (m.kind === "session" ? relaySessionPath(m.id) : relayTaskPath(m.project, m.id));
 
-export const projectName = (p: string | null | undefined) =>
+const projectName = (p: string | null | undefined) =>
   typeof p === "string" ? p : p === null ? "No project" : "Reading its project…";
 
 /** The parts of a place's "Yours", and in words. Without an answer about the
  *  documents its number may be short of some, which they say. */
-export const yoursAt = (place: Station | Undriven, docs: StationDocsRead) =>
-  waitingAt(place.yours, docsCount(docs.items && place.yours.docs.length, docs.failed && !docs.items));
-export const yoursWords = (place: Station | Undriven, docs: StationDocsRead) => waitingWords(yoursAt(place, docs), true);
+const yoursAt = (place: Station | Undriven, docs: ItemsRead) =>
+  waitingAt(place.yours, docsCount(docs.items && place.yours.docs.length, docs.isError && !docs.items));
+const yoursWords = (place: Station | Undriven, docs: ItemsRead) => waitingWords(yoursAt(place, docs));
 
 /** The tuned Driver's record: its Pause and its halt, as stored. */
 export function DriverRecord({ station, now }: { station: Station; now: number }) {
@@ -103,7 +103,7 @@ export function Moves({
   desk: Desk;
   now: number;
   onCard: (choiceId: string) => void;
-  docs: StationDocsRead;
+  docs: ItemsRead;
   onDocs: () => void;
   onChat: () => void;
   record: ReactNode;
@@ -176,7 +176,7 @@ export function Moves({
   // station; its own cards and halt always do.
   const moves = typeof place.project === "string" || place.items.length > 0 ? MOVES : MOVES.slice(0, 1);
   const own = place.yours.docs;
-  const unread = docs.failed && !docs.items;
+  const unread = docs.isError && !docs.items;
   const cardsFirst = place.yours.cards.length > 0;
   // Of one kind, what waits is said by its number and its rows; a line for it
   // said "2 documents for you" twice.
@@ -273,7 +273,7 @@ export function Moves({
               {docsWords(own.length)}
               <span>
                 Listed in Documents; the newest is {own[0].slug}.
-                {docs.cut && ` Only the ${STATION_DOCS_MAX} written last are looked through; Day lists every one.`}
+                {docs.cut && ` More of them could not be read.`}
               </span>
             </button>
           )}
@@ -312,13 +312,6 @@ export function Moves({
         </section>,
         m === "yours" && cardsFirst && <Fragment key="record">{record}</Fragment>,
       ])}
-      {station && typeof station.project !== "string" && (
-        <p className="rl-empty">
-          {station.project === null
-            ? "This Driver's session has no project: only the sessions it instructed stand under it."
-            : "Reading its project…"}
-        </p>
-      )}
     </div>
   );
 }

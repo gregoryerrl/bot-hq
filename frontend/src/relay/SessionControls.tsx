@@ -54,7 +54,7 @@ const CLOSE_HELP = "Close… asks first. It stops the runtime and archives the s
  * nothing new: Pause (`cancel_session_turn`, the classic Stop), Resume
  * (`resume_session`), Close (`check_session_dirty`, a confirmation, then
  * `close_session` with archive, as the classic Close does). One state for the
- * buttons and the confirmation, which a page may draw apart: the radio's
+ * buttons and the confirmation, which a page may draw apart: a project's
  * Control pane draws them together (`SessionControls`), Relay's session page
  * puts the buttons among its tools. No card is answered here.
  */

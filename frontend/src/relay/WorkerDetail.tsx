@@ -58,7 +58,7 @@ function Words({ text }: { text: string }) {
 }
 
 /**
- * A session read in place at a station: what it does (Agents' rule), its halt,
+ * A session read in place in its project: what it does (Agents' rule), its halt,
  * the last words in it and its Driver's last words to it, whole, and its
  * documents. A message box (`box`) stands under the halt only while that is the
  * user's: otherwise their words would go past its Driver.

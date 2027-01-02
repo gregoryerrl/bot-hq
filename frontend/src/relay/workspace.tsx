@@ -19,7 +19,7 @@ import { keptPlaces, places, stillOwned, type Place } from "./places";
 import { ownerOf, useRegistry } from "./projectContract";
 import type { Undriven } from "./stations";
 import { useCritical, useDesk, useOpenItems, useRuntimes, type Desk, type ItemsRead } from "./useRelayData";
-import { noteHalts, useDriverWakes } from "./useStations";
+import { noteHalts, useDriverWakes } from "./useDriverWakes";
 
 export interface Workspace {
   desk: Desk;

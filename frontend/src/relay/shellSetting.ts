@@ -38,13 +38,11 @@ export const relaySessionPath = (id: string) => `${RELAY_BASE}/sessions/${encode
 /** That page with one of the session's custom documents open. */
 export const relayDocPath = (id: string, slug: string) => `${relaySessionPath(id)}?doc=${encodeURIComponent(slug)}`;
 export const DAY_PATH = `${RELAY_BASE}/day`;
-/** The Desk, or the `page` the user is on, with that open card in place in the
- *  Driver radio, at the station it stands under. */
+/** An open card by its id alone: `Resolving` finds its project and opens it
+ *  there. `page`: the one that the way back leads to. */
 export const relayCardPath = (choiceId: string, page = RELAY_BASE) => `${page}?open=${encodeURIComponent(choiceId)}`;
-/** The Desk with that Driver tuned in the radio, on its chat. */
+/** A Driver by its session's id alone: `Resolving` opens its project. */
 export const relayChatPath = (id: string) => `${RELAY_BASE}?radio=${encodeURIComponent(id)}&pane=chat`;
-/** The log of that Driver. */
-export const relayLogPath = (id: string) => `${RELAY_BASE}?radio=${encodeURIComponent(id)}&pane=log`;
 /** Relay's own page for one planner task (`RelayTask.tsx`), by the task's id. */
 export const relayTaskPath = (project: string, task: number | string) =>
   `${RELAY_BASE}/tasks/${encodeURIComponent(project)}/${encodeURIComponent(String(task))}`;

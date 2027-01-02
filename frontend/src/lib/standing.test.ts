@@ -6,12 +6,12 @@ import {
   docsCount,
   docsWords,
   haltStanding,
+  openCards,
   haltWords,
   hostedTile,
   standingWords,
   usersMove,
   waitingCount,
-  waitingOf,
   waitingWords,
   wakingWords,
 } from "./standing";
@@ -144,17 +144,18 @@ describe("the count of what waits", () => {
       ],
       NOW,
     );
-    const w = waitingOf(bySession, new Set(["d"]), 1, 2, 9);
-    expect(w).toEqual({ cards: 1, halted: 1, asking: 2, docs: 9 });
+    const theirs = Object.keys(bySession).filter((id) => openCards(bySession[id]) === 0 && haltStanding(bySession[id], id === "d") === "yours");
+    expect(theirs).toEqual(["b"]);
+    const w = { cards: 1, halted: theirs.length, asking: 2, docs: 9 };
     expect(waitingWords(w)).toBe("1 open card · 1 halted · 2 tasks ask · 9 documents for you");
     expect(waitingCount(w)).toBe(13);
   });
 
-  it("says each count's own noun, and that nothing waits", () => {
+  it("says each count's own noun, and that nothing is there", () => {
     expect(cardsWords(1)).toBe("1 open card");
     expect(cardsWords(3)).toBe("3 open cards");
     expect(waitingWords({ cards: 0, halted: 10, asking: 1, docs: 0 })).toBe("10 halted · 1 task asks");
-    expect(waitingWords({ cards: 0, halted: 0, asking: 0, docs: 0 })).toBe("Nothing waits on you");
+    expect(waitingWords({ cards: 0, halted: 0, asking: 0, docs: 0 })).toBe("Nothing here.");
     expect([docsWords(1), docsWords(9)]).toEqual(["1 document for you", "9 documents for you"]);
   });
 
@@ -163,10 +164,8 @@ describe("the count of what waits", () => {
     expect(docsCount(undefined, false)).toBe("reading");
     // The number of an earlier answer is not today's.
     expect(docsCount(4, true)).toBe("failed");
-    expect(waitingWords({ ...none, docs: "reading" })).toBe("No session or task waits on you · reading the documents for you…");
-    // Of one place alone: another may have something.
-    expect(waitingWords({ ...none, docs: 0 }, true)).toBe("Nothing here.");
-    expect(waitingWords({ ...none, docs: "failed" }, true)).toBe("No session or task here · the documents for you could not be read");
+    expect(waitingWords({ ...none, docs: "reading" })).toBe("No session or task here · reading the documents for you…");
+    expect(waitingWords({ ...none, docs: "failed" })).toBe("No session or task here · the documents for you could not be read");
     expect(waitingWords({ ...none, cards: 1, docs: "failed" })).toBe("1 open card · the documents for you could not be read");
     expect(waitingCount({ ...none, cards: 1, docs: "failed" })).toBe(1);
   });

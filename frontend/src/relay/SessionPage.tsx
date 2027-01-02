@@ -466,7 +466,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
                   {...inputProps}
                   // Pause stands once, among the page's tools above.
                   onCancel={undefined}
-                  // The Driver radio's composer stands beside this one.
+                  // Not its Driver's box, which a project's page has.
                   placeholder="Message every participant of this session…"
                   sendLabel="Send to session"
                   activity={activity}

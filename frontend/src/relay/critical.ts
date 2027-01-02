@@ -1,6 +1,6 @@
 /**
  * What is critical, as one list and one number: what stops work until the user
- * acts, said before everything else at the Driver radio and on the Desk. Pure,
+ * acts, said before everything else on every page. Pure,
  * over the backend's own records. One line per session, the first of these
  * that applies:
  *

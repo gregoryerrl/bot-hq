@@ -6,7 +6,7 @@ import { useNow } from "../hooks/useNow";
 import { HALT_REFRESH_MS, useSessionHalts } from "../hooks/useSessionHalts";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { needsYouBySession, type NeedsYou } from "../lib/attention";
-import { docsCount, haltStanding, haltWordsBeside, openCards, waitingOf, type DocsCount, type Waiting } from "../lib/standing";
+import { haltStanding, haltWordsBeside, openCards } from "../lib/standing";
 import type {
   ActionItemView,
   ActionItemsCursor,
@@ -16,7 +16,6 @@ import type {
   ControllerSessionView,
   NativeProjectView,
   OpenSessionHalt,
-  ProjectView,
   RestartTroubleView,
   SessionDriverView,
   SessionInfo,
@@ -38,7 +37,7 @@ import { silentSince } from "./silence";
 import { saysSomething, taskKey, type DriverOf } from "./stations";
 
 /** Whether the reads a count rests on have answered. */
-export type ReadState = { state: "loading" } | { state: "failed"; what: string[] } | { state: "ready" };
+type ReadState = { state: "loading" } | { state: "failed"; what: string[] } | { state: "ready" };
 
 type Q = { isPending: boolean; isError: boolean };
 
@@ -165,28 +164,11 @@ export function useDocPages(done: boolean) {
 }
 
 /** How many of them wait on the user, on any page: the one number the Day
- *  tab, Day's heading and the Desk show; `said` as the headline takes it. A
- *  closed session's documents are not in it. */
-export function useOpenDocs(): { count: number | undefined; failed: boolean; said: DocsCount } {
+ *  tab and Day's heading show. A closed session's documents are not in it. */
+export function useOpenDocs(): { count: number | undefined; failed: boolean } {
   const read = useDocPages(false);
   const count = read.data?.pages[0]?.open_count;
-  return { count, failed: read.isError, said: docsCount(count, read.isError) };
-}
-
-/** How many open documents the stations look through; the backend's most. */
-export const STATION_DOCS_MAX = 200;
-
-/** Every open FOR YOU document in one read, for the stations: `items` is
- *  `undefined` until it answered, `cut` says that there are more. */
-export interface StationDocsRead {
-  items: ActionItemView[] | undefined;
-  cut: boolean;
-  failed: boolean;
-}
-
-export function useStationDocs(): StationDocsRead {
-  const read = useTauriQuery<ActionItemsPageView>("list_action_items", { before: null, done: false, limit: STATION_DOCS_MAX });
-  return { items: read.data?.items, cut: !!read.data?.next, failed: read.isError };
+  return { count, failed: read.isError };
 }
 
 /** The most one page of them holds. */
@@ -234,8 +216,7 @@ function useDirection() {
     ...(read.data ?? []).map((d) => [d.session_id, d.driver]),
     ...(taskRead.data ?? []).map((d) => [taskKey(d.project, d.task), d.driver]),
   ]);
-  const said = (read.data ?? []).filter((d) => d.said && d.said_at);
-  return { driverOf, said, read, taskRead };
+  return { driverOf, read, taskRead };
 }
 
 const useSessionDirection = () =>
@@ -368,11 +349,6 @@ export function useBatchRefresh(refetch: () => unknown, matches?: (batch: AgentM
 
 export interface Desk {
   items: WorkItem[];
-  /** Project names in `list_projects` order, for colours and filters. */
-  projects: string[];
-  /** What waits on the user, Driver sessions included (they are stations, not
-   *  Desk items). */
-  waiting: Waiting;
   /** What waits, per session, as `lib/standing.ts` reads it. */
   needs: Record<string, NeedsYou>;
   sessions: SessionInfo[];
@@ -381,38 +357,30 @@ export interface Desk {
   driverOf: DriverOf;
   /** The read that says it, and whether its last one answered. */
   direction: Q & { known: boolean };
-  /** What that Driver last wrote into each, where it wrote anything. */
-  said: SessionDriverView[];
   /** Every open card, in queue order. */
   cards: Card[];
   /** Every open session's halt, as the backend records it. */
   halts: OpenSessionHalt[];
-  /** Whether the reads the count rests on have all answered. */
-  reads: ReadState;
-  /** Those of them that say which sessions are open and what waits in each:
+  /** The reads that say which sessions are open and what waits in each:
    *  with `direction`, all that the critical list needs of the Desk. */
   waitReads: [string, Q][];
-  /** All of them, by name. */
+  /** All that the Desk rests on, by name. */
   allReads: [string, Q][];
   /** The project read for each session that is no project's Driver. */
   projectOf: Record<string, string | null | undefined>;
 }
 
 /** The planner's tasks that stand on the Desk, with whose move each is. */
-export const taskMembers = (boards: Board[]): Member[] =>
+const taskMembers = (boards: Board[]): Member[] =>
   boards.flatMap((b) => b.tasks.filter(onDesk).map((t) => taskMember(b.project.project, t)));
-
-/** How many of them wait on the user. */
-export const askingIn = (tasks: Member[]): number => tasks.filter((t) => t.move === "yours").length;
 
 const someoneSpoke = (batch: AgentMessage[]) => batch.some(saysSomething);
 
 /** The Desk: every open session but the projects' own Drivers, and every task
  *  that is running, held or waits for the user (`onDesk`), folded into work
- *  items. Without `projects`, every session that holds control is left out. */
-export function useDesk(projects?: readonly Registered[]): Desk {
+ *  items. */
+export function useDesk(projects: readonly Registered[]): Desk {
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
-  const { data: projectRows } = useTauriQuery<ProjectView[]>("list_projects");
   const { controllers, read: controllerRead } = useControllers();
   const needs = useNeeds();
   const { bySession, now } = needs;
@@ -420,8 +388,7 @@ export function useDesk(projects?: readonly Registered[]): Desk {
   const busy = useActivityStore((s) => s.busyBySession);
   const starts = useActivityStore((s) => s.startedBySession);
   const native = useNativeBoards();
-  const docs = useOpenDocs();
-  const { driverOf, said, read: directionRead, taskRead } = useDirection();
+  const { driverOf, read: directionRead, taskRead } = useDirection();
   const { refetch: readSessions } = sessionRead;
   const { refetch: readDrivers } = directionRead;
   useBatchRefresh(useCallback(() => Promise.all([readSessions(), readDrivers()]), [readSessions, readDrivers]));
@@ -431,7 +398,7 @@ export function useDesk(projects?: readonly Registered[]): Desk {
   // Cheap to derive on each render: a few dozen rows at most.
   const sessions = (sessionRead.data ?? []).filter((s) => !s.archived && !s.closed_at);
   const drivers = new Set(controllers.map((c) => c.session_id));
-  const own = projects ? new Set(projects.map((p) => p.driverId)) : drivers;
+  const own = new Set(projects.map((p) => p.driverId));
   const deskSessions = sessions.filter((s) => !own.has(s.id));
   const { projectOf, reads: projectReads } = useSessionProjects(deskSessions.map((s) => s.id));
   const paused = usePauses(deskSessions.map((s) => s.id).filter((id) => activity[id] === "paused"));
@@ -469,17 +436,13 @@ export function useDesk(projects?: readonly Registered[]): Desk {
   ];
   return {
     items: workItems(members),
-    projects: (projectRows ?? []).map((p) => p.name),
-    waiting: waitingOf(bySession, drivers, cards.length, askingIn(tasks), docs.said),
     needs: bySession,
     sessions,
     controllers,
     driverOf,
     direction: { isPending: directionRead.isPending, isError: directionRead.isError, known: directionRead.isSuccess },
-    said,
     cards,
     halts: needs.halts,
-    reads: readState(allReads),
     waitReads,
     allReads,
     projectOf,

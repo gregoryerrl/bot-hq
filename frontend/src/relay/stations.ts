@@ -1,12 +1,10 @@
 /**
- * The Driver radio, as a pure function of the backend's reads. A station is
- * an open session that holds application control (`list_controller_sessions`),
- * named by its project (`get_session_project_info`). What a station says is
- * the session's record: its Pause, its halt as declared (a provider limit's
- * included, with its wake time), or the Driver's own last words, which come with
- * the list and are nobody else's in the session. Its counts are its open cards
- * and documents, and the Desk's moves over what stands under it
- * ({@link stationItems}).
+ * How a project's Driver stands and what waits at its project, as pure
+ * functions of the backend's reads. A Driver says its session's record: its
+ * Pause, its halt as declared (a provider limit's included, with its wake
+ * time), or its own last words, which come with the list of controllers and
+ * are nobody else's in the session. What stands at a project is counted from
+ * the items that `places.ts` puts there.
  */
 import type { NeedsYou } from "../lib/attention";
 import type {
@@ -15,7 +13,6 @@ import type {
   ControllerSessionView,
   DriverLinesView,
   OpenSessionHalt,
-  SessionInfo,
   UserWordsView,
 } from "../lib/bindings";
 import { chatRows as toolRows, isPassNotice } from "../lib/chatRows";
@@ -23,12 +20,12 @@ import { haltStanding, haltWords, openCards, waitingCount, wakingWords, type Doc
 import { formatShort, parseUtcMs } from "../lib/time";
 import type { TurnStarts } from "../stores/activity";
 import type { Card } from "./cards";
-import { beforeTurns, newestHaltFirst, workItems, type Member, type Move, type WorkItem } from "./model";
+import { beforeTurns, type Member, type Move, type WorkItem } from "./model";
 import { plainLine } from "../lib/plainLine";
 
 export type Counts = Record<Move, number>;
 
-/** Where a station stands, from its record. `resting` is a halt nobody asked
+/** Where a Driver stands, from its record. `resting` is a halt nobody asked
  *  for: the ring stopped by itself (`at_rest`). */
 export type StationState = "paused" | "halted" | "resting" | "waking" | "open";
 
@@ -69,7 +66,7 @@ export const wakesWords = (at: string, now: number): string => `wakes at ${forma
 const restLine = (halt: OpenSessionHalt, now: number, wakes?: string | null) =>
   `At rest since ${formatShort(halt.declared_at, now)}${wakes ? `, ${wakesWords(wakes, now)}` : ""}`;
 
-/** What a station says: its open cards first, then a Pause, then its halt (as
+/** What a Driver says: its open cards first, then a Pause, then its halt (as
  *  declared, with its wake time while it is ahead), then the Driver's own last
  *  words (`last`). A Driver whose ring stopped by itself says since when it is
  *  at rest, when a watch of its own wakes it (`wakes`, where one is known) and
@@ -100,15 +97,8 @@ export function stationLine(
 
 const openWords = (open: number) => (open > 0 ? `${open} open card${open === 1 ? "" : "s"}` : "");
 
-/** A station's line: its open cards first, then what else it says. */
+/** A Driver's line: its open cards first, then what else it says. */
 const withCards = (open: number, ...parts: (string | null)[]) => [openWords(open), ...parts].filter(Boolean).join(" · ");
-
-/** A line in two: the cards it names, which wait on the user, and the rest,
- *  which may wait on nobody. */
-export function lineParts({ line, yours }: Pick<Station, "line" | "yours">): [cards: string, rest: string] {
-  const cards = openWords(yours.cards.length);
-  return [cards, line.slice(cards.length)];
-}
 
 /** The open Driver session that last instructed each open session, by session id
  *  (`list_session_drivers`), and each planner task, by {@link taskKey}
@@ -117,28 +107,6 @@ export type DriverOf = Record<string, string | undefined>;
 
 /** A task's key in {@link DriverOf}; no session id has a slash. */
 export const taskKey = (project: string, id: number) => `${project}/${id}`;
-
-/** The open Driver that last instructed it, if there is one. */
-const directs = (m: Member, driverOf: DriverOf) => driverOf[m.kind === "task" ? taskKey(m.project, m.id) : m.id];
-
-/**
- * What stands under a station: the sessions and planner tasks its Driver was
- * the last to instruct, whatever their project; and its project's that no open
- * Driver instructed. Folded into items again from those members alone, so an
- * item two Drivers have a part in stands under both, with each one's own part;
- * the newest halt first.
- */
-export function stationItems(
-  station: Pick<Station, "sessionId" | "project">,
-  items: WorkItem[],
-  driverOf: DriverOf,
-): WorkItem[] {
-  const stands = (m: Member) => {
-    const driver = directs(m, driverOf);
-    return driver ? driver === station.sessionId : typeof m.project === "string" && m.project === station.project;
-  };
-  return workItems(items.flatMap((i) => i.members).filter(stands)).sort(newestHaltFirst);
-}
 
 /** The sessions a place answers for: itself, and those under it. */
 const sessionsOf = (sessionId: string, items: WorkItem[]): Set<string> =>
@@ -151,7 +119,7 @@ export function docsOf<D extends { session_id: string }>(place: Pick<Station, "s
   return docs.filter((d) => sessions.has(d.session_id));
 }
 
-/** What a station's "Yours" stands for, counted as the headline counts it: its
+/** What a place's "Yours" stands for, counted as the headline counts it: its
  *  open cards, the sessions and tasks under it on the user's move that carry
  *  no card (each one, also beside another with a card in the same item), the
  *  Driver's own halt when that is the user's move and has no card, and the
@@ -170,7 +138,7 @@ export function stationYours(input: {
   cards: Card[];
   /** Every open document for the user. */
   docs: ActionItemView[];
-  /** What stands under it ({@link stationItems}). */
+  /** What stands at its project. */
   items: WorkItem[];
 }): StationYours {
   const { sessionId, needs } = input;
@@ -184,7 +152,7 @@ export function stationYours(input: {
   };
 }
 
-/** A station's {@link stationYours} by its parts, to be counted and said as the
+/** A place's {@link stationYours} by its parts, to be counted and said as the
  *  headline is. `docs`: what the read of the documents says of their number. */
 export const waitingAt = (yours: StationYours, docs: DocsCount = yours.docs.length): Waiting => ({
   cards: yours.cards.length,
@@ -193,19 +161,15 @@ export const waitingAt = (yours: StationYours, docs: DocsCount = yours.docs.leng
   docs,
 });
 
-/** A station's counts: its {@link stationYours}, and the other items under it. */
+/** A place's counts: its {@link stationYours}, and the other items under it. */
 export function countsOf(yours: StationYours, items: WorkItem[]): Counts {
   const counts: Counts = { yours: waitingCount(waitingAt(yours)), watching: 0, parked: 0 };
   for (const i of items) if (i.move !== "yours") counts[i.move] += 1;
   return counts;
 }
 
-/** Stations in project order (named projects by name, then "No project",
- *  then those still being read), then by title. */
-export function stations(input: {
-  controllers: ControllerSessionView[];
-  sessions: Pick<SessionInfo, "id" | "title">[];
-  projectOf: Record<string, string | null | undefined>;
+/** The reads that say how a Driver stands. */
+export interface StandingReads {
   halts: OpenSessionHalt[];
   /** What waits, per session (`needsYouBySession`). */
   needs: Record<string, NeedsYou>;
@@ -218,35 +182,8 @@ export function stations(input: {
   turn: (sessionId: string) => TurnStarts;
   /** When a watch of its own wakes a Driver at rest, where that is known. */
   wakes?: Record<string, string | undefined>;
-  /** Every item on the Desk. */
-  items: WorkItem[];
-  driverOf: DriverOf;
   now: number;
-}): Station[] {
-  const { controllers, sessions, projectOf, driverOf } = input;
-  const rank = (p: string | null | undefined) => (typeof p === "string" ? 0 : p === null ? 1 : 2);
-  return controllers
-    .flatMap((c): Station[] => {
-      const s = sessions.find((x) => x.id === c.session_id);
-      // A Driver read can name a session the session list has not caught up
-      // with yet; it is tuned in on the next read, never guessed.
-      if (!s) return [];
-      const project = projectOf[c.session_id];
-      return [stationOf(c, s.title, project, stationItems({ sessionId: c.session_id, project }, input.items, driverOf), input)];
-    })
-    .sort(
-      (a, b) =>
-        rank(a.project) - rank(b.project) ||
-        (a.project ?? "").localeCompare(b.project ?? "") ||
-        a.title.localeCompare(b.title),
-    );
 }
-
-/** The reads that say how a Driver stands. */
-export type StandingReads = Pick<
-  Parameters<typeof stations>[0],
-  "halts" | "needs" | "cards" | "docs" | "paused" | "turn" | "wakes" | "now"
->;
 
 /** One Driver, with the items that stand with it. */
 export function stationOf(
@@ -280,53 +217,12 @@ export function stationOf(
   };
 }
 
-/** The radio's id for {@link noDriver}'s entry. No session can have it: one's id
- *  holds letters, digits, hyphens and underscores alone. */
+/** The id of a place without a Driver. No session can have it: one's id holds
+ *  letters, digits, hyphens and underscores alone. */
 export const NO_DRIVER = "no driver";
 
-/** The radio's last entry: what stands under no station. */
+/** What stands at a place without a Driver. */
 export type Undriven = Pick<Station, "sessionId" | "title" | "project" | "line" | "items" | "yours" | "counts">;
-
-/** The sessions and tasks no open Driver instructed whose project has no
- *  station; `null` when there is none, or while a station's project is still
- *  being read (it may be theirs). */
-export function noDriver(
-  items: WorkItem[],
-  list: Station[],
-  driverOf: DriverOf,
-  cards: Card[],
-  docs: ActionItemView[],
-): Undriven | null {
-  if (list.some((s) => s.project === undefined)) return null;
-  const covered = new Set(list.map((s) => s.project));
-  const left = items
-    .flatMap((i) => i.members)
-    .filter((m) => !directs(m, driverOf) && !(typeof m.project === "string" && covered.has(m.project)));
-  if (left.length === 0) return null;
-  const own = workItems(left).sort(newestHaltFirst);
-  const yours = stationYours({ sessionId: NO_DRIVER, needs: undefined, cards, docs, items: own });
-  // Its sessions and its tasks are said apart: a Driver of another project can
-  // direct the one or the other, and some of a project's tasks but not all.
-  const projectsOf = (kind: Member["kind"]) => [
-    ...new Set(left.flatMap((m) => (m.kind === kind && typeof m.project === "string" ? [m.project] : []))),
-  ];
-  const projects = projectsOf("session");
-  const tasks = left.filter((m) => m.kind === "task").length;
-  return {
-    sessionId: NO_DRIVER,
-    title: "what no open Driver directs",
-    project: undefined,
-    line: withCards(
-      yours.cards.length,
-      projects.length > 0 ? `No Driver session open for ${projects.join(", ")}` : null,
-      tasks > 0 ? `${tasks} task${tasks === 1 ? "" : "s"} that no open Driver directs: ${projectsOf("task").join(", ")}` : null,
-      projects.length + tasks === 0 ? "No open Driver directs these" : null,
-    ),
-    items: own,
-    yours,
-    counts: countsOf(yours, own),
-  };
-}
 
 /** One line of a Driver's chat: the user's own recorded words, or a Driver's. */
 export interface ChatRow {
@@ -399,7 +295,7 @@ export const saysSomething = (m: Pick<AgentMessage, "kind" | "content">): boolea
   (m.kind === "tool_result" && m.content.includes('"is_error":true'));
 
 /**
- * The radio's chat: the user's words FROM the backend's record of them (a
+ * A Driver's chat: the user's words FROM the backend's record of them (a
  * `user`-origin channel row is not always the user — host notices, plugin
  * sends and a gate's output post as `user` too, and a gate answer's row can
  * carry the command's output under the words), and the Driver's own

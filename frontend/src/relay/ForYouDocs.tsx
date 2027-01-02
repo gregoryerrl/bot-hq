@@ -11,11 +11,10 @@ import { once } from "./once";
 import { NEWEST_CHARS, RelayMarkdown } from "./RelayMarkdown";
 import { relayDocPath } from "./shellSetting";
 import { useAim } from "./useAim";
-import { STATION_DOCS_MAX, type StationDocsRead } from "./useRelayData";
 import { When } from "./When";
 
 /**
- * FOR YOU documents, a row each, on Day and at a Driver's station: a row opens
+ * FOR YOU documents, a row each, on Day and in a project's Documents: a row opens
  * its document in place, one at a time. Done beside it is the user's own mark
  * and nothing but these rows sets it. `undo` offers it back once the row is
  * gone, where no list of the done ones stands below. `opened`: the document
@@ -178,39 +177,5 @@ function DocText({
         <Link to={relayDocPath(item.session_id, item.slug)}>its session&apos;s page</Link>.
       </small>
     </section>
-  );
-}
-
-/** The open documents of what stands at one station. */
-export function StationDocs({
-  docs,
-  read,
-  opened,
-  above,
-}: {
-  docs: ActionItemView[];
-  read: StationDocsRead;
-  opened: number | null;
-  above: string;
-}) {
-  if (read.items === undefined)
-    return read.failed ? (
-      <p className="rl-alert" role="alert">
-        Could not read the FOR YOU documents.
-      </p>
-    ) : (
-      <p className="rl-empty">Reading the documents…</p>
-    );
-  return (
-    <div className="rl-stationdocs">
-      <p className="rl-note">What the sessions here wrote for you to act on.</p>
-      {docs.length === 0 && <p className="rl-empty">No open FOR YOU documents.</p>}
-      <DocRows items={docs} done={false} undo opened={opened} above={above} />
-      {read.cut && (
-        <p className="rl-note">
-          Only the {STATION_DOCS_MAX} written last are looked through here; Day lists every one.
-        </p>
-      )}
-    </div>
   );
 }

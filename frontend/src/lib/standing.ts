@@ -1,5 +1,5 @@
 /**
- * Whose move an open session is, in one place: the Desk, the Driver radio,
+ * Whose move an open session is, in one place: the Desk, a project,
  * Agents, a session's state line and halt banner in Relay, and the hosted
  * Sessions page all read it here, so two of them cannot say two things about
  * one session. Pure, over the two reads every surface already shares (the
@@ -127,27 +127,13 @@ export const docsCount = (count: number | undefined, failed: boolean): DocsCount
   failed ? "failed" : (count ?? "reading");
 
 /** What waits on the user, counted by what it takes: open cards, sessions
- *  whose halt alone is theirs, planner tasks that ask, documents for them. The
- *  Desk, Agents and a Driver's station all count and say it from here. */
+ *  whose halt alone is theirs, planner tasks that ask, documents for them. A
+ *  project counts and says it from here. */
 export interface Waiting {
   cards: number;
   halted: number;
   asking: number;
   docs: DocsCount;
-}
-
-/** Every open session's part of the count. `cards` is the queue's own number. */
-export function waitingOf(
-  bySession: Record<string, NeedsYou>,
-  drivers: ReadonlySet<string>,
-  cards: number,
-  asking: number,
-  docs: DocsCount,
-): Waiting {
-  const halted = Object.entries(bySession).filter(
-    ([id, n]) => openCards(n) === 0 && haltStanding(n, drivers.has(id)) === "yours",
-  ).length;
-  return { cards, halted, asking, docs };
 }
 
 /** All of it in one number; documents that are not read are not in it. */
@@ -161,9 +147,9 @@ export const cardsWords = (n: number): string => `${n} open card${n === 1 ? "" :
 export const docsWords = (n: number): string => `${n} document${n === 1 ? "" : "s"} for you`;
 
 /** `1 open card · 10 halted · 1 task asks · 9 documents for you`, or that
- *  nothing waits: said only when the documents are read too. `here`: of one
- *  place alone, which cannot say that nothing waits at all. */
-export function waitingWords(w: Waiting, here = false): string {
+ *  nothing is there: said only when the documents are read too. It speaks of
+ *  one place, and never says that nothing waits at all. */
+export function waitingWords(w: Waiting): string {
   const parts = [
     ...(w.cards > 0 ? [cardsWords(w.cards)] : []),
     ...(w.halted > 0 ? [`${w.halted} halted`] : []),
@@ -171,9 +157,9 @@ export function waitingWords(w: Waiting, here = false): string {
   ];
   if (typeof w.docs === "number") {
     if (w.docs > 0) parts.push(docsWords(w.docs));
-    return parts.join(" · ") || (here ? "Nothing here." : "Nothing waits on you");
+    return parts.join(" · ") || "Nothing here.";
   }
-  if (parts.length === 0) parts.push(here ? "No session or task here" : "No session or task waits on you");
+  if (parts.length === 0) parts.push("No session or task here");
   parts.push(w.docs === "failed" ? "the documents for you could not be read" : "reading the documents for you…");
   return parts.join(" · ");
 }

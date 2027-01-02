@@ -14,7 +14,7 @@ import type { NeedsYou } from "../lib/attention";
 import { hostedTile } from "../lib/standing";
 import { useRelayDrivers } from "../hooks/useHostedInRelay";
 import { useNeeds } from "../relay/useRelayData";
-import { useDriverWakesFrom } from "../relay/useStations";
+import { useDriverWakesFrom } from "../relay/useDriverWakes";
 import { usePointerSwap } from "../hooks/usePointerSwap";
 import { Button } from "../components/ui/Button";
 import { Input } from "../components/ui/Input";

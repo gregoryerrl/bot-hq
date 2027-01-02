@@ -16,7 +16,7 @@ export function When({ at, age = false, className }: { at: string; age?: boolean
   );
 }
 
-/** Why a row at a station stands where it does, in two lines. What is worked
+/** Why a row of Standing stands where it does, in two lines. What is worked
  *  tells its latest line: with its age, whether it is from before the turn that
  *  runs, and in the live colour only where it is of that turn. A halt has its
  *  own age. */

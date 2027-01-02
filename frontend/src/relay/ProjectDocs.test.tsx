@@ -26,6 +26,17 @@ describe("a project's documents", () => {
     expect(view().queryByText("s-b-draft")).toBeNull();
   });
 
+  it("says in Standing that more of them could not be read", async () => {
+    be.forYou = [forYouDoc(9, "s-1", "deploy-command")];
+    be.forYouMore = true;
+    renderRelay();
+    await view().findByRole("link", { name: /^Documents ?1\+$/ });
+    go("Standing");
+    const row = await view().findByRole("button", { name: /Listed in Documents; the newest is deploy-command\./ });
+    expect(row).toHaveTextContent(/More of them could not be read\.$/);
+  });
+
+
   it("counts the documents for the user in Yours, says how many they are, and reads them in place", async () => {
     be.forYou = [forYouDoc(9, "s-1", "deploy-command"), forYouDoc(8, "s-drv", "a-draft"), forYouDoc(7, "s-b", "a-note")];
     const router = renderRelay();

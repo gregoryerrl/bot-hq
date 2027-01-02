@@ -10,7 +10,7 @@ import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { linesPlace } from "./chatPlaces";
 import { RelayMarkdown } from "./RelayMarkdown";
 import { chatRows, saysSomething, withHalt, withReleased, type ChatRow, type Station } from "./stations";
-import { haltsSeen } from "./useStations";
+import { haltsSeen } from "./useDriverWakes";
 import { readState, useBatchRefresh } from "./useRelayData";
 import { When } from "./When";
 

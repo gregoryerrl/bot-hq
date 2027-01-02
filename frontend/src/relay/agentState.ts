@@ -11,7 +11,7 @@ import { span } from "./silence";
 /**
  * Relay's Agents page: every open session in one state, the first that
  * applies, from the backend's own records — nothing guessed. Whose move it is
- * comes from `lib/standing.ts`, the one derivation the Desk and the radio
+ * comes from `lib/standing.ts`, the one derivation the Desk and a project
  * read too. The runtime snapshot (`get_session_runtime`) is the one source
  * for activity and health: the Agents page re-reads it on every live activity
  * or health event and on a timer, so a missed event cannot pin an old state

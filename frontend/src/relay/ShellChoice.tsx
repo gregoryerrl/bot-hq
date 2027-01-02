@@ -30,7 +30,7 @@ export function ShellChoice() {
         {(
           [
             ["classic", "Classic — the dashboard, the planner and a page per session"],
-            ["relay", "Relay — the desk, the queue and the Driver radio; you switch back here"],
+            ["relay", "Relay — a card for each project, and its Driver in it; you switch back here"],
           ] as const
         ).map(([value, label]) => (
           <label key={value} className="flex items-center gap-2">

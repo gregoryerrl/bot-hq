@@ -3,8 +3,8 @@ import type { NeedsYou } from "../lib/attention";
 import type { ActionItemView, AgentMessage, OpenSessionHalt, UserWordsView } from "../lib/bindings";
 import { PASS_NOTICE } from "../lib/chatRows";
 import type { Card } from "./cards";
-import type { Member, WorkItem } from "./model";
-import { NO_DRIVER, chatRows, countsOf, docsOf, newestOwn, noDriver,saysSomething, stationItems, stationLine, stations, stationYours, waitingAt, withHalt, withReleased, type DriverOf, type Station } from "./stations";
+import { workItems, type Member, type WorkItem } from "./model";
+import { NO_DRIVER, chatRows, countsOf, docsOf, newestOwn, saysSomething, stationLine, stationOf, stationYours, waitingAt, withHalt, withReleased } from "./stations";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const halt = (wake_at: string | null, reason = "waiting on CI\nmore"): OpenSessionHalt => ({
@@ -87,11 +87,14 @@ describe("counts and coverage", () => {
   const need = (over: Partial<NeedsYou>): NeedsYou => ({
     questions: 0, approvals: 0, urgent: 0, halt: null, held: null, wakesAt: null, ...over,
   });
+  /** What `places.ts` puts at a project. */
+  const at = (project: string | null | undefined, all: WorkItem[]) =>
+    workItems(all.flatMap((i) => i.members).filter((m) => typeof project === "string" && m.project === project));
   const counted = (
     project: string | null | undefined,
-    over: { needs?: NeedsYou; cards?: Card[]; items?: WorkItem[]; driverOf?: DriverOf } = {},
+    over: { needs?: NeedsYou; cards?: Card[]; items?: WorkItem[] } = {},
   ) => {
-    const under = stationItems({ sessionId: "d", project }, over.items ?? items, over.driverOf ?? {});
+    const under = at(project, over.items ?? items);
     const yours = stationYours({ sessionId: "d", needs: over.needs, cards: over.cards ?? [], docs: [], items: under });
     return countsOf(yours, under);
   };
@@ -100,37 +103,6 @@ describe("counts and coverage", () => {
     expect(counted("a")).toEqual({ yours: 1, watching: 0, parked: 1 });
     expect(counted(null)).toEqual({ yours: 0, watching: 0, parked: 0 });
     expect(counted(undefined)).toEqual({ yours: 0, watching: 0, parked: 0 });
-  });
-
-  it("counts a session under the Driver that instructed it, whatever its project, and not under its project's", () => {
-    // s3 of project b is d's; s1 of d's own project is another Driver's.
-    const driverOf = { s3: "d", s1: "other" };
-    expect(counted("a", { driverOf })).toEqual({ yours: 0, watching: 1, parked: 1 });
-    // Its card goes with it, and a Driver without a project has it too.
-    expect(counted("a", { driverOf, cards: [card("s1"), card("s3")] }).yours).toBe(1);
-    expect(counted(null, { driverOf })).toEqual({ yours: 0, watching: 1, parked: 0 });
-  });
-
-  it("stands an item two Drivers work on under both, each by its own part", () => {
-    const mine = { ...item("a", "yours", "s1").members[0], title: "fix #7" };
-    const theirs = { ...item("a", "watching", "s2").members[0], title: "review #7" };
-    const shared = [{ ...item("a", "yours", "s1"), members: [mine, theirs] }];
-    const driverOf = { s2: "other" };
-    const parts = (sessionId: string) =>
-      stationItems({ sessionId, project: sessionId === "d" ? "a" : "b" }, shared, driverOf).map((i) => [i.title, i.move]);
-    expect(parts("d")).toEqual([["fix #7", "yours"]]);
-    expect(parts("other")).toEqual([["review #7", "watching"]]);
-  });
-
-  it("stands a planner task under the Driver that directed it last, else under its project's", () => {
-    const task = { kind: "task", project: "a", id: 3, number: 1, title: "t", move: "parked", reason: "", held: true } as const;
-    const withTask = [{ ...item("a", "parked"), members: [task] }];
-    expect(counted("a", { items: withTask }).parked).toBe(1);
-    expect(counted("b", { items: withTask }).parked).toBe(0);
-    // By its id, not by the number it shows or another project's task.
-    const under = (project: string, driverOf: DriverOf) => counted(project, { items: withTask, driverOf }).parked;
-    expect([under("a", { "a/3": "other" }), under("b", { "a/3": "d" })]).toEqual([0, 1]);
-    expect(under("a", { "a/1": "other", "b/3": "other" })).toBe(1);
   });
 
   it("counts a station's open cards in Yours, with no project too, and never one thing twice", () => {
@@ -150,7 +122,7 @@ describe("counts and coverage", () => {
   });
 
   it("stands a document where its session's cards stand, and counts it in Yours there", () => {
-    const items = stationItems({ sessionId: "d", project: "alpha" }, [item("alpha", "watching", "x"), item("beta", "yours", "y")], {});
+    const items = at("alpha", [item("alpha", "watching", "x"), item("beta", "yours", "y")]);
     const docs = ["d", "x", "y"].map((session_id) => ({ session_id }) as ActionItemView);
     expect(docsOf({ sessionId: "d", items }, docs)).toEqual(docs.slice(0, 2));
     const yours = stationYours({ sessionId: "d", needs: undefined, cards: [], docs, items });
@@ -168,64 +140,16 @@ describe("counts and coverage", () => {
     expect(counted(null, { needs: need({ halt: own, questions: 1 }), cards: [card("d")] }).yours).toBe(1);
   });
 
-  it("orders stations by project, skips a Driver the session list has not caught up with, and names uncovered projects", () => {
-    const list = stations({
-      controllers: [
-        // One halted since it last wrote, and one was refused its halt.
-        { session_id: "dn", slugs: ["driver"], last: [{ ...row(1), created_at: "2026-12-21T11:30:00Z" }, call(2, "halt", { reason: "Ready." })] },
-        { session_id: "db", slugs: ["driver"], last: [row(1), call(2, "halt", { reason: "Waiting for a peer" }), refused(3, 2)] },
-        { session_id: "ghost", slugs: ["driver"], last: [row(1)] },
-        { session_id: "da", slugs: ["driver"], last: [] },
-      ],
-      sessions: [
-        { id: "dn", title: "n" },
-        { id: "db", title: "b" },
-        { id: "da", title: "a" },
-      ],
-      projectOf: { dn: null, db: "b", da: "a" },
-      halts: [],
-      needs: {},
-      cards: [],
-      docs: [],
-      paused: () => false,
-      turn: () => ({}),
-      items,
-      driverOf: {},
-      now: NOW,
-    });
-    expect(list.map((s) => s.sessionId)).toEqual(["da", "db", "dn"]);
-    expect(list.map((s) => s.items.length)).toEqual([2, 1, 0]);
-    // A halt is said, also one that has ended; a refused one is not.
-    expect(list.map((s) => [s.line, s.saidAt])).toEqual([["nothing said yet", null], ["driver 1", "t"], ["Ready.", "t"]]);
-    const says = (its: WorkItem[], under: Station[], driverOf: DriverOf) => noDriver(its, under, driverOf, [], [])?.line;
-    expect(says(items, list.slice(1), {})).toBe("No Driver session open for a");
-    // While a station's project is unread it may cover anything: say nothing.
-    expect(noDriver(items, [{ ...list[1], project: undefined }], {}, [], [])).toBeNull();
-    // What stands under none: never a session an open Driver instructed.
-    const left = (under: Station[], driverOf: DriverOf) => noDriver(items, under, driverOf, [], [])?.items.map((i) => i.key);
-    expect(left(list.slice(1), {})).toEqual(["s:s1", "s:s4", "s:s2"]);
-    expect(left(list.slice(1), { s1: "db", s2: "ghost", s4: "dn" })).toBeUndefined();
-    // One with no project is no station's, though a Driver has none either.
-    expect(noDriver(items, list, {}, [card("s4")], [])).toMatchObject({
-      line: "1 open card · No open Driver directs these",
-      counts: { yours: 2, watching: 0, parked: 0 },
-    });
-    // A project whose every session an open Driver directs is not without one.
-    expect(says(items, list.slice(1), { s1: "db" })).toBe("No Driver session open for a");
-    expect(says(items, list.slice(1), { s1: "db", s2: "dn" })).toBe("No open Driver directs these");
-    // Its tasks are counted: a Driver of another project can direct the others,
-    // and the entry says nothing of all a project's tasks.
-    const task = (id: number, project = "a") => ({ kind: "task", project, id, number: id, title: "t", move: "parked", reason: "", held: true }) as const;
-    const tasks = { ...item("a", "parked"), members: [task(3), task(4), task(5), task(6, "c")] };
-    expect(noDriver([tasks, items[0]], list.slice(1), { s1: "db", "a/3": "db" }, [], [])).toMatchObject({
-      line: "3 tasks that no open Driver directs: a, c",
-      counts: { yours: 0, watching: 0, parked: 3 },
-    });
-    expect(says([{ ...tasks, members: [task(3)] }, items[0]], list.slice(1), {})).toBe(
-      "No Driver session open for a · 1 task that no open Driver directs: a",
-    );
-    // Not once a Driver of another project directed them.
-    expect(says([{ ...tasks, members: [task(3)] }], list.slice(1), { "a/3": "db" })).toBeUndefined();
+  it("says a Driver's last words, a halt that has ended among them, and no refused one", () => {
+    const stands = (last: AgentMessage[]) =>
+      stationOf({ session_id: "d", slugs: ["driver"], last }, "the Driver", "a", [], {
+        halts: [], needs: {}, cards: [], docs: [], paused: () => false, turn: () => ({}), now: NOW,
+      });
+    const says = (...last: AgentMessage[]) => [stands(last).line, stands(last).saidAt];
+    // One halted since it last wrote, and one was refused its halt.
+    expect(says({ ...row(1), created_at: "2026-12-21T11:30:00Z" }, call(2, "halt", { reason: "Ready." }))).toEqual(["Ready.", "t"]);
+    expect(says(row(1), call(2, "halt", { reason: "Waiting for a peer" }), refused(3, 2))).toEqual(["driver 1", "t"]);
+    expect(says()).toEqual(["nothing said yet", null]);
   });
 });
 

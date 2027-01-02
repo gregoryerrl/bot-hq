@@ -33,7 +33,7 @@ export function TakenOff({ rows, above, openDoc, titleOf, onLayout }: {
   rows: SettledDocument[];
   above: string;
   openDoc?: (slug: string) => void;
-  /** On Day and at a station this list sits above guarded Done buttons. */
+  /** On Day and in a project's Documents this list sits above guarded Done buttons. */
   titleOf?: (id: string) => string | undefined;
   onLayout?: (layout: string) => void;
 }) {

@@ -245,7 +245,7 @@ function ProjectView({ project, section }: { project: string | null; section: Se
                   desk={w.desk}
                   now={w.now}
                   onCard={(card) => go("queue", { card })}
-                  docs={{ items: w.docs.items, cut: w.docs.cut, failed: w.docs.isError }}
+                  docs={w.docs}
                   onDocs={() => go("documents")}
                   onChat={() => {
                     if (wide && station) document.querySelector<HTMLTextAreaElement>(".rl-project .rl-conversation textarea")?.focus();

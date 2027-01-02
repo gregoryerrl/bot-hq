@@ -247,7 +247,7 @@ export function UndrivenControl({ place, above }: { place: Undriven; above: stri
  * there is no Close), who is in it, its meeting and its settings; Pause, Resume
  * and Close of each session under it; each Driver participant's context meter (the
  * classic `ContextMeter`); and links to its handoff documents. No card is
- * answered here. `above`: what the radio draws above its panes.
+ * answered here. `above`: what stands above the pane.
  */
 export function RadioControl({ station, above }: { station: Station; above: string }) {
   const sessionId = station.sessionId;
@@ -285,8 +285,8 @@ export function RadioControl({ station, above }: { station: Station; above: stri
           );
         })}
       </section>
-      {/* Keyed: a Close confirmation opened on one station must not carry
-          over to the next station's session. */}
+      {/* Keyed: a Close confirmation opened for one Driver must not carry
+          over to the next one's session. */}
       <SessionControls key={sessionId} sessionId={sessionId} noun="Driver session" title={station.title} beside={position} closes={false} />
       <section className="rl-record" aria-label="Who is in it">
         <h3>Who is in it</h3>

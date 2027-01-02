@@ -9,7 +9,7 @@
  * issue or pull-request number in its members' titles, within one project. A
  * session or task with no number is an item of its own. Driver sessions (the
  * open sessions that hold application control) are not Desk items: they are
- * the radio's stations.
+ * their projects' Drivers.
  */
 import { yourMoveWords, type NeedsYou } from "../lib/attention";
 import type { SessionInfo, TaskView } from "../lib/bindings";
@@ -65,7 +65,7 @@ export function beforeTurns(at: string, turn: TurnStarts): boolean {
   return starts.length > 0 && starts.every((start) => parseUtcMs(at) < start);
 }
 
-/** A halt with no card beside it, in the parts a row at a station draws. */
+/** A halt with no card beside it, in the parts a row of Standing draws. */
 export interface HaltTold {
   /** How the session stands still, in words. */
   how: string;
@@ -79,11 +79,11 @@ export interface HaltTold {
 const ago = (at: string, now: number) => `${span(Math.max(0, now - parseUtcMs(at)))} ago`;
 
 /** A halt's words with its age in them, "halted 3m ago · its Driver's move": the
- *  one way Agents and a station say it. At rest is no halt anybody declared. */
+ *  one way Agents and a project say it. At rest is no halt anybody declared. */
 export const haltedAgo = (how: string, at: string | undefined, now: number): string =>
   at ? how.replace(/^halted/, `$& ${ago(at, now)}`) : how;
 
-/** Why a row at a station stands where it does, a halt with its age. */
+/** Why a row of Standing stands where it does, a halt with its age. */
 export function rowWords(row: Pick<WorkItem, "reason" | "halt">, now: number): string {
   if (!row.halt) return row.reason;
   const { how, tells, saidAt, at } = row.halt;
@@ -91,7 +91,7 @@ export function rowWords(row: Pick<WorkItem, "reason" | "halt">, now: number): s
   return [haltedAgo(how, at, now), said].filter(Boolean).join(" — ");
 }
 
-/** The order of rows at a station: by move, what holds an open card first, then
+/** The order of rows in Standing: by move, what holds an open card first, then
  *  the newest halt, then what has no halt or none with a time, as it stood. */
 export function newestHaltFirst(a: Pick<WorkItem, "move" | "halt" | "cards">, b: typeof a): number {
   const at = (row: typeof a) => (row.cards > 0 ? Number.MAX_SAFE_INTEGER : row.halt?.at ? parseUtcMs(row.halt.at) : 0);
@@ -145,7 +145,7 @@ export interface WorkItem {
   reason: string;
   members: Member[];
   /** The member its title, move, reason and times come from: the first in the
-   *  order of a station's rows ({@link newestHaltFirst}). */
+   *  order of Standing's rows ({@link newestHaltFirst}). */
   lead: Member;
   /** Open cards across its sessions. */
   cards: number;

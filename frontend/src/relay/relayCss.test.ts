@@ -116,13 +116,6 @@ describe("relay.css", () => {
     expect(body(".relay .rl-record h3")).toMatch(/overflow-wrap: anywhere/);
   });
 
-  it("cuts no line of the tuned No Driver entry, which stands nowhere else", () => {
-    const body = (selector: string) => rules.find((r) => r.prelude === selector)?.body ?? "";
-    // The cut needs the box display of the general rule.
-    expect(body(".relay .rl-tune small")).toMatch(/display: -webkit-box/);
-    expect(body(".relay .rl-undriven.rl-tunedst .rl-tune small")).toMatch(/display: block/);
-  });
-
   it("sets where a marked card is answered on a line of its own, and its mark on a row in one piece", () => {
     const body = (selector: string) => rules.find((r) => r.prelude === selector)?.body ?? "";
     expect(body(".relay .rl-only span")).toMatch(/display: block/);
@@ -154,20 +147,6 @@ describe("relay.css", () => {
     expect(all(".relay .rl-cardmeta .rl-cardowner")).toMatch(/text-overflow: ellipsis/);
   });
 
-  it("gives the tuned station's pane the most of the radio's height, and a station that is not tuned in no line that is cut without need", () => {
-    expect(Number(/max-height: (\d+)%/.exec(all(".relay .rl-standing"))?.[1])).toBeLessThanOrEqual(40);
-    expect(all(".relay .rl-untuned")).toMatch(/height: 4[0-9]px/);
-    expect(all(".relay .rl-untuned .rl-tune span")).toMatch(/display: grid/);
-    expect(all(".relay .rl-untuned .rl-tune small:last-child")).toMatch(/grid-column: 1 \/ -1/);
-    // Its name may be cut; how it stands wraps, so that no time is lost.
-    expect(all(".relay .rl-untuned .rl-tune strong")).toMatch(/text-overflow: ellipsis/);
-    // (`display: block` takes the two-line clamp of the tuned one's words off.)
-    expect(all(".relay .rl-untuned .rl-tune small")).toMatch(/display: block/);
-    expect(all(".relay .rl-untuned .rl-tune small")).not.toMatch(/ellipsis|nowrap/);
-    // Yellow is for what waits, not for the word "Yours" beside a zero.
-    expect(rules.filter((r) => /rl-counts/.test(r.prelude) && /var\(--owner\)/.test(r.body)).map((r) => r.prelude)).toEqual([".relay .rl-counts button.rl-due"]);
-  });
-
   it("marks each option that was not picked with a bullet", () => {
     expect(all(".relay .rl-offered ul")).toMatch(/list-style: disc/);
   });
@@ -182,9 +161,7 @@ describe("relay.css", () => {
     expect(tops).toEqual(["22", "9", "15", "18"]);
   });
 
-  it("draws what a station's cards ask in yellow, and a halt that wakes by itself in no colour of its own", () => {
-    const yellow = rules.filter((r) => /color: var\(--warn\)/.test(r.body)).flatMap((r) => selectorsOf(r.prelude));
-    expect(yellow).toContain(".relay .rl-linecards");
+  it("draws a halt that wakes by itself in no colour of its own", () => {
     expect(rules.filter((r) => /waking/.test(r.prelude))).toEqual([]);
   });
 
