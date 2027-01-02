@@ -120,7 +120,9 @@ export function ChatPane({
     // presence is what says older rows exist (`channel_page`'s `limit+1`
     // idiom). Trimmed before the store sees it.
     { sessionId, sinceId: null, limit: CHAT_PAGE + 1 },
-    { enabled: !!sessionId },
+    // Asked on every mount, however fresh the last answer is: nobody heard the
+    // rows that came while no chat was drawn.
+    { enabled: !!sessionId, refetchOnMount: "always" },
   );
 
   // rc3 D10: a message's stored `author` is a participant slug and is never
@@ -167,6 +169,9 @@ export function ChatPane({
         beforeId: first.id,
         limit: CHAT_PAGE + 1,
       });
+      // A newer first page took the place of the one this was asked before:
+      // the rows between the two would be in neither.
+      if (useChatStore.getState().messages[sessionId]?.[0]?.id !== first.id) return;
       // Same probe: a page of CHAT_PAGE + 1 means more remain; the probe row
       // is trimmed so exactly CHAT_PAGE rows are prepended.
       const more = page.length > CHAT_PAGE;

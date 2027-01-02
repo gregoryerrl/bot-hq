@@ -480,6 +480,76 @@ describe("ChatPane", () => {
     expect(screen.queryByText("foreign message")).not.toBeInTheDocument();
   });
 
+  it("has every row after it is closed and opened again at once: one that came live, and one that came while it was closed", async () => {
+    let stored = [...initialMessages];
+    vi.mocked(invoke).mockImplementation((cmd: string) => (cmd === "get_session_messages" ? Promise.resolve([...stored]) : defaultInvoke(cmd)));
+    // As the app has it: an answer of the last seconds is fresh.
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 5_000 } } });
+    const draw = () =>
+      render(
+        <QueryClientProvider client={client}>
+          <ChatPane sessionId="s1" />
+        </QueryClientProvider>,
+      );
+    const first = draw();
+    await screen.findByText("hello one");
+    stored.push(msg(20, "came live"));
+    act(() => eventHandlers["agent:messages:batch"]?.({ payload: [msg(20, "came live")] }));
+    await screen.findByText("came live");
+    first.unmount();
+
+    // It stands there at once, before any read has answered.
+    const second = draw();
+    expect(screen.getByText("came live")).toBeInTheDocument();
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    second.unmount();
+
+    stored = [...stored, msg(21, "came while it was closed")];
+    draw();
+    expect(await screen.findByText("came while it was closed")).toBeInTheDocument();
+    expect(useChatStore.getState().messages.s1.map((m) => m.id)).toEqual([1, 2, 3, 20, 21]);
+  });
+
+  it("keeps a row that comes live while its page is read", async () => {
+    let answer!: (rows: AgentMessage[]) => void;
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      cmd === "get_session_messages" ? new Promise((done) => void (answer = done as typeof answer)) : defaultInvoke(cmd),
+    );
+    renderPane();
+    act(() => eventHandlers["agent:messages:batch"]?.({ payload: [msg(20, "came live")] }));
+    await act(async () => answer(initialMessages));
+    expect(await screen.findByText("hello one")).toBeInTheDocument();
+    expect(screen.getByText("came live")).toBeInTheDocument();
+  });
+
+  it("joins no older page to a newer first page than the one it was asked before", async () => {
+    const page = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i, `line ${from + i}`));
+    let last = 400;
+    const older: ((rows: AgentMessage[]) => void)[] = [];
+    const asked: number[] = [];
+    vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd !== "get_session_messages") return defaultInvoke(cmd);
+      const before = (args as { beforeId?: number }).beforeId;
+      if (before === undefined) return Promise.resolve(page(last - 300, last));
+      asked.push(before);
+      return new Promise((done) => void older.push(done as (rows: AgentMessage[]) => void));
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ChatPane sessionId="s1" place={{ at: { row: 40, offset: 10 } }} />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(asked).toEqual([101]));
+    last = 410;
+    await act(() => client.refetchQueries({ queryKey: ["get_session_messages"] }));
+    await waitFor(() => expect(useChatStore.getState().messages.s1[0].id).toBe(111));
+    await act(async () => older[0](page(1, 100)));
+    await waitFor(() => expect(asked).toEqual([101, 111]));
+    await act(async () => older[1](page(1, 110)));
+    expect(useChatStore.getState().messages.s1.map((m) => m.id)).toEqual(Array.from({ length: 410 }, (_, i) => i + 1));
+  });
+
   it("mounts on the newest page and loads older rows on demand (round 8, N2)", async () => {
     // A 3,412-row session used to be pulled whole across IPC on every mount.
     // The mount read asks for CHAT_PAGE + 1 (the extra row is a PROBE, trimmed

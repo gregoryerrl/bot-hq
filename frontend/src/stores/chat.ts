@@ -9,7 +9,8 @@ interface ChatState {
   watermarks: Record<string, number>;
   /** session_id → ordered messages. */
   messages: Record<string, AgentMessage[]>;
-  /** Replace the entire message list for a session (initial fetch). */
+  /** Take a page read from the backend as the session's list. Rows held that
+   *  are newer than its last one came live after that read, and stay. */
   setMessages: (sessionId: string, msgs: AgentMessage[]) => void;
   /** Apply a batch of new messages, advancing the watermark. */
   applyBatch: (msgs: AgentMessage[]) => void;
@@ -26,13 +27,14 @@ export const useChatStore = create<ChatState>((set) => ({
   watermarks: {},
   messages: {},
   setMessages: (sessionId, msgs) =>
-    set((s) => ({
-      messages: { ...s.messages, [sessionId]: msgs },
-      watermarks: {
-        ...s.watermarks,
-        [sessionId]: msgs.length > 0 ? msgs[msgs.length - 1].id : 0,
-      },
-    })),
+    set((s) => {
+      const last = msgs[msgs.length - 1]?.id ?? 0;
+      const since = (s.messages[sessionId] ?? []).filter((m) => m.id > last);
+      return {
+        messages: { ...s.messages, [sessionId]: msgs.concat(since) },
+        watermarks: { ...s.watermarks, [sessionId]: since[since.length - 1]?.id ?? last },
+      };
+    }),
   applyBatch: (msgs) =>
     set((s) => {
       if (msgs.length === 0) return s;

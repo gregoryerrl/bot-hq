@@ -24,6 +24,17 @@ describe("chat store", () => {
     expect(useChatStore.getState().watermarks.s1).toBe(3);
   });
 
+  it("setMessages keeps the rows that came live after the page was read, and no others", () => {
+    const { setMessages, applyBatch } = useChatStore.getState();
+    setMessages("s1", [msg(1, "s1", "a"), msg(2, "s1", "b")]);
+    applyBatch([msg(3, "s1", "live")]);
+    setMessages("s1", [msg(2, "s1", "b")]);
+    expect(useChatStore.getState().messages.s1.map((m) => m.id)).toEqual([2, 3]);
+    expect(useChatStore.getState().watermarks.s1).toBe(3);
+    setMessages("s1", [msg(2, "s1", "b"), msg(3, "s1", "live"), msg(4, "s1", "d")]);
+    expect(useChatStore.getState().messages.s1.map((m) => m.id)).toEqual([2, 3, 4]);
+  });
+
   it("applyBatch appends and advances watermark", () => {
     useChatStore.getState().setMessages("s1", [msg(1, "s1", "a")]);
     useChatStore.getState().applyBatch([msg(2, "s1", "b"), msg(3, "s1", "c")]);
