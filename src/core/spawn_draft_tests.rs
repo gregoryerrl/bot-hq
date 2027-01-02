@@ -60,7 +60,7 @@ mod spawn_drafts {
         let seed = spawn.find("Ok(None) => {").unwrap();
         let kept = spawn.find("Ok(Some(_)) => {}").unwrap();
         let written = spawn.find("write_session_policy(").unwrap();
-        let ok = spawn[written..].find("Ok(()) => {").unwrap() + written;
+        let ok = spawn[written..].find("Ok(()) if startup.announce => {").unwrap() + written;
         let notice = spawn.find("post_prod_read_notice(").unwrap();
         assert!(kept < seed && seed < written && written < ok && ok < notice, "the notice must follow the seed's successful write");
         assert_eq!(spawn.matches("post_prod_read_notice(").count(), 1);
