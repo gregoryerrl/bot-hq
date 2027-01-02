@@ -146,7 +146,14 @@ function LibraryTree({ addressed, only }: { addressed: Addressed | null; only?: 
     ProjectView[]
   >("list_projects", {});
   const projects = projectRegistry ?? [];
-  const allRescanBlocked = only === undefined && projectRegistry === undefined;
+  // What "Rescan all projects" goes by: every project with a file in the index,
+  // whatever is searched for. While nothing is, it is the tree's own read.
+  const { data: wholeIndex, isError: wholeIndexError, refetch: refetchWhole } = useTauriQuery<ClIndexEntryView[]>(
+    "cl_index_search",
+    { project: null, query: null },
+    { enabled: only === undefined },
+  );
+  const allRescanBlocked = only === undefined && (projectRegistry === undefined || wholeIndex === undefined);
 
   // Folder descriptions feed both the tree (so a described-but-empty folder
   // still shows) and the folder-view editor (current description lookup).
@@ -521,7 +528,7 @@ function LibraryTree({ addressed, only }: { addressed: Addressed | null; only?: 
       // The one it is kept to, also when nothing of it is indexed yet.
       const projectIds = only === undefined
         ? [...new Set([
-          ...Object.keys(byProject),
+          ...(wholeIndex ?? []).map((entry) => entry.project_id),
           ...projects.filter((project) => project.registered).map((project) => project.name),
         ])]
         : [only];
@@ -609,9 +616,14 @@ function LibraryTree({ addressed, only }: { addressed: Addressed | null; only?: 
         byProjectFolders={byProjectFolders}
         isLoading={isLoading}
         rescanning={rescanning}
-        rescanRegistryBlocked={allRescanBlocked}
-        rescanRegistryFailed={allRescanBlocked && projectRegistryError}
-        onRetryProjects={() => void refetchProjects()}
+        rescanBlocked={allRescanBlocked || (only === undefined && projects.length + wholeIndex!.length === 0)}
+        rescanUnread={
+          !allRescanBlocked ? null : projectRegistryError ? "project list" : wholeIndexError ? "file index" : null
+        }
+        onRetryUnread={() => {
+          if (projectRegistryError) void refetchProjects();
+          if (wholeIndexError) void refetchWhole();
+        }}
         rescanReport={rescanReport}
         rescanFailures={rescanFailures}
         onRescan={handleRescan}

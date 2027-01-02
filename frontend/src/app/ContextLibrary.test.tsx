@@ -15,17 +15,21 @@ let calls: [string, unknown][];
 /** The registry: none of its projects has an indexed file. */
 let empty: unknown[];
 let readRegistry: (() => Promise<unknown[]>) | undefined;
+/** What a read of the whole index waits for. */
+let readIndex: (() => Promise<unknown>) | undefined;
 
 beforeEach(() => {
   localStorage.clear();
   calls = [];
   empty = [];
   readRegistry = undefined;
+  readIndex = undefined;
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     calls.push([command, args]);
     if (command === "cl_index_search") {
       const all = [entry(1, "alpha", "notes.md"), entry(2, "alpha", "ui/a & b.md"), entry(3, "beta", "notes.md")];
       const { query } = args as { query: string | null };
+      if (!query) await readIndex?.();
       return query ? all.filter((e) => e.file_path.includes(query)) : all;
     }
     if (command === "cl_read_file") {
@@ -128,6 +132,45 @@ describe("the Library's page", () => {
     expect(rescan).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Retry project list" }));
     await waitFor(() => expect(rescan).toBeEnabled());
+    fireEvent.click(rescan);
+    await waitFor(() => expect(calls.filter(([cmd]) => cmd === "cl_rescan").map(([, args]) => args))
+      .toEqual([{ project: "alpha" }, { project: "beta" }, { project: "gamma" }]));
+  });
+
+  it("rescans every project whatever is searched for, also when nothing is found", async () => {
+    empty = [{ name: "gamma", display_name: "gamma", registered: true }];
+    draw("/cl");
+    await screen.findAllByText("alpha");
+    const all = [{ project: "alpha" }, { project: "beta" }, { project: "gamma" }];
+    for (const typed of ["ui/", "no such file"]) {
+      calls = [];
+      fireEvent.change(screen.getByPlaceholderText(/search/i), { target: { value: typed } });
+      await waitFor(() => expect(calls).toContainEqual(["cl_index_search", { project: null, query: typed }]));
+      await waitFor(() => expect(screen.queryAllByText("beta")).toEqual([]));
+      const rescan = screen.getByRole("button", { name: "Rescan all projects" });
+      await waitFor(() => expect(rescan).toBeEnabled());
+      fireEvent.click(rescan);
+      await waitFor(() => expect(calls.filter(([cmd]) => cmd === "cl_rescan").map(([, args]) => args)).toEqual(all));
+    }
+  });
+
+  it("holds all-project rescan until the index has come, and offers to read it again when it did not", async () => {
+    empty = [{ name: "gamma", display_name: "gamma", registered: true }];
+    let fail!: (error: Error) => void;
+    readIndex = vi.fn<() => Promise<unknown>>()
+      .mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }))
+      .mockResolvedValue(undefined);
+    draw("/cl");
+    await waitFor(() => expect(calls.some(([cmd]) => cmd === "list_projects")).toBe(true));
+    const rescan = screen.getByRole("button", { name: "Rescan all projects" });
+    await new Promise((done) => setTimeout(done, 20));
+    expect(rescan).toBeDisabled();
+    fail(new Error("index read failed"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The file index could not be loaded.");
+    expect(rescan).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Retry file index" }));
+    await waitFor(() => expect(rescan).toBeEnabled());
+    expect(screen.queryByRole("alert")).toBeNull();
     fireEvent.click(rescan);
     await waitFor(() => expect(calls.filter(([cmd]) => cmd === "cl_rescan").map(([, args]) => args))
       .toEqual([{ project: "alpha" }, { project: "beta" }, { project: "gamma" }]));
