@@ -99,6 +99,7 @@ mod tests {
     use super::*;
     use crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
     use crate::core::provider_limits::{MeterReading, ProviderAccount};
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn project_driver_machine_state_counts_untouched_drivers_without_displacing_workers() {

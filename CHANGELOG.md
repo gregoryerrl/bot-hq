@@ -19,6 +19,8 @@ diff anchor remain usable. The next Driver takes the project's current folder.
 Unregistering or deleting a project confirms its Driver has stopped before
 changing the registration. Project Driver watches keep closing events and
 unacknowledged history for sessions they directed.
+Both machine-state reads count untouched dormant Drivers separately so they
+leave room for halted workers.
 
 **Short comments and API fields get a fresh review.** If every published value is shorter than 40 characters after trimming whitespace, the gate asks the reviewer to read the command. A word like `done` in an earlier message can no longer clear a comment for approval or automatic publication on its own.
 

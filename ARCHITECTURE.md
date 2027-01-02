@@ -1546,7 +1546,7 @@ since D37 — see "The phase-advance vote"),
 `{"action":"machine_state"}` gives the short form by default, at most 4096 bytes
 (`bridge::machine_state::brief`), for a controller that looks before it acts.
 It scans no provider record: an account's meters are the ones its participants'
-streams reported, with their times. It lists each open session in one line,
+streams reported, with their times. It lists included open sessions in one line,
 counts native tasks by state, and names in `cannot_be_woken` each controller
 bot-hq cannot give a turn by itself (`SignalingBridge::controller_cannot_be_woken`):
 limited, paused, dead, with no runtime, behind a gate or a restart, halted
@@ -1559,6 +1559,9 @@ no runtime is not named while a waking condition watch of its will start it
 session the user last wrote, never the words (`null`: nobody yet; `"unreadable"`: the row could
 not be read). What does not fit is cut, sessions with no runtime first, and
 counted in `cut`. Both `last_user` and `power` stay in the short form.
+Both machine-state forms count untouched, dormant project Drivers as
+`project_drivers_not_started` instead of listing them as sessions. The brief
+form also omits them from `cannot_be_woken`.
 
 Both forms share a 30-second cache of the Mac's power source, battery
 percentage when present and configured idle sleep minutes. The two
