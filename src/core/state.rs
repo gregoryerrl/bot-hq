@@ -3111,6 +3111,9 @@ impl AppState {
         }
         // A user prompt re-arms the idle-unflagged watchdog's once-per-window
         // nudge (and its >0 count marks the session as having a task at all).
+        if authored.is_users() {
+            handle.activity.arm_idle_nudge();
+        }
         handle
             .user_broadcasts
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -3226,6 +3229,7 @@ impl AppState {
         {
             let sessions = self.sessions.lock().await;
             if let Some(handle) = sessions.get(session_id) {
+                handle.activity.arm_idle_nudge();
                 handle
                     .user_broadcasts
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -3792,6 +3796,7 @@ impl AppState {
             if let Ok(Some(entry)) = row {
                 let sessions = self.sessions.lock().await;
                 if let Some(handle) = sessions.get(&entry.session_id) {
+                    handle.activity.arm_idle_nudge();
                     handle
                         .user_broadcasts
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);

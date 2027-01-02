@@ -996,6 +996,9 @@ async fn spawn_session_handle(
         // in slot 0 and which in slot 1.
         live.iter().map(|p| p.slug.clone()).collect(),
     );
+    if startup.defer_idle_nudge {
+        activity.defer_idle_nudge();
+    }
     // Bug B: let the bridge reach this tracker so `set_session_awaiting` can emit
     // AwaitingUser the moment a question is parked (instead of waiting for the
     // agent's next TurnComplete set_busy). Weak — the tracker is owned here and by
@@ -1353,25 +1356,7 @@ async fn spawn_session_handle(
     // mid-task would otherwise disarm the watchdog until the user's next TYPED
     // message (the d61d277 live smoke hit exactly this). Race-free — the read
     // completes before the watchdog task exists.
-    let user_count = if startup.restore_idle_nudges {
-        match storage.count_user_messages(&session.id).await {
-            Ok(n) => n,
-            // Silence here re-introduces the bug this count exists to fix: a
-            // zero seed reads as "the user has never spoken", which disarms the
-            // idle watchdog until their next TYPED message.
-            Err(e) => {
-                tracing::warn!(
-                    ?e,
-                    session_id = %session.id,
-                    "seeding the user-message count failed; the idle watchdog starts \
-                     disarmed until the next user message"
-                );
-                0
-            }
-        }
-    } else {
-        0
-    };
+    let user_count = seed_idle_watch_user_count(&storage, &session.id).await;
     let user_broadcasts = Arc::new(std::sync::atomic::AtomicU64::new(user_count));
     // The idle nudge is addressed to the participant that can act on it — the
     // first one holding `edit_files` — and falls back to slot 0 when nobody
@@ -1448,10 +1433,20 @@ async fn spawn_session_handle(
     })
 }
 
+async fn seed_idle_watch_user_count(storage: &Storage, session_id: &str) -> u64 {
+    match storage.count_user_messages(session_id).await {
+        Ok(count) => count,
+        Err(error) => {
+            warn!(%error, %session_id, "seeding the idle watchdog user count failed");
+            0
+        }
+    }
+}
+
 struct StartupEffects {
     orient_fresh_runtime: bool,
     announce: bool,
-    restore_idle_nudges: bool,
+    defer_idle_nudge: bool,
 }
 
 impl StartupEffects {
@@ -1459,7 +1454,7 @@ impl StartupEffects {
         Self {
             orient_fresh_runtime: !quiet_driver_start,
             announce: !quiet_driver_start,
-            restore_idle_nudges: !quiet_driver_start,
+            defer_idle_nudge: quiet_driver_start,
         }
     }
 

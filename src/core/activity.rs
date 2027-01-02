@@ -11,6 +11,14 @@ use crate::signaling::SignalingBridge;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+enum IdleNudgeGate {
+    Normal,
+    WaitingForInput,
+    Armed(Instant),
+}
 
 /// Session-level activity, as surfaced to the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +87,7 @@ impl SessionActivity {
 /// spurious intermediate (e.g. a momentary `Idle` between one participant's
 /// `Busy` and the next's during a hand-off).
 struct Inner {
+    idle_nudge: IdleNudgeGate,
     /// Per-participant busy, keyed by participant **slug**. B4b: was
     /// `brian_busy` / `rain_busy` — the retired names of the day, now `slot0_busy` /
     /// `slot1_busy`.
@@ -293,6 +302,12 @@ impl ActivityTracker {
 }
 
 impl Inner {
+    fn arm_idle_nudge(&mut self) {
+        if matches!(self.idle_nudge, IdleNudgeGate::WaitingForInput) {
+            self.idle_nudge = IdleNudgeGate::Armed(Instant::now());
+        }
+    }
+
     /// `slug`'s account, or a new one for `epoch`.
     fn said_by(&mut self, slug: &str, epoch: Option<u64>) -> &mut SaidLines {
         let serial = &mut self.said_serial;
@@ -530,6 +545,7 @@ impl ActivityTracker {
         crate::agents::spawn::continue_groups(&session_id);
         Arc::new(Self {
             inner: Mutex::new(Inner {
+                idle_nudge: IdleNudgeGate::Normal,
                 busy: HashMap::new(),
                 busy_epochs: HashMap::new(),
                 busy_since: HashMap::new(),
@@ -579,8 +595,28 @@ impl ActivityTracker {
     /// A ring deal owns this mark until that generation ends or the process dies.
     pub fn mark_busy_for_epoch(&self, slug: &str, epoch: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.arm_idle_nudge();
         g.begin(slug, Some(epoch));
         self.recompute_locked(&mut g, false);
+    }
+
+    /// Quiet startup can display idle attention but cannot create its own
+    /// turn. Call before publishing the runtime to the bridge or ring.
+    pub(crate) fn defer_idle_nudge(&self) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).idle_nudge = IdleNudgeGate::WaitingForInput;
+    }
+
+    pub(crate) fn arm_idle_nudge(&self) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).arm_idle_nudge();
+    }
+
+    pub(crate) fn idle_nudge_due(&self, idle_since: Instant, grace: Duration) -> bool {
+        let gate = self.inner.lock().unwrap_or_else(|p| p.into_inner()).idle_nudge;
+        match gate {
+            IdleNudgeGate::Normal => true,
+            IdleNudgeGate::WaitingForInput => false,
+            IdleNudgeGate::Armed(armed) => idle_since.max(armed).elapsed() >= grace,
+        }
     }
 
     /// Return false for a stale completion; it must not make a newer turn idle.

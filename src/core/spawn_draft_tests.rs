@@ -419,11 +419,11 @@ mod spawn_drafts {
         assert!(!quiet.orients(false), "a missing resume ID must not send an orientation prompt");
         assert!(!quiet.orients(true));
         assert!(!quiet.announce, "startup notices stay out of the Driver's channel");
-        assert!(!quiet.restore_idle_nudges, "historical input cannot arm a new idle nudge");
+        assert!(quiet.defer_idle_nudge, "historical input cannot arm a new idle nudge");
         let ordinary = StartupEffects::for_start(false);
         assert!(ordinary.orients(false));
         assert!(!ordinary.orients(true));
-        assert!(ordinary.announce && ordinary.restore_idle_nudges);
+        assert!(ordinary.announce && !ordinary.defer_idle_nudge);
     }
 
     #[test]
@@ -439,7 +439,8 @@ mod spawn_drafts {
         for decision in [
             "StartupEffects::for_start(quiet_driver_start)",
             "startup.orients(",
-            "if startup.restore_idle_nudges",
+            "if startup.defer_idle_nudge",
+            "seed_idle_watch_user_count(&storage, &session.id)",
             "if startup.announce { SpawnPersistence::Immediate } else { SpawnPersistence::QuietImmediate }",
         ] {
             assert!(spawn.contains(decision), "the runtime must use the startup decision: {decision}");
@@ -459,5 +460,65 @@ mod spawn_drafts {
         assert!(deferred.is_empty());
         spawn_notice(&storage, &bridge, "driver", "ordinary notice".into(), SpawnPersistence::Immediate, &mut deferred).await;
         assert!(storage.latest_message_id("driver").await.unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn quiet_project_driver_restores_idle_watch_after_its_first_deal() {
+        use crate::core::watchdog::{empty_roster, watch_session, IdleWatch};
+        use crate::signaling::SignalingEvent;
+        use std::time::Duration;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        let grace = Duration::from_millis(48);
+        for halted in [false, true] {
+            let storage = Storage::memory().await.unwrap();
+            storage.create_session("driver", "Driver", None).await.unwrap();
+            storage.post_to_channel("driver", "user", None, "text", "prior input", None).await.unwrap();
+            let last = storage.latest_message_id("driver").await.unwrap();
+            if halted {
+                storage.declare_session_halt("driver", "hands", "standing halt").await.unwrap();
+            }
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            let mut events = bridge.subscribe();
+            let (ring_tx, mut ring_rx) = tokio::sync::mpsc::channel(8);
+            bridge.register_session_sequencer("driver".into(), ring_tx).await;
+            let activity = crate::core::ActivityTracker::new("driver", Arc::new(AtomicBool::new(false)),
+                Arc::clone(&bridge), vec!["hands".into()]);
+            assert!(StartupEffects::for_start(true).defer_idle_nudge);
+            activity.defer_idle_nudge();
+            let user_count = seed_idle_watch_user_count(&storage, "driver").await;
+            assert_eq!(user_count, 1, "quiet startup lost the recorded user-message count");
+            let roster = empty_roster();
+            roster.lock().unwrap().idle_watch = Some(IdleWatch {
+                storage: storage.clone(),
+                hands_participant_id: Some(1),
+                ipav: Arc::new(tokio::sync::Mutex::new(IpavState::default())),
+                user_broadcasts: Arc::new(AtomicU64::new(user_count)),
+            });
+            let observer = tokio::spawn(watch_session("driver".into(), Arc::downgrade(&roster),
+                Arc::clone(&activity), Arc::clone(&bridge), Duration::from_millis(8), grace));
+            if !halted {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        if matches!(events.recv().await.unwrap(), SignalingEvent::SessionAttention { state: Some(_), .. }) {
+                            break;
+                        }
+                    }
+                }).await.expect("the quiet idle chip should remain visible");
+                assert!(tokio::time::timeout(grace, ring_rx.recv()).await.is_err(), "quiet boot dealt its own nudge");
+            }
+            activity.mark_busy_for_epoch("hands", 1);
+            assert!(activity.clear_busy_for_epoch("hands", Some(1)));
+            if halted {
+                assert!(tokio::time::timeout(grace * 3, ring_rx.recv()).await.is_err(), "the standing halt let a nudge through");
+                assert_eq!(storage.latest_message_id("driver").await.unwrap(), last);
+            } else {
+                let release = tokio::time::timeout(Duration::from_secs(3), ring_rx.recv())
+                    .await.expect("an idle Driver should get a nudge after its first real deal");
+                assert!(matches!(release, Some(crate::core::sequencer::SequencerCommand::UserMessage { .. })));
+                assert!(storage.latest_message_id("driver").await.unwrap() > last);
+            }
+            observer.abort();
+        }
     }
 }

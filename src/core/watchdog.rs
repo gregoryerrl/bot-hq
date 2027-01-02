@@ -542,6 +542,7 @@ pub(crate) async fn watch_session(
                     // or spoken between the poll read and here.
                     if activity.current() == SessionActivity::Idle
                         && !activity.holds_wakes()
+                        && activity.idle_nudge_due(since, idle_grace)
                     {
                         nudged_at = Some(broadcasts);
                         deliver_idle_nudge(&session_id, idle_watch, &bridge, &unread).await;

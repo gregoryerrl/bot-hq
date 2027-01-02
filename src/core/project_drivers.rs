@@ -376,6 +376,9 @@ mod tests {
                 kicks.lock().unwrap().push(id.clone());
                 Box::pin(async move {
                     let (handle, input) = crate::core::session::stub_session_for_tests(&id, &bridge).await;
+                    if id != "ordinary" {
+                        handle.activity.defer_idle_nudge();
+                    }
                     inputs.lock().unwrap().push(input);
                     Ok(handle)
                 })
@@ -392,6 +395,13 @@ mod tests {
         assert_eq!(*kicks.lock().unwrap(), ["typed", "answered", "ordinary"]);
         assert_eq!(storage.get_tray_entry("pick").await.unwrap().unwrap().status, "answered");
         assert_eq!(storage.count_user_messages("typed").await.unwrap(), 1);
+        for id in ["typed", "answered"] {
+            let sessions = core.sessions.lock().await;
+            let activity = &sessions[id].activity;
+            assert!(!activity.turn_in_flight(), "the fixture should never deal the input");
+            assert!(activity.idle_nudge_due(std::time::Instant::now(), std::time::Duration::ZERO),
+                "user input without a deal must arm idle nudges for {id}");
+        }
     }
 
     #[tokio::test]
