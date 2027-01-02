@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { useChatStore } from "./chat";
+import { CHAT_KEPT, useChatStore } from "./chat";
 import type { AgentMessage } from "../lib/bindings";
 
 function msg(id: number, session: string, content: string): AgentMessage {
@@ -15,7 +15,7 @@ function msg(id: number, session: string, content: string): AgentMessage {
 
 describe("chat store", () => {
   beforeEach(() => {
-    useChatStore.setState({ messages: {}, watermarks: {} });
+    useChatStore.setState(useChatStore.getInitialState());
   });
 
   it("setMessages replaces the list and sets watermark to last id", () => {
@@ -35,6 +35,58 @@ describe("chat store", () => {
     expect(useChatStore.getState().messages.s1.map((m) => m.id)).toEqual([2, 3, 4]);
   });
 
+  describe("rows read further back, when the newest page is read again", () => {
+    const rows = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i, "s1", `${from + i}`));
+    const ids = () => useChatStore.getState().messages.s1.map((m) => m.id);
+    const to = (from: number, last: number) => rows(from, last).map((m) => m.id);
+
+    it("stay for who reads among them, with what is known of older ones, and go for who does not", () => {
+      const { setMessages, prependOlder } = useChatStore.getState();
+      for (const more of [true, false]) {
+        setMessages("s1", rows(101, 200), true);
+        prependOlder("s1", rows(51, 100), more);
+        setMessages("s1", rows(111, 210), true, true);
+        expect(ids()).toEqual(to(51, 210));
+        expect(useChatStore.getState().hasOlder.s1).toBe(more);
+      }
+      setMessages("s1", rows(112, 211), true);
+      expect(ids()).toEqual(to(112, 211));
+      expect(useChatStore.getState().hasOlder.s1).toBe(true);
+    });
+
+    it("go where the new page does not begin among them", () => {
+      const { setMessages } = useChatStore.getState();
+      setMessages("s1", rows(101, 200), true);
+      setMessages("s1", rows(202, 300), true, true);
+      expect(ids()).toEqual(to(202, 300));
+    });
+
+    it("go where the page begins among rows that came live after a gap, also when an earlier read failed", () => {
+      const { setMessages, opened, applyBatch } = useChatStore.getState();
+      setMessages("s1", rows(101, 200), true);
+      // Opened again; nobody heard 201 to 249, and the page never comes.
+      opened("s1");
+      applyBatch(rows(250, 260));
+      opened("s1");
+      applyBatch(rows(261, 270));
+      setMessages("s1", rows(255, 280), true, true);
+      expect(ids()).toEqual(to(255, 280));
+      // From then on it has none.
+      applyBatch(rows(281, 290));
+      setMessages("s1", rows(285, 295), true, true);
+      expect(ids()).toEqual(to(255, 295));
+    });
+
+    it("stay up to a bound, and the older ones can be read again", () => {
+      const { setMessages } = useChatStore.getState();
+      const last = CHAT_KEPT + 500;
+      setMessages("s1", rows(1, last));
+      setMessages("s1", rows(last - 99, last), true, true);
+      expect(ids()).toEqual(to(401, last));
+      expect(useChatStore.getState().hasOlder.s1).toBe(true);
+    });
+  });
+
   it("applyBatch appends and advances watermark", () => {
     useChatStore.getState().setMessages("s1", [msg(1, "s1", "a")]);
     useChatStore.getState().applyBatch([msg(2, "s1", "b"), msg(3, "s1", "c")]);
@@ -51,8 +103,10 @@ describe("chat store", () => {
   });
 
   it("clear drops a session", () => {
-    useChatStore.getState().setMessages("s1", [msg(1, "s1", "a")]);
+    useChatStore.getState().setMessages("s1", [msg(1, "s1", "a")], true);
+    useChatStore.getState().opened("s1");
     useChatStore.getState().clear("s1");
-    expect(useChatStore.getState().messages.s1).toBeUndefined();
+    const { messages, hasOlder, wholeTo } = useChatStore.getState();
+    expect([messages.s1, hasOlder.s1, wholeTo.s1]).toEqual([undefined, undefined, undefined]);
   });
 });

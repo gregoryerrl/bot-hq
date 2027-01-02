@@ -581,13 +581,13 @@ describe("ChatPane", () => {
       </QueryClientProvider>,
     );
     await waitFor(() => expect(asked).toEqual([101]));
-    last = 410;
+    last = 700;
     await act(() => client.refetchQueries({ queryKey: ["get_session_messages"] }));
-    await waitFor(() => expect(useChatStore.getState().messages.s1[0].id).toBe(111));
+    await waitFor(() => expect(useChatStore.getState().messages.s1[0].id).toBe(401));
     await act(async () => older[0](page(1, 100)));
-    await waitFor(() => expect(asked).toEqual([101, 111]));
-    await act(async () => older[1](page(1, 110)));
-    expect(useChatStore.getState().messages.s1.map((m) => m.id)).toEqual(Array.from({ length: 410 }, (_, i) => i + 1));
+    await waitFor(() => expect(asked).toEqual([101, 401]));
+    await act(async () => older[1](page(101, 400)));
+    expect(useChatStore.getState().messages.s1.map((m) => m.id)).toEqual(page(101, 700).map((m) => m.id));
   });
 
   it("mounts on the newest page and loads older rows on demand (round 8, N2)", async () => {
@@ -1309,6 +1309,249 @@ describe("ChatPane", () => {
         t.restore();
       }
     });
+  });
+
+  describe("a chat left and opened again after older pages were read", () => {
+    const use = (id: number, call = `t-${id}`) =>
+      msg(id, JSON.stringify({ name: "Bash", input: { command: `step ${id}` }, tool_use_id: call }), "tool_use");
+    const result = (id: number, call: string) =>
+      msg(id, JSON.stringify({ content: `output ${id}`, is_error: false, tool_use_id: call }), "tool_result");
+    const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i, `line ${from + i}`));
+    const callsOf = (row: Element) => [...row.querySelectorAll("li")];
+    const callHigh = (li: Element) => {
+      const raw = li.querySelector("pre")?.textContent;
+      return raw == null ? 20 : 1020 + (raw.includes('"command"') ? 300 : 0);
+    };
+    const rowHigh = (row: Element) => callsOf(row).reduce((sum, li) => sum + callHigh(li), 60);
+    /** As a Driver works: a line, then nine calls, which stand as one row. */
+    const work = (from: number, to: number) => lines(from, to).map((m, i) => (i % 10 === 0 ? m : use(m.id)));
+
+    /** A pane as a browser has it: as long as its rows, never scrolled past its
+     *  end, and every move of it told as a scroll, also one the browser makes. */
+    const browser = (stored: AgentMessage[]) => {
+      const asked = vi.fn((_before: number | undefined) => Promise.resolve());
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd !== "get_session_messages") return defaultInvoke(cmd);
+        const before = (args as { beforeId?: number }).beforeId;
+        const page = stored.filter((m) => m.id < (before ?? Infinity)).slice(-301);
+        await asked(before);
+        return page;
+      });
+      const top = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+      const long = (el: Element) => Number.parseFloat(el.querySelector<HTMLElement>(".relative.w-full")?.style.height ?? "0");
+      const move = (el: HTMLElement, y: number) => {
+        if (top.get!.call(el) === y) return;
+        top.set!.call(el, y);
+        queueMicrotask(() => act(() => void el.dispatchEvent(new Event("scroll"))));
+      };
+      const within = (el: HTMLElement, y: number) => Math.max(0, Math.min(y, long(el) - 600));
+      const spies = [
+        vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600),
+        vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) { return long(this); }),
+        vi.spyOn(HTMLElement.prototype, "scrollTop", "set").mockImplementation(function (this: HTMLElement, y: number) { move(this, within(this, y)); }),
+        vi.spyOn(HTMLElement.prototype, "scrollTop", "get").mockImplementation(function (this: HTMLElement) {
+          move(this, within(this, top.get!.call(this)));
+          return top.get!.call(this);
+        }),
+        vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+          return this.hasAttribute("data-index") ? rowHigh(this) : 600;
+        }),
+        vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+          const row = this.closest("[data-index]");
+          const before = row && this.tagName === "LI" ? callsOf(row).slice(0, callsOf(row).indexOf(this as HTMLLIElement)) : null;
+          const y = before ? before.reduce((sum, li) => sum + callHigh(li), 60) : 0;
+          const height = before ? callHigh(this) : row === this ? rowHigh(this) : 60;
+          return { top: y, height, left: 0, width: 800, bottom: y + height, right: 800 } as DOMRect;
+        }),
+      ];
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const place: ReadingPlace = { at: null };
+      const drawOnly = () =>
+        void render(<QueryClientProvider client={client}><ChatPane sessionId="s1" place={place} /></QueryClientProvider>);
+      const pane = () => document.querySelector<HTMLElement>(".overflow-y-auto")!;
+      /** Until nothing is asked and nothing moves: each row's height is told. */
+      const settle = async () => {
+        for (let i = 0; i < 8; i++) {
+          await act(() => new Promise((done) => setTimeout(done, 5)));
+          document.querySelectorAll("[data-index]").forEach((row) => resized(row, rowHigh(row)));
+          void pane().scrollTop;
+        }
+      };
+      const at = () => {
+        const y = pane().scrollTop;
+        const row = [...document.querySelectorAll<HTMLElement>("[data-index]")]
+          .map((el) => ({ el, start: Number(/translateY\((.*)px\)/.exec(el.style.transform)![1]) }))
+          .find((r) => r.start <= y && r.start + rowHigh(r.el) > y);
+        return row && { text: row.el.textContent!.slice(0, 40), into: y - row.start };
+      };
+      return {
+        place, pane, settle, asked, at,
+        drawOnly,
+        draw: async () => {
+          drawOnly();
+          await settle();
+        },
+        leave: cleanup,
+        scroll: async (y: number) => {
+          pane().scrollTop = y;
+          await settle();
+        },
+        older: async () => {
+          fireEvent.click(screen.getByRole("button", { name: /older$/ }));
+          await settle();
+        },
+        ids: () => useChatStore.getState().messages.s1.map((m) => m.id),
+        arrives: (...rows: AgentMessage[]) => {
+          stored.push(...rows);
+          act(() => useChatStore.getState().applyBatch(rows));
+        },
+        restore: () => spies.forEach((spy) => spy.mockRestore()),
+      };
+    };
+
+    it("stands in the raw result that was read, after an older page brought its call and seven more", async () => {
+      const stored = [...lines(1, 92), ...Array.from({ length: 8 }, (_, i) => use(93 + i)), result(101, "t-100"), use(102), ...work(103, 400)];
+      const t = browser(stored);
+      try {
+        await t.draw();
+        await t.scroll(0);
+        fireEvent.click(screen.getByRole("button", { name: /^2 tools/ }));
+        await t.settle();
+        fireEvent.click(screen.getAllByRole("button", { name: "raw" })[0]);
+        await t.settle();
+        await t.scroll(60 + 700);
+        const first = t.at();
+        expect(first?.text).toMatch(/2 tools/);
+        t.leave();
+        await t.draw();
+        expect(t.at()?.into).toBe(first?.into);
+
+        await t.older();
+        const joined = t.at();
+        expect(joined?.text).toMatch(/9 tools/);
+        t.arrives(msg(401, "line 401"));
+        await t.settle();
+        for (const id of [402, 403]) {
+          t.leave();
+          stored.push(msg(id, `line ${id}`));
+          await t.draw();
+          expect(t.at()).toEqual(joined);
+        }
+        // Only the first page was asked for again.
+        expect(t.asked.mock.calls.flat().filter((before) => before !== undefined)).toEqual([101]);
+      } finally {
+        t.restore();
+      }
+    });
+
+    /** Read two pages before the first one, in a chat to which more than a page
+     *  has come since it was left: nothing of what was held joins that page. */
+    const farBack = async () => {
+      const stored = [...lines(1, 400), ...work(401, 1000)];
+      const t = browser(stored);
+      await t.draw();
+      await t.scroll(0);
+      await t.older();
+      await t.scroll(0);
+      await t.older();
+      await t.scroll(6010);
+      const read = t.at()!;
+      expect(read.text).toMatch(/^HANDS.*line 1\d\d$|^line 1\d\d$/);
+      t.leave();
+      stored.push(...work(1001, 1400));
+      t.asked.mockClear();
+      return { ...t, read };
+    };
+
+    it("reads the older pages again when more than a page came meanwhile, and only then stands at the row that was read", async () => {
+      const t = await farBack();
+      try {
+        const kept = { ...t.place.at! };
+        await t.draw();
+        await waitFor(() => expect(t.asked.mock.calls.flat()).toEqual([undefined, 1101, 801, 501, 201]));
+        await t.settle();
+        expect(t.place.at).toEqual(kept);
+        expect(t.at()).toEqual(t.read);
+        expect(t.ids()).toEqual(Array.from({ length: 1400 }, (_, i) => i + 1));
+      } finally {
+        t.restore();
+      }
+    });
+
+    it("asks for the next older page also when one comes before its wait was drawn", async () => {
+      const t = browser([...lines(1, 400), ...work(401, 1400)]);
+      try {
+        // Not within `act`, which draws each state before the next answer.
+        t.asked.mockImplementationOnce(() => new Promise((done) => void setTimeout(done, 20)));
+        t.place.at = { row: 40, offset: 10 };
+        t.drawOnly();
+        await waitFor(() => expect(t.asked.mock.calls.flat()).toEqual([undefined, 1101, 801, 501, 201]));
+      } finally {
+        t.restore();
+      }
+    });
+
+    it("keeps the place over an older page that fails, and is there once the next click brings it", async () => {
+      const t = await farBack();
+      try {
+        t.asked.mockImplementation((before) => (before === 501 ? Promise.reject(new Error("no answer")) : Promise.resolve()));
+        await t.draw();
+        await t.settle();
+        expect(screen.getByRole("alert")).toHaveTextContent("so this is not where you left off.");
+        expect(t.pane().scrollTop).toBe(0);
+        t.asked.mockImplementation(() => Promise.resolve());
+        await t.older();
+        await t.settle();
+        expect(t.at()).toEqual(t.read);
+      } finally {
+        t.restore();
+      }
+    });
+
+    it("joins nothing over what nobody heard, also when a read failed meanwhile", async () => {
+      const stored = lines(1, 400);
+      const t = browser(stored);
+      try {
+        await t.draw();
+        await t.scroll(0);
+        await t.older();
+        await t.scroll(3000);
+        const read = t.at();
+        t.leave();
+        stored.push(...lines(401, 500));
+        t.asked.mockRejectedValueOnce(new Error("no answer"));
+        await t.draw();
+        // More than a page comes live, after the hundred that nobody heard.
+        t.arrives(...lines(501, 850));
+        await t.settle();
+        t.leave();
+        await t.draw();
+        await t.settle();
+        expect(t.ids()).toEqual(Array.from({ length: 850 }, (_, i) => i + 1));
+        expect(t.at()).toEqual(read);
+      } finally {
+        t.restore();
+      }
+    });
+
+    it("looks for the place no further once the user scrolls on", async () => {
+      const t = await farBack();
+      try {
+        let answer = () => {};
+        t.asked.mockImplementation((before) => (before === 801 ? new Promise((done) => void (answer = done)) : Promise.resolve()));
+        await t.draw();
+        expect(t.pane().scrollTop).toBe(0);
+        await t.scroll(300);
+        const here = t.at();
+        answer();
+        await t.settle();
+        expect(t.at()).toEqual(here);
+        expect(t.asked.mock.calls.flat()).toEqual([undefined, 1101, 801]);
+      } finally {
+        t.restore();
+      }
+    });
+
   });
 
   it("asks once for the older page of the row that was read: when it fails it says so, and the next click asks again", async () => {

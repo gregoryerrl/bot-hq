@@ -125,7 +125,7 @@ export function ChatPane({
   // and across the IPC boundary on every mount, and the pane only ever shows
   // the bottom. Older pages arrive on demand via "Load older" below; a full
   // page (`length === CHAT_PAGE`) is what says there may be more.
-  const { data: initialMsgs = [], isLoading: messagesLoading } = useTauriQuery<
+  const { data: initialMsgs = [], isLoading: messagesLoading, isSuccess, isFetchedAfterMount } = useTauriQuery<
     AgentMessage[]
   >(
     "get_session_messages",
@@ -155,21 +155,25 @@ export function ChatPane({
   const setMessages = useChatStore((s) => s.setMessages);
   const applyBatch = useChatStore((s) => s.applyBatch);
 
-  // "There may be more above": true until a page comes back short. Reset
-  // when the mount read lands (a refetch on resync re-seeds the store).
-  const [mayHaveOlder, setMayHaveOlder] = useState(false);
+  // "There may be more above": true until a page comes back short.
+  const mayHaveOlder = useChatStore((s) => s.hasOlder[sessionId] ?? false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   // The last page asked for did not come. Nothing asks again by itself.
   const [olderFailed, setOlderFailed] = useState(false);
+  const opened = useChatStore((s) => s.opened);
+  const answered = isSuccess && isFetchedAfterMount;
   useEffect(() => {
-    if (initialMsgs.length > 0) {
-      // The probe row (the oldest of CHAT_PAGE + 1) is dropped; a full probe
-      // means there IS an older row, not "there might be".
-      const more = initialMsgs.length > CHAT_PAGE;
-      setMessages(sessionId, more ? initialMsgs.slice(1) : initialMsgs);
-      setMayHaveOlder(more);
-    }
-  }, [initialMsgs, sessionId, setMessages]);
+    if (initialMsgs.length === 0) return;
+    // The answer of an earlier visit: what is held came of it, and holds more.
+    if (!answered && useChatStore.getState().messages[sessionId]?.length) return;
+    // The probe row (the oldest of CHAT_PAGE + 1) is dropped; a full probe
+    // means there IS an older row, not "there might be". Who reads further back
+    // keeps the older rows; at the newest line they are let go of.
+    const more = initialMsgs.length > CHAT_PAGE;
+    setMessages(sessionId, more ? initialMsgs.slice(1) : initialMsgs, more, !!place?.at);
+  }, [initialMsgs, answered, sessionId, setMessages, place]);
+  // After it, so that an earlier answer taken above counts as held.
+  useEffect(() => opened(sessionId), [opened, sessionId]);
   const prependOlder = useChatStore((s) => s.prependOlder);
   const loadOlder = useCallback(async () => {
     const first = useChatStore.getState().messages[sessionId]?.[0];
@@ -189,8 +193,7 @@ export function ChatPane({
       // Same probe: a page of CHAT_PAGE + 1 means more remain; the probe row
       // is trimmed so exactly CHAT_PAGE rows are prepended.
       const more = page.length > CHAT_PAGE;
-      prependOlder(sessionId, more ? page.slice(1) : page);
-      setMayHaveOlder(more);
+      prependOlder(sessionId, more ? page.slice(1) : page, more);
     } catch {
       // Leave the button; the next click retries.
       setOlderFailed(true);
@@ -366,6 +369,14 @@ export function ChatPane({
     const at = place?.at;
     if (!el || !at || el.closest("[hidden]")) return;
     const now = placeNow(at);
+    if (now.index < 0) {
+      // Not loaded, or not any more. Until it is, the chat stands at the top of
+      // what there is, by our hand: shorter than it was, it would be moved by
+      // the browser, and that read as the user's scroll away from the place.
+      el.scrollTop = 0;
+      pinnedTop.current = 0;
+      return;
+    }
     const item = virtualizer.measurementsCache[now.index];
     if (!item) return;
     // Drawn and not measured yet, the row would be left behind before it is.
@@ -416,7 +427,9 @@ export function ChatPane({
   const missing = sought !== undefined && rows.length > 0 && !stuck && rows[0].key > sought;
   useEffect(() => {
     if (missing && mayHaveOlder && !loadingOlder && !olderFailed) void loadOlder();
-  }, [missing, mayHaveOlder, loadingOlder, olderFailed, loadOlder]);
+    // By the first row too: a page that comes before "loading" was drawn
+    // changes nothing else here, and the next one would not be asked for.
+  }, [missing, rows[0]?.key, mayHaveOlder, loadingOlder, olderFailed, loadOlder]);
   // And when a card or a growing composer under the chat takes of its height:
   // the newest lines went out of view then, and nothing said so.
   useResized(scrollRef, pin);
