@@ -190,8 +190,9 @@ impl Storage {
         Ok(worked == Some(false))
     }
 
-    /// Reconcile the direct checkout before a runtime can use it. Isolated
-    /// sessions keep their worktree placement and base for eventual cleanup.
+    /// Reconcile a configured direct checkout before a runtime can use it.
+    /// An unset project path leaves an adopted checkout alone. An explicit
+    /// empty string clears it. Isolated sessions keep their worktree placement.
     pub(crate) async fn sync_project_driver_repo(&self, session_id: &str) -> Result<bool> {
         let change = sqlx::query(
             "UPDATE sessions AS s SET working_repo_path = repo.path
@@ -200,6 +201,7 @@ impl Storage {
                              THEN p.working_repo_path END AS path
                  FROM project_drivers d JOIN projects p ON p.name = d.project
                  WHERE d.session_id = ?1 AND d.ended_at IS NULL AND p.unregistered = 0
+                   AND p.working_repo_path IS NOT NULL
              ) repo
              WHERE s.id = ?1 AND s.base_repo_path IS NULL AND s.closed_at IS NULL
                AND s.archived = 0 AND s.working_repo_path IS NOT repo.path",

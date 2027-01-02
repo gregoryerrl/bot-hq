@@ -438,6 +438,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_driver_fallback_adoption_preserves_the_repo_when_the_project_path_is_unset() {
+        let (core, _temp) = fixture().await;
+        let storage = &core.storage;
+        let role = controller(storage, "Driver").await;
+        register(storage, "alpha", None).await;
+        storage.create_session("worked", "Previously worked", Some("/fixtures/alpha")).await.unwrap();
+        storage.seed_session_roster("worked", &[ParticipantDraft {
+            role_id: role.id, model_id: None, effort: None, ultracode: None,
+            color: None, label: None,
+        }]).await.unwrap();
+        storage.set_current_turn("worked", Some(1)).await;
+        storage.set_current_turn("worked", None).await;
+        core.reconcile_project_drivers().await;
+        let adopted = storage.get_project("alpha").await.unwrap().unwrap();
+        assert_eq!(adopted.driver_session_id.as_deref(), Some("worked"));
+        assert!(adopted.driver_worked);
+        assert_eq!(storage.get_session("worked").await.unwrap().unwrap().working_repo_path.as_deref(), Some("/fixtures/alpha"));
+    }
+
+    #[tokio::test]
     async fn project_driver_failed_registry_stop_leaves_the_original_link_visible() {
         let (core, _temp) = fixture().await;
         let storage = &core.storage;
