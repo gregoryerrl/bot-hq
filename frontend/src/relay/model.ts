@@ -161,7 +161,8 @@ export interface WorkItem {
  *  is its Driver's or wakes by itself, then its latest line. `paused` is the
  *  Pause in words (`pauseWords`), `null` without one; `times` when its oldest
  *  open card was asked and its halt declared, and why; `turn` the starts of the turns
- *  that run in it, `null` without one. */
+ *  that run in it, `null` without one; `controls` whether it holds application
+ *  control, as a session beside its project's Driver can. */
 export function sessionMember(
   s: Pick<SessionInfo, "id" | "title" | "last_message" | "last_author" | "last_message_at" | "created_at">,
   project: string | null | undefined,
@@ -170,15 +171,15 @@ export function sessionMember(
   now: number,
   times: { asked?: string; halted?: string; reason?: string } = {},
   turn: TurnStarts | null = null,
+  controls = false,
 ): Member {
   const base = { kind: "session" as const, id: s.id, title: s.title, project, openedAt: s.created_at };
   const cards = openCards(needs);
-  // A Driver's session is a station, never a Desk item.
-  const standing = haltStanding(needs, false);
+  const standing = haltStanding(needs, controls);
   const halted = standing !== "none";
   const atRest = !!needs?.halt?.atRest;
   const stopped = halted ? stoppedWord(standing === "held" || atRest) : paused ? "paused" : null;
-  const words = standingWords(needs, false, now);
+  const words = standingWords(needs, controls, now);
   const said = newestLine(s);
   // A halt alone is told by its own reason, or by what was said last where the
   // ring stopped by itself and asked nothing; beside a card, the card is what
@@ -188,7 +189,7 @@ export function sessionMember(
   // The needs keep no reason of a halt that wakes by itself.
   const why = tells || (standing === "waking" ? plainLine(times.reason ?? "") : "");
   const halt = (how: string) => (cards > 0 ? undefined : { how, tells: why, saidAt: atRest ? said.at : null, at: times.halted });
-  if (usersMove(needs, false)) {
+  if (usersMove(needs, controls)) {
     // "your move" is what the tile's mark says already.
     const plain = words === yourMoveWords(null, stoppedWord(atRest)) && !!tells;
     const reason = told(!plain ? words : atRest ? stoppedWord(true) : "");

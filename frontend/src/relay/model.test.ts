@@ -55,6 +55,12 @@ describe("a session's move", () => {
     expect(halted({ reason: "" }).reason).toBe("halted — your move");
   });
 
+  it("reads a session that holds control by a controller's rules, where it is not its project's Driver", () => {
+    const needs: NeedsYou = { ...none, halt: { reason: "All is done.", declaredBy: "hands", driver: null, atRest: true } as NeedsYou["halt"] };
+    expect(sessionMember(sess("s-1", "t"), "p", needs, null, NOW).move).toBe("yours");
+    expect(sessionMember(sess("s-1", "t"), "p", needs, null, NOW, {}, null, true).move).not.toBe("yours");
+  });
+
   it("says since when: its oldest card, its halt or its latest line, and leaves a Pause to its own words", () => {
     const s = sess("s-1", "t #7", { last_message: "ran it", last_message_at: "2026-12-21T11:00:00Z" });
     const times = { asked: "2026-12-21T09:00:00Z", halted: "2026-12-21T10:00:00Z" };
