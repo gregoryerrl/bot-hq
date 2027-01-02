@@ -192,7 +192,8 @@ impl Storage {
 
     /// Reconcile a configured direct checkout before a runtime can use it.
     /// An unset project path leaves an adopted checkout alone. An explicit
-    /// empty string clears it. Isolated sessions keep their worktree placement.
+    /// empty string clears an unstarted Driver's binding. A saved conversation,
+    /// checkout anchor, or earlier runtime work pins the existing folder.
     pub(crate) async fn sync_project_driver_repo(&self, session_id: &str) -> Result<bool> {
         let change = sqlx::query(
             "UPDATE sessions AS s SET working_repo_path = repo.path
@@ -204,7 +205,17 @@ impl Storage {
                    AND p.working_repo_path IS NOT NULL
              ) repo
              WHERE s.id = ?1 AND s.base_repo_path IS NULL AND s.closed_at IS NULL
-               AND s.archived = 0 AND s.working_repo_path IS NOT repo.path",
+               AND s.archived = 0 AND s.working_repo_path IS NOT repo.path
+               AND s.session_start_sha IS NULL AND s.has_worked = 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM session_participants p
+                   WHERE p.session_id = s.id AND p.claude_session_id IS NOT NULL
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM messages m WHERE m.session_id = s.id
+                   AND (m.kind = 'boot' OR
+                        (m.participant_id IS NOT NULL AND m.kind IN ('text', 'tool_use', 'tool_result')))
+               )",
         ).bind(session_id).execute(&self.pool).await?;
         Ok(change.rows_affected() != 0)
     }

@@ -404,6 +404,8 @@ mod tests {
             storage.create_session(id, id, Some("/fixtures/old")).await.unwrap();
             storage.link_project_driver(project, id).await.unwrap();
         }
+        storage.post_to_channel("driver", "user", None, "system_notice",
+            "Delegated message from a controller: check this later", None).await.unwrap();
         storage.set_session_base_repo("isolated", Some("/fixtures/base")).await.unwrap();
         register(storage, "alpha", Some("/fixtures/next")).await;
         core.reconcile_project_drivers().await;
@@ -455,6 +457,79 @@ mod tests {
         assert_eq!(adopted.driver_session_id.as_deref(), Some("worked"));
         assert!(adopted.driver_worked);
         assert_eq!(storage.get_session("worked").await.unwrap().unwrap().working_repo_path.as_deref(), Some("/fixtures/alpha"));
+    }
+
+    #[tokio::test]
+    async fn project_driver_pins_a_saved_checkout_through_adoption_and_start() {
+        let (core, _temp) = fixture().await;
+        let storage = &core.storage;
+        let role = controller(storage, "Driver").await;
+        let cases = [
+            ("saved", Some("saved-thread"), Some("saved-anchor"), true, false),
+            ("resume-only", Some("other-thread"), None, false, false),
+            ("anchor-only", None, Some("another-anchor"), false, false),
+            ("worked-only", None, None, true, false),
+            ("oriented", None, None, false, true),
+        ];
+        for (name, resume, anchor, worked, boot) in cases {
+            register(storage, name, Some("/fixtures/new")).await;
+            let old_path = format!("/fixtures/{name}");
+            storage.create_session(name, name, Some(&old_path)).await.unwrap();
+            let draft = ParticipantDraft {
+                role_id: role.id, model_id: None, effort: None, ultracode: None,
+                color: None, label: None,
+            };
+            let drafts = if name == "resume-only" { vec![draft.clone(), draft] } else { vec![draft] };
+            let roster = storage.seed_session_roster(name, &drafts).await.unwrap();
+            if let Some(id) = resume {
+                storage.set_participant_claude_id(roster[0], id).await.unwrap();
+            }
+            if name == "resume-only" {
+                sqlx::query("UPDATE session_participants SET enabled = 0 WHERE id = ?")
+                    .bind(roster[0]).execute(storage.pool()).await.unwrap();
+            }
+            if let Some(sha) = anchor {
+                storage.set_session_start_sha_if_absent(name, sha).await.unwrap();
+            }
+            if worked {
+                storage.set_current_turn(name, Some(roster[0])).await;
+                storage.set_current_turn(name, None).await;
+            }
+            if boot {
+                storage.post_to_channel(name, "user", None, "boot", "orientation", None).await.unwrap();
+            }
+        }
+        core.reconcile_project_drivers().await;
+        for (name, _, _, _, _) in cases {
+            let old_path = format!("/fixtures/{name}");
+            assert_eq!(storage.current_project_driver(name).await.unwrap().as_deref(), Some(name));
+            assert_eq!(storage.get_session(name).await.unwrap().unwrap().working_repo_path.as_deref(), Some(old_path.as_str()),
+                "adoption moved the checkout for {name}");
+            register(storage, name, Some("")).await;
+        }
+
+        let bridge = Arc::clone(&core.bridge);
+        core.set_session_starter(Arc::new(move |id| {
+            let bridge = Arc::clone(&bridge);
+            Box::pin(async move {
+                let (handle, _input) = crate::core::session::stub_session_for_tests(&id, &bridge).await;
+                Ok(handle)
+            })
+        }));
+        for (name, resume, anchor, _, _) in cases {
+            core.ensure_session_started(name).await.unwrap();
+            let old_path = format!("/fixtures/{name}");
+            assert_eq!(storage.get_session(name).await.unwrap().unwrap().working_repo_path.as_deref(), Some(old_path.as_str()),
+                "startup moved the checkout for {name}");
+            assert_eq!(storage.session_start_sha(name).await.unwrap().as_deref(), anchor);
+            assert_eq!(storage.participants_for_session(name).await.unwrap()[0].claude_session_id.as_deref(), resume);
+        }
+
+        register(storage, "saved", Some("/fixtures/new")).await;
+        core.close_session("saved", true, crate::core::close_learnings::ClosePath::User).await.unwrap();
+        let replacement = storage.current_project_driver("saved").await.unwrap().unwrap();
+        assert_ne!(replacement, "saved");
+        assert_eq!(storage.get_session(&replacement).await.unwrap().unwrap().working_repo_path.as_deref(), Some("/fixtures/new"));
     }
 
     #[tokio::test]

@@ -304,14 +304,17 @@ wait for reconciliation so an error cannot prevent journal startup.
 
 Closing a Driver frees the slot and keeps its conversation. Reopening it
 restores an ordinary project session. Rename carries the association and
-refreshes the project context of a quiet runtime. A direct Driver picks up
-the project's configured checkout when dormant or at the next start. An unset
-project path keeps an adopted checkout, an explicit clear removes a direct
-binding, and adopted worktrees keep their placement. Unregistering or deleting
-the project closes its Driver after confirming shutdown, without a close-out turn. A failed
+refreshes the project context of a quiet runtime. A direct Driver follows
+checkout edits only before its first saved conversation, diff anchor, or
+runtime work. A worked Driver keeps its folder and anchor until it closes.
+A newly created replacement starts in the project's configured folder. An unset project
+path keeps an adopted checkout, and adopted worktrees keep their placement.
+Unregistering or deleting the project closes its Driver after confirming
+shutdown, without a close-out turn. A failed
 stop leaves its designation and project registration in place. An omitted
 watch target for a project Driver covers the project's other sessions and
 sessions it created or last instructed, including their closed history.
+A retired controller seat does not remove a worker from that history.
 Explicit watch targets retain their scope.
 
 ---

@@ -14,7 +14,8 @@ Drivers watch their own projects and sessions they direct by default. Project
 document history includes closed sessions and archived versions.
 
 Opening a Classic view keeps an unworked Driver dormant until explicit
-input. Project repository edits apply on a direct Driver's next start.
+input. Worked Drivers keep their checkout so their saved conversation and
+diff anchor remain usable. The next Driver takes the project's current folder.
 Unregistering or deleting a project confirms its Driver has stopped before
 changing the registration. Project Driver watches keep closing events and
 unacknowledged history for sessions they directed.
