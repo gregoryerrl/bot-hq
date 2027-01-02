@@ -223,7 +223,7 @@ export function stations(input: {
   driverOf: DriverOf;
   now: number;
 }): Station[] {
-  const { controllers, sessions, projectOf, halts, needs, cards, docs, paused, driverOf, now } = input;
+  const { controllers, sessions, projectOf, driverOf } = input;
   const rank = (p: string | null | undefined) => (typeof p === "string" ? 0 : p === null ? 1 : 2);
   return controllers
     .flatMap((c): Station[] => {
@@ -231,40 +231,8 @@ export function stations(input: {
       // A Driver read can name a session the session list has not caught up
       // with yet; it is tuned in on the next read, never guessed.
       if (!s) return [];
-      const halt = halts.find((h) => h.session_id === c.session_id) ?? null;
       const project = projectOf[c.session_id];
-      const items = stationItems({ sessionId: c.session_id, project }, input.items, driverOf);
-      const yours = stationYours({ sessionId: c.session_id, needs: needs[c.session_id], cards, docs, items });
-      const said = newestOwn(c.last, c.slugs, input.turn(c.session_id));
-      const wakes = input.wakes?.[c.session_id];
-      const need = needs[c.session_id];
-      const stands = haltWords(need, true, now);
-      const timed = need?.wakesAt && !need.wakeWaits && !need.approvals && !halt?.driver?.held;
-      return [
-        {
-          sessionId: c.session_id,
-          title: s.title,
-          project,
-          slugs: c.slugs,
-          ...stationLine(
-            halt,
-            paused(c.session_id),
-            said?.text ?? null,
-            now,
-            yours.cards.length,
-            needs[c.session_id]?.wakeWaits,
-            wakes,
-          ),
-          saidAt: said?.at ?? null,
-          halt,
-          restLine: halt?.at_rest && !wakesLater(halt, now) && !halt.driver?.held ? restLine(halt, now, wakes) : undefined,
-          resumesItself: !paused(c.session_id) && !!(wakes || timed),
-          haltWords: stands && wakes ? `${stands}, ${wakesWords(wakes, now)}` : stands,
-          items,
-          yours,
-          counts: countsOf(yours, items),
-        },
-      ];
+      return [stationOf(c, s.title, project, stationItems({ sessionId: c.session_id, project }, input.items, driverOf), input)];
     })
     .sort(
       (a, b) =>
@@ -272,6 +240,44 @@ export function stations(input: {
         (a.project ?? "").localeCompare(b.project ?? "") ||
         a.title.localeCompare(b.title),
     );
+}
+
+/** The reads that say how a Driver stands. */
+export type StandingReads = Pick<
+  Parameters<typeof stations>[0],
+  "halts" | "needs" | "cards" | "docs" | "paused" | "turn" | "wakes" | "now"
+>;
+
+/** One Driver, with the items that stand with it. */
+export function stationOf(
+  c: ControllerSessionView,
+  title: string,
+  project: string | null | undefined,
+  items: WorkItem[],
+  { halts, needs, cards, docs, paused, turn, wakes: wakesOf, now }: StandingReads,
+): Station {
+  const halt = halts.find((h) => h.session_id === c.session_id) ?? null;
+  const need = needs[c.session_id];
+  const yours = stationYours({ sessionId: c.session_id, needs: need, cards, docs, items });
+  const said = newestOwn(c.last, c.slugs, turn(c.session_id));
+  const wakes = wakesOf?.[c.session_id];
+  const stands = haltWords(need, true, now);
+  const timed = need?.wakesAt && !need.wakeWaits && !need.approvals && !halt?.driver?.held;
+  return {
+    sessionId: c.session_id,
+    title,
+    project,
+    slugs: c.slugs,
+    ...stationLine(halt, paused(c.session_id), said?.text ?? null, now, yours.cards.length, need?.wakeWaits, wakes),
+    saidAt: said?.at ?? null,
+    halt,
+    restLine: halt?.at_rest && !wakesLater(halt, now) && !halt.driver?.held ? restLine(halt, now, wakes) : undefined,
+    resumesItself: !paused(c.session_id) && !!(wakes || timed),
+    haltWords: stands && wakes ? `${stands}, ${wakesWords(wakes, now)}` : stands,
+    items,
+    yours,
+    counts: countsOf(yours, items),
+  };
 }
 
 /** The radio's id for {@link noDriver}'s entry. No session can have it: one's id
