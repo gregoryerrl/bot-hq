@@ -112,7 +112,9 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
             <p className="rl-note">A document that is not for you stands on its session&apos;s page: no list holds those of sessions without a project.</p>
           ) : (
             <div data-rl-list>
-              <h3 className="rl-sect">{only ? "Every document for you" : "Every document"}</h3>
+              <h3 className="rl-sect">
+                {!only ? "Every document" : all.data && !all.hasNextPage ? `Every document for you · ${rows.length}` : "Documents for you"}
+              </h3>
               {all.isPending && <p className="rl-empty">Reading the list…</p>}
               {all.isError && (
                 <p role="alert" className="rl-alert">
@@ -151,9 +153,12 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
               })}
               {all.hasNextPage && (
                 <p className="rl-note">
-                  The newest {read.length} of {total} are listed.{" "}
+                  {/* How many of all are for the user is known once all are read. */}
+                  {only
+                    ? `${rows.length || "None"} for you among the newest ${read.length} of ${total} documents.`
+                    : `The newest ${read.length} of ${total} are listed.`}{" "}
                   <button type="button" className="rl-soft" disabled={all.isFetchingNextPage} onClick={() => void all.fetchNextPage()}>
-                    {all.isFetchingNextPage ? "Reading…" : "Older documents"}
+                    {all.isFetchingNextPage ? "Reading…" : only ? "Look further back" : "Older documents"}
                   </button>
                 </p>
               )}

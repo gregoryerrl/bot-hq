@@ -491,6 +491,36 @@ describe("the way back to a list", () => {
   });
 });
 
+describe("the documents for the user", () => {
+  it("are counted among those read, and as all there are only once all are read", async () => {
+    const others = mockInvoke.getMockImplementation()!;
+    const page = (from: number, forYou: number[], next: number | null) => ({
+      items: [0, 1, 2].map((i) => inventoried(from - i, `doc-${from - i}`, { for_you: forYou.includes(from - i) })),
+      next: next && { updated_at: "x", id: next }, total: 9, open_for_you: 1,
+    });
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd !== "list_project_documents") return others(cmd, args);
+      const before = (args as { before: { id: number } | null }).before?.id;
+      return !before ? page(9, [], 7) : before === 7 ? page(6, [5], 4) : page(3, [2, 1], null);
+    });
+    renderRelay("/relay/projects/alpha/documents?show=foryou");
+    const list = async (heading: string) => within((await view().findByRole("heading", { name: heading })).parentElement!);
+    const note = () => view().getByRole("button", { name: "Look further back" }).parentElement!;
+    const first = await list("Documents for you");
+    await waitFor(() => expect(note()).toHaveTextContent("None for you among the newest 3 of 9 documents."));
+    expect(first.queryByRole("link")).toBeNull();
+    fireEvent.click(view().getByRole("button", { name: "Look further back" }));
+    expect(await view().findByRole("link", { name: /^doc-5/ })).toBeInTheDocument();
+    expect(note()).toHaveTextContent("1 for you among the newest 6 of 9 documents.");
+    expect(view().queryByText(/are listed/)).toBeNull();
+    fireEvent.click(view().getByRole("button", { name: "Look further back" }));
+    expect((await list("Every document for you · 3")).getAllByRole("link")).toHaveLength(3);
+    expect(view().queryByText(/among the newest/)).toBeNull();
+    fireEvent.click(view().getByRole("button", { name: "All · 9" }));
+    expect((await list("Every document")).getAllByRole("link")).toHaveLength(9);
+  });
+});
+
 describe("the page-wide keys", () => {
   const key = (k: string) => fireEvent.keyDown(document.activeElement ?? document.body, { key: k });
   const focused = () => document.activeElement?.textContent ?? "";
