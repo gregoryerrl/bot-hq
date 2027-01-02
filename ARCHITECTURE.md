@@ -1164,30 +1164,39 @@ simulated (the not-wired list is in the slice's Apply record and CL
 `ShellGate` redirects between the classic table and `/relay/*`, carrying
 search, hash and navigation state. Relay is one lazy chunk with its own
 stylesheet (`relay.css`, every rule scoped `.relay … .rl-*`, system fonts, no
-network). It has a Desk (work items folded from issue and pull-request numbers
-in session and task titles; whose move each is comes from the same tray and halt
-reads as the classic bell through one rule every Relay surface shares,
-`frontend/src/lib/standing.ts`: an open card is the user's wherever it is, a
-plain halt in a session a Driver directs is that Driver's move while it can be
-woken, parked and out of the count, and the open documents for the user are in
-it wherever a count is said; a planner task whose session is not running
-is parked; a tile also says since when, the last line its Driver wrote and the
-newest document for the user), a Queue (one card at a time, answered with the
-classic answer paths: `resolve_choice` for gates and close cards,
-`send_user_response` with one pick, an option or the user's own words, and no
-text for questions, `discard_choice` behind its question; keys act only on
-the focused card; the same card opens in place in the radio's Cards pane), a Driver radio (one station per open session that holds
-`control_bot_hq`, read by `list_controller_sessions`; under it stand the
-sessions and planner tasks its Driver was the last to instruct,
-`list_session_drivers` and `list_task_drivers` (from the control audit's newest
-200,000 rows), whatever their project, then its project's that no open Driver
-instructed, and what stands under none has a last entry, "No Driver"; its Pause and halt as
-recorded, under what waits on the user while a card does — a Driver whose ring stopped by itself, on consensus, a full lap of
+network). It is arranged by project. The Desk has one card for each registered
+project (`list_projects`), in the group of its highest need (critical, waiting
+on the user, working, quiet), and one for what belongs to none: how its Driver
+stands, what it said last, and what waits there by kind, each part a link into
+the project. No card is answered on the Desk, and its order does not change
+under the pointer or the focus. A project (`/relay/projects/<project>`) holds
+its Driver, its Queue, its sessions and agents, its documents and its Library.
+Everything stands at the project it belongs to, whoever instructed it last,
+and is counted there once (`relay/places.ts`); what a Driver directs in another
+project (`list_session_drivers`, from the control audit's newest 200,000 rows)
+is named with that project. All of it is read once for the window
+(`relay/workspace.tsx`), a read that gave no answer is said, and nothing is
+called empty on it. An address that names a Driver's session, a card or a
+document by its id alone is led to its project (`relay/Resolving.tsx`), so a
+Driver has one conversation and one message box. Whose move a session or task
+is comes from the same tray and halt reads as the classic bell, through one
+rule every Relay surface shares, `frontend/src/lib/standing.ts`: an open card
+is the user's wherever it is, a plain halt in a session a Driver directs is
+that Driver's move while it can be woken, parked and out of the count; a
+planner task whose session is not running is parked. A project's Queue opens
+one card at a time, in place under its row, answered with the classic answer
+paths (`resolve_choice` for gates and close cards, `send_user_response` with
+one pick, an option or the user's own words, and no text for questions,
+`discard_choice` behind its question); keys act only on the focused card.
+Beside the Driver's conversation stand, where the window has room, Standing
+(what the project stands on, by move), Log, Watches and Control. The Driver's
+Pause and halt read as recorded, under what waits on the user while a card does
+— a Driver whose ring stopped by itself, on consensus, a full lap of
 passes or the round cap, reads "at rest" and counts only for its cards
 (`OpenSessionHalt.at_rest`; the same mark, from the one rule
 `core::sequencer::halt_is_at_rest`, is on `get_session_halt`, on the event
 `session:awaiting_user` and on a journal row, and a session under a Driver that
-can be woken reads "at rest · its Driver's move"); a session under the station
+can be woken reads "at rest · its Driver's move"); a session of the project
 read in place with its last words, its Driver's to it (`read_session_last_words`,
 the window's alone too) and its documents; a chat of the user's recorded words, `get_session_user_words`, and
 the Driver's prose with the reasons of its halts, `get_driver_lines` (its own
@@ -1201,7 +1210,7 @@ each staging has an id, so the same words staged again are another one.
 A failed delivery keeps the id unless it merges with a newer stage.
 A reading without an id is compared by its content)
 and never while
-the session's own composer keeps an unsent draft; over the stations, what is
+the session's own composer keeps an unsent draft; over every page, what is
 critical (`relay/critical.ts`, from the tray, `get_session_runtime` — a runtime
 that lives and is silent only after ten minutes of it, and turns that fail:
 one line for a refused account, one for several sessions that fail on the
@@ -1210,22 +1219,23 @@ act —,
 `list_stuck_drivers` — the reasons of `cannot_be_woken` with their kind — and
 `get_restart_trouble`, the newest restart record's outcome in words, needing
 the user only in the process that restart launched), in one line that is always
-there, with its list over the stations on a click, and which the Desk repeats;
+there, with its list over the page on a click;
 since slice 2 also its `driver-log` document, and a Control pane that
 pauses with `cancel_session_turn`, resumes with `resume_session` and closes
 with the classic Close's probe, confirmation and `close_session`, beside each
 Driver participant's context meter and handoff document, and does the same for
-each session under the station, whose approved gates that wait for their window
-(`list_scheduled_gates`) stand there with the classic Cancel), an Agents page
-(every open session in one state — the user's move, runtime stopped, paused,
+each session of the project, whose approved gates that wait for their window
+(`list_scheduled_gates`) stand there with the classic Cancel), the sessions and agents of a
+project (every open session in one state — the user's move, runtime stopped, paused,
 busy, at rest where its ring stopped by itself (with or without a runtime), its
 Driver's move, halted until a time ahead, dormant when
 `get_session_runtime` does not list it, idle, which the page also calls at
-rest — and the planner's tasks by status with their run), "+ Session" (the hosted
+rest — and its planner tasks by status with their run), "+ Session" (the hosted
 Dashboard's own new-session dialog), since slice 3 a Day page (the FOR YOU documents,
-`list_action_items`, each opened in place through `read_action_item`, as in the
-radio's Docs pane at the station its session stands under; the open cards of each station and a link that tunes the radio
-to its Log with `?radio=<session>&pane=log`; after them, read once opened, the
+`list_action_items`, each opened in place through `read_action_item`, as in a
+project's Documents, which also list every document on record,
+`list_project_documents`; the open cards of each project and a link to its
+Driver's Log; after them, read once opened, the
 control-events journal since the user's last recorded words or a fixed span,
 `list_control_events` with `since_at`) and a Records page (each project
 collapsed over its focus.md scope headings and ⛔ lines, verbatim through
@@ -1233,7 +1243,7 @@ collapsed over its focus.md scope headings and ⛔ lines, verbatim through
 both read the journal newest row first and page back by `before_id`) — the
 three new commands in `src/tauri_cmd/day.rs` wrap the storage reads
 `app_control` uses, and a condition watch's journal rows are withheld from them
-—, since slice 4, a Watches pane on the radio (`list_session_watches`, the
+—, since slice 4, a Watches pane beside the Driver (`list_session_watches`, the
 `control_watches_for` read of each controller participant of the session, as
 `app_control watches` returns it, an ended condition with the time and the detail
 of the journal row that ended it; read on open and on resync, no watch event)
@@ -1275,7 +1285,7 @@ questions, gates or approvals await the user — the tile INDICATES only; the
 answer surface is the session's Tray tab. Quickview dates the newer of the
 last message and the current halt, preferring the halt on a tie. It includes
 a timed wake and, in Relay, a resting Driver's eligible watch time using the
-same rules as its station. Click tile → opens session view.
+same rules as its project. Click tile → opens session view.
 `+ New session` opens a modal dialog (roster editor) that creates the row +
 registers the session with the bridge.
 
@@ -1324,7 +1334,7 @@ is one of the user's action items. Its pill carries a FOR YOU badge until a
 Driver settles it (below) or its writer takes the mark back with `kind: "none"` on `session_doc_edit` or
 `session_doc_write` (refused on a phase document and on one another
 participant wrote last). The user marks an item done, or not done, on Relay's
-Day page and at the radio's stations. Done names the revision that was read
+Day page and in a project's Documents. Done names the revision that was read
 (`set_action_item_done(id, done, read)`, `read` = the `updated_at` the page
 shows) and is refused when the document was written again since. The revision is
 the time of the last write, so two writes within one millisecond are not told
@@ -1636,8 +1646,8 @@ summaries/choice chunks and the audit. `action_items` lists the `user_action`
 (FOR YOU) documents of every open, unarchived session — newest document id
 first, 20 a page, `before_id` the last row's id — as `{id, session_id, title,
 slug, updated_at, done, first_line}` (`done` = the 0099 `dismissed_at`, set
-and cleared by the user alone, on Relay's Day page and at the radio's
-stations). The mark itself can be taken off by the document's
+and cleared by the user alone, on Relay's Day page and in a
+project's Documents). The mark itself can be taken off by the document's
 last writer, whom a save by the user keeps in the `app_settings` row
 `doc_writers:<session>`. `document` reads one whole.
 

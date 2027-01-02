@@ -7,6 +7,17 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay is arranged by project.** The Desk has one card for each registered
+project: how its Driver stands, what it said last and what waits for you there,
+by kind. A project opens on its Driver, with its Queue, its sessions and agents,
+its documents and its Library beside it. What waits for you across all projects
+stays in the top bar, and Day lists the open cards of each project. The Driver
+radio, the global Queue and the global Agents page are gone; old links lead to
+the project they belong to.
+
+**A project's documents are all in one place.** The list includes closed
+sessions and older versions, and a document is read when you open it.
+
 **Registered projects get a built-in Driver.** Existing controllers can keep
 their conversations as project Drivers. Drivers that have worked return when
 the app starts, while a new Driver runs when it receives its first input.
