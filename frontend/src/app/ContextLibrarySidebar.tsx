@@ -40,6 +40,8 @@ interface WorkspaceSidebarProps {
   width: number;
   query: string;
   setQuery: (v: string) => void;
+  /** The tree is one project's: nothing of other places, and no registering. */
+  only?: boolean;
   projects: ProjectView[];
   byProject: Record<string, ClIndexEntryView[]>;
   byProjectFolders: Record<string, string[]>;
@@ -62,6 +64,7 @@ export function WorkspaceSidebar({
   width,
   query,
   setQuery,
+  only = false,
   projects,
   byProject,
   byProjectFolders,
@@ -138,8 +141,8 @@ export function WorkspaceSidebar({
     globalsSplit.system.entries.length > 0 ||
     globalsSplit.system.folderPaths.length > 0;
   const showProjects = !filterActive || hasProjects;
-  const showGlobal = !filterActive || hasGlobal;
-  const showSystem = !filterActive || hasSystem;
+  const showGlobal = !only && (!filterActive || hasGlobal);
+  const showSystem = !only && (!filterActive || hasSystem);
 
   const projectsFileCount = projectCategoryIds.reduce(
     (s, id) => s + (byProject[id]?.length ?? 0),
@@ -184,20 +187,22 @@ export function WorkspaceSidebar({
             size="icon"
             onClick={onRescan}
             disabled={rescanning || projectCount === 0}
-            aria-label="Rescan all projects"
-            title="Rescan all projects"
+            aria-label={only ? "Rescan this project" : "Rescan all projects"}
+            title={only ? "Rescan this project" : "Rescan all projects"}
           >
             <RefreshIcon className={rescanning ? "animate-spin" : undefined} />
           </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={onRequestRegister}
-            aria-label="Register project"
-            title="Register an on-disk folder as a Context Library project"
-          >
-            <PlusIcon />
-          </Button>
+          {!only && (
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={onRequestRegister}
+              aria-label="Register project"
+              title="Register an on-disk folder as a Context Library project"
+            >
+              <PlusIcon />
+            </Button>
+          )}
         </div>
       </header>
 

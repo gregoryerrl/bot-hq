@@ -32,8 +32,8 @@ beforeEach(() => {
   });
 });
 
-function draw(at: string) {
-  const router = createMemoryRouter([{ path: "/cl", element: <ContextLibrary /> }], { initialEntries: [at] });
+function draw(at: string, only?: string) {
+  const router = createMemoryRouter([{ path: "/cl", element: <ContextLibrary only={only} /> }], { initialEntries: [at] });
   const drawn = render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <RouterProvider router={router} />
@@ -60,6 +60,25 @@ describe("the Library's page", () => {
     localStorage.setItem("bot-hq.cl.subtab", "manager");
     draw("/cl");
     expect(screen.getByRole("tab", { name: "Context Manager" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("kept to one project shows its files alone, and opens its own of a name that two projects have", async () => {
+    localStorage.setItem("bot-hq.cl.subtab", "manager");
+    const own = draw("/cl?file=notes.md", "beta");
+    expect(await text()).toHaveValue("the text of beta notes.md");
+    expect(read()).toEqual([["cl_read_file", { project: "beta", filePath: "notes.md" }]]);
+    expect(screen.queryByText("alpha")).toBeNull();
+    for (const other of ["Global", "System"]) expect(screen.queryByText(other)).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Context Manager" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Register project" })).toBeNull();
+    own.unmount();
+    // The page by itself has all of it.
+    localStorage.clear();
+    draw("/cl");
+    await screen.findAllByText("alpha");
+    for (const there of ["beta", "Global", "System"]) expect(screen.getAllByText(there).length).toBeGreaterThan(0);
+    expect(screen.getByRole("tab", { name: "Context Manager" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Register project" })).toBeInTheDocument();
   });
 
   it("half an address is none", async () => {

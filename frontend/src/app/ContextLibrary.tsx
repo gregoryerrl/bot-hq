@@ -72,7 +72,7 @@ interface Addressed {
   visit: string;
 }
 
-function LibraryTree({ addressed }: { addressed: Addressed | null }) {
+function LibraryTree({ addressed, only }: { addressed: Addressed | null; only?: string }) {
   const [query, setQuery] = useState("");
   // 300ms debounce — input value updates instantly for keystroke feedback;
   // the Tauri call uses the settled value so we don't hammer the bridge.
@@ -158,21 +158,23 @@ function LibraryTree({ addressed }: { addressed: Addressed | null }) {
   const byProject = useMemo(() => {
     const acc: Record<string, ClIndexEntryView[]> = {};
     for (const e of entries) {
+      if (only !== undefined && e.project_id !== only) continue;
       (acc[e.project_id] = acc[e.project_id] ?? []).push(e);
     }
     for (const k of Object.keys(acc)) {
       acc[k].sort((a, b) => a.file_path.localeCompare(b.file_path));
     }
     return acc;
-  }, [entries]);
+  }, [entries, only]);
 
   const byProjectFolders = useMemo(() => {
     const acc: Record<string, string[]> = {};
     for (const f of folders) {
+      if (only !== undefined && f.project_id !== only) continue;
       (acc[f.project_id] = acc[f.project_id] ?? []).push(f.folder_path);
     }
     return acc;
-  }, [folders]);
+  }, [folders, only]);
 
   // After register/unregister: refresh projects + index + folders so the tree,
   // the project filter, and any open folder-view all reflect the change.
@@ -593,7 +595,8 @@ function LibraryTree({ addressed }: { addressed: Addressed | null }) {
         width={sidebarWidth}
         query={query}
         setQuery={setQuery}
-        projects={projects}
+        only={only !== undefined}
+        projects={only === undefined ? projects : projects.filter((p) => p.name === only)}
         byProject={byProject}
         byProjectFolders={byProjectFolders}
         isLoading={isLoading}
@@ -680,10 +683,10 @@ const SUBTAB_STORAGE_KEY = "bot-hq.cl.subtab";
  * record): `null` for the page as it is without one. It is looked up in the
  * list the tree is drawn from, so it can only select what a click there opens.
  */
-function useAddressedFile() {
+function useAddressedFile(only?: string) {
   const [params] = useSearchParams();
   const { key: visit } = useLocation();
-  const project = params.get("project");
+  const project = only ?? params.get("project");
   const filePath = params.get("file");
   const named = project !== null && filePath !== null;
   const index = useTauriQuery<ClIndexEntryView[]>(
@@ -707,10 +710,12 @@ function useAddressedFile() {
   return { visit: named ? visit : null, file, missing };
 }
 
-export function ContextLibrary() {
-  const addressed = useAddressedFile();
+/** `only`: one project's tree and editor by themselves, for a page that is
+ *  about that project (Relay). The address's `file` is then one of its files. */
+export function ContextLibrary({ only }: { only?: string }) {
+  const addressed = useAddressedFile(only);
   const [tab, setTab] = useState<ClSubTab>(() => {
-    if (addressed.visit) return "tree";
+    if (addressed.visit || only !== undefined) return "tree";
     const saved = localStorage.getItem(SUBTAB_STORAGE_KEY);
     return saved === "manager" ? "manager" : "tree";
   });
@@ -735,7 +740,7 @@ export function ContextLibrary() {
 
   return (
     <div className="flex h-full flex-col bg-background">
-      <div
+      {only === undefined && <div
         role="tablist"
         aria-label="Context Library tabs"
         className="flex shrink-0 items-center gap-1 border-b border-outline-variant px-4"
@@ -754,7 +759,7 @@ export function ContextLibrary() {
         >
           Context Manager
         </SubTabButton>
-      </div>
+      </div>}
       {addressed.missing && (
         <p
           role="status"
@@ -769,7 +774,7 @@ export function ContextLibrary() {
           role="tabpanel"
           className={cn("h-full", tab !== "tree" && "hidden")}
         >
-          {visited.has("tree") && <LibraryTree addressed={addressed.file} />}
+          {visited.has("tree") && <LibraryTree addressed={addressed.file} only={only} />}
         </div>
         <div
           id="cl-tab-manager"
