@@ -195,6 +195,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_driver_machine_state_keeps_waiting_words_visible() {
+        let r = rig().await;
+        let db = &r.storage;
+        let targets = ["human", "delegated", "staged", "notice-only"];
+        for target in targets {
+            db.upsert_project(target, target, None, None, None).await.unwrap();
+            db.create_session(target, target, None).await.unwrap();
+            db.ensure_session_roster(target, 1).await.unwrap();
+            db.link_project_driver(target, target).await.unwrap();
+        }
+        db.post_to_channel("notice-only", "system", None, "system_notice", "A host notice", None).await.unwrap();
+        let initial = r.bridge.machine_state_brief(db, "c").await.unwrap();
+        assert_eq!(initial["project_drivers_not_started"], 4);
+
+        db.post_to_channel("human", "user", None, "text", "first instruction", None).await.unwrap();
+        db.post_to_channel("delegated", "system", None, "system_notice", "delegated instruction", None)
+            .await.unwrap();
+        let id = db.latest_message_id("delegated").await.unwrap();
+        sqlx::query(
+            "INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id)
+             VALUES ('c', ?, 'first', 'delegated', 'fixture', ?)",
+        ).bind(r.actor.participant_id).bind(id).execute(db.pool()).await.unwrap();
+        db.set_staged_message("staged", Some("staged instruction")).await.unwrap();
+
+        let brief = r.bridge.machine_state_brief(db, "c").await.unwrap();
+        let whole = r.bridge.machine_state(db, "c").await;
+        let contains = |rows: &Value, key: &str, id: &str| {
+            rows.as_array().unwrap().iter().any(|row| row[key].as_str() == Some(id))
+        };
+        let visibility: Vec<_> = targets.into_iter().map(|id| (
+            id,
+            contains(&brief["sessions"], "id", id),
+            contains(&whole["sessions"]["value"]["items"], "id", id),
+            contains(&brief["cannot_be_woken"], "session", id),
+        )).collect();
+        assert_eq!(
+            (brief["project_drivers_not_started"].as_u64(), whole["project_drivers_not_started"].as_u64(), visibility),
+            (Some(1), Some(1), vec![
+                ("human", true, true, true),
+                ("delegated", true, true, true),
+                ("staged", true, true, true),
+                ("notice-only", false, false, false),
+            ]),
+            "waiting input must be visible in both reads and the brief wake summary",
+        );
+    }
+
+    #[tokio::test]
     async fn restart_requirement_is_in_the_brief_app_line_when_measurable() {
         let dir = tempfile::tempdir().unwrap();
         let bridge = SignalingBridge::new_with(None, Some(dir.path().to_owned()));

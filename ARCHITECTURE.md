@@ -1559,9 +1559,9 @@ no runtime is not named while a waking condition watch of its will start it
 session the user last wrote, never the words (`null`: nobody yet; `"unreadable"`: the row could
 not be read). What does not fit is cut, sessions with no runtime first, and
 counted in `cut`. Both `last_user` and `power` stay in the short form.
-Both machine-state forms count untouched, dormant project Drivers as
-`project_drivers_not_started` instead of listing them as sessions. The brief
-form also omits them from `cannot_be_woken`.
+Both machine-state forms count untouched, dormant project Drivers without
+waiting input as `project_drivers_not_started` instead of listing them as
+sessions. The brief form also omits them from `cannot_be_woken`.
 
 Both forms share a 30-second cache of the Mac's power source, battery
 percentage when present and configured idle sleep minutes. The two
@@ -2223,9 +2223,12 @@ without touching the column, as do the holder's removal or `wake: false`.
 {session_id | native:<project>, since_id? | since_at?}` — a read, nothing
 moved, result at most 4096 bytes serialized. The mark: `since_id`; else the
 last journal id before `since_at`; else the lowest cursor of the caller's event
-watches covering the session by the predicate `watch_matches` uses
-(`watch_covers_session`: named targets, or every session but the watch's own
-and controller sessions; `source: "watch:<request_id>"`); else before the
+watches covering the session through `WatchScope::covers`
+(`source: "watch:<request_id>"`). Named targets use their explicit scope.
+A project Driver's default covers its project's other sessions and native
+tasks, plus sessions it created or last instructed. Other controllers exclude
+their own session and other controller sessions by default. With no covering
+watch, the mark is before the
 session's 100th-newest journal row (`last_100`). The journal's newest id `F` is
 read once, first; every journal part covers `(mark, F]` and `next_since_id` is
 `F`. Shape (classic): `session_id`, `mark {since_id, at, source}`,

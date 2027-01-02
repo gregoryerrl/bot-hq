@@ -96,9 +96,12 @@ pub(super) async fn sessions(
          WHERE d.ended_at IS NULL AND s.closed_at IS NULL AND s.archived = 0
            AND s.id <> ?1 AND s.id NOT IN (SELECT value FROM json_each(?2))
            AND s.has_worked = 0 AND s.halt_reason IS NULL AND s.halt_declared_at IS NULL
+           AND NULLIF(s.staged_message, '') IS NULL
+           AND s.id NOT IN (SELECT target_session FROM delegated_messages)
            AND NOT EXISTS (SELECT 1 FROM session_participants p WHERE p.session_id = s.id AND p.claude_session_id IS NOT NULL)
            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id
-               AND m.participant_id IS NOT NULL AND m.kind IN ('text', 'tool_use', 'tool_result'))
+               AND ((m.participant_id IS NOT NULL AND m.kind IN ('text', 'tool_use', 'tool_result'))
+                    OR (m.participant_id IS NULL AND m.kind = 'text' AND m.author = 'user')))
            AND NOT EXISTS (SELECT 1 FROM session_pauses p WHERE p.session_id = s.id)
            AND NOT EXISTS (SELECT 1 FROM session_tray t WHERE t.session_id = s.id AND t.status IN ('pending','queued'))",
     ).bind(caller).bind(&live_ids).fetch_all(&mut *tx).await?.into_iter().collect();

@@ -141,7 +141,7 @@ build and free disk; each account with its sign-in, the limits marked on it and 
 participants' streams reported (at = when; over = that window has reset since); each listed open session in one
 line; native tasks counted by state; cannot_be_woken, the controllers bot-hq cannot give a turn by itself,
 each with why; and last_user, when and in which session the user last wrote. Both forms count untouched
-project Drivers with no runtime, halt, Pause or open card in project_drivers_not_started and omit their
+project Drivers with no runtime, halt, Pause, open card or waiting input in project_drivers_not_started and omit their
 rows. cut counts what did not fit."#),
     ("rules", r#"Every call records the authenticated source and target in the application audit. The grant is rechecked
 against the current role; human Pause and revocation stop new calls."#),
@@ -489,7 +489,7 @@ mod tests {
         let original = REFERENCE.iter().map(|(_, text)| text.replace('\n', " ")).collect::<Vec<_>>().join(" ");
         // Original reference without the capability prefix, with intentional topic edits
         // for project Driver watch scope and machine-state omission.
-        assert_eq!(format!("{:x}", Sha256::digest(original)), "c50d9a687dd1ab0c10ecf4a1a8d936a093771b0bca5a74cc7f5d57330cbaec1f");
+        assert_eq!(format!("{:x}", Sha256::digest(original)), "3870cf9e4e6f5a9164a5fca089b0d0c9f4f42eb04d739640e54253fc410dd16a");
     }
 
     #[test]
