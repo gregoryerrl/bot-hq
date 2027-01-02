@@ -16,7 +16,7 @@ import { projectDocPath, projectPath } from "./shellSetting";
 import { docsOf, type Station, type Undriven } from "./stations";
 import { useKeptScroll } from "./useKeptScroll";
 import { When } from "./When";
-import { isWhole, useWorkspace } from "./workspace";
+import { isWhole, useOwner, useWorkspace } from "./workspace";
 
 const PAGE = 100;
 
@@ -72,7 +72,8 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
   const asked = Number(params.get("doc")) || null;
   const scroll = useKeptScroll(projectPath(project, "documents", only ? { show: "foryou" } : {}));
   const [taken, setTaken] = useState("");
-  const mine = docsOf(place, w.docs.items ?? []);
+  // The place can be as it last stood: whose each is now decides.
+  const mine = docsOf(place, w.docs.items ?? []).filter((d) => w.owner(d.session_id) === project);
   const settled = docsOf(place, useSettlements());
   const titleOf = (id: string) => w.desk.sessions.find((s) => s.id === id)?.title;
   const all = useInventory(project);
@@ -157,6 +158,8 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
  *  session's page, by its session and its name there. */
 export function ProjectDoc({ project, session, slug }: { project: string | null; session: string; slug: string }) {
   const { key, state } = useLocation();
+  const { owner, failed, retry } = useOwner(session);
+  const label = useWorkspace().registry.projects.find((p) => p.name === owner)?.label ?? "no project";
   const of = useTauriQuery<SessionInfo | null>("get_session", { sessionId: session });
   const { data: phase } = useTauriQuery<string | null>("get_session_phase", { sessionId: session });
   return (
@@ -168,17 +171,33 @@ export function ProjectDoc({ project, session, slug }: { project: string | null;
         of {of.data?.title || session}
         {of.data?.closed_at && " · closed"}
       </p>
-      <div className="rl-fullbody rl-hosted rl-skin">
-        <DocumentPane
-          key={session}
-          sessionId={session}
-          sessionPhase={PHASE_NAMES.find((p) => p === phase?.toLowerCase()) as Phase | undefined}
-          openDoc={slug}
-          openDocAt={key}
-          openDocPlace={docPlaceIn(state)}
-          documents="menu"
-        />
-      </div>
+      {/* An address can name any session: nothing of another project's is read or edited here. */}
+      {owner === project ? (
+        <div className="rl-fullbody rl-hosted rl-skin">
+          <DocumentPane
+            key={session}
+            sessionId={session}
+            sessionPhase={PHASE_NAMES.find((p) => p === phase?.toLowerCase()) as Phase | undefined}
+            openDoc={slug}
+            openDocAt={key}
+            openDocPlace={docPlaceIn(state)}
+            documents="menu"
+          />
+        </div>
+      ) : owner !== undefined ? (
+        <p className="rl-empty" role="status">
+          This document belongs to {label}. <Link to={projectDocPath(owner, session, slug)}>Open it there</Link>
+        </p>
+      ) : failed ? (
+        <p role="alert" className="rl-alert">
+          Which project this document belongs to could not be read.{" "}
+          <button type="button" className="rl-soft" onClick={retry}>
+            Try again
+          </button>
+        </p>
+      ) : (
+        <p className="rl-empty">Reading whose document this is…</p>
+      )}
     </section>
   );
 }

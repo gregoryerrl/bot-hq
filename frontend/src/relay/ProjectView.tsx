@@ -142,11 +142,14 @@ function ProjectView({ project, section }: { project: string | null; section: Se
   const chat = project !== null && !full && (wide || asked === "driver");
   const shown: Section | null = full ? null : asked !== "driver" ? asked : wide ? "standing" : null;
 
+  // As its lists have them: what is another project's now is not counted here.
+  const owned = <T extends { session_id: string }>(of: T[] = []) => of.filter((x) => w.owner(x.session_id) === project).length;
+  const [cards, docs] = [owned(here?.yours.cards), owned(here?.yours.docs)];
   const counted = (n: number) => (w.missing.length > 0 ? "?" : w.stood ? n : "…");
-  const papers = w.docs.items ? `${here?.yours.docs.length ?? 0}${w.docs.cut ? "+" : ""}` : w.docs.isError ? "?" : "…";
+  const papers = w.docs.items ? `${docs}${w.docs.cut ? "+" : ""}` : w.docs.isError ? "?" : "…";
   const count: Partial<Record<Section, { n: string | number; words: string }>> = {
-    queue: { n: counted(here?.yours.cards.length ?? 0), words: cardsWords(here?.yours.cards.length ?? 0) },
-    documents: { n: papers, words: docsWords(here?.yours.docs.length ?? 0) },
+    queue: { n: counted(cards), words: cardsWords(cards) },
+    documents: { n: papers, words: docsWords(docs) },
   };
   const named = (s: Section) => (
     <>
@@ -239,6 +242,7 @@ function ProjectView({ project, section }: { project: string | null; section: Se
                 {project === null && <p className="rl-note">What is open and belongs to no registered project.</p>}
                 <Moves
                   chatBeside={wide && !!station}
+                  owns={(id) => w.owner(id) === project}
                   place={here}
                   station={current}
                   desk={w.desk}

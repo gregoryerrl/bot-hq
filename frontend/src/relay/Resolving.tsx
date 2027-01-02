@@ -4,8 +4,8 @@ import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { SessionDocumentView } from "../lib/bindings";
 import { projectOfDriver } from "./projectContract";
 import { askedOf, searchFor, type Asked } from "./resolve";
-import { projectDocPath, projectPath, relayDocPath, relaySessionPath, RELAY_BASE } from "./shellSetting";
-import { useWorkspace } from "./workspace";
+import { projectDocPath, projectPath, relaySessionPath, RELAY_BASE } from "./shellSetting";
+import { useOwner, useWorkspace } from "./workspace";
 
 /**
  * Finds the one destination of an address that names a thing by its id, before
@@ -81,14 +81,12 @@ function OfCard({ id }: { id: string }) {
   const w = useWorkspace();
   const waited = useRef(false);
   const card = w.desk.cards.find((c) => c.choice_id === id);
-  const owner = card && w.owner(card.session_id);
+  const { owner, failed, retry } = useOwner(card?.session_id);
   if (card && owner !== undefined) return <To path={projectPath(owner, "queue", { card: id })} late={waited.current} />;
   waited.current = true;
   const tray = w.desk.waitReads.find(([name]) => name === "the tray")?.[1];
-  if (card || !tray || tray.isPending || tray.isError) {
-    const failed = !!tray?.isError || (!!card && w.missing.length > 0);
-    return <Unknown what="where this card stands" failed={failed} retry={w.retry} />;
-  }
+  if (card) return <Unknown what="where this card stands" failed={failed} retry={retry} />;
+  if (!tray || tray.isPending || tray.isError) return <Unknown what="the open cards" failed={!!tray?.isError} retry={w.retry} />;
   return <Gone>The card asked for is not open any more. The Answered list of its project says what became of it.</Gone>;
 }
 
@@ -98,12 +96,10 @@ function OfDocument({ id }: { id: number }) {
   const open = w.docs.items?.find((d) => d.id === id);
   const read = useTauriQuery<SessionDocumentView | null>("read_project_document", { id }, { enabled: !open });
   const doc = open ?? read.data;
+  const { owner, failed, retry } = useOwner(doc?.session_id);
   if (!open && read.isError) return <Unknown what={`this document (${errorMessage(read.error)})`} failed retry={() => void read.refetch()} />;
   if (doc === undefined) return <Unknown what="this document" failed={false} retry={() => {}} />;
   if (doc === null) return <Gone>The document asked for is not on record any more.</Gone>;
-  const owner = w.owner(doc.session_id);
-  // A closed session stands in no list here: its own page has it whole.
-  if (owner === undefined && !w.reading) return <To path={relayDocPath(doc.session_id, doc.slug)} />;
-  if (owner === undefined) return <Unknown what="which project this document belongs to" failed={false} retry={() => {}} />;
+  if (owner === undefined) return <Unknown what="which project this document belongs to" failed={failed} retry={retry} />;
   return <To path={open ? projectPath(owner, "documents", { doc: String(id) }) : projectDocPath(owner, doc.session_id, doc.slug)} />;
 }

@@ -157,6 +157,9 @@ const fresh = () => ({
   earlierFail: false,
   controllersFail: false,
   noProject: false,
+  /** The sessions whose project is another than it began with, and those whose project cannot be read. */
+  moved: {} as Record<string, string>,
+  ownersFail: [] as string[],
   cardless: false,
   /** Sessions made while the test runs, and the read of `s-new`'s project. */
   created: [] as unknown[],
@@ -228,6 +231,8 @@ beforeEach(() => {
         return be.drivers;
       case "get_session_project_info":
         if (a["sessionId"] === "s-new") return be.projectOfNew;
+        if (be.ownersFail.includes(String(a["sessionId"]))) throw { kind: "DbError", message: "unreadable" };
+        if (be.moved[String(a["sessionId"])]) return { project: be.moved[String(a["sessionId"])], provenance: "explicit" };
         if (be.noProject && a["sessionId"] === "s-drv") return { project: null, provenance: "none" };
         return { project: a["sessionId"] === "s-b" ? "beta" : "alpha", provenance: "explicit" };
       case "list_projects":

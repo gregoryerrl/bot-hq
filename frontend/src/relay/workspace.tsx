@@ -10,7 +10,7 @@ import { useNow } from "../hooks/useNow";
 import { isLocked, useActivityStore } from "../stores/activity";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { HALT_REFRESH_MS } from "../hooks/useSessionHalts";
-import type { StuckDriverView } from "../lib/bindings";
+import type { SessionProjectInfo, StuckDriverView } from "../lib/bindings";
 import { runtimeFor } from "../stores/runtime";
 import type { Critical } from "./critical";
 import { driverState, type DriverState } from "./driverWords";
@@ -65,6 +65,27 @@ export const isWhole = (w: Pick<Workspace, "missing" | "reading" | "stood">) => 
 /** Whether a Driver can be said to be well: also what stops one was read. */
 export const sawAll = (w: Pick<Workspace, "missing" | "reading" | "stood" | "critical">) =>
   isWhole(w) && !w.critical.pending && w.critical.unread.length === 0;
+
+/**
+ * The project that owns a session, open or closed: a closed one is in no list
+ * here, so it is asked for. `failed`: it could not be read.
+ */
+export function useOwner(sessionId: string | undefined) {
+  const { owner: known, registry } = useWorkspace();
+  const { projects, read: list } = registry;
+  const open = sessionId === undefined ? undefined : known(sessionId);
+  const info = useTauriQuery<SessionProjectInfo>(
+    "get_session_project_info",
+    { sessionId },
+    { enabled: sessionId !== undefined && open === undefined && list.data !== undefined },
+  );
+  const asked = sessionId !== undefined && list.data && info.data ? ownerOf(projects, sessionId, info.data.project) : undefined;
+  return {
+    owner: open === undefined ? asked : open,
+    failed: list.data ? open === undefined && info.isError : list.isError,
+    retry: () => void (list.data ? info.refetch() : list.refetch()),
+  };
+}
 
 /** Draws `children` over one {@link Workspace}. */
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
@@ -144,7 +165,8 @@ function useReadWorkspace(): Workspace {
         now,
       });
     },
-    owner: (id) => ownerOf(registry.projects, id, desk.projectOf[id]),
+    // Without the registry no project is known, which is not "no project".
+    owner: (id) => (registry.read.data ? ownerOf(registry.projects, id, desk.projectOf[id]) : undefined),
     now,
   };
 }

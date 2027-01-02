@@ -32,5 +32,6 @@ describe("originOf", () => {
     // A card opened beside Day is not opened again on the way back.
     expect(originOf("/relay/day", "?open=c-2")).toEqual({ path: "/relay/day", label: "Day" });
     expect(originOf("/relay/classic/projects/sample", "?view=x")?.path).toBe("/relay/classic/projects/sample?view=x");
+    expect(originOf("/relay/projects/alpha/queue", "?card=c")).toEqual({ path: "/relay/projects/alpha/queue?card=c", label: "alpha" });
   });
 });

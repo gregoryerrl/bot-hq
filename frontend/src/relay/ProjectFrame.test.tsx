@@ -1,6 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { be, calls, doc, fire, forYouDoc, go, mockInvoke, pane, project, ready, renderRelay, resize, stands, tray, view } from "./relayHarness";
+import { be, calls, doc, fire, forYouDoc, go, mockInvoke, pane, project, ready, renderRelay, resize, session, stands, tray, view } from "./relayHarness";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -56,6 +56,32 @@ describe("one destination for a project's Driver", () => {
     be.projectsFail = false;
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await ready();
+  });
+
+  it.each(["/relay?open=c-s-1", "/relay?doc=9"])("leads %s nowhere before the registry has answered", async (link) => {
+    be.forYou = [forYouDoc(9, "s-1", "deploy-command")];
+    let answer = () => {};
+    const late = new Promise<void>((done) => (answer = done));
+    const others = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd, args) => (cmd === "list_projects" ? late.then(() => others(cmd, args)) : others(cmd, args)));
+    const router = renderRelay(link);
+    await waitFor(() => expect(calls("get_session_project_info").length).toBeGreaterThan(0));
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(router.state.location.pathname).toBe("/relay");
+    expect(screen.getByText(/^Reading/)).toBeInTheDocument();
+    await act(async () => answer());
+    await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/relay\/projects\/alpha\//));
+  });
+
+  it.each(["/relay?open=c-s-1", "/relay?doc=9"])("says for %s when the registry could not be read", async (link) => {
+    be.forYou = [forYouDoc(9, "s-1", "deploy-command")];
+    be.projectsFail = true;
+    const router = renderRelay(link);
+    expect(await screen.findByText(/^Could not read/, {}, { timeout: 4000 })).toHaveAttribute("role", "alert");
+    expect(router.state.location.pathname).toBe("/relay");
+    be.projectsFail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/relay\/projects\/alpha\//));
   });
 
   it("says that a project is not registered rather than open another", async () => {
@@ -160,6 +186,79 @@ describe("what belongs where", () => {
     expect(await view().findByRole("region", { name: /^Question from/ })).toBeInTheDocument();
     expect(screen.queryByLabelText("Message this Driver")).toBeNull();
     expect(view().queryByRole("link", { name: "Library" })).toBeNull();
+  });
+});
+
+describe("a session that moves to another project while another read is under way", () => {
+  /** `s-1` becomes beta's; the project of a session that has just come stays unread. */
+  const move = async () => {
+    be.created = [session("s-new", "just begun", "x")];
+    be.projectOfNew = new Promise(() => {});
+    be.moved = { "s-1": "beta" };
+    await act(async () => fire("session:list_changed", {}));
+    await waitFor(() => expect(calls("get_session_project_info").some(([, a]) => (a as { sessionId: string }).sessionId === "s-new")).toBe(true));
+  };
+
+  it("takes its card out of the old project's Queue, and the open one with it", async () => {
+    renderRelay("/relay/projects/alpha/queue?card=c-s-1");
+    expect(await view().findByRole("button", { name: /^Approve/ })).toBeInTheDocument();
+    await move();
+    await waitFor(() => expect(view().queryByRole("button", { name: /^Approve/ })).toBeNull());
+    expect(view().queryByRole("button", { name: /Push the branch/ })).toBeNull();
+    expect(view().getByRole("link", { name: /^Queue ?1$/ })).toBeInTheDocument();
+    go("Driver");
+    go("Queue");
+    expect(view().getByRole("button", { name: /Which slice next/ })).toBeInTheDocument();
+    expect(view().queryByRole("button", { name: /Push the branch/ })).toBeNull();
+  });
+
+  it("takes its documents out of the old project's", async () => {
+    be.forYou = [forYouDoc(9, "s-1", "deploy-command"), forYouDoc(8, "s-drv", "a-draft")];
+    renderRelay("/relay/projects/alpha/documents");
+    expect(await view().findByRole("button", { name: "Done: deploy-command" })).toBeInTheDocument();
+    await move();
+    await waitFor(() => expect(view().queryByRole("button", { name: "Done: deploy-command" })).toBeNull());
+    expect(view().getByRole("button", { name: "Done: a-draft" })).toBeInTheDocument();
+  });
+
+  it("takes the box that answers its halt out of the old project's Standing", async () => {
+    resize(1000);
+    be.cardless = true;
+    be.halts = [{ session_id: "s-1", reason: "Which way?", kind: "mark_awaiting_user", declared_by: "hands", declared_at: new Date().toISOString(), wake_at: null }];
+    renderRelay("/relay/projects/alpha/standing");
+    fireEvent.click(await view().findByRole("button", { name: /fix the parser/ }));
+    expect(await view().findByRole("textbox")).toBeInTheDocument();
+    await move();
+    await waitFor(() => expect(view().queryByRole("textbox")).toBeNull());
+  });
+});
+
+describe("a document's own page", () => {
+  const text = () => screen.queryByText(/^the text of/);
+  const page = (project: string, session: string) => `/relay/projects/${project}/documents?session=${session}&slug=plan`;
+
+  it("draws nothing of a document of another project, and leads to it there", async () => {
+    be.docs = [doc("plan", "the text of the Driver's")];
+    be.workerDocs = [{ ...doc("plan", "the text of a worker's"), session_id: "s-b" }];
+    const router = renderRelay(page("alpha", "s-b"));
+    expect(await view().findByText(/This document belongs to beta\./)).toBeInTheDocument();
+    expect(calls("session_doc_read")).toHaveLength(0);
+    expect(calls("session_doc_list").filter(([, a]) => (a as { sessionId: string }).sessionId === "s-b")).toHaveLength(0);
+    expect(text()).toBeNull();
+    fireEvent.click(view().getByRole("link", { name: "Open it there" }));
+    expect(await screen.findByText("the text of a worker's")).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/relay/projects/beta/documents");
+  });
+
+  it("asks whose a closed session is, and says when that could not be read", async () => {
+    be.workerDocs = [{ ...doc("plan", "the text of a worker's"), session_id: "s-old" }];
+    be.ownersFail = ["s-old"];
+    renderRelay(page("alpha", "s-old"));
+    expect(await view().findByText(/^Which project this document belongs to could not be read/, {}, { timeout: 4000 })).toHaveAttribute("role", "alert");
+    expect(calls("session_doc_read")).toHaveLength(0);
+    be.ownersFail = [];
+    fireEvent.click(view().getAllByRole("button", { name: "Try again" }).at(-1)!);
+    expect(await screen.findByText("the text of a worker's")).toBeInTheDocument();
   });
 });
 

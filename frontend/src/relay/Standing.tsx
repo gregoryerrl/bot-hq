@@ -86,6 +86,7 @@ export function DriverRecord({ station, now }: { station: Station; now: number }
  *  waits on the user while a card does, so that no halt hides a card. */
 export function Moves({
   chatBeside,
+  owns,
   place,
   station,
   desk,
@@ -106,6 +107,8 @@ export function Moves({
   onChat: () => void;
   record: ReactNode;
   chatBeside: boolean;
+  /** Whether a session is this project's now: the place can be as it last stood. */
+  owns: (sessionId: string) => boolean;
 }) {
   const navigate = useNavigate();
   const { marked } = useStagedCards(place.yours.cards);
@@ -126,6 +129,7 @@ export function Moves({
   const halted = place.items
     .flatMap((i) => i.members)
     .filter((who) => who.kind === "session")
+    .filter((who) => owns(who.id))
     .filter((who) => (open?.answering && who.id === open.id) || place.yours.members.includes(who))
     .sort(newestHaltFirst);
   // What else belongs to an item on the user's move and has no other row; and
@@ -134,7 +138,7 @@ export function Moves({
     .filter((i) => i.move === "yours")
     .flatMap((item) => item.members.map((who) => ({ who, item })))
     .filter(({ who }) =>
-      who.kind === "task" ? who.move !== "yours" : !halted.includes(who) && (who.move !== "yours" || who.id === open?.id),
+      who.kind === "task" ? who.move !== "yours" : owns(who.id) && !halted.includes(who) && (who.move !== "yours" || who.id === open?.id),
     );
   const rowsOf = (m: Move) => (m === "yours" ? [] : place.items.filter((i) => i.move === m));
   const elsewhere = (project: string | null | undefined) =>
@@ -198,7 +202,7 @@ export function Moves({
             place.counts[m] === 0 && <p className="rl-empty">Nothing here.</p>
           )}
           {m === "yours" &&
-            place.yours.cards.map((c) => (
+            place.yours.cards.filter((c) => owns(c.session_id)).map((c) => (
               <CardRow key={c.choice_id} card={c} staged={marked.has(c)} age
                 of={desk.sessions.find((s) => s.id === c.session_id)?.title ?? c.session_id}
                 onClick={() => onCard(c.choice_id)} />
