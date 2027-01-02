@@ -370,6 +370,11 @@ function ProjectSection({
             Browse…
           </Button>
         </div>
+        {wrDirty && project.driver_worked && (
+          <span className="mt-1 block text-body-sm text-on-surface-variant">
+            Its Driver keeps its folder until it is closed; the next Driver starts in the new one.
+          </span>
+        )}
       </label>
       {error && (
         <p className="mt-2 font-code-sm text-code-sm text-error">{error}</p>

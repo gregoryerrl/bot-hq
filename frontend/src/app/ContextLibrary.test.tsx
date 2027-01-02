@@ -86,9 +86,14 @@ describe("the Library's page", () => {
     expect(screen.getByRole("button", { name: "Register project" })).toBeInTheDocument();
   });
 
-  it("kept to one project reads its folder again though none of its files is indexed yet, and by itself every one that has some", async () => {
+  it("rescans empty registered projects and existing indexed projects once each", async () => {
     const rescanned = () => calls.filter(([c]) => c === "cl_rescan").map(([, a]) => a);
-    empty = [{ name: "gamma", display_name: "gamma", working_repo_path: "/repo/gamma", registered: true }];
+    empty = [
+      { name: "gamma", display_name: "gamma", working_repo_path: "/repo/gamma", registered: true },
+      { name: "alpha", display_name: "alpha", registered: true },
+      { name: "beta", display_name: "beta", registered: false },
+      { name: "unregistered", display_name: "unregistered", registered: false },
+    ];
     const own = draw("/cl", "gamma");
     const again = await screen.findByRole("button", { name: "Rescan this project" });
     await waitFor(() => expect(again).toBeEnabled());
@@ -97,9 +102,9 @@ describe("the Library's page", () => {
     own.unmount();
     calls = [];
     draw("/cl");
-    await screen.findAllByText("alpha");
+    await screen.findAllByText("gamma");
     fireEvent.click(screen.getByRole("button", { name: "Rescan all projects" }));
-    await waitFor(() => expect(rescanned()).toEqual([{ project: "alpha" }, { project: "beta" }]));
+    await waitFor(() => expect(rescanned()).toEqual([{ project: "alpha" }, { project: "beta" }, { project: "gamma" }]));
   });
 
   it("half an address is none", async () => {

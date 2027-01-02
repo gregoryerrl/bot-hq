@@ -36,6 +36,26 @@ const proj = (over: Partial<ProjectView>): ProjectView => ({
 describe("FolderView", () => {
   beforeEach(() => mockInvoke.mockReset());
 
+  it("explains a worked Driver's pinned folder only while editing its repo", () => {
+    const hint = "Its Driver keeps its folder until it is closed; the next Driver starts in the new one.";
+    const view = (worked: boolean) => (
+      <FolderView
+        tab={{ kind: "folder", project: "p", folderPath: "" }}
+        folders={[]}
+        project={proj({ working_repo_path: "/original", driver_worked: worked, driver_session_id: "driver" })}
+        onSaved={() => {}}
+        onProjectChanged={() => {}}
+      />
+    );
+    const { rerender } = render(view(true));
+    expect(screen.queryByText(hint)).not.toBeInTheDocument();
+    const field = screen.getByRole("textbox", { name: /working repo path/i });
+    fireEvent.change(field, { target: { value: "/new" } });
+    expect(screen.getByText(hint)).toBeInTheDocument();
+    rerender(view(false));
+    expect(screen.queryByText(hint)).not.toBeInTheDocument();
+  });
+
   it("edits and saves a folder description via cl_set_folder_description", async () => {
     mockInvoke.mockResolvedValue(undefined);
     const onSaved = vi.fn();

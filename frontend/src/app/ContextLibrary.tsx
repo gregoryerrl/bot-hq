@@ -517,7 +517,12 @@ function LibraryTree({ addressed, only }: { addressed: Addressed | null; only?: 
     setRescanFailures([]);
     try {
       // The one it is kept to, also when nothing of it is indexed yet.
-      const projectIds = only === undefined ? Object.keys(byProject) : [only];
+      const projectIds = only === undefined
+        ? [...new Set([
+          ...Object.keys(byProject),
+          ...projects.filter((project) => project.registered).map((project) => project.name),
+        ])]
+        : [only];
       const failures: string[] = [];
       const reports = await Promise.all(
         projectIds.map((p) =>
