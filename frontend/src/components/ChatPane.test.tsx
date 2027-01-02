@@ -1135,7 +1135,7 @@ describe("ChatPane", () => {
     const told = tellsScrolls();
     try {
       // Left when the page began within the group.
-      const place: ReadingPlace = { at: { row: 5100, offset: 20, size: 60 }, open: new Set([5100]) };
+      const place: ReadingPlace = { at: { row: 5100, offset: 20, size: 60 }, open: new Map([[5100, 5100]]) };
       renderPane({ place });
       const group = await screen.findByRole("button", { name: /^4 tools/ });
       await act(() => new Promise((done) => setTimeout(done, 50)));
@@ -1250,13 +1250,32 @@ describe("ChatPane", () => {
       }
     });
 
+    it("stays folded when it is folded on a page that holds only its last calls", async () => {
+      const stored = [...lines(1, 98), use(99, "t-99"), use(100, "t-100"), use(101, "t-101"), use(102, "t-102"), ...lines(103, 400)];
+      const t = reading(stored);
+      try {
+        // Opened whole, and another one far above it.
+        const place: ReadingPlace = { at: null, open: new Map([[20, 20], ...[99, 100, 101, 102].map((id): [number, number] => [id, 99])]) };
+        renderPane({ place });
+        await screen.findByText("line 400");
+        await t.scroll(0);
+        fireEvent.click(await screen.findByRole("button", { name: /^2 tools/, expanded: true }));
+        fireEvent.click(screen.getByRole("button", { name: /older$/ }));
+        await t.drawn(/^4 tools/);
+        expect(t.group(/^4 tools/)).toHaveAttribute("aria-expanded", "false");
+        expect([...place.open!.keys()]).toEqual([20]);
+      } finally {
+        t.restore();
+      }
+    });
+
     it("finds the call also when its group is drawn as high as it was taken for", async () => {
       // Every row of 64 px, which is what one is taken for before it is measured.
       high = { line: 24, row: 64 };
       const t = reading([...lines(1, 98), use(99, "t-99"), use(100, "t-100"), ...lines(101, 410)]);
       try {
         // Kept while the group's first call was on the page before.
-        const place: ReadingPlace = { at: { row: 100, offset: 34, size: 44, call: { id: "t-100", offset: 10, size: 20 } }, open: new Set([100]) };
+        const place: ReadingPlace = { at: { row: 100, offset: 34, size: 44, call: { id: "t-100", offset: 10, size: 20 } }, open: new Map([[100, 100]]) };
         renderPane({ place });
         expect(await screen.findByRole("button", { name: /^2 tools/ })).toHaveAttribute("aria-expanded", "true");
         await waitFor(() => expect(t.into(/^2 tools/)).toBe(24 + 20 + 10));
@@ -1281,6 +1300,10 @@ describe("ChatPane", () => {
         expect(t.group(its)).toHaveAttribute("aria-expanded", "true");
         // Its arguments stand above what was read.
         await waitFor(() => expect(t.into(its)).toBe(40 + 300 + 700));
+        expect(t.group(/^Bash.*step 102/)).toHaveAttribute("aria-expanded", "true");
+        // Folding one of the two that came of it leaves the other as it is.
+        fireEvent.click(t.group(its));
+        expect(t.group(its)).toHaveAttribute("aria-expanded", "false");
         expect(t.group(/^Bash.*step 102/)).toHaveAttribute("aria-expanded", "true");
       } finally {
         t.restore();

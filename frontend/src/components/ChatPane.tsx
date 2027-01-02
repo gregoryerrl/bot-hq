@@ -63,10 +63,11 @@ function changeLine(m: AgentMessage, names: Record<string, string>): { line: str
 /** Where the user reads in a chat that is drawn again later: the row at its top
  *  edge, how far into it and how high it was, in an open group also the call
  *  there, or `null` at its newest line; and what they had open: notices by
- *  their row, groups by the rows of their calls, raw texts by their call. */
+ *  their row, groups by the rows of their calls, each with the row that was
+ *  opened, and raw texts by their call. */
 export interface ReadingPlace {
   at: { row: number; offset: number; size?: number; call?: { id: string; offset: number; size: number } } | null;
-  open?: ReadonlySet<number>;
+  open?: ReadonlyMap<number, number>;
   raw?: Set<string>;
 }
 /** What a row is known by once it is open: a group by every call of it, since
@@ -77,7 +78,7 @@ const idsOf = (row: ChatRowWithBursts): number[] =>
  *  is a call by itself until that page is read, and then stands with its call. */
 const holds = (row: ChatRowWithBursts, id: number): boolean =>
   row.key === id || (row.kind === "burst" && row.calls.some((c) => c.use?.id === id || c.result?.id === id));
-const isOpen = (row: ChatRowWithBursts, open: ReadonlySet<number>): boolean => {
+const isOpen = (row: ChatRowWithBursts, open: ReadonlyMap<number, number>): boolean => {
   const has = (m: AgentMessage | null) => m !== null && open.has(m.id);
   return open.has(row.key) || (row.kind === "burst" && open.size > 0 && row.calls.some((c) => has(c.use) || has(c.result)));
 };
@@ -225,10 +226,16 @@ export function ChatPane({
     keepPlace();
   };
   // Lifted tool-burst expand state (see doc comment).
-  const [expandedIds, setExpandedIds] = useState<ReadonlySet<number>>(() => new Set(place?.open));
+  const [expandedIds, setExpandedIds] = useState<ReadonlyMap<number, number>>(() => new Map(place?.open));
   const onToggleExpand = (row: ChatRowWithBursts) => {
     const opens = !isOpen(row, expandedIds);
-    const next = new Set(opens ? [...expandedIds, ...idsOf(row)] : [...expandedIds].filter((id) => !holds(row, id)));
+    const next = new Map(expandedIds);
+    if (opens) idsOf(row).forEach((id) => next.set(id, row.key));
+    else {
+      // With it goes what was opened with it and is not loaded now.
+      const its = new Set([...next].flatMap(([id, by]) => (holds(row, id) ? [by] : [])));
+      for (const [id, by] of next) if (its.has(by) && (holds(row, id) || !rows.some((r) => holds(r, id)))) next.delete(id);
+    }
     change(row.key, opens);
     setExpandedIds(next);
     if (place) place.open = next;
