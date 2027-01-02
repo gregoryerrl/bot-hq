@@ -29,14 +29,17 @@ export function useKept<T>(name: string | undefined, first: T, asked: T | null =
 
 /**
  * Opens a list again where it was left. It can still be filling: the place is
- * owed until the list is long enough, or the user scrolls by hand.
+ * owed until the list is long enough, or the user scrolls by hand. `asked`:
+ * what of it an address asks for. That is brought to the top where it stands,
+ * and where the list was left counts no more.
  */
-export function useKeptScroll(name: string) {
+export function useKeptScroll(name: string, asked: number | null = null) {
   const ref = useRef<HTMLDivElement>(null);
   const owed = useRef<number | null>(null);
   useLayoutEffect(() => {
-    owed.current = kept.get(name) ?? 0;
-  }, [name]);
+    if (asked !== null) kept.delete(name);
+    owed.current = asked === null ? (kept.get(name) ?? 0) : null;
+  }, [name, asked]);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || owed.current === null) return;

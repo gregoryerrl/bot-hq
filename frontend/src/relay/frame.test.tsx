@@ -514,6 +514,68 @@ describe("the way back to a list", () => {
     }
   });
 
+  it("brings the row an address asks for to the top, wherever the list was left", async () => {
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return { top: this.tagName === "LI" ? 500 - (this.closest(".rl-rscroll")?.scrollTop ?? 0) : 0, left: 0, width: 0, bottom: 0, height: 0 } as DOMRect;
+    });
+    try {
+      be.forYou = [forYouDoc(9, "s-1", "draft")];
+      const router = renderRelay("/relay/projects/alpha/documents");
+      const pane = () => document.querySelector<HTMLElement>(".rl-tuned .rl-rscroll")!;
+      fireEvent.click(await view().findByRole("button", { name: /^draft/ }));
+      await view().findByText("the whole of draft");
+      pane().scrollTop = 9000;
+      fireEvent.scroll(pane());
+      for (const [address, top] of [["?doc=9", 500], ["", 500]] as const) {
+        await act(() => router.navigate("/relay/projects/alpha/queue"));
+        await act(() => router.navigate(`/relay/projects/alpha/documents${address}`));
+        await view().findByText("the whole of draft");
+        await act(() => new Promise((r) => setTimeout(r, 20)));
+        expect(pane().scrollTop).toBe(top);
+        fireEvent.scroll(pane());
+      }
+    } finally {
+      box.mockRestore();
+    }
+  });
+
+  it("keeps the text of the one open row alone, and reads anew what is opened", async () => {
+    be.forYou = [forYouDoc(9, "s-1", "first"), forYouDoc(8, "s-1", "second")];
+    const router = renderRelay("/relay/projects/alpha/documents");
+    const row = (name: string) => view().findByRole("button", { name: new RegExp(`^${name}`) });
+    const rewrite = (id: number, body: string) => (be.forYou = be.forYou.map((d) => (d.id === id ? { ...d, body } : d)));
+    const reads = (id: number) => calls("read_action_item").filter(([, a]) => (a as { id: number }).id === id).length;
+    const leave = () => act(() => router.navigate("/relay/projects/alpha/queue"));
+    fireEvent.click(await row("first"));
+    await view().findByText("the whole of first");
+    await leave();
+    rewrite(9, "first, again");
+    // An address takes its place.
+    await act(() => router.navigate("/relay/projects/alpha/documents?doc=8"));
+    await view().findByText("the whole of second");
+    // So does the same address, asked for again.
+    rewrite(8, "second, again");
+    await act(() => router.navigate("/relay/projects/alpha/documents?doc=8"));
+    expect(await view().findByText("second, again")).toBeInTheDocument();
+    fireEvent.click(await row("first"));
+    expect(await view().findByText("first, again")).toBeInTheDocument();
+    expect(reads(9)).toBe(2);
+    // Another row does.
+    fireEvent.click(await row("second"));
+    await waitFor(() => expect(reads(8)).toBe(3));
+    rewrite(9, "first, a third time");
+    fireEvent.click(await row("first"));
+    expect(await view().findByText("first, a third time")).toBeInTheDocument();
+    // And Done does, which takes the row away.
+    await waitFor(() => expect(view().getByRole("button", { name: "Done: first" })).toBeEnabled());
+    fireEvent.click(view().getByRole("button", { name: "Done: first" }));
+    const undone = await view().findByRole("button", { name: "Not done" });
+    rewrite(9, "first, at last");
+    fireEvent.click(undone);
+    expect(await view().findByText("first, at last")).toBeInTheDocument();
+    expect(view().queryByText("first, a third time")).toBeNull();
+  });
+
   it("leaves Day its own read of a document that is kept open in its project", async () => {
     be.forYou = [forYouDoc(9, "s-1", "draft")];
     const router = renderRelay("/relay/projects/alpha/documents");

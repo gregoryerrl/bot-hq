@@ -78,7 +78,7 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
   // What stands over the two lists is the same in both.
   const over = projectPath(project, "documents");
   const asked = Number(params.get("doc")) || null;
-  const scroll = useKeptScroll(list);
+  const scroll = useKeptScroll(list, asked);
   const [taken, setTaken] = useState("");
   const mine = docsOf(place, w.docs.items ?? []);
   const settled = docsOf(place, useSettlements());

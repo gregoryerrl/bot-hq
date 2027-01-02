@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { Fragment, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useId, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import type { ActionItemBodyView, ActionItemView } from "../lib/bindings";
@@ -14,9 +14,9 @@ import { useAim } from "./useAim";
 import { useKept } from "./useKeptScroll";
 import { When } from "./When";
 
-/** Where a text is held: one that stays for a project's list stays apart, so
- *  that Day reads the same document as it stands now. */
-const textKey = (id: number, keep: boolean) => ["read_action_item", { id }, ...(keep ? ["kept"] : [])];
+/** The one row that stands open, and its text once that is read. They are one
+ *  record: whatever takes the row's place takes its text with it. */
+type Open = { id: number; doc?: ActionItemBodyView };
 
 /**
  * FOR YOU documents, a row each, on Day and in a project's Documents: a row opens
@@ -45,12 +45,18 @@ export function DocRows({
   keep?: string;
 }) {
   const client = useQueryClient();
-  const [openId, setOpenId] = useKept<number | null>(keep, null, opened);
-  const toggle = (id: number) => {
-    // Closed by hand, a text is read anew when it is opened again.
-    if (keep && openId !== null) client.removeQueries({ queryKey: textKey(openId, true) });
-    setOpenId(id === openId ? null : id);
+  const [open, setOpen] = useKept<Open | null>(keep, null, opened === null ? null : { id: opened });
+  const openId = open?.id ?? null;
+  // Opened without its text, a row reads it anew.
+  const toggle = (id: number) => setOpen(id === openId ? null : { id });
+  const hold = (id: number, doc?: ActionItemBodyView) => {
+    if (open?.id === id && open.doc !== doc) setOpen({ id, doc });
   };
+  // Gone from the list, done or taken off, it leaves no text behind.
+  const gone = openId !== null && !items.some((d) => d.id === openId);
+  useLayoutEffect(() => {
+    if (gone) hold(openId);
+  });
   const mark = useMutation({
     mutationFn: (m: { doc: ActionItemView; done: boolean; read?: string }) =>
       invoke("set_action_item_done", { id: m.doc.id, done: m.done, ...(m.done && { read: m.read }) }),
@@ -64,8 +70,7 @@ export function DocRows({
   // row's while the document is closed, else the open text's, also where this
   // list is older or newer than it. It waits while no text stands there, and
   // when the document was written again since.
-  const [text, setText] = useState<{ id: number; at: string } | null>(null);
-  const readAt = (d: ActionItemView) => (d.id !== openId ? d.updated_at : text?.id === d.id ? text.at : undefined);
+  const readAt = (d: ActionItemView) => (d.id !== openId ? d.updated_at : open?.doc?.updated_at);
   const unread = (d: ActionItemView) => {
     const at = readAt(d);
     return at === undefined || d.updated_at > at;
@@ -125,7 +130,7 @@ export function DocRows({
             </li>
             {d.id === openId && (
               <li>
-                <DocText item={d} done={done} list={list} keep={!!keep} onShown={setShown} onRead={setText} />
+                <DocText item={d} done={done} list={list} kept={open?.doc} onShown={setShown} onRead={hold} />
               </li>
             )}
           </Fragment>
@@ -142,25 +147,27 @@ function DocText({
   item,
   done,
   list,
-  keep,
+  kept,
   onShown,
   onRead,
 }: {
   item: ActionItemView;
   done: boolean;
   list?: Record<string, string>;
-  /** Its text stays while another page is open. On the way back it is there at
-   *  once, and the place the page was left at is found over it. */
-  keep: boolean;
+  /** Its text as it was read before another page was open. On the way back it
+   *  is there at once, and the place the page was left at is found over it. */
+  kept?: ActionItemBodyView;
   onShown: (what: string) => void;
-  /** Which revision the text that stands here is; `null` while there is none. */
-  onRead: (text: { id: number; at: string } | null) => void;
+  /** The text that stands here; none while there is none. */
+  onRead: (id: number, doc?: ActionItemBodyView) => void;
 }) {
   const read = useQuery({
-    queryKey: textKey(item.id, keep),
+    // Of this opening alone: the next one, however soon, finds nothing of it.
+    queryKey: ["read_action_item", { id: item.id }, useId()],
     queryFn: () => invoke<ActionItemBodyView | null>("read_action_item", { id: item.id }),
+    initialData: kept,
     staleTime: Infinity,
-    gcTime: keep ? Infinity : 0,
+    gcTime: 0,
     refetchOnWindowFocus: false,
   });
   const doc = read.data;
@@ -171,8 +178,7 @@ function DocText({
   // What it shows moves the rows under it: told each time that changes.
   const rewritten = !!doc && item.updated_at > doc.updated_at;
   useLayoutEffect(() => onShown(`${read.status} ${read.dataUpdatedAt} ${rewritten}`), [onShown, read.status, read.dataUpdatedAt, rewritten]);
-  const at = doc?.updated_at;
-  useLayoutEffect(() => onRead(at ? { id: item.id, at } : null), [onRead, item.id, at]);
+  useLayoutEffect(() => onRead(item.id, doc ?? undefined));
   return (
     <section className="rl-doc" aria-label={item.slug} ref={text}>
       {read.isPending && <p className="rl-empty">Reading the document…</p>}
