@@ -1,5 +1,8 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within, renderHook } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactNode } from "react";
+import { useSettlements } from "../components/TakenOff";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
@@ -232,6 +235,16 @@ const openJournal = async () =>
   fireEvent.click(await main().findByRole("button", { name: "Show what happened, row by row" }));
 
 describe("Day", () => {
+  it("keeps its own read of the taken-off documents, and not the one the panes share", async () => {
+    const client = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+    renderHook(() => [useSettlements(), useSettlements(true)], { wrapper });
+    const reads = client.getQueryCache().findAll({ queryKey: ["list_settled_documents"] });
+    await waitFor(() => expect(reads.every((q) => q.state.status === "success")).toBe(true));
+    expect(reads.map((q) => q.gcTime)).toEqual([5 * 60_000, Infinity]);
+    client.clear();
+  });
+
   it("releases Put Back after its own refresh while another session keeps writing", async () => {
     const row = { ...doc(4, "posted"), audit_id: 37, source_slug: "lead", source_session: "sample",
       at: new Date().toISOString(), expires_at: new Date(Date.now() + 60000).toISOString() };

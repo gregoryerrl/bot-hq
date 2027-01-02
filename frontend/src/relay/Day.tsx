@@ -126,7 +126,7 @@ function DayJournal({ titleOf }: { titleOf: (id: string) => string | undefined }
  *  What is open here stays so for the way back. `above`: what is drawn over them. */
 function ForYou({ above, titleOf }: { above: string; titleOf: (id: string) => string | undefined }) {
   const [layout, setLayout] = useState("");
-  const settled = useSettlements(Infinity);
+  const settled = useSettlements(true);
   const [showDone, setShowDone] = useKept("day done", false);
   const open = useDocPages(false);
   const doneCount = open.data?.pages[0]?.done_count ?? 0;

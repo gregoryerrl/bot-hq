@@ -1,9 +1,9 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { refreshDocuments } from "../hooks/useSessionDocuments";
-import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
+import { errorMessage } from "../hooks/useInvoke";
 import type { SettledDocument } from "../lib/bindings";
 import { driverWords } from "../lib/cardNotes";
 import { formatShort } from "../lib/time";
@@ -14,12 +14,22 @@ import { useKept } from "../relay/useKeptScroll";
 
 const SETTLED = "list_settled_documents";
 
+/** `kept`: Relay's own lists, whose read stays for the way back to them. It has
+ *  a key of its own, under the same name: a read shared with the panes would
+ *  stay for them too. */
+const useSettled = (kept: boolean, watch = false) =>
+  useQuery({
+    queryKey: [SETTLED, {}, ...(kept ? ["kept"] : [])],
+    queryFn: () => invoke<SettledDocument[]>(SETTLED, {}),
+    ...(watch ? { enabled: false } : { refetchOnWindowFocus: "always" as const }),
+    ...(kept && { gcTime: Infinity }),
+  });
+
 /** One shared read, independent of the open and Done pages. A window left
  * open across an expiry loses the line too. The host checks expiry again.
- * `gcTime`: how long the read outlives the last page that shows it, where
- * the way back to that page counts on it. */
-export function useSettlements(gcTime?: number) {
-  const read = useTauriQuery<SettledDocument[]>(SETTLED, {}, { refetchOnWindowFocus: "always", ...(gcTime !== undefined && { gcTime }) });
+ * `kept`: see `useSettled`. */
+export function useSettlements(kept = false) {
+  const read = useSettled(kept);
   const [, refresh] = useState(0);
   const now = Date.now();
   const rows = (read.data ?? []).filter((r) => Date.parse(r.expires_at) > now);
@@ -48,7 +58,7 @@ export function TakenOff({ rows, above, openDoc, list, keep, titleOf, onLayout }
   const client = useQueryClient();
   // Observe the parent's shared read without issuing another. A failed
   // refresh still has its previous rows, even when this project has none.
-  const { isLoadingError } = useTauriQuery<SettledDocument[]>(SETTLED, {}, { enabled: false });
+  const { isLoadingError } = useSettled(!!titleOf, true);
   const put = useMutation({
     mutationFn: (row: SettledDocument) => invoke("put_document_back", { id: row.id, auditId: row.audit_id }),
     onSettled: (_data, _error, row) => refreshDocuments(client, row.session_id),
