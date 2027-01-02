@@ -12,10 +12,13 @@ const entry = (id: number, project_id: string, file_path: string) => ({
   id, project_id, file_path, description: "", tags: null, created_at: "", updated_at: "",
 });
 let calls: [string, unknown][];
+/** The registry: none of its projects has an indexed file. */
+let empty: unknown[];
 
 beforeEach(() => {
   localStorage.clear();
   calls = [];
+  empty = [];
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     calls.push([command, args]);
     if (command === "cl_index_search") {
@@ -28,6 +31,8 @@ beforeEach(() => {
       const content = `the text of ${project} ${filePath}`;
       return { project, file_path: filePath, content, size_bytes: content.length, truncated: false, binary: false };
     }
+    if (command === "list_projects") return empty;
+    if (command === "cl_rescan") return { added: [], touched: [], orphaned: [] };
     return [];
   });
 });
@@ -79,6 +84,22 @@ describe("the Library's page", () => {
     for (const there of ["beta", "Global", "System"]) expect(screen.getAllByText(there).length).toBeGreaterThan(0);
     expect(screen.getByRole("tab", { name: "Context Manager" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Register project" })).toBeInTheDocument();
+  });
+
+  it("kept to one project reads its folder again though none of its files is indexed yet, and by itself every one that has some", async () => {
+    const rescanned = () => calls.filter(([c]) => c === "cl_rescan").map(([, a]) => a);
+    empty = [{ name: "gamma", display_name: "gamma", working_repo_path: "/repo/gamma", registered: true }];
+    const own = draw("/cl", "gamma");
+    const again = await screen.findByRole("button", { name: "Rescan this project" });
+    await waitFor(() => expect(again).toBeEnabled());
+    fireEvent.click(again);
+    await waitFor(() => expect(rescanned()).toEqual([{ project: "gamma" }]));
+    own.unmount();
+    calls = [];
+    draw("/cl");
+    await screen.findAllByText("alpha");
+    fireEvent.click(screen.getByRole("button", { name: "Rescan all projects" }));
+    await waitFor(() => expect(rescanned()).toEqual([{ project: "alpha" }, { project: "beta" }]));
   });
 
   it("half an address is none", async () => {
