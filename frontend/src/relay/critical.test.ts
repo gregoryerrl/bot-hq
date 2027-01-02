@@ -40,7 +40,7 @@ describe("what is critical", () => {
     ];
     expect(read({ cards: card("prod is down", "his call") })[0].what).toBe("urgent approval, only you: prod is down");
     expect(read({ cards: card("prod is down") })).toEqual([
-      { key: "w", title: "a worker", what: "urgent approval: prod is down", counted: true, step: { kind: "card", id: "c" } },
+      { key: "w", title: "a worker", what: "urgent approval: prod is down", counted: true, step: { kind: "card", id: "c" }, of: ["w"] },
     ]);
     expect(read({ cards: card(null) })).toEqual([]);
   });
@@ -112,6 +112,7 @@ describe("what is critical", () => {
             "claude ~/.claude-2 is refused by its provider since 09:05: pay, renew or sign in there, or pick a model of another account, then write to its 3 sessions",
           counted: true,
           step: { kind: "driver", id: "d2" },
+          of: ["d2", "w1", "w2"],
         },
       ]);
       // Two accounts are two lines, and a session under a Driver counts here.
@@ -138,7 +139,7 @@ describe("what is critical", () => {
       const cut = fails("network");
       const all = rows({ w1: fails("network", { since: at(7) }), w2: cut, d1: cut, d2: cut });
       expect(all).toEqual([
-        { key: "network", title: null, what: "4 sessions fail on the network since 07:05: a message tries again", counted: true, step: { kind: "driver", id: "d1" } },
+        { key: "network", title: null, what: "4 sessions fail on the network since 07:05: a message tries again", counted: true, step: { kind: "driver", id: "d1" }, of: ["d1", "d2", "w1", "w2"] },
       ]);
       // Under Drivers that can act it is only named; a Driver among them, or
       // one that cannot act, makes it count.
@@ -159,6 +160,7 @@ describe("what is critical", () => {
           what: "its turns fail on the network since 09:05, a message tries again: the CLI's line",
           counted: true,
           step: { kind: "driver", id: "d1" },
+          of: ["d1"],
         },
       ]);
       expect(rows({ d1: fails("provider") })[0].what).toContain("its turns fail at the provider since");

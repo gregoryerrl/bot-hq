@@ -45,6 +45,8 @@ export interface CriticalRow {
   /** Part of the number; the others are only named. */
   counted: boolean;
   step: CriticalStep | null;
+  /** The sessions it is about. */
+  of: string[];
 }
 
 export interface CriticalInput {
@@ -82,6 +84,7 @@ const rowOf = ({ id, title }: Session, input: CriticalInput, what: string, count
   what,
   counted,
   step,
+  of: [id],
 });
 
 /** An urgent approval, or a participant that is dead. */
@@ -149,7 +152,7 @@ function failingRows(sessions: Session[], input: CriticalInput): { rows: Critica
     ids.forEach((id) => said.add(id));
     const then = `then write to ${ids.length > 1 ? `its ${ids.length} sessions` : "its session"}`;
     const what = `${account} is refused by its provider since ${oldest(of.map((r) => r.f))}: ${remedy(account)}, ${then}`;
-    rows.push({ key: `account ${key}`, title: null, what, counted: true, step: first(ids) });
+    rows.push({ key: `account ${key}`, title: null, what, counted: true, step: first(ids), of: ids });
   }
 
   const cut = failing.filter(({ s, on }) => !said.has(s.id) && on.some((f) => f.on === "network"));
@@ -159,7 +162,7 @@ function failingRows(sessions: Session[], input: CriticalInput): { rows: Critica
     const since = oldest(cut.flatMap(({ on }) => on.filter((f) => f.on === "network")));
     const counted = ids.some((id) => isTheUsers(id, input));
     const what = `${ids.length} sessions fail on the network since ${since}: a message tries again`;
-    rows.push({ key: "network", title: null, what, counted, step: first(ids) });
+    rows.push({ key: "network", title: null, what, counted, step: first(ids), of: ids });
   }
 
   for (const { s, on } of failing.filter((f) => !said.has(f.s.id))) {
@@ -202,7 +205,7 @@ export function criticalRows(input: CriticalInput): CriticalRow[] {
   own.splice(Math.max(0, ...own.map((x, i) => (x && first.includes(x) ? i + 1 : 0))), 0, ...failing.rows);
   const rows = own.filter((x) => x !== null);
   if (r && (r.needs_you || now - parseUtcMs(r.at) < TOLD_MS))
-    rows.unshift({ key: "restart", title: null, what: `The last restart: ${r.what}`, counted: r.needs_you, step: null });
+    rows.unshift({ key: "restart", title: null, what: `The last restart: ${r.what}`, counted: r.needs_you, step: null, of: [] });
   return [...rows.filter((x) => x.counted), ...rows.filter((x) => !x.counted)];
 }
 

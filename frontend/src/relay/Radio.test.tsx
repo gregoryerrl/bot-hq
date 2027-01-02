@@ -2619,7 +2619,7 @@ describe("the Driver radio", () => {
   });
 
   it("never opens the critical list by itself: one that emptied is closed for the next row", () => {
-    const row = { key: "d", title: "a Driver", what: "at its provider's limit", counted: true, step: null };
+    const row = { key: "d", title: "a Driver", what: "at its provider's limit", counted: true, step: null, of: ["d"] };
     const strip = (rows: (typeof row)[]) => <CriticalStrip critical={{ rows, unread: [], pending: false }} onGo={() => {}} />;
     const { rerender } = render(strip([row]));
     fireEvent.click(screen.getByRole("button"));
