@@ -1,0 +1,4 @@
+[env]
+# Give SQLite connections separate page-cache groups. The bundled crate
+# otherwise enables memory management and one process-wide page-cache lock.
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT"

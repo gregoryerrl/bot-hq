@@ -585,7 +585,7 @@ impl ReadQueries {
     }
 }
 
-async fn cache_counts(conn: &mut SqliteConnection) -> Result<(i32, i32)> {
+async fn cache_counts(conn: &mut SqliteConnection) -> Result<(i32, i32, i32)> {
     use libsqlite3_sys as ffi;
 
     let mut handle = conn.lock_handle().await?;
@@ -603,6 +603,7 @@ async fn cache_counts(conn: &mut SqliteConnection) -> Result<(i32, i32)> {
     Ok((
         read(ffi::SQLITE_DBSTATUS_CACHE_HIT)?,
         read(ffi::SQLITE_DBSTATUS_CACHE_MISS)?,
+        read(ffi::SQLITE_DBSTATUS_CACHE_USED)?,
     ))
 }
 
@@ -1055,5 +1056,82 @@ async fn classic_contention_rig() -> Result<()> {
         tray.left.len(),
         ms(started.elapsed())
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn process_rss_kib() -> Option<u64> {
+    let output = crate::process::command("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+#[cfg(not(unix))]
+fn process_rss_kib() -> Option<u64> {
+    None
+}
+
+async fn cache_memory(width: usize, memory: &mut [Transaction<'static, Sqlite>]) -> Result<()> {
+    assert_eq!(memory.len(), 8);
+    let mut sqlite_bytes = 0i64;
+    for conn in memory {
+        sqlite_bytes += i64::from(cache_counts(conn).await?.2);
+    }
+    println!("cache-memory width={width} checked_out=8 sqlite_pager_bytes={sqlite_bytes} process_rss_kib={:?}",
+        process_rss_kib());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "generates a multi-GiB database to compare classic-pool cache scaling"]
+async fn classic_cache_scaling() -> Result<()> {
+    let mut rig = Rig::new().await?;
+    rig.seed(if std::env::var_os("BHQ_CONTENTION_RIG_SMOKE").is_some() {
+        12_000
+    } else {
+        1_600_000
+    })
+    .await?;
+    assert_eq!(
+        rig.checkpoint("cache-scaling", "truncate").await?,
+        (0, 0, 0)
+    );
+    let options: Vec<String> = sqlx::query_scalar("PRAGMA compile_options")
+        .fetch_all(rig.storage.pool())
+        .await?;
+    let enabled = options
+        .iter()
+        .any(|option| option == "ENABLE_MEMORY_MANAGEMENT");
+    println!("cache-build sqlite_memory_management={enabled}");
+
+    // Hold all eight classic Storage connections throughout all widths. An
+    // idle slot keeps its own cache, just as between requests in the app.
+    let mut snapshots = Vec::new();
+    for _ in 0..8 {
+        snapshots.push(rig.storage.pool().begin().await?);
+    }
+    assert_eq!(rig.storage.pool().size(), 8);
+    assert_eq!(rig.storage.pool().num_idle(), 0);
+    cache_memory(0, &mut snapshots).await?;
+    for width in [2, 4, 8] {
+        let idle = snapshots.split_off(width);
+        snapshots = rig
+            .sample_snapshots(&format!("cache-{width}"), snapshots)
+            .await?;
+        snapshots.extend(idle);
+        cache_memory(width, &mut snapshots).await?;
+    }
+    for reader in snapshots {
+        reader.commit().await?;
+    }
     Ok(())
 }

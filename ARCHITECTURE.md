@@ -4281,6 +4281,12 @@ across ordinary model saves. Delegated administration exposes the flag/setter
 while retaining its ID-based inventory cursor. Favorite preferences are excluded
 from participant-change selection fingerprints, including pre-upgrade intents.
 
+The repository Cargo configuration leaves SQLite memory management off for
+bundled builds, so connections use separate page-cache groups by default.
+`machine_state` reports the linked option as `database.sqlite_memory_management`
+in both forms. The storage regression checks `PRAGMA compile_options` through
+a real classic pool.
+
 Schema at `migrations/0001_init.sql` + subsequent migration files.
 
 **Tables:**

@@ -547,6 +547,10 @@ Run the contention rig from the repository root with:
 /usr/bin/lockf -k -t 1800 /tmp/bhq-build.flock env CARGO_PROFILE_DEV_DEBUG=0 cargo test --lib classic_contention_rig -- --ignored --nocapture
 ```
 
+For the isolated two-, four- and eight-reader comparison, use the same command
+with `classic_cache_scaling` as the test filter. It keeps the real eight-slot
+classic pool checked out and records SQLite pager bytes and process RSS.
+
 The command above uses the shared macOS build lock. The underlying Cargo test
 can run directly on a machine without that lock. Set `BHQ_CONTENTION_RIG_SMOKE=1`
 for a 12,000-message rehearsal. The rig accepts no database path and deletes

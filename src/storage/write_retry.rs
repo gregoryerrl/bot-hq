@@ -29,6 +29,7 @@ pub(super) struct WriteCounters {
 pub(crate) struct DatabaseWrites {
     pub writes_retried: u64,
     pub writes_lost: u64,
+    pub sqlite_memory_management: bool,
 }
 
 /// The loss was already logged at the storage boundary.
@@ -64,6 +65,11 @@ impl Storage {
         DatabaseWrites {
             writes_retried: self.write_counters.retried.load(Relaxed),
             writes_lost: self.write_counters.lost.load(Relaxed),
+            // SAFETY: a NUL-terminated static name. SQLite reads its
+            // immutable compile-option list, without touching a connection.
+            sqlite_memory_management: unsafe {
+                libsqlite3_sys::sqlite3_compileoption_used(c"ENABLE_MEMORY_MANAGEMENT".as_ptr()) != 0
+            },
         }
     }
 
@@ -185,6 +191,20 @@ mod tests {
         let third = storage.pool.acquire().await.unwrap();
         drop((first, second, third));
         (dir, storage)
+    }
+
+    #[tokio::test]
+    async fn classic_pool_does_not_use_sqlites_shared_page_cache_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(&dir.path().join("classic.db")).await.unwrap();
+        let options: Vec<String> = sqlx::query_scalar("PRAGMA compile_options")
+            .fetch_all(storage.pool())
+            .await
+            .unwrap();
+        assert!(!options.is_empty(), "SQLite must report its compile options");
+        let enabled = options.iter().any(|option| option == "ENABLE_MEMORY_MANAGEMENT");
+        assert_eq!(storage.database_writes().sqlite_memory_management, enabled);
+        assert!(!enabled, "linked SQLite exposes ENABLE_MEMORY_MANAGEMENT");
     }
 
     async fn unlock_on_retry<T>(

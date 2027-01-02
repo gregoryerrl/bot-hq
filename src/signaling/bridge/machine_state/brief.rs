@@ -134,7 +134,7 @@ mod tests {
         let (brief, whole) = read().await;
         assert_eq!(brief["project_drivers_not_started"], 25);
         assert_eq!(whole["project_drivers_not_started"], 25);
-        let counters = json!({"writes_retried": 0, "writes_lost": 0});
+        let counters = json!({"writes_retried": 0, "writes_lost": 0, "sqlite_memory_management": false});
         assert_eq!(brief["database"], counters);
         assert_eq!(whole["database"], counters);
         let brief_sessions = brief_ids(&brief);

@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Parallel database reads contend less.** The bundled SQLite build now uses
+separate page-cache groups for its connections. Machine state reports whether
+the linked library enables SQLite's memory-management option.
+
 **Linux Pause can confirm a process stopped during launch.** When the kernel
 shows a parent is waiting for its stopped child to finish starting, Pause can
 recognize that the group is at rest.

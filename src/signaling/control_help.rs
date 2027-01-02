@@ -138,6 +138,7 @@ time in UTC; a refused call is a plain error text and carries none."#),
     ("machine_state", r#"machine_state reads timestamped machine, account, session, native-task and last human activity metadata.
 Both forms include database.writes_retried and database.writes_lost since the app started. Ordinary
 channel writes use a single SQLite attempt and contribute to the loss count on lock failure.
+database.sqlite_memory_management reports whether the linked SQLite enables that compile option.
 Unavailable sources carry a reason. machine_state {brief: true} is the short form, at most 4 KB: the running
 build and free disk; each account with its sign-in, the limits marked on it and the newest meters its
 participants' streams reported (at = when; over = that window has reset since); each listed open session in one
@@ -490,8 +491,8 @@ mod tests {
         use sha2::{Digest, Sha256};
         let original = REFERENCE.iter().map(|(_, text)| text.replace('\n', " ")).collect::<Vec<_>>().join(" ");
         // Original reference without the capability prefix, with intentional topic edits
-        // for project Driver watch scope, machine-state omission, and database write counters.
-        assert_eq!(format!("{:x}", Sha256::digest(original)), "7647a5abce6a6568f4c193f7e1b5835bdb53cbba4012bf057cbf3faa0313a652");
+        // for project Driver watch scope, machine-state omission, and database write and build metadata.
+        assert_eq!(format!("{:x}", Sha256::digest(original)), "827d165d567dbbc531261dca497701f6f0c95f5471e1b1b82c87f4fa330e36a5");
     }
 
     #[test]
