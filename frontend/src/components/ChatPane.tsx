@@ -139,6 +139,8 @@ export function ChatPane({
   // when the mount read lands (a refetch on resync re-seeds the store).
   const [mayHaveOlder, setMayHaveOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  // The last page asked for did not come. Nothing asks again by itself.
+  const [olderFailed, setOlderFailed] = useState(false);
   useEffect(() => {
     if (initialMsgs.length > 0) {
       // The probe row (the oldest of CHAT_PAGE + 1) is dropped; a full probe
@@ -153,6 +155,7 @@ export function ChatPane({
     const first = useChatStore.getState().messages[sessionId]?.[0];
     if (!first || loadingOlder) return;
     setLoadingOlder(true);
+    setOlderFailed(false);
     try {
       const page = await invoke<AgentMessage[]>("get_session_messages", {
         sessionId,
@@ -167,6 +170,7 @@ export function ChatPane({
       setMayHaveOlder(more);
     } catch {
       // Leave the button; the next click retries.
+      setOlderFailed(true);
     } finally {
       setLoadingOlder(false);
     }
@@ -292,8 +296,8 @@ export function ChatPane({
   const sought = place?.at?.row;
   const missing = sought !== undefined && rows.length > 0 && !stuck && !rows.some((r) => r.key === sought);
   useEffect(() => {
-    if (missing && mayHaveOlder && !loadingOlder) void loadOlder();
-  }, [missing, mayHaveOlder, loadingOlder, loadOlder]);
+    if (missing && mayHaveOlder && !loadingOlder && !olderFailed) void loadOlder();
+  }, [missing, mayHaveOlder, loadingOlder, olderFailed, loadOlder]);
   // And when a card or a growing composer under the chat takes of its height:
   // the newest lines went out of view then, and nothing said so.
   useResized(scrollRef, pin);
@@ -323,6 +327,11 @@ export function ChatPane({
         </p>
       ) : (
         <>
+        {place && olderFailed && (
+          <p role="alert" className="mb-2 text-center font-body-sm text-body-sm text-error">
+            The older messages could not be read{missing && ", so this is not where you left off"}.
+          </p>
+        )}
         {mayHaveOlder && (
           <div className="mb-2 flex justify-center">
             <Button

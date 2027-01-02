@@ -746,6 +746,32 @@ describe("ChatPane", () => {
     }
   });
 
+  it("asks once for the older page of the row that was read: when it fails it says so, and the next click asks again", async () => {
+    const page = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i, `line ${from + i}`));
+    let down = true;
+    const older = vi.fn((before: number) => (down ? Promise.reject(new Error("no answer")) : Promise.resolve(page(1, before - 1))));
+    vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd !== "get_session_messages") return defaultInvoke(cmd);
+      const before = (args as { beforeId?: number }).beforeId;
+      return before === undefined ? Promise.resolve(page(100, 400)) : older(before);
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const place: ReadingPlace = { at: { row: 40, offset: 10 } };
+    render(
+      <QueryClientProvider client={client}>
+        <ChatPane sessionId="s1" place={place} />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("The older messages could not be read, so this is not where you left off.");
+    await act(() => new Promise((done) => setTimeout(done, 50)));
+    expect(older).toHaveBeenCalledTimes(1);
+    down = false;
+    fireEvent.click(screen.getByRole("button", { name: /older$/ }));
+    await waitFor(() => expect(useChatStore.getState().messages.s1[0].id).toBe(1));
+    expect(older).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("opens and closes a burst via the lifted state, and its raw call behind 'raw'", async () => {
     renderPane();
     await screen.findByText("hello one");
