@@ -677,6 +677,10 @@ impl<S: tracing::Subscriber> Layer<S> for SqlCounts {
         let statement = &sql.statement;
         let label = if summary.starts_with("WITH controllers AS") {
             "controllers"
+        } else if summary.starts_with("SELECT s.*, substr(m.content,")
+            && statement.contains("AS last_message")
+        {
+            "session_previews"
         } else if summary.starts_with("SELECT id, session_id, choice_id") {
             if statement.contains("run_not_before <=") {
                 "due_scheduled_gates"
@@ -729,9 +733,10 @@ async fn read_window(
     let active = in_flight.fetch_add(1, Ordering::Relaxed) + 1;
     peak.fetch_max(active, Ordering::Relaxed);
     count_request(&counts, "window/desk", "controllers");
+    count_request(&counts, "window/desk", "session_previews");
     let result = tokio::try_join!(
         storage.session_drivers_open(),
-        storage.list_active_sessions()
+        storage.list_active_sessions_with_preview()
     );
     in_flight.fetch_sub(1, Ordering::Relaxed);
     result?;
@@ -822,7 +827,11 @@ async fn replay(rig: &Rig, duration: Duration) -> Result<()> {
     assert!(rig.storage.reviewed_auto_gates().await?.is_empty());
     bridge.set_storage(rig.storage.clone()).await;
     bridge.spawn_control_event_journal().await?;
-    sql.0.lock().unwrap().clear();
+    let sql_started = {
+        let mut observed = sql.0.lock().unwrap();
+        observed.clear();
+        Instant::now()
+    };
     // The production ten-second host loop drives scheduled/automatic gate
     // and review reads. Fixtures contain placeholder command text, but no
     // card is approved for a window or reviewed for automatic execution.
@@ -888,6 +897,12 @@ async fn replay(rig: &Rig, duration: Duration) -> Result<()> {
             _ = wal_sample.tick() => peak_wal = peak_wal.max(rig.wal_bytes()),
         }
     }
+    // SQL events describe statements that completed. Keep the observation
+    // window and snapshot together, before waiting for in-flight requests.
+    let (sql_in_window, observed_for) = {
+        let mut observed = sql.0.lock().unwrap();
+        (std::mem::take(&mut *observed), sql_started.elapsed())
+    };
     while let Some(outcome) = tasks.join_next().await {
         outcome??;
     }
@@ -933,10 +948,14 @@ async fn replay(rig: &Rig, duration: Duration) -> Result<()> {
             *count as f64 / duration.as_secs_f64()
         );
     }
-    for (query, count) in sql.0.lock().unwrap().iter() {
+    println!(
+        "sql observation seconds={:.3} (excludes drain)",
+        observed_for.as_secs_f64()
+    );
+    for (query, count) in sql_in_window {
         println!(
             "sql-replay {query} n={count} per_s={:.3}",
-            *count as f64 / duration.as_secs_f64()
+            count as f64 / observed_for.as_secs_f64()
         );
     }
     Ok(())
