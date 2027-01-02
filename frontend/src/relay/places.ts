@@ -72,15 +72,33 @@ export function places(
 /**
  * The places as they last stood, under what the registry says now: a project
  * that was registered since is there, one that is gone is not, and a new Driver
- * is the one that its project names. `bare` are the places of a first read.
+ * is the one that its project names. `bare` are the places of a first read. A
+ * session that has moved since stands in neither project until everything is
+ * read: nothing of it can be answered, steered or put back from the old one.
  */
-export const keptPlaces = (kept: Place[], bare: Place[]): Place[] =>
+export const keptPlaces = (kept: Place[], bare: Place[], owner: Owner): Place[] =>
   bare.map((now) => {
     const was = kept.find((p) => p.project === now.project);
     if (!was) return now;
-    const driver = was.driverId === now.driverId ? was.driver : null;
-    return { ...was, label: now.label, driverId: now.driverId, worked: now.worked, driver };
+    const at = stillOwned(was.at, owner);
+    const driver = was.driver && was.driverId === now.driverId ? stillOwned(was.driver, owner) : null;
+    return { ...was, label: now.label, driverId: now.driverId, worked: now.worked, driver, at: driver ?? at };
   });
+
+type Owner = (sessionId: string) => string | null | undefined;
+
+/** What stands at a place without the sessions that are not its project's now. */
+export function stillOwned<P extends Undriven>(at: P, owner: Owner): P {
+  const own = (sessionId: string) => owner(sessionId) === at.project;
+  const ownMember = (m: Member) => m.kind === "task" || own(m.id);
+  const ownRow = (r: { session_id: string }) => own(r.session_id);
+  const members = at.items.flatMap((i) => i.members);
+  const { cards, docs } = at.yours;
+  if (members.every(ownMember) && cards.every(ownRow) && docs.every(ownRow)) return at;
+  const items = workItems(members.filter(ownMember)).sort(newestHaltFirst);
+  const yours = { ...at.yours, cards: cards.filter(ownRow), docs: docs.filter(ownRow), members: at.yours.members.filter(ownMember) };
+  return { ...at, items, yours, counts: countsOf(yours, items) };
+}
 
 function undriven(
   project: string | null,

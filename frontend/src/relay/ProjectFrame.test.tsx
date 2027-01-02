@@ -221,6 +221,30 @@ describe("a session that moves to another project while another read is under wa
     expect(view().getByRole("button", { name: "Done: a-draft" })).toBeInTheDocument();
   });
 
+  it("takes its Pause, Resume and Close out of the old project's Control", async () => {
+    renderRelay("/relay/projects/alpha/control");
+    fireEvent.click(await view().findByRole("button", { name: /fix the parser/ }));
+    const its = () => view().queryByRole("button", { name: /^Close/ });
+    await waitFor(() => expect(its()).toBeInTheDocument());
+    await move();
+    await waitFor(() => expect(its()).toBeNull());
+    expect(view().queryByRole("button", { name: /fix the parser/ })).toBeNull();
+  });
+
+  it("offers none of its settled documents to be put back in the old project", async () => {
+    const at = new Date().toISOString();
+    be.takenDocs = ["s-1", "s-drv"].map((session_id, id) => ({
+      id, session_id, audit_id: id + 1, slug: `${session_id}-draft`, source_slug: "lead", source_session: "alpha",
+      why: "sent", at, expires_at: new Date(Date.now() + 60_000).toISOString(),
+    }));
+    renderRelay("/relay/projects/alpha/documents");
+    fireEvent.click(await view().findByRole("button", { name: "Taken off · 2" }));
+    expect(view().getByRole("button", { name: "Put it back: s-1-draft" })).toBeInTheDocument();
+    await move();
+    await waitFor(() => expect(view().queryByRole("button", { name: "Put it back: s-1-draft" })).toBeNull());
+    expect(view().getByRole("button", { name: "Put it back: s-drv-draft" })).toBeInTheDocument();
+  });
+
   it("takes the box that answers its halt out of the old project's Standing", async () => {
     resize(1000);
     be.cardless = true;

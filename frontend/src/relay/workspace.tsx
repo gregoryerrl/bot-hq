@@ -15,7 +15,7 @@ import { runtimeFor } from "../stores/runtime";
 import type { Critical } from "./critical";
 import { driverState, type DriverState } from "./driverWords";
 import type { Member } from "./model";
-import { keptPlaces, places, type Place } from "./places";
+import { keptPlaces, places, stillOwned, type Place } from "./places";
 import { ownerOf, useRegistry } from "./projectContract";
 import type { Undriven } from "./stations";
 import { useCritical, useDesk, useOpenItems, useRuntimes, type Desk, type ItemsRead } from "./useRelayData";
@@ -139,9 +139,13 @@ function useReadWorkspace(): Workspace {
       projects: registry.projects, sessions: [], controllers: [], halts: [], needs: {}, cards: [], docs: [],
       paused: () => false, turn: () => ({}), items: [], now,
     });
+  // Without the registry no project is known, which is not "no project".
+  const owner = (id: string) => (registry.read.data ? ownerOf(registry.projects, id, desk.projectOf[id]) : undefined);
   const standing = () => {
     if (!stands.current) return { ...bare(), rest: null };
-    return drawable ? stands.current : { ...stands.current, list: keptPlaces(stands.current.list, bare().list) };
+    if (drawable) return stands.current;
+    const { list, rest, unread } = stands.current;
+    return { list: keptPlaces(list, bare().list, owner), rest: rest && stillOwned(rest, owner), unread };
   };
   const stood = stands.current !== null;
   return {
@@ -165,8 +169,7 @@ function useReadWorkspace(): Workspace {
         now,
       });
     },
-    // Without the registry no project is known, which is not "no project".
-    owner: (id) => (registry.read.data ? ownerOf(registry.projects, id, desk.projectOf[id]) : undefined),
+    owner,
     now,
   };
 }

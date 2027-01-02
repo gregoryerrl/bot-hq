@@ -72,8 +72,7 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
   const asked = Number(params.get("doc")) || null;
   const scroll = useKeptScroll(projectPath(project, "documents", only ? { show: "foryou" } : {}));
   const [taken, setTaken] = useState("");
-  // The place can be as it last stood: whose each is now decides.
-  const mine = docsOf(place, w.docs.items ?? []).filter((d) => w.owner(d.session_id) === project);
+  const mine = docsOf(place, w.docs.items ?? []);
   const settled = docsOf(place, useSettlements());
   const titleOf = (id: string) => w.desk.sessions.find((s) => s.id === id)?.title;
   const all = useInventory(project);

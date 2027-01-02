@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Card } from "./cards";
 import { workItems, type Member, type Move } from "./model";
-import { keptPlaces, places } from "./places";
+import { keptPlaces, places, stillOwned } from "./places";
 import type { Registered } from "./projectContract";
 
 const now = Date.parse("2027-01-02T10:00:00Z");
@@ -62,12 +62,21 @@ describe("the places of projects", () => {
     const { list: kept } = read([worker("s-1", "alpha")]);
     const now = [{ ...projects[0], driverId: "d-a2", worked: false }, projects[1], { name: "delta", label: "Delta", driverId: "d-d", worked: false }];
     const { list: bare } = read([], { projects: now, sessions: [], controllers: [] });
-    const list = keptPlaces(kept, bare);
+    const list = keptPlaces(kept, bare, () => "alpha");
     expect(list.map((p) => [p.project, p.driverId, p.driver?.sessionId ?? null])).toEqual([
       ["alpha", "d-a2", null],
       ["beta", "d-b", "d-b"],
       ["delta", "d-d", null],
     ]);
     expect(idsOf(list[0].at)).toEqual(["s-1"]);
+    // One that has moved since stands there no more, and neither does what is unread.
+    for (const owner of ["beta", null, undefined]) expect(idsOf(keptPlaces(kept, bare, () => owner)[0].at)).toEqual([]);
+  });
+
+  it("drops what a moved session asked for from the kept counts, and nothing else", () => {
+    const [alpha] = read([worker("s-1", "alpha", "yours", 1), worker("s-2", "alpha", "yours")], { cards: [card("c-1", "s-1"), card("c-2", "d-a")] }).list;
+    const at = stillOwned(alpha.at, (id) => (id === "s-1" ? "beta" : "alpha"));
+    expect([idsOf(at), at.yours.cards.map((c) => c.choice_id), at.counts.yours]).toEqual([["s-2"], ["c-2"], 2]);
+    expect(stillOwned(alpha.at, () => "alpha")).toBe(alpha.at);
   });
 });

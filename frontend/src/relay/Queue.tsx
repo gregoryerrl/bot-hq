@@ -344,9 +344,7 @@ export function ProjectQueue({ project, place, above }: { project: string | null
   const wanted = params.get("card");
   const answered = params.get("tab") === "answered";
   // The place can be as it last stood; the cards that are open are known.
-  // Whose they are is asked anew too: a session can have moved to another
-  // project since, and its card is answered there.
-  const cards = w.desk.cards.filter((c) => w.owner(c.session_id) === project && place.yours.cards.some((y) => y.choice_id === c.choice_id));
+  const cards = w.desk.cards.filter((c) => place.yours.cards.some((y) => y.choice_id === c.choice_id));
   const { count } = useStagedCards(cards);
   const picked = useRef<string | null>(null);
   // A card that an address names takes the focus once, and only when it stood
