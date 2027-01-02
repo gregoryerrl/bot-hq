@@ -147,7 +147,8 @@ mod tests {
         let mut seen = Vec::new();
         let mut before = Value::Null;
         loop {
-            let reply = r.bridge.app_control("c", "hands", json!({"action":"sessions","before_id": before}), r.proof.as_ref())
+            let request = serde_json::from_value(json!({"action":"sessions","before_id": before})).unwrap();
+            let reply = r.bridge.app_control("c", "hands", request, r.proof.as_ref())
                 .await.unwrap();
             let page = &reply["result"];
             for row in page["sessions"].as_array().unwrap() {
