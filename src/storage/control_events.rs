@@ -539,17 +539,20 @@ impl Storage {
     pub(crate) async fn control_attention_origins(
         &self, events: &[ControlEvent],
     ) -> Result<std::collections::HashMap<i64, i64>> {
-        let ids: Vec<_> = events.iter().filter(|event| {
-            event.ref_id.is_some() && matches!(event.kind.as_str(), "halt_declared" | "decision_pending")
-        }).map(|event| event.id).collect();
-        if ids.is_empty() {
+        let identities: Vec<_> = events.iter().filter_map(|event| {
+            let reference = event.ref_id.as_deref()?;
+            matches!(event.kind.as_str(), "halt_declared" | "decision_pending")
+                .then_some((event.id, event.kind.as_str(), event.session_id.as_str(), reference))
+        }).collect();
+        if identities.is_empty() {
             return Ok(Default::default());
         }
         let rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT e.id, a.value FROM control_events e JOIN app_settings a
-               ON a.key = ?1 || json_array(e.kind, e.session_id, e.ref_id)
-             WHERE e.id IN (SELECT value FROM json_each(?2))",
-        ).bind(ATTENTION_ORIGIN_PREFIX).bind(serde_json::to_string(&ids)?).fetch_all(&self.pool).await?;
+            "SELECT json_extract(e.value, '$[0]'), a.value FROM json_each(?2) e JOIN app_settings a
+               ON a.key = ?1 || json_array(json_extract(e.value, '$[1]'),
+                                          json_extract(e.value, '$[2]'),
+                                          json_extract(e.value, '$[3]'))",
+        ).bind(ATTENTION_ORIGIN_PREFIX).bind(serde_json::to_string(&identities)?).fetch_all(&self.pool).await?;
         Ok(rows.into_iter().filter_map(|(event, receipt)| {
             let original = receipt.parse::<i64>().ok()?;
             (original > 0 && original < event && original.to_string() == receipt).then_some((event, original))
@@ -883,6 +886,27 @@ mod tests {
         s.purge_control_events("2999-01-01", 0).await.unwrap();
         assert_eq!(s.get_setting(&invalid).await.unwrap(), None);
         assert_eq!(s.get_setting(&valid).await.unwrap().as_deref(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn supplied_echo_identity_resolves_after_its_journal_row_is_swept() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("t", "Target", None).await.unwrap();
+        s.declare_session_halt_stamped("t", "hands", "Waiting").await.unwrap();
+        let identity = "quote\" backslash\\ café";
+        sqlx::query("UPDATE sessions SET halt_id = ? WHERE id = 't'")
+            .bind(identity).execute(s.pool()).await.unwrap();
+        let row = NewControlEvent { ref_id: Some(identity.into()), ..ev("t", "halt_declared") };
+        let original = s.insert_control_event(&row).await.unwrap();
+        s.purge_control_events("2999-01-01", 0).await.unwrap();
+        let echo_id = s.insert_control_event(&row).await.unwrap();
+        let page = s.control_events_after(original, 5).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, echo_id);
+        s.purge_control_events("2999-01-01", 0).await.unwrap();
+        assert!(s.control_event_by_id(echo_id).await.unwrap().is_none());
+        assert_eq!(s.control_attention_origins(&page).await.unwrap().get(&echo_id), Some(&original),
+            "the captured row's exact identity must resolve without rereading the journal");
     }
 
     /// The reconciliation queries: pending decisions and standing halts

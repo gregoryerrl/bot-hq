@@ -14,11 +14,13 @@ const entry = (id: number, project_id: string, file_path: string) => ({
 let calls: [string, unknown][];
 /** The registry: none of its projects has an indexed file. */
 let empty: unknown[];
+let readRegistry: (() => Promise<unknown[]>) | undefined;
 
 beforeEach(() => {
   localStorage.clear();
   calls = [];
   empty = [];
+  readRegistry = undefined;
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     calls.push([command, args]);
     if (command === "cl_index_search") {
@@ -31,7 +33,7 @@ beforeEach(() => {
       const content = `the text of ${project} ${filePath}`;
       return { project, file_path: filePath, content, size_bytes: content.length, truncated: false, binary: false };
     }
-    if (command === "list_projects") return empty;
+    if (command === "list_projects") return readRegistry ? readRegistry() : empty;
     if (command === "cl_rescan") return { added: [], touched: [], orphaned: [] };
     return [];
   });
@@ -105,6 +107,43 @@ describe("the Library's page", () => {
     await screen.findAllByText("gamma");
     fireEvent.click(screen.getByRole("button", { name: "Rescan all projects" }));
     await waitFor(() => expect(rescanned()).toEqual([{ project: "alpha" }, { project: "beta" }, { project: "gamma" }]));
+  });
+
+  it("holds all-project rescan until the registry arrives and offers retry after failure", async () => {
+    let rejectFirst!: (error: Error) => void;
+    const request = vi.fn<() => Promise<unknown[]>>()
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectFirst = reject; }))
+      .mockResolvedValue([{ name: "gamma", display_name: "gamma", registered: true }]);
+    readRegistry = request;
+    draw("/cl");
+    await screen.findAllByText("alpha");
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    const rescan = screen.getByRole("button", { name: "Rescan all projects" });
+    expect(rescan).toBeDisabled();
+    fireEvent.click(rescan);
+    expect(calls.some(([cmd]) => cmd === "cl_rescan")).toBe(false);
+
+    rejectFirst(new Error("registry read failed"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The project list could not be loaded.");
+    expect(rescan).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Retry project list" }));
+    await waitFor(() => expect(rescan).toBeEnabled());
+    fireEvent.click(rescan);
+    await waitFor(() => expect(calls.filter(([cmd]) => cmd === "cl_rescan").map(([, args]) => args))
+      .toEqual([{ project: "alpha" }, { project: "beta" }, { project: "gamma" }]));
+  });
+
+  it("keeps single-project rescan available when the registry fails", async () => {
+    const request = vi.fn(async () => { throw new Error("registry read failed"); });
+    readRegistry = request;
+    draw("/cl", "alpha");
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    const rescan = screen.getByRole("button", { name: "Rescan this project" });
+    await waitFor(() => expect(rescan).toBeEnabled());
+    expect(screen.queryByText("The project list could not be loaded.")).not.toBeInTheDocument();
+    fireEvent.click(rescan);
+    await waitFor(() => expect(calls.filter(([cmd]) => cmd === "cl_rescan").map(([, args]) => args))
+      .toEqual([{ project: "alpha" }]));
   });
 
   it("half an address is none", async () => {

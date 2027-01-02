@@ -660,7 +660,7 @@ impl WatchEngine {
     pub async fn rearm_from_cursor(&self, bridge: &SignalingBridge, storage: &Storage, watch_id: i64) -> Result<Option<ControlWatch>> {
         let Some(watch) = storage.control_watch_by_id(watch_id).await? else { return Ok(None) };
         if let Some(pending) = watch.pending_since {
-            if watch.wake || watch.woke_for.is_some() {
+            if watch.wake || watch.woke_for == Some(pending) {
                 return Ok(Some(watch));
             }
             let event = storage.control_event_by_id(pending).await?;
@@ -1800,6 +1800,42 @@ mod tests {
         let next = r.storage.control_watch_by_id(watch.id).await.unwrap().unwrap().pending_since.unwrap();
         assert!(next > echo);
         assert_eq!(pump(&r.bridge, "c", &mut r.rx).await, [(r.hands, watch.id, next)]);
+    }
+
+    #[tokio::test]
+    async fn passive_watch_receipt_only_protects_its_own_pending_event() {
+        let mut r = rig().await;
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        let watch = r.bridge.control_watch_upsert(&r.storage, &actor, "scope", None, None, true).await.unwrap();
+        let identity = r.storage.declare_session_halt_stamped("t", "eyes", "Waiting").await.unwrap().unwrap();
+        r.journal.record(&SignalingEvent::AwaitingUser {
+            session_id: "t".into(), agent: "eyes".into(), reason: "Waiting".into(), halt_id: Some(identity.clone()),
+        }).await;
+        let first = r.storage.max_control_event_id().await.unwrap();
+        assert_eq!(pump(&r.bridge, "c", &mut r.rx).await, [(r.hands, watch.id, first)]);
+        let passive = r.bridge.control_watch_upsert(&r.storage, &actor, "scope", None, None, false).await.unwrap();
+        assert_eq!((passive.pending_since, passive.woke_for), (Some(first), Some(first)),
+            "a receipt for this pending event must keep protecting its slot");
+        r.bridge.control_watch_upsert(&r.storage, &actor, "scope", None, None, true).await.unwrap();
+        r.bridge.control_watch_ack(&r.storage, &actor, "scope", first).await.unwrap();
+        let passive = r.bridge.control_watch_upsert(&r.storage, &actor, "scope", None, None, false).await.unwrap();
+        assert_eq!(passive.woke_for, Some(first));
+        r.storage.purge_control_events("2999-01-01", 25_000).await.unwrap();
+        let echo = r.storage.insert_control_event(&NewControlEvent {
+            kind: "halt_declared".into(), session_id: "t".into(), agent: Some("eyes".into()),
+            ref_id: Some(identity), ..Default::default()
+        }).await.unwrap();
+        assert!(r.storage.arm_control_watch(watch.id, echo, "halt_declared").await.unwrap());
+        r.journal.watches().rearm_all(&r.bridge, &r.storage).await;
+        assert_eq!(r.storage.control_watch_by_id(watch.id).await.unwrap().unwrap().pending_since, None,
+            "an older delivery receipt must not keep an acknowledged echo pending");
+        let new_halt = r.storage.declare_session_halt_stamped("t", "eyes", "New stop").await.unwrap().unwrap();
+        r.journal.record(&SignalingEvent::AwaitingUser {
+            session_id: "t".into(), agent: "eyes".into(), reason: "New stop".into(), halt_id: Some(new_halt),
+        }).await;
+        let next = r.storage.max_control_event_id().await.unwrap();
+        assert!(next > echo);
+        assert_eq!(r.storage.control_watch_by_id(watch.id).await.unwrap().unwrap().pending_since, Some(next));
     }
 
     #[tokio::test]

@@ -47,6 +47,9 @@ interface WorkspaceSidebarProps {
   byProjectFolders: Record<string, string[]>;
   isLoading: boolean;
   rescanning: boolean;
+  rescanRegistryBlocked: boolean;
+  rescanRegistryFailed: boolean;
+  onRetryProjects: () => void;
   rescanReport: ClRescanReportView | null;
   rescanFailures: string[];
   onRescan: () => void;
@@ -70,6 +73,9 @@ export function WorkspaceSidebar({
   byProjectFolders,
   isLoading,
   rescanning,
+  rescanRegistryBlocked,
+  rescanRegistryFailed,
+  onRetryProjects,
   rescanReport,
   rescanFailures,
   onRescan,
@@ -186,7 +192,7 @@ export function WorkspaceSidebar({
             variant="ghost"
             size="icon"
             onClick={onRescan}
-            disabled={rescanning || projectCount === 0}
+            disabled={rescanning || rescanRegistryBlocked || projectCount === 0}
             aria-label={only ? "Rescan this project" : "Rescan all projects"}
             title={only ? "Rescan this project" : "Rescan all projects"}
           >
@@ -207,6 +213,14 @@ export function WorkspaceSidebar({
       </header>
 
       <div className="flex flex-col gap-2 border-b border-outline-variant px-3 py-2">
+        {rescanRegistryFailed && (
+          <div role="alert" className="flex flex-wrap items-center gap-2 text-body-sm text-error">
+            <span>The project list could not be loaded. Rescan all projects is unavailable.</span>
+            <Button variant="secondary" size="sm" onClick={onRetryProjects}>
+              Retry project list
+            </Button>
+          </div>
+        )}
         <input
           type="text"
           value={query}

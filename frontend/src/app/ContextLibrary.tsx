@@ -142,9 +142,11 @@ function LibraryTree({ addressed, only }: { addressed: Addressed | null; only?: 
 
   // Refreshed live via the `project:changed` event (register/unregister) plus
   // `cl:changed` (file edits) — no poll needed.
-  const { data: projects = [], refetch: refetchProjects } = useTauriQuery<
+  const { data: projectRegistry, isError: projectRegistryError, refetch: refetchProjects } = useTauriQuery<
     ProjectView[]
   >("list_projects", {});
+  const projects = projectRegistry ?? [];
+  const allRescanBlocked = only === undefined && projectRegistry === undefined;
 
   // Folder descriptions feed both the tree (so a described-but-empty folder
   // still shows) and the folder-view editor (current description lookup).
@@ -511,7 +513,7 @@ function LibraryTree({ addressed, only }: { addressed: Addressed | null; only?: 
   // failures are contained so one bad project doesn't abort the rest — but
   // they're collected and surfaced, not swallowed into a clean aggregate.
   const handleRescan = async () => {
-    if (rescanning) return;
+    if (rescanning || allRescanBlocked) return;
     setRescanning(true);
     setRescanReport(null);
     setRescanFailures([]);
@@ -607,6 +609,9 @@ function LibraryTree({ addressed, only }: { addressed: Addressed | null; only?: 
         byProjectFolders={byProjectFolders}
         isLoading={isLoading}
         rescanning={rescanning}
+        rescanRegistryBlocked={allRescanBlocked}
+        rescanRegistryFailed={allRescanBlocked && projectRegistryError}
+        onRetryProjects={() => void refetchProjects()}
         rescanReport={rescanReport}
         rescanFailures={rescanFailures}
         onRescan={handleRescan}
