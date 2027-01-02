@@ -65,12 +65,12 @@ describe("what an address asks for by id", () => {
 });
 
 describe("the registry", () => {
-  const row = (name: string, over: object = {}) => ({ name, display_name: "", working_repo_path: null, description: null, cl_path: null, registered: true, ...over });
+  const row = (name: string, over: object = {}) => ({ name, display_name: "", working_repo_path: null, description: null, cl_path: null, registered: true, driver_session_id: null, driver_worked: false, ...over });
   const projects = registeredOf([
     row("alpha", { display_name: "Alpha", driver_session_id: "s-a", driver_worked: true }),
     row("beta"),
     row("gone", { registered: false, driver_session_id: "s-g" }),
-  ] as never);
+  ]);
 
   it("holds the registered projects alone, each by its stable name", () => {
     expect(projects).toEqual([

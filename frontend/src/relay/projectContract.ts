@@ -7,12 +7,6 @@ import { useMemo } from "react";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { ProjectView } from "../lib/bindings";
 
-type ProjectRow = ProjectView & {
-  registered?: boolean;
-  driver_session_id?: string | null;
-  driver_worked?: boolean;
-};
-
 /** One registered project. Its name is its identity; `label` is what it is called. */
 export interface Registered {
   name: string;
@@ -23,19 +17,19 @@ export interface Registered {
   worked: boolean;
 }
 
-export const registeredOf = (rows: readonly ProjectRow[]): Registered[] =>
+export const registeredOf = (rows: readonly ProjectView[]): Registered[] =>
   rows
     .filter((r) => r.registered)
     .map((r) => ({
       name: r.name,
       label: r.display_name || r.name,
-      driverId: r.driver_session_id ?? null,
-      worked: !!r.driver_worked,
+      driverId: r.driver_session_id,
+      worked: r.driver_worked,
     }));
 
 /** The registered projects, as last read. */
 export function useRegistry() {
-  const read = useTauriQuery<ProjectRow[]>("list_projects");
+  const read = useTauriQuery<ProjectView[]>("list_projects");
   const projects = useMemo(() => registeredOf(read.data ?? []), [read.data]);
   return { projects, read };
 }
