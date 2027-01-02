@@ -18,7 +18,7 @@ const HALTS_KEPT = 20;
  *  declared has no call in the chat: its words would go with the answer. */
 export const haltsSeen = new Map<string, OpenSessionHalt[]>();
 
-function note(standing: OpenSessionHalt[]) {
+export function noteHalts(standing: OpenSessionHalt[]) {
   for (const h of standing) {
     const seen = (haltsSeen.get(h.session_id) ?? []).filter((s) => s.declared_at !== h.declared_at);
     haltsSeen.set(h.session_id, [...seen, h].slice(-HALTS_KEPT));
@@ -113,7 +113,7 @@ export function useStations(desk: Desk) {
   const working = useWorks();
   const wakes = useDriverWakes({ ...desk, now });
   const state = desk.reads.state !== "ready" ? desk.reads : readState(reads);
-  useEffect(() => note(desk.halts), [desk.halts]);
+  useEffect(() => noteHalts(desk.halts), [desk.halts]);
   const stood = useRef<{ list: Station[]; rest: Undriven | null } | null>(null);
   if (state.state === "ready") {
     const list = stations({

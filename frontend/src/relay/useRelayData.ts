@@ -33,6 +33,7 @@ import { onlyYouWords, queueOrder, type Card } from "./cards";
 import { criticalRows, unreadDrivers, type Critical } from "./critical";
 import { onDesk, sessionMember, taskMember, workItems, type Member, type WorkItem } from "./model";
 import { pauseWords } from "./pauseWords";
+import type { Registered } from "./projectContract";
 import { silentSince } from "./silence";
 import { saysSomething, taskKey, type DriverOf } from "./stations";
 
@@ -186,6 +187,39 @@ export interface StationDocsRead {
 export function useStationDocs(): StationDocsRead {
   const read = useTauriQuery<ActionItemsPageView>("list_action_items", { before: null, done: false, limit: STATION_DOCS_MAX });
   return { items: read.data?.items, cut: !!read.data?.next, failed: read.isError };
+}
+
+/** The most one page of them holds. */
+const ITEMS_PAGE = 200;
+
+/** Every open FOR YOU document, on however many pages. */
+export interface ItemsRead {
+  /** Those read so far; `undefined` before the first page. */
+  items: ActionItemView[] | undefined;
+  /** There are more, and they are not read: `items` is no total. */
+  cut: boolean;
+  isPending: boolean;
+  isError: boolean;
+}
+
+export function useOpenItems(): ItemsRead {
+  const read = useInfiniteQuery({
+    queryKey: ["list_action_items", { every: true }],
+    initialPageParam: null as ActionItemsCursor | null,
+    queryFn: ({ pageParam }) => invoke<ActionItemsPageView>("list_action_items", { before: pageParam, done: false, limit: ITEMS_PAGE }),
+    getNextPageParam: (last) => last.next ?? undefined,
+  });
+  const { hasNextPage, isFetching, isError, fetchNextPage } = read;
+  useEffect(() => {
+    if (hasNextPage && !isFetching && !isError) void fetchNextPage();
+  }, [hasNextPage, isFetching, isError, fetchNextPage]);
+  return {
+    items: read.data?.pages.flatMap((p) => p.items),
+    cut: hasNextPage,
+    // A further page that is under way is not read yet either.
+    isPending: read.isPending || (hasNextPage && !isError),
+    isError,
+  };
 }
 
 /** Which open Driver session last instructed each open session, and each planner
@@ -358,6 +392,10 @@ export interface Desk {
   /** Those of them that say which sessions are open and what waits in each:
    *  with `direction`, all that the critical list needs of the Desk. */
   waitReads: [string, Q][];
+  /** All of them, by name. */
+  allReads: [string, Q][];
+  /** The project read for each session that is no project's Driver. */
+  projectOf: Record<string, string | null | undefined>;
 }
 
 /** The planner's tasks that stand on the Desk, with whose move each is. */
@@ -369,9 +407,10 @@ export const askingIn = (tasks: Member[]): number => tasks.filter((t) => t.move 
 
 const someoneSpoke = (batch: AgentMessage[]) => batch.some(saysSomething);
 
-/** The Desk: every open non-Driver session and every task that is running, held
- *  or waits for the user (`onDesk`), folded into work items. */
-export function useDesk(): Desk {
+/** The Desk: every open session but the projects' own Drivers, and every task
+ *  that is running, held or waits for the user (`onDesk`), folded into work
+ *  items. Without `projects`, every session that holds control is left out. */
+export function useDesk(projects?: readonly Registered[]): Desk {
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const { data: projectRows } = useTauriQuery<ProjectView[]>("list_projects");
   const { controllers, read: controllerRead } = useControllers();
@@ -392,7 +431,8 @@ export function useDesk(): Desk {
   // Cheap to derive on each render: a few dozen rows at most.
   const sessions = (sessionRead.data ?? []).filter((s) => !s.archived && !s.closed_at);
   const drivers = new Set(controllers.map((c) => c.session_id));
-  const deskSessions = sessions.filter((s) => !drivers.has(s.id));
+  const own = projects ? new Set(projects.map((p) => p.driverId)) : drivers;
+  const deskSessions = sessions.filter((s) => !own.has(s.id));
   const { projectOf, reads: projectReads } = useSessionProjects(deskSessions.map((s) => s.id));
   const paused = usePauses(deskSessions.map((s) => s.id).filter((id) => activity[id] === "paused"));
   const titleOf = (id: string) => sessions.find((s) => s.id === id)?.title;
@@ -414,11 +454,19 @@ export function useDesk(): Desk {
           reason: halt?.reason,
         },
         isLocked(activity[s.id], busy[s.id]) ? (starts[s.id] ?? {}) : null,
+        drivers.has(s.id),
       );
     }),
     ...tasks,
   ];
   const waitReads: [string, Q][] = [["the sessions", sessionRead], ["the Driver sessions", controllerRead], ...needs.reads];
+  const allReads: [string, Q][] = [
+    ...waitReads,
+    ["which Driver directs each session", directionRead],
+    ["which Driver directs each task", taskRead],
+    ...native.reads,
+    ...projectReads,
+  ];
   return {
     items: workItems(members),
     projects: (projectRows ?? []).map((p) => p.name),
@@ -431,13 +479,9 @@ export function useDesk(): Desk {
     said,
     cards,
     halts: needs.halts,
-    reads: readState([
-      ...waitReads,
-      ["which Driver directs each session", directionRead],
-      ["which Driver directs each task", taskRead],
-      ...native.reads,
-      ...projectReads,
-    ]),
+    reads: readState(allReads),
     waitReads,
+    allReads,
+    projectOf,
   };
 }
