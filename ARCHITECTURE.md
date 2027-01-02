@@ -285,6 +285,31 @@ gateway-backed agent routes through it.
 
 ---
 
+### Project Drivers
+
+Each registered project has one built-in Driver when a role can supply
+application control. The host adopts the newest eligible open controller
+session already resolved to that project. Otherwise it records a session
+with the active Driver role, or the lowest-ID active role granting application
+control if no active role has the Driver slug. It uses the role's default
+model and snapshots its grants at creation. Record creation starts no runtime.
+
+At launch the host reconciles the project registry in the background, then
+starts previously worked Drivers one at a time, leaving persisted Pauses in
+place. A fresh Driver starts when it receives its first input. Returning
+runtimes resume without a new orientation turn. Existing timers, watches and
+staged user input keep their delivery rules. The control journal bounds its
+wait for reconciliation so an error cannot prevent journal startup.
+
+Closing a Driver frees the slot and keeps its conversation. Reopening it
+restores an ordinary project session. Rename carries the association and
+refreshes the project context of a quiet runtime. Unregistering or deleting
+the project closes its Driver without a close-out turn. An omitted watch
+target for a project Driver covers the project's other sessions and sessions
+it created or last instructed. Explicit watch targets retain their scope.
+
+---
+
 ## Role prompts (user-owned data, seeded from the binary)
 
 **A role's instruction prose lives in the `roles` table and is edited in
@@ -4206,6 +4231,14 @@ from participant-change selection fingerprints, including pre-upgrade intents.
 Schema at `migrations/0001_init.sql` + subsequent migration files.
 
 **Tables:**
+- `project_drivers` (migration 0122) links sessions to projects. A partial
+  unique index permits one current Driver per project. A session's primary
+  key permits one association per session. Close ends the designation
+  atomically while keeping project membership for policy and document reads.
+  Rename cascades the project key and deletion removes the associations.
+  The project row preserves explicit unregistration across CL discovery.
+  Sessions record whether a turn was dealt, with participant output as evidence
+  for older conversations. Project document pages use a covering keyset index.
 - `messages` (id PK, session_id, participant_id → session_participants,
   origin `participant`|`user`|`system`, kind, content, envelope JSON,
   created_at, plus the legacy `author` mirror — still read by four sites) —

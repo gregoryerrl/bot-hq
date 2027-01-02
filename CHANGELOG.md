@@ -7,6 +7,12 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Registered projects get a built-in Driver.** Existing controllers can keep
+their conversations as project Drivers. Drivers that have worked return when
+the app starts, while a new Driver runs when it receives its first input.
+Drivers watch their own projects and sessions they direct by default. Project
+document history includes closed sessions and archived versions.
+
 **Short comments and API fields get a fresh review.** If every published value is shorter than 40 characters after trimming whitespace, the gate asks the reviewer to read the command. A word like `done` in an earlier message can no longer clear a comment for approval or automatic publication on its own.
 
 **The Desk clock updates on the minute and half minute.** The shared timer realigns after a delay so a new ticker entry no longer routinely appears a minute ahead of the clock.
