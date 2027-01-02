@@ -8,7 +8,7 @@ import { Desk } from "./Desk";
 import { byHand } from "./byHand";
 import { Find } from "./Find";
 import { KeyHelp } from "./KeyHelp";
-import { activeRows, keyAction, step } from "./keys";
+import { activeRows, inDialog, keyAction, step, typingIn } from "./keys";
 import { HomeContext, NewSessionContext } from "./frame";
 import { ProjectPage } from "./ProjectView";
 import { askedOf } from "./resolve";
@@ -116,8 +116,6 @@ function Frame({ classicPages }: { classicPages: RouteObject[] }) {
       // An open dialog keeps its keys, as a hosted page does.
       const action = keyAction(e, hosted || !!creating || finding);
       if (!action) return;
-      // Nor does the page move behind the open map: only its own keys act.
-      if (help && action !== "escape" && action !== "help") return;
       if (action === "escape") {
         if (help) {
           e.preventDefault();
@@ -143,6 +141,17 @@ function Frame({ classicPages }: { classicPages: RouteObject[] }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [hosted, help, creating, finding, openFind, navigate, queuePath, agentsPath]);
+  // Nothing of the page acts behind the open map, a card's own keys included:
+  // it takes every key before they do, but for those that close it. A field and
+  // an open dialog keep theirs.
+  useEffect(() => {
+    if (!help || hosted) return;
+    const keep = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" && e.key !== "?" && !typingIn(e.target) && !inDialog(e.target)) e.stopPropagation();
+    };
+    window.addEventListener("keydown", keep, true);
+    return () => window.removeEventListener("keydown", keep, true);
+  }, [help, hosted]);
   const page = useRoutes([
     { index: true, element: <Desk /> },
     { path: "projects/:project/*", element: <ProjectPage /> },

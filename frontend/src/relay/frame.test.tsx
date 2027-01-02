@@ -404,6 +404,29 @@ describe("the page-wide keys", () => {
     await waitFor(() => expect(at(router)).toBe("/relay/projects/alpha/agents"));
   });
 
+  it.each([
+    ["Approve", /Push the branch/, ["x", "a"], "a", { picked: "Approve" }],
+    ["Yes", /Which slice next/, ["2", "1"], "1", { picks: [{ choice_id: "c-s-drv", picked: "Yes" }] }],
+  ])("answers no card behind the open map, and does once it is closed: %s", async (option, row, keys, after, sent) => {
+    const answers = () => [...calls("resolve_choice"), ...calls("send_user_response")].map(([, a]) => a);
+    renderRelay("/relay/projects/alpha/queue");
+    fireEvent.click(await view().findByRole("button", { name: row }));
+    await waitFor(() => expect(document.activeElement).toHaveClass("rl-qcard"));
+    const card = document.activeElement as HTMLElement;
+    await waitFor(() => expect(within(card).getByRole("button", { name: new RegExp(option) })).toBeEnabled());
+    key("?");
+    expect(screen.getByRole("dialog", { name: "Keyboard map" })).toHaveFocus();
+    // The focus can go back to the page under it.
+    card.focus();
+    for (const k of keys) key(k);
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(answers()).toEqual([]);
+    key("Escape");
+    expect(card).toHaveFocus();
+    key(after);
+    await waitFor(() => expect(answers()).toEqual([expect.objectContaining(sent)]));
+  });
+
   it("does nothing over a dialog, in the box of the Driver or on a hosted page", async () => {
     const router = renderRelay("/relay/projects/alpha/agents");
     fireEvent.click(await view().findByRole("button", { name: "+ Session" }));

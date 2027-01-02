@@ -21,7 +21,7 @@ export function typingIn(t: EventTarget | null): boolean {
 }
 
 /** Is it pressed in an open modal dialog? The page behind must not move then. */
-const inDialog = (t: EventTarget | null) => t instanceof Element && t.closest('[aria-modal="true"]') !== null;
+export const inDialog = (t: EventTarget | null) => t instanceof Element && t.closest('[aria-modal="true"]') !== null;
 
 /**
  * What a key does in Relay. `hosted` is true on a classic page hosted inside
