@@ -35,6 +35,17 @@ which projects it lists, and the whole head of a Desk card opens its project.
 An old link to a Driver's session that names no readable place in the record now
 leads to the project too.
 
+**The way back in Relay keeps what you had open.** A document you read on Day
+still stands open, at the same lines, when you come back to it. In Everything of
+a Driver's conversation, so do an opened group of tools and a raw text in it. In
+a project's documents, All and For you each keep their place also when a
+document above it was still being read as you switched.
+
+**A chat that is at its newest line says so.** When you fold a group of tools at
+the end of a chat, it follows what comes next again. Before, "Jump to latest"
+stayed there and new lines did not come into view. This holds in both
+interfaces.
+
 **Registered projects get a built-in Driver.** Existing controllers can keep
 their conversations as project Drivers. Drivers that have worked return when
 the app starts, while a new Driver runs when it receives its first input.
