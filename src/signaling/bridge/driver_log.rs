@@ -123,9 +123,9 @@ impl DriverLog {
             }
             return false;
         };
-        // The act and its audit have finished. Never undo either to write a
-        // line, or hold the caller indefinitely behind a busy database.
-        let write = async {
+        // The act and its audit have finished. Bound the preparation and
+        // writer wait. A discarded transaction here never submitted COMMIT.
+        let prepare = async {
             let after = super::account_mask::AccountMask::read(storage).await?;
             let masked = |v: &str| after.string(v).unwrap_or_else(|| v.to_owned());
             let at = crate::storage::now_utc();
@@ -142,24 +142,55 @@ impl DriverLog {
                 CASE WHEN detail IS NULL THEN '{}' WHEN json_type(CASE WHEN json_valid(detail) THEN detail END) = 'object' THEN detail \
                 ELSE json_object('record',detail) END, '$.driver_reason', ?, '$.driver_outcome', ?) WHERE id = ?")
                 .bind(why).bind(outcome).bind(self.audit).execute(&mut *tx).await?;
-            tx.commit().await?;
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(tx)
         };
-        if !matches!(tokio::time::timeout(std::time::Duration::from_millis(500), write).await, Ok(Ok(()))) {
-            let warning = format!("driver-log write unconfirmed for audit {}. Do not repeat the act for this.", self.audit);
-            match result {
-                Ok(reply) => reply["log_warning"] = json!(warning),
-                Err(e) => *e = anyhow::anyhow!("{e}; {warning}"),
+        let warning = match tokio::time::timeout(std::time::Duration::from_millis(500), prepare).await {
+            Ok(Ok(tx)) => match tx.commit().await {
+                Ok(()) => return true,
+                // Once COMMIT is submitted, its outcome must be awaited.
+                // An error here does not prove that the line was lost.
+                Err(_) => format!("driver-log write unconfirmed for audit {}. Do not repeat the act for this.", self.audit),
+            },
+            _ => {
+                storage.note_driver_log_drop(&actor.session_id, self.audit);
+                format!("driver-log line dropped before commit for audit {}. Do not repeat the act for this.", self.audit)
             }
-            return false;
+        };
+        match result {
+            Ok(reply) => reply["log_warning"] = json!(warning),
+            Err(e) => *e = anyhow::anyhow!("{e}; {warning}"),
         }
-        true
+        false
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn driver_log_counts_a_line_discarded_before_commit() {
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Storage::open_waiting(&temp.path().join("classic.db"), Duration::from_secs(2))
+            .await.unwrap();
+        storage.create_session("driver", "Driver", None).await.unwrap();
+        let actor = ControlActor { session_id: "driver".into(), participant_id: 1, slug: "agent".into() };
+        let mask = super::super::account_mask::AccountMask::read(&storage).await.unwrap();
+        let log = DriverLog::new(mask, 1, "reviewed").unwrap();
+        log.attempted();
+        let mut result = Ok(json!({"result":{"status":"ok"}}));
+
+        let writer = storage.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let written = log.record(&storage, &actor, "worker", "send", "test line", &mut result).await;
+        writer.rollback().await.unwrap();
+
+        assert!(!written);
+        assert!(result.unwrap()["log_warning"].is_string());
+        assert!(storage.session_document_by_slug("driver", "driver-log").await.unwrap().is_none());
+        assert_eq!(storage.database_writes().writes_lost, 1, "one line timed out before COMMIT");
+    }
 
     #[tokio::test]
     async fn driver_log_classifies_a_nested_commit_before_the_outer_success() {

@@ -73,6 +73,13 @@ impl Storage {
         }
     }
 
+    /// The driver-log transaction was discarded before COMMIT was sent.
+    pub(crate) fn note_driver_log_drop(&self, session_id: &str, audit_id: i64) {
+        self.write_counters.lost.fetch_add(1, Relaxed);
+        tracing::warn!(table = "session_documents", kind = "driver_log", session_id, audit_id,
+            "driver-log write lost before commit");
+    }
+
     /// Retry only after SQLite says the statement could not take the lock.
     /// Await every submitted statement to completion. Timing out a write
     /// future could lose its receipt while SQLite still commits the row.
