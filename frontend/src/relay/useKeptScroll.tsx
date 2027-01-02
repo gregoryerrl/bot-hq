@@ -37,8 +37,12 @@ export function useKeptScroll(name: string, asked: number | null = null) {
   const ref = useRef<HTMLDivElement>(null);
   const owed = useRef<number | null>(null);
   useLayoutEffect(() => {
-    if (asked !== null) kept.delete(name);
-    owed.current = asked === null ? (kept.get(name) ?? 0) : null;
+    owed.current = kept.get(name) ?? 0;
+  }, [name]);
+  useLayoutEffect(() => {
+    if (asked === null) return;
+    kept.delete(name);
+    owed.current = null;
   }, [name, asked]);
   useLayoutEffect(() => {
     const el = ref.current;

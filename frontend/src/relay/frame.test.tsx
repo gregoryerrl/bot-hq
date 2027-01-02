@@ -27,7 +27,7 @@ describe("one destination for a project's Driver", () => {
     ["/relay?radio=s-drv&pane=cards", "/relay/projects/alpha/queue"],
     ["/relay?radio=s-drv&pane=docs", "/relay/projects/alpha/documents"],
     ["/relay?open=c-s-1", "/relay/projects/alpha/queue?card=c-s-1"],
-    ["/relay?doc=9", "/relay/projects/alpha/documents?doc=9"],
+    ["/relay?doc=9", "/relay/projects/alpha/documents"],
     ["/relay/sessions/s-drv?doc=plan", "/relay/projects/alpha/documents?session=s-drv&slug=plan"],
     ["/relay/sessions/s-drv?at=", "/relay/projects/alpha"],
     ["/relay/sessions/s-drv?at=x", "/relay/projects/alpha"],
@@ -600,6 +600,58 @@ describe("the way back to a list", () => {
     await act(() => router.navigate("/relay/projects/alpha/queue"));
     await act(() => router.navigate("/relay/projects/alpha/documents"));
     expect(await view().findByRole("button", { name: /^second/ })).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it.each([
+    ["a worker's document, by its link,", "s-1", "Back to alpha"],
+    ["a worker's document, by the window's history,", "s-1", null],
+    ["the Driver's document, by its link,", "s-drv", "Back to the documents"],
+    ["the Driver's document, by the window's history,", "s-drv", null],
+  ])("is from %s as the list stood, also where an address had asked for a document", async (_, id, back) => {
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return { top: this.tagName === "LI" ? 500 - (this.closest(".rl-rscroll")?.scrollTop ?? 0) : 0, left: 0, width: 0, bottom: 0, height: 0 } as DOMRect;
+    });
+    try {
+      be.docs = [doc("first", "its own page"), doc("second", "its own page")];
+      be.workerDocs = be.docs.map((d) => ({ ...d, session_id: "s-1" }));
+      be.forYou = [forYouDoc(9, id, "first"), forYouDoc(8, id, "second")];
+      const others = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation(async (cmd, args) => (cmd === "get_session" ? session(id, "its title", "working") : others(cmd, args)));
+      const router = renderRelay("/relay/day");
+      await act(() => router.navigate("/relay?doc=9"));
+      const pane = () => document.querySelector<HTMLElement>(".rl-tuned .rl-rscroll")!;
+      const goAndReturn = async () => {
+        fireEvent.click(view().getByRole("link", { name: "its session's page" }));
+        await screen.findByText("its own page");
+        if (back) fireEvent.click(screen.getByRole("link", { name: back }));
+        else await act(() => router.navigate(-1));
+        await view().findByRole("button", { name: /^first/ });
+        await act(() => new Promise((r) => setTimeout(r, 20)));
+      };
+      // The text it asked for was read down to here.
+      await view().findByText("the whole of first");
+      expect(pane().scrollTop).toBe(500);
+      pane().scrollTop = 1234;
+      fireEvent.scroll(pane());
+      await goAndReturn();
+      expect(view().getByText("the whole of first")).toBeInTheDocument();
+      expect(pane().scrollTop).toBe(1234);
+      // And here another one was opened after it.
+      fireEvent.click(view().getByRole("button", { name: /^second/ }));
+      await view().findByText("the whole of second");
+      pane().scrollTop = 2345;
+      fireEvent.scroll(pane());
+      await goAndReturn();
+      expect(view().getByText("the whole of second")).toBeInTheDocument();
+      expect(view().getByRole("button", { name: /^first/ })).toHaveAttribute("aria-expanded", "false");
+      expect(pane().scrollTop).toBe(2345);
+      // Asked for anew, it is opened anew.
+      await act(() => router.navigate("/relay?doc=9"));
+      expect(await view().findByText("the whole of first")).toBeInTheDocument();
+      expect(pane().scrollTop).toBe(500);
+    } finally {
+      box.mockRestore();
+    }
   });
 
   it("still has the older documents that were read, however long one of them was read", async () => {

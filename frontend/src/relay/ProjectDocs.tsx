@@ -1,6 +1,6 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { DocumentPane } from "../components/DocumentPane";
 import { TakenOff, useSettlements } from "../components/TakenOff";
@@ -79,6 +79,13 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
   const over = projectPath(project, "documents");
   const asked = Number(params.get("doc")) || null;
   const scroll = useKeptScroll(list, asked);
+  // An address asks once: what it named is open then, and leaves the address,
+  // so that every way back finds the list as it stood.
+  const arrival = useRef("list");
+  if (asked) arrival.current = key;
+  useEffect(() => {
+    if (asked) setParams(keptTo(only), { replace: true });
+  });
   const [taken, setTaken] = useState("");
   const mine = docsOf(place, w.docs.items ?? []);
   const settled = docsOf(place, useSettlements());
@@ -109,7 +116,7 @@ export function ProjectDocs({ project, place, above }: { project: string | null;
           {mine.length === 0 && (
             <p className="rl-empty">{isWhole(w) ? "No open FOR YOU documents." : w.reading ? "Reading the documents…" : "Not fully read."}</p>
           )}
-          <DocRows key={asked ? key : "list"} list={keptTo(only)} keep={`${over} read in place`} items={mine} done={false} undo opened={asked} above={[above, taken, w.docs.isError].join(" ")} />
+          <DocRows key={arrival.current} list={keptTo(only)} keep={`${over} read in place`} items={mine} done={false} undo opened={asked} above={[above, taken, w.docs.isError].join(" ")} />
           {project === null ? (
             <p className="rl-note">A document that is not for you stands on its session&apos;s page: no list holds those of sessions without a project.</p>
           ) : (
