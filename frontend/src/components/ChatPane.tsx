@@ -71,9 +71,10 @@ export interface ReadingPlace {
   raw?: Set<string>;
 }
 /** What a row is known by once it is open: a group by every call of it, since
- *  the first of them, which names it, can lose that place to an older one. */
+ *  the first of them, which names it, can lose that place to an older one, and
+ *  each by both its rows, since a page can begin between the two. */
 const idsOf = (row: ChatRowWithBursts): number[] =>
-  row.kind === "burst" ? row.calls.flatMap((c) => c.use?.id ?? c.result?.id ?? []) : [row.key];
+  row.kind === "burst" ? row.calls.flatMap((c) => [c.use?.id ?? [], c.result?.id ?? []].flat()) : [row.key];
 /** Whether this stored row stands in it. A result whose call is on an older page
  *  is a call by itself until that page is read, and then stands with its call. */
 const holds = (row: ChatRowWithBursts, id: number): boolean =>

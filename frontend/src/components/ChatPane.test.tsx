@@ -1552,6 +1552,27 @@ describe("ChatPane", () => {
       }
     });
 
+    it("finds a group opened whole when its page begins between a call and its result, and folds it with its call", async () => {
+      const t = browser([...lines(1, 99), use(100), result(101, "t-100"), ...work(102, 400)]);
+      const first = () => document.querySelector('[data-index="0"] button[aria-expanded]')!;
+      try {
+        await t.draw();
+        await t.scroll(0);
+        await t.older();
+        fireEvent.click(screen.getByRole("button", { name: /^Bash.*step 100/ }));
+        t.leave();
+        act(() => useChatStore.setState(useChatStore.getInitialState()));
+        t.place.at = null;
+        await t.draw();
+        await t.scroll(0);
+        expect(first()).toHaveAttribute("aria-expanded", "true");
+        fireEvent.click(first());
+        await t.older();
+        expect(screen.getByRole("button", { name: /^Bash.*step 100/ })).toHaveAttribute("aria-expanded", "false");
+      } finally {
+        t.restore();
+      }
+    });
   });
 
   it("asks once for the older page of the row that was read: when it fails it says so, and the next click asks again", async () => {
