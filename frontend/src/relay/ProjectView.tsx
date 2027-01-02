@@ -229,7 +229,10 @@ function ProjectView({ project, section }: { project: string | null; section: Se
                 ))}
               </div>
             )}
-            {!here ? (
+            {shown === "agents" && w.stood ? (
+              // It reads its closed sessions and tasks itself: nothing open need stand here.
+              <Agents project={project} />
+            ) : !here ? (
               <p className="rl-empty">
                 {!w.stood ? "Reading what stands here…" : isWhole(w) ? "Everything that is open belongs to a project." : "Not fully read."}
               </p>
@@ -257,8 +260,6 @@ function ProjectView({ project, section }: { project: string | null; section: Se
               </div>
             ) : shown === "queue" ? (
               <ProjectQueue project={project} place={here} above={above} />
-            ) : shown === "agents" ? (
-              <Agents project={project} />
             ) : shown === "documents" ? (
               <ProjectDocs project={project} place={here} above={above} />
             ) : shown === "control" && project === null ? (

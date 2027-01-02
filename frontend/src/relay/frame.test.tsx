@@ -212,6 +212,30 @@ it("places a session by the registry again once its folder is registered", async
   expect(await view().findByRole("button", { name: /Which colour/ })).toBeInTheDocument();
 });
 
+it("keeps the sessions of no project listed when the last open one closes", async () => {
+  be.projects = [project("alpha", "s-drv")];
+  const others = mockInvoke.getMockImplementation()!;
+  let closed = false;
+  mockInvoke.mockImplementation(async (cmd, args) => {
+    const got = await others(cmd, args);
+    if (cmd === "list_sessions" && closed) return (got as { id: string }[]).filter((s) => s.id !== "s-b");
+    if (cmd === "list_closed_sessions") return closed ? [{ ...session("s-b", "beta chore", "done"), closed_at: "2026-12-21T12:00:00Z" }] : [];
+    return got;
+  });
+  renderRelay("/relay/unassigned/agents");
+  expect(await view().findByRole("link", { name: /beta chore/ })).toBeInTheDocument();
+  fireEvent.click(view().getByRole("button", { name: /^Closed sessions/ }));
+  closed = true;
+  act(() => fire("session:closed", { session_id: "s-b" }));
+  expect(await view().findByRole("link", { name: /beta chore.*closed/ })).toBeInTheDocument();
+  expect(view().getByRole("heading", { name: "Planner tasks" })).toBeInTheDocument();
+  // Nothing open is left, which is for Standing and the Queue to say.
+  for (const part of [/^Standing/, /^Queue/]) {
+    fireEvent.click(view().getByRole("link", { name: part }));
+    expect(await view().findByText("Everything that is open belongs to a project.")).toBeInTheDocument();
+  }
+});
+
 describe("a session that moves to another project while another read is under way", () => {
   /** `s-1` becomes beta's; the project of a session that has just come stays unread. */
   const move = async () => {
