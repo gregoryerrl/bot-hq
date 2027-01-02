@@ -30,10 +30,13 @@
 .relay .rl-pworking { border-left: 3px solid var(--driver); }
 .relay .rl-pcards.rl-pquiet { gap: 8px 12px; }
 .relay .rl-pcards.rl-pquiet .rl-pcard { display: grid; grid-template-columns: minmax(0, 1fr); align-content: center; min-height: 52px; padding: 7px 14px; }
-.relay .rl-pcard h3 { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; margin: 0; font-size: 15px; }
-.relay .rl-pcard h3 a { min-width: 0; color: var(--ink); font-weight: 680; text-decoration: none; }
-.relay .rl-pcard h3 a:hover { text-decoration: underline; }
-.relay .rl-pcard h3 .rl-stands { font-weight: 400; }
+.relay .rl-pquiet .rl-phead { margin: -5px -10px; padding: 5px 10px; }
+.relay .rl-pcard h3 { margin: 0; font-size: 15px; }
+/* One link over the name and the state, and a little of the card around them. */
+.relay .rl-phead { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; margin: -8px -10px -4px; padding: 8px 10px 4px; color: var(--ink); text-decoration: none; cursor: pointer; }
+.relay .rl-phead b { min-width: 0; font-weight: 680; }
+.relay .rl-phead:hover b { text-decoration: underline; }
+.relay .rl-phead .rl-stands { font-weight: 400; }
 .relay .rl-pcard p { margin: 8px 0 0; font-size: 13px; }
 .relay .rl-pcrit,
 .relay .rl-pcrit a { color: var(--bad); }

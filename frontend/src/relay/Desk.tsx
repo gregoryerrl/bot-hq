@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState, type FocusEvent } from "react";
+import { useEffect, useId, useRef, useState, type FocusEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { RegisterProjectModal } from "../app/ContextLibraryRegisterModal";
 import { cn } from "../lib/cn";
@@ -183,14 +183,25 @@ function Unplaced({ w }: { w: Workspace }) {
 
 function ProjectCard({ card, sessions }: { card: DeskCard; sessions: boolean }) {
   const { id, project, label, state, critical, links, atWork, saidAt } = card;
+  const stands = useId();
   return (
     <li>
       <article className={cn("rl-pcard", `rl-p${card.need}`)} aria-label={label}>
         <h3>
-          <Link to={projectPath(project)} title={label} data-rl-item={id} onClick={() => (opened = id)}>
-            {label}
+          {/* The whole head is the way in, called by the project's name. */}
+          <Link
+            className="rl-phead"
+            to={projectPath(project)}
+            aria-label={label}
+            aria-describedby={stands}
+            data-rl-item={id}
+            onClick={() => (opened = id)}
+          >
+            <b title={label}>{label}</b>
+            <span id={stands} className={cn("rl-stands", state && `rl-stands-${state.tone}`)}>
+              {state ? state.words : "In no registered project"}
+            </span>
           </Link>
-          <span className={cn("rl-stands", state && `rl-stands-${state.tone}`)}>{state ? state.words : "In no registered project"}</span>
         </h3>
         {critical.map((r) => {
           const what = <span className="rl-clamp2">{r.what.charAt(0).toUpperCase() + r.what.slice(1)}</span>;

@@ -54,6 +54,21 @@ describe("the Desk", () => {
     }
   });
 
+  it("opens a project from the whole head of its card, and a list from its count", async () => {
+    be.projects = [project("alpha", "s-drv"), project("beta", "s-b")];
+    const router = await desk();
+    const head = card("beta").getByRole("link", { name: "beta" });
+    expect(head).toHaveAccessibleDescription("At rest");
+    expect(head).toHaveClass("rl-phead");
+    fireEvent.click(card("beta").getByText("At rest"));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/projects/beta"));
+    await act(() => router.navigate("/relay"));
+    const count = await within(await screen.findByRole("article", { name: "alpha" })).findByRole("link", { name: /^2 cards/ });
+    expect(count.closest(".rl-phead")).toBeNull();
+    fireEvent.click(count);
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/projects/alpha/queue"));
+  });
+
   it("says Ready of a Driver that never worked, beside what waits in its project", async () => {
     be.projects = [project("alpha", "s-drv", { driver_worked: false }), project("beta", "s-b")];
     await desk();
