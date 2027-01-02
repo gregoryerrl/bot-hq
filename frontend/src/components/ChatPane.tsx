@@ -230,13 +230,17 @@ export function ChatPane({
   const rows = useMemo(() => chatRows(messages), [messages]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  // The row read last, as the chat was left. It is taken for as high as it was:
+  // a place deep in a tall row would else be looked for far below it, and the
+  // row never drawn. And it stays taken for that, wherever the place goes: the
+  // virtualizer keeps no measure of a row that is as high as it was taken for,
+  // so another estimate later would draw the next rows over it.
+  const [left] = useState(() => place?.at);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
-    // Rough single-message height; measureElement corrects per row. The one
-    // read last is taken for as high as it was: a place deep in a tall row
-    // would else be looked for far below it, and the row never drawn.
-    estimateSize: (i) => (place?.at?.row === rows[i].key && place.at.size) || 64,
+    // Rough single-message height; measureElement corrects per row.
+    estimateSize: (i) => (left?.row === rows[i].key && left.size) || 64,
     overscan: 8,
     getItemKey: (i) => rows[i].key,
   });

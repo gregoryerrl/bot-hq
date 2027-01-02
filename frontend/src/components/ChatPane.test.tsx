@@ -968,6 +968,45 @@ describe("ChatPane", () => {
     }
   });
 
+  it.each([["tall", 900], ["low", 36]])("draws the rows one under the other after the place has left a %s row it was opened at", async (_, size) => {
+    const high = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return !this.hasAttribute("data-index") ? 600 : this.textContent!.includes("the one read") ? size : 60;
+    });
+    const full = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(50_000);
+    const told = tellsScrolls();
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      cmd === "get_session_messages"
+        ? Promise.resolve(Array.from({ length: 30 }, (_, i) => msg(i + 1, i === 9 ? "the one read" : `line ${i + 1}`)))
+        : defaultInvoke(cmd),
+    );
+    try {
+      const place: ReadingPlace = { at: { row: 10, offset: size - 10, size } };
+      renderPane({ place });
+      const row = (text: string) => screen.getByText(text).closest<HTMLElement>("[data-index]")!;
+      const start = (text: string) => Number(/translateY\((.*)px\)/.exec(row(text).style.transform)![1]);
+      await screen.findByText("the one read");
+      expect(start("line 11") - start("the one read")).toBe(size);
+      // To another row, by a scroll.
+      const pane = row("line 11").closest<HTMLElement>(".overflow-y-auto")!;
+      await act(async () => void (pane.scrollTop = start("line 13")));
+      expect(place.at).toMatchObject({ row: 13 });
+      expect(start("line 11") - start("the one read")).toBe(size);
+      // To none, at the newest line; and a row that arrives there.
+      full.mockReturnValue(pane.scrollTop + 1);
+      await act(async () => void (pane.scrollTop += 1));
+      expect(place.at).toBeNull();
+      act(() => useChatStore.getState().applyBatch([msg(900, "the answer")]));
+      expect(start("line 11") - start("the one read")).toBe(size);
+      // Another height of its own is taken as of any row.
+      resized(row("the one read"), 200);
+      expect(start("line 11") - start("the one read")).toBe(200);
+    } finally {
+      told.mockRestore();
+      full.mockRestore();
+      high.mockRestore();
+    }
+  });
+
   it("asks no further back than the row that was read, and shows the group that older calls made of it", async () => {
     // Every page is full, for as long as anybody asks. Four calls stand over the
     // first page's edge: one group, named by the first of them that is read.
