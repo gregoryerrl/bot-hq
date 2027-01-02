@@ -398,7 +398,7 @@ mod tests {
         loop {
             signal(-leader, libc::SIGSTOP);
             std::thread::sleep(std::time::Duration::from_millis(20));
-            let status = std::process::Command::new("ps")
+            let status = crate::process::command("ps")
                 .args(["-o", "stat=", "-p", &leader.to_string()])
                 .output().unwrap();
             if String::from_utf8_lossy(&status.stdout).trim_start().starts_with('T') && reads_stopped(pgid) {
