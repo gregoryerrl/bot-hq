@@ -8,7 +8,7 @@ mod spawn_drafts {
             let s = Storage::memory().await.unwrap();
             for id in ["old", "new", "external"] { s.upsert_model(&fable_row(id)).await.unwrap(); }
             let p = seed_hands_on(&s, "old").await;
-            s.set_participant_claude_id(p.id, "old-thread").await.unwrap();
+            s.set_participant_claude_id(&p.session_id, p.id, "old-thread").await.unwrap();
             s.request_participant_change("s1", "change", s.roster_revision("s1").await.unwrap(),
                 ParticipantChangeRequest::SwitchModel { participant_id: p.id, model_id: "new".into() },
                 ParticipantChangeOrigin::User).await.unwrap();
@@ -88,7 +88,7 @@ mod spawn_drafts {
                 model.claude_config_dir = Some(account.clone());
                 s.upsert_model(&model).await.unwrap();
                 let p = seed_hands_on(&s, "old").await;
-                s.set_participant_claude_id(p.id, "old-thread")
+                s.set_participant_claude_id(&p.session_id, p.id, "old-thread")
                     .await
                     .unwrap();
                 s.set_account_at_spawn(

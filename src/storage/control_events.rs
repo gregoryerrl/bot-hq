@@ -234,19 +234,21 @@ impl Storage {
     }
 
     pub async fn insert_control_event(&self, event: &NewControlEvent) -> Result<i64> {
-        let res = sqlx::query(
-            "INSERT INTO control_events (at, session_id, kind, agent, ref_id, detail, source_session, source_slug) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(now_utc())
-        .bind(&event.session_id)
-        .bind(&event.kind)
-        .bind(&event.agent)
-        .bind(&event.ref_id)
-        .bind(&event.detail)
-        .bind(&event.source_session)
-        .bind(&event.source_slug)
-        .execute(&self.pool)
+        let at = now_utc();
+        let res = self.retry_write("control_events", &event.kind, &event.session_id, || {
+            sqlx::query(
+                "INSERT INTO control_events (at, session_id, kind, agent, ref_id, detail, source_session, source_slug) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&at)
+            .bind(&event.session_id)
+            .bind(&event.kind)
+            .bind(&event.agent)
+            .bind(&event.ref_id)
+            .bind(&event.detail)
+            .bind(&event.source_session)
+            .bind(&event.source_slug)
+        })
         .await
         .context("journaling a control event")?;
         Ok(res.last_insert_rowid())

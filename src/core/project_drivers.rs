@@ -492,7 +492,7 @@ mod tests {
             let drafts = if name == "resume-only" { vec![draft.clone(), draft] } else { vec![draft] };
             let roster = storage.seed_session_roster(name, &drafts).await.unwrap();
             if let Some(id) = resume {
-                storage.set_participant_claude_id(roster[0], id).await.unwrap();
+                storage.set_participant_claude_id(name, roster[0], id).await.unwrap();
             }
             if name == "resume-only" {
                 sqlx::query("UPDATE session_participants SET enabled = 0 WHERE id = ?")

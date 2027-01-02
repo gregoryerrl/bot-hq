@@ -129,6 +129,12 @@ pub const MAX_SESSION_PARTICIPANTS: usize = 8;
 /// back to. See [`slugify`] for why that case exists at all.
 const FALLBACK_SLUG: &str = "role";
 
+enum ChannelWriter<'a> {
+    Ordinary,
+    Pump,
+    Fenced(&'a mut sqlx::SqliteConnection),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Participant {
     pub id: i64,
@@ -1591,15 +1597,18 @@ impl Storage {
     /// the `bail` arm and was dropped, so it restarted blank every respawn.
     pub async fn set_participant_claude_id(
         &self,
+        session_id: &str,
         participant_id: i64,
         claude_session_id: &str,
     ) -> Result<()> {
-        sqlx::query("UPDATE session_participants SET claude_session_id = ? WHERE id = ?")
-            .bind(claude_session_id)
-            .bind(participant_id)
-            .execute(&self.pool)
-            .await
-            .with_context(|| format!("recording claude session id for participant {participant_id}"))?;
+        self.retry_write("session_participants", "conversation_id", session_id, || {
+            sqlx::query("UPDATE session_participants SET claude_session_id = ? WHERE id = ? AND session_id = ?")
+                .bind(claude_session_id)
+                .bind(participant_id)
+                .bind(session_id)
+        })
+        .await
+        .with_context(|| format!("recording conversation id for participant {participant_id}"))?;
         Ok(())
     }
 
@@ -3382,7 +3391,7 @@ impl Storage {
         envelope: Option<Envelope>,
     ) -> Result<PersistedMessage> {
         let content = redact_for_storage(kind, content.into());
-        self.insert_channel_row(session_id, origin, participant_slug, kind, content, envelope)
+        self.insert_channel_row(ChannelWriter::Ordinary, session_id, origin, participant_slug, kind, content, envelope)
             .await
     }
 
@@ -3410,7 +3419,23 @@ impl Storage {
         content: impl Into<String>,
         envelope: Option<Envelope>,
     ) -> Result<PersistedMessage> {
-        self.insert_channel_row(session_id, origin, participant_slug, kind, content.into(), envelope)
+        self.insert_channel_row(ChannelWriter::Ordinary, session_id, origin, participant_slug, kind, content.into(), envelope)
+            .await
+    }
+
+    /// Write an output-pump row in stream order, including retrying a contended
+    /// writer. Other channel callers can hold the shared sessions guard and
+    /// keep the ordinary SQLite wait, so Send and Pause retain their behavior.
+    pub(crate) async fn post_pump_row(
+        &self,
+        session_id: impl Into<Arc<str>>,
+        participant_slug: Option<&str>,
+        kind: &str,
+        content: impl Into<String>,
+    ) -> Result<PersistedMessage> {
+        let origin = if participant_slug.is_some() { "participant" } else { "system" };
+        let content = redact_for_storage(kind, content.into());
+        self.insert_channel_row(ChannelWriter::Pump, session_id, origin, participant_slug, kind, content, None)
             .await
     }
 
@@ -3428,26 +3453,15 @@ impl Storage {
         let content = redact_for_storage(kind, content);
         let mut tx = self.fenced_writer().await?;
         still()?;
-        let row = Self::insert_channel_row_on(&mut *tx, session_id, "participant", Some(participant_slug), kind, content, None).await?;
+        let row = self.insert_channel_row(ChannelWriter::Fenced(&mut *tx), session_id, "participant", Some(participant_slug), kind, content, None).await?;
         tx.commit().await?;
         Ok(row)
     }
 
-    /// The INSERT behind the unfenced doors.
+    /// The INSERT behind all channel writers.
     async fn insert_channel_row(
         &self,
-        session_id: impl Into<Arc<str>>,
-        origin: &str,
-        participant_slug: Option<&str>,
-        kind: &str,
-        content: String,
-        envelope: Option<Envelope>,
-    ) -> Result<PersistedMessage> {
-        Self::insert_channel_row_on(&self.pool, session_id, origin, participant_slug, kind, content, envelope).await
-    }
-
-    async fn insert_channel_row_on<'e>(
-        db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+        writer: ChannelWriter<'_>,
         session_id: impl Into<Arc<str>>,
         origin: &str,
         participant_slug: Option<&str>,
@@ -3506,39 +3520,44 @@ impl Storage {
         // One reading of the clock: the row's `created_at` and the time the
         // receipt's wire shows are the same value.
         let posted_at = now_utc();
-        let id = sqlx::query(
-            "INSERT INTO messages \
-             (session_id, participant_id, origin, kind, content, envelope, author, created_at) \
-             VALUES (?1, \
-                     CASE WHEN ?2 = 'participant' THEN \
-                          (SELECT id FROM session_participants \
-                           WHERE session_id = ?1 AND slug = ?3) END, \
-                     ?2, ?4, ?5, ?6, ?7, ?8)",
-        )
-        // Bind order is NOT column order — `?3` appears only inside the CASE,
-        // so position no longer tells you the target. The binds below are, in
-        // order: ?1 session_id, ?2 origin, ?3 participant_slug, ?4 kind,
-        // ?5 content, ?6 envelope, ?7 author, ?8 created_at.
-        .bind(&*session_id)
-        .bind(origin)
-        .bind(participant_slug)
-        .bind(kind)
-        .bind(content.as_str())
-        .bind(envelope_json.as_deref())
-        .bind(legacy_author)
-        // `now_utc()` (RFC3339-Z), NOT SQLite's `datetime('now')`, which this
-        // method used until `insert_user_message` began delegating here. That is the
-        // project baseline every other write already keeps — see `storage::time`
-        // — and the difference is not cosmetic. `datetime('now')` emits a
-        // zone-less `2026-08-06 11:22:33`, which sorts BEFORE the same instant
-        // in RFC3339 (space < 'T'), so `has_message_from_other_participant_since`
-        // — a string compare against an RFC3339-Z bound — would have gone
-        // permanently false and silently disarmed the findings re-raise
-        // turn-evidence guard. The frontend would also have read every new row
-        // as local time: the staleness hallucination `now_utc` exists to stop.
-        .bind(&posted_at)
-        .execute(db)
-        .await
+        let query = || {
+            sqlx::query(
+                "INSERT INTO messages \
+                 (session_id, participant_id, origin, kind, content, envelope, author, created_at) \
+                 VALUES (?1, \
+                         CASE WHEN ?2 = 'participant' THEN \
+                              (SELECT id FROM session_participants \
+                               WHERE session_id = ?1 AND slug = ?3) END, \
+                         ?2, ?4, ?5, ?6, ?7, ?8)",
+            )
+            // Bind order is NOT column order — `?3` appears only inside the CASE,
+            // so position no longer tells you the target. The binds below are, in
+            // order: ?1 session_id, ?2 origin, ?3 participant_slug, ?4 kind,
+            // ?5 content, ?6 envelope, ?7 author, ?8 created_at.
+            .bind(&*session_id)
+            .bind(origin)
+            .bind(participant_slug)
+            .bind(kind)
+            .bind(content.as_str())
+            .bind(envelope_json.as_deref())
+            .bind(legacy_author)
+            // `now_utc()` (RFC3339-Z), NOT SQLite's `datetime('now')`, which this
+            // method used until `insert_user_message` began delegating here. That is the
+            // project baseline every other write already keeps — see `storage::time`
+            // — and the difference is not cosmetic. `datetime('now')` emits a
+            // zone-less `2026-08-06 11:22:33`, which sorts BEFORE the same instant
+            // in RFC3339 (space < 'T'), so `has_message_from_other_participant_since`
+            // — a string compare against an RFC3339-Z bound — would have gone
+            // permanently false and silently disarmed the findings re-raise
+            // turn-evidence guard. The frontend would also have read every new row
+            // as local time: the staleness hallucination `now_utc` exists to stop.
+            .bind(&posted_at)
+        };
+        let id = match writer {
+            ChannelWriter::Ordinary => query().execute(&self.pool).await.map_err(anyhow::Error::from),
+            ChannelWriter::Pump => self.retry_write("messages", kind, &session_id, query).await,
+            ChannelWriter::Fenced(connection) => query().execute(connection).await.map_err(anyhow::Error::from),
+        }
         .with_context(|| format!("posting to channel for {session_id}"))?
         .last_insert_rowid();
         // The one and only place a `PersistedMessage` is minted, and it sits

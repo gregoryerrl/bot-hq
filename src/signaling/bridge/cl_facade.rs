@@ -4,7 +4,7 @@
 
 use super::util::{normalize_cl_path_input, split_into_atoms, walk_cl_dir, WalkedFile};
 use super::*;
-use crate::storage::{ClIndexEntry, Project};
+use crate::storage::{sqlite_lock_contention as is_busy, ClIndexEntry, Project};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -16,16 +16,6 @@ const INDEX_RESTS: [std::time::Duration; 3] = [
     std::time::Duration::from_millis(500),
     std::time::Duration::from_secs(1),
 ];
-
-/// SQLite's "another writer holds it" (BUSY, LOCKED and their extended codes):
-/// the one failure of the index step that passes by itself.
-fn is_busy(e: &anyhow::Error) -> bool {
-    let code = e.chain().find_map(|cause| match cause.downcast_ref::<sqlx::Error>()? {
-        sqlx::Error::Database(db) => db.code()?.parse::<i32>().ok(),
-        _ => None,
-    });
-    matches!(code.map(|c| c & 0xff), Some(5 | 6))
-}
 
 /// Age threshold for the repo-less staleness fallback (issues.md #23). With no
 /// repo to hash-check against, an atom this old gets an age-worded ⚠ flag —

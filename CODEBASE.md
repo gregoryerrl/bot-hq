@@ -555,6 +555,7 @@ applied migration again, add a forward no-op). One timestamp helper
 | path | role | size |
 |---|---|---|
 | `src/storage/mod.rs` | `Storage::open`/`memory`, pool, the LF-normalised `MIGRATOR` (the crate's one `sqlx::migrate!`) + `repair_crlf_migration_checksums`, generic CL search | M |
+| `src/storage/write_retry.rs` | Bounded retries for journal appends, output-pump channel rows and pump metadata, shared SQLite lock-error classification and machine-state counters | S |
 | `src/storage/memory_image.rs`, `src/storage/memory_image_tests.rs` | the tests' in-memory databases: `Storage::memory` / `memory_bare` migrate one database per process, keep its bytes (`Image`) and copy them into each caller's own `:memory:` database (serialize, a read-only deserialize, SQLite's backup); its test compares a copy with a database migrated by itself, and `TIMES` names the only columns that may differ | S |
 | `src/storage/row_types.rs` | shared `FromRow` structs/enums (Message, Session, Finding, …) | M |
 | `src/storage/time.rs` | `now_utc()` | S |

@@ -48,26 +48,26 @@ impl Storage {
         report: &ContextReport,
     ) -> Result<i64> {
         let now = now_utc();
-        let row_id: i64 = sqlx::query_scalar(
-            "INSERT INTO context_readings \
-                (session_id, participant_slug, model, used_tokens, reported_window, \
-                 verdict, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?) \
-             RETURNING id",
-        )
-        .bind(session_id)
-        .bind(participant_slug)
-        .bind(report.model.as_deref())
-        .bind(report.used_tokens.map(|t| t as i64))
-        .bind(report.reported_window.map(|w| w as i64))
-        .bind(report.verdict.as_str())
-        .bind(&now)
-        .fetch_one(&self.pool)
+        let result = self.retry_write("context_readings", "context_reading", session_id, || {
+            sqlx::query(
+                "INSERT INTO context_readings \
+                    (session_id, participant_slug, model, used_tokens, reported_window, \
+                     verdict, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(session_id)
+            .bind(participant_slug)
+            .bind(report.model.as_deref())
+            .bind(report.used_tokens.map(|t| t as i64))
+            .bind(report.reported_window.map(|w| w as i64))
+            .bind(report.verdict.as_str())
+            .bind(&now)
+        })
         .await
         .with_context(|| {
             format!("recording context reading for {participant_slug} in {session_id}")
         })?;
-        Ok(row_id)
+        Ok(result.last_insert_rowid())
     }
 
     /// One participant's readings, oldest first — "what was its context doing

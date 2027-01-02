@@ -132,7 +132,8 @@ impl SignalingBridge {
             self.machine_power.read()
         );
         json!({"version":1,"generated_at":Utc::now(),"app":app,"power":power,"accounts":accounts,"sessions":sessions,
-            "project_drivers_not_started":not_started,"native":native,"last_user":last_user})
+            "project_drivers_not_started":not_started,"native":native,"last_user":last_user,
+            "database":storage.database_writes()})
     }
 }
 

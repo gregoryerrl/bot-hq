@@ -10,7 +10,7 @@ use crate::core::activity::{ActivityTracker, BackgroundWork, SessionActivity};
 use crate::core::ipav::{IpavPhase, IpavState};
 use crate::core::provider_limits::{instant, ProviderAccount};
 use crate::signaling::{FailingOn, SignalingBridge};
-use crate::storage::{MessageKind, Storage};
+use crate::storage::{MessageKind, Storage, WriteContentionExhausted};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 // Test-only since Batch 6 removed the buffered-window timer (the sole non-test
@@ -1342,11 +1342,13 @@ fn limit_clock(at: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::
 /// The channel row for what the CLI said itself, under the participant's name.
 async fn post_cli_line(storage: &Storage, cfg: &PumpConfig, text: &str) {
     let row = format!("⚠ {} — {}", cfg.slug, text.trim());
-    if crate::core::post_system_notice(storage, cfg.bridge.as_deref(), &cfg.session_id, MessageKind::SystemNotice, row, None)
+    match storage
+        .post_pump_row(cfg.session_id.clone(), None, MessageKind::SystemNotice.as_str(), row)
         .await
-        .is_none()
     {
-        warn!(agent = %cfg.slug, "persisting a CLI notice failed");
+        Ok(row) => cfg.notify_persisted(row.message_id()),
+        Err(e) if e.is::<WriteContentionExhausted>() => (),
+        Err(e) => warn!(?e, agent = %cfg.slug, "persisting a CLI notice failed"),
     }
 }
 
@@ -2050,7 +2052,9 @@ pub async fn pump_agent(
                 // so a pending wind-down can finish; it cannot settle a review.
                 if let AgentEvent::TurnComplete { context, .. } = &event {
                     if let Err(e) = storage.record_context_reading(&cfg.session_id, &cfg.slug, context).await {
-                        warn!(?e, "persisting interrupted context reading");
+                        if !e.is::<WriteContentionExhausted>() {
+                            warn!(?e, "persisting interrupted context reading");
+                        }
                     }
                 }
                 if let (Some(seq), Some(participant_id)) = (&cfg.sequencer_tx, cfg.participant_id) {
@@ -2319,9 +2323,8 @@ pub async fn pump_agent(
                     // rc3 D21: what a participant says while ORIENTING is a
                     // `boot` row — persisted and shown to the user, filtered out
                     // of every peer's backlog by `channel_page`.
-                    .post_to_channel(
+                    .post_pump_row(
                         cfg.session_id.clone(),
-                        "participant",
                         Some(&cfg.slug),
                         if cfg.is_booting() {
                             MessageKind::Boot.as_str()
@@ -2329,7 +2332,6 @@ pub async fn pump_agent(
                             MessageKind::Text.as_str()
                         },
                         &text,
-                        None,
                     )
                     .await
                 {
@@ -2340,6 +2342,7 @@ pub async fn pump_agent(
                         }
                         cfg.notify_persisted(m.message_id());
                     }
+                    Err(e) if e.is::<WriteContentionExhausted>() => (),
                     Err(e) => warn!(?e, "persisting text"),
                 }
                 if limit_line.is_none() {
@@ -2499,13 +2502,11 @@ pub async fn pump_agent(
                     // `payload` MOVES: it is not read again, and a tool_use
                     // input can be large. Borrowing here would copy the whole
                     // body into the receipt on every tool call.
-                    .post_to_channel(
+                    .post_pump_row(
                         cfg.session_id.clone(),
-                        "participant",
                         Some(&cfg.slug),
                         MessageKind::ToolUse.as_str(),
                         payload,
-                        None,
                         )
                     .await
                 {
@@ -2514,6 +2515,7 @@ pub async fn pump_agent(
                         if let Some(liveness) = &cfg.liveness { liveness.visible(); }
                         cfg.notify_persisted(m.message_id());
                     }
+                    Err(e) if e.is::<WriteContentionExhausted>() => (),
                     Err(e) => warn!(?e, "persisting tool_use"),
                 }
             }
@@ -2561,13 +2563,11 @@ pub async fn pump_agent(
                 match storage
                     // `payload` MOVES — same reason, and this is the biggest
                     // body of the three: a tool result can carry a whole file.
-                    .post_to_channel(
+                    .post_pump_row(
                         cfg.session_id.clone(),
-                        "participant",
                         Some(&cfg.slug),
                         MessageKind::ToolResult.as_str(),
                         payload,
-                        None,
                         )
                     .await
                 {
@@ -2576,6 +2576,7 @@ pub async fn pump_agent(
                         if let Some(liveness) = &cfg.liveness { liveness.visible(); }
                         cfg.notify_persisted(m.message_id());
                     }
+                    Err(e) if e.is::<WriteContentionExhausted>() => (),
                     Err(e) => warn!(?e, "persisting tool_result"),
                 }
             }
@@ -2693,7 +2694,9 @@ pub async fn pump_agent(
                     .record_context_reading(&cfg.session_id, &cfg.slug, &context)
                     .await
                 {
-                    warn!(?e, agent = %cfg.slug, "persisting context reading");
+                    if !e.is::<WriteContentionExhausted>() {
+                        warn!(?e, agent = %cfg.slug, "persisting context reading");
+                    }
                 }
                 // The registry said one window, the CLI reports another: say so
                 // ONCE, in the channel, with the fix. This is how
@@ -3297,17 +3300,16 @@ pub async fn pump_agent(
                 // session. Same trade every host injection in this file makes.
                 if matches!(ending, crate::core::sequencer::TurnEnding::Passed) {
                     match storage
-                        .post_to_channel(
+                        .post_pump_row(
                             cfg.session_id.clone(),
-                            "participant",
                             Some(&cfg.slug),
                             MessageKind::Text.as_str(),
                             PASS_NOTICE,
-                            None,
                             )
                         .await
                     {
                         Ok(m) => cfg.notify_persisted(m.message_id()),
+                        Err(e) if e.is::<WriteContentionExhausted>() => (),
                         Err(e) => warn!(?e, agent = %cfg.slug, "persisting the pass row"),
                     }
                 }
@@ -3491,8 +3493,10 @@ pub async fn pump_agent(
                 // third participant's conversation was dropped and it restarted
                 // blank on every respawn.
                 if let (Some(claude_id), Some(pid)) = (session_id, cfg.participant_id) {
-                    if let Err(e) = storage.set_participant_claude_id(pid, &claude_id).await {
-                        warn!(?e, agent = %cfg.slug, "persisting claude session id");
+                    if let Err(e) = storage.set_participant_claude_id(&cfg.session_id, pid, &claude_id).await {
+                        if !e.is::<WriteContentionExhausted>() {
+                            warn!(?e, agent = %cfg.slug, "persisting conversation id");
+                        }
                     }
                 }
             }

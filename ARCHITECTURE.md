@@ -4258,6 +4258,15 @@ session and instruct it.
 
 ## Storage (sqlite)
 
+Output-pump channel and standalone control-journal appends, context readings and conversation
+ID writes retry SQLite BUSY or LOCKED (including extended codes) in place.
+They back off from 100 ms to 1 s and stop starting attempts after 60 s. An
+already-submitted statement finishes before its caller learns the outcome.
+The journal drains broadcasts into a bounded intake queue and writes serially.
+Brief and whole `machine_state` show `database.writes_retried` and
+`database.writes_lost` since storage opened. A lost write logs its kind and
+session once at the retry boundary.
+
 Saved-model favorites are UI preferences (migration 0115). Picker lists order
 favorites first, then display name; Settings → Models keeps name order so a
 heart click does not move its row. A separate preference setter preserves hearts

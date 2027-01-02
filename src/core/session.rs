@@ -5953,7 +5953,7 @@ mod tests {
         s.upsert_model(&astra_row("m-astra", &home_str)).await.unwrap();
         let p = seed_hands_on(&s, "m-astra").await;
         // The row was claude-code when this participant first spawned.
-        s.set_participant_claude_id(p.id, "claude-uuid-1").await.unwrap();
+        s.set_participant_claude_id(&p.session_id, p.id, "fixture-thread-1").await.unwrap();
         s.set_runtime_at_spawn(p.id, crate::agents::runtime::Runtime::ClaudeCode, "").await.unwrap();
         let p = reread(&s).await;
         let cfg = resolve_participant_config(&s, &p).await;
@@ -6022,7 +6022,7 @@ mod tests {
         let cfg = resolve_participant_config(&s, &p).await;
         let (probe, _) = fixed_probe(logged_in("b@example.com", "org-b"));
         resolve_participant_account(&s, &p, &cfg, &probe).await.unwrap();
-        s.set_participant_claude_id(p.id, "claude-uuid-1").await.unwrap();
+        s.set_participant_claude_id(&p.session_id, p.id, "fixture-thread-1").await.unwrap();
         let p = reread(&s).await;
         assert_eq!(p.account_dir_at_spawn.as_deref(), Some(claude_dir_str.as_str()));
         // The row turns Codex.
@@ -6065,7 +6065,7 @@ mod tests {
         // First life: spawned on Codex (recorded by the Codex branch).
         s.set_account_at_spawn(p.id, &codex_home_str, Some("me@example.com"), Some("acct-1")).await.unwrap();
         s.set_runtime_at_spawn(p.id, crate::agents::runtime::Runtime::Codex, "0.163.0").await.unwrap();
-        s.set_participant_claude_id(p.id, "01a15c48-thread").await.unwrap();
+        s.set_participant_claude_id(&p.session_id, p.id, "01a15c48-thread").await.unwrap();
         // The row turns claude-code, on a custom dir.
         let mut row = fable_row("m-row");
         row.claude_config_dir = Some("/tmp/bot-hq-acct-b".into());

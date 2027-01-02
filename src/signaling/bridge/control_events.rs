@@ -199,7 +199,14 @@ impl ControlEventJournal {
                 if !self.controller_present(&storage).await {
                     return;
                 }
-                let Ok(Some((origin, kind, slug))) = storage.message_journal_facts(*message_id).await else { return };
+                let (origin, kind, slug) = match storage.message_journal_facts(*message_id).await {
+                    Ok(Some(facts)) => facts,
+                    Ok(None) => return,
+                    Err(error) => {
+                        tracing::warn!(?error, %session_id, message_id, "could not read channel row for the journal");
+                        return;
+                    }
+                };
                 if matches!(kind.as_str(), "tool_use" | "tool_result") {
                     return;
                 }
@@ -661,8 +668,9 @@ impl ControlEventJournal {
     async fn insert(&self, storage: &Storage, row: NewControlEvent) {
         let id = match storage.insert_control_event(&row).await {
             Ok(id) => id,
+            Err(e) if e.is::<crate::storage::WriteContentionExhausted>() => return,
             Err(e) => {
-                tracing::warn!(?e, kind = %row.kind, "control-event journal insert failed");
+                tracing::warn!(?e, kind = %row.kind, session_id = %row.session_id, "control-event journal insert failed");
                 return;
             }
         };
@@ -768,7 +776,19 @@ impl SignalingBridge {
         self: &Arc<Self>, driver_links: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> tokio::sync::oneshot::Receiver<()> {
         let journal = ControlEventJournal::new(self);
-        let mut events = self.subscribe();
+        let mut broadcast = self.subscribe();
+        // Keep draining while the single writer is stalled, including during
+        // startup. A bounded buffer preserves the existing gap path under
+        // overload and owns no strong reference to the bridge.
+        let (intake, mut events) = tokio::sync::mpsc::channel(4096);
+        tokio::spawn(async move {
+            loop {
+                let event = broadcast.recv().await;
+                if matches!(event, Err(broadcast::error::RecvError::Closed)) || intake.send(event).await.is_err() {
+                    break;
+                }
+            }
+        });
         // The strict requests come into this same task: every journal insert stays one at a time.
         let (requests_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let _ = self.journal_requests.set(requests_tx);
@@ -784,9 +804,9 @@ impl SignalingBridge {
             loop {
                 tokio::select! {
                     event = events.recv() => match event {
-                        Ok(event) => journal.record(&event).await,
-                        Err(broadcast::error::RecvError::Lagged(n)) => journal.gap(n).await,
-                        Err(broadcast::error::RecvError::Closed) => break,
+                        Some(Ok(event)) => journal.record(&event).await,
+                        Some(Err(broadcast::error::RecvError::Lagged(n))) => journal.gap(n).await,
+                        Some(Err(broadcast::error::RecvError::Closed)) | None => break,
                     },
                     Some(request) = requests.recv() => journal.answer(request).await,
                 }
@@ -832,6 +852,59 @@ impl SignalingBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn journal_write_contention_drains_the_broadcast_in_order() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open_waiting(&dir.path().join("classic.db"), Duration::from_millis(15))
+            .await
+            .unwrap()
+            .with_write_retry_window(Duration::from_secs(2));
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        let first = storage.pool().acquire().await.unwrap();
+        let second = storage.pool().acquire().await.unwrap();
+        drop((first, second));
+
+        let writer = storage.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let ready = bridge.spawn_control_event_journal();
+        const EVENTS: usize = 1100;
+        for index in 0..EVENTS {
+            bridge.notify_quiet_turn("test", &format!("agent-{index}"));
+            // Give the receiver a chance to take each event. Startup is
+            // still waiting to append the restart marker.
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        writer.rollback().await.unwrap();
+        ready.await.unwrap();
+
+        async fn kinds(storage: &Storage) -> Vec<(String, Option<String>)> {
+            sqlx::query_as("SELECT kind, agent FROM control_events ORDER BY id")
+                .fetch_all(storage.pool())
+                .await
+                .unwrap()
+        }
+        let rows = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let rows = kinds(&storage).await;
+                if rows.last().is_some_and(|(_, agent)| agent.as_deref() == Some("agent-1099")) {
+                    break rows;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the journal must process the last event");
+        assert_eq!(rows[0], ("journal_restart".to_string(), None));
+        assert_eq!(rows.len(), EVENTS + 1);
+        for (index, (kind, agent)) in rows.into_iter().skip(1).enumerate() {
+            assert_eq!(kind, "health");
+            assert_eq!(agent, Some(format!("agent-{index}")));
+        }
+        assert_eq!(storage.database_writes().writes_retried, 1);
+        assert_eq!(storage.database_writes().writes_lost, 0);
+    }
 
     async fn fixture() -> (Arc<SignalingBridge>, Storage, Arc<ControlEventJournal>) {
         let bridge = SignalingBridge::new();

@@ -84,6 +84,8 @@ mod sessions;
 mod time;
 mod tray;
 mod user_words;
+mod write_retry;
+pub(crate) use write_retry::{sqlite_lock_contention, WriteContentionExhausted};
 
 pub(crate) use account_marks::bills_its_folder;
 pub use account_marks::AccountMark;
@@ -348,6 +350,8 @@ pub struct Storage {
     /// test asks with [`Self::with_handoff_dir`].
     handoff_dir: Option<std::sync::Arc<std::path::PathBuf>>,
     gate_result_sync: std::sync::Arc<tokio::sync::Mutex<()>>,
+    write_counters: std::sync::Arc<write_retry::WriteCounters>,
+    write_retry_window: std::time::Duration,
 }
 
 impl Storage {
@@ -408,6 +412,8 @@ impl Storage {
         let storage = Self {
             pool,
             gate_result_sync: Default::default(),
+            write_counters: Default::default(),
+            write_retry_window: write_retry::WRITE_RETRY_WINDOW,
             handoff_dir: db_path
                 .parent()
                 .map(|local| std::sync::Arc::new(crate::agents::handoff::dir_under(local))),
@@ -523,7 +529,13 @@ impl Storage {
             .test_before_acquire(false)
             .connect_with(opts)
             .await?;
-        Ok(Self { pool, handoff_dir: None, gate_result_sync: Default::default() })
+        Ok(Self {
+            pool,
+            handoff_dir: None,
+            gate_result_sync: Default::default(),
+            write_counters: Default::default(),
+            write_retry_window: write_retry::WRITE_RETRY_WINDOW,
+        })
     }
 
     /// Mirror handoff docs to rendered files under `dir` — what [`Self::open`]

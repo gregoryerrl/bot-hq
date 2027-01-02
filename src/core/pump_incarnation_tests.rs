@@ -206,7 +206,7 @@ mod incarnation_fence {
             // This is the ACTUAL handle-to-pump join, not a separate test flag.
             handle.retire().await;
             storage
-                .set_participant_claude_id(pid, "replacement-resume-id")
+                .set_participant_claude_id("s1", pid, "replacement-resume-id")
                 .await
                 .unwrap();
             activity.mark_busy_for_epoch("hands", 99);

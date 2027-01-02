@@ -48,6 +48,7 @@ impl SignalingBridge {
             "version": 1, "brief": true, "at": crate::core::provider_limits::instant(Utc::now()),
             "app": host::app_line(self), "power": power, "last_user": last_user, "cannot_be_woken": unwakeable, "accounts": accounts, "sessions": sessions, "native": native,
             "project_drivers_not_started": not_started.len(),
+            "database": storage.database_writes(),
         });
         if not_listed > 0 {
             reply["cut"] = json!({"sessions": not_listed});
@@ -133,6 +134,9 @@ mod tests {
         let (brief, whole) = read().await;
         assert_eq!(brief["project_drivers_not_started"], 25);
         assert_eq!(whole["project_drivers_not_started"], 25);
+        let counters = json!({"writes_retried": 0, "writes_lost": 0});
+        assert_eq!(brief["database"], counters);
+        assert_eq!(whole["database"], counters);
         let brief_sessions = brief_ids(&brief);
         let whole_sessions = whole_ids(&whole);
         for ids in [&brief_sessions, &whole_sessions] {
@@ -179,7 +183,7 @@ mod tests {
         db.insert_tray_entry("cold-03", "choose", "hands", crate::storage::QuestionKind::Choice,
             "Proceed?", Some(&["yes".into(), "no".into()]), None, None).await.unwrap();
         let saved = db.participants_for_session("cold-04").await.unwrap()[0].id;
-        db.set_participant_claude_id(saved, "saved-thread").await.unwrap();
+        db.set_participant_claude_id("cold-04", saved, "saved-thread").await.unwrap();
         db.post_to_channel("cold-05", "participant", Some("hands"), "text", "legacy turn output", None).await.unwrap();
         let live = crate::core::ActivityTracker::new(
             "cold-06", Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::clone(&r.bridge), vec!["hands".into()],
