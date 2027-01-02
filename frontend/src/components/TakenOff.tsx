@@ -10,6 +10,7 @@ import { formatShort } from "../lib/time";
 import { byHand } from "../relay/byHand";
 import { relayDocPath } from "../relay/shellSetting";
 import { useAim } from "../relay/useAim";
+import { useKept } from "../relay/useKeptScroll";
 
 const SETTLED = "list_settled_documents";
 
@@ -29,17 +30,19 @@ export function useSettlements() {
   return rows;
 }
 
-export function TakenOff({ rows, above, openDoc, list, titleOf, onLayout }: {
+export function TakenOff({ rows, above, openDoc, list, keep, titleOf, onLayout }: {
   rows: SettledDocument[];
   above: string;
   openDoc?: (slug: string) => void;
   /** What a project's Documents are kept to, for the way back from one of these. */
   list?: Record<string, string>;
+  /** The name under which it stays open there. */
+  keep?: string;
   /** On Day and in a project's Documents this list sits above guarded Done buttons. */
   titleOf?: (id: string) => string | undefined;
   onLayout?: (layout: string) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useKept(keep, false);
   const client = useQueryClient();
   // Observe the parent's shared read without issuing another. A failed
   // refresh still has its previous rows, even when this project has none.
@@ -59,7 +62,7 @@ export function TakenOff({ rows, above, openDoc, list, titleOf, onLayout }: {
       {aim.hint}
       {put.isError && <p role="alert">Could not put it back. {errorMessage(put.error)}</p>}
       {rows.length > 0 && (
-        <button type="button" className={titleOf ? "rl-soft" : "underline"} aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+        <button type="button" className={titleOf ? "rl-soft" : "underline"} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           Taken off · {rows.length}
         </button>
       )}

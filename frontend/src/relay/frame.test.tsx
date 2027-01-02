@@ -468,8 +468,63 @@ describe("the way back to a list", () => {
     fireEvent.click(await view().findByRole("button", { name: new RegExp(from) }));
     fireEvent.click(await view().findByRole("link", { name: taken ? /^draft ·/ : "its session's page" }));
     await screen.findByText("the text of it");
+    // It is rewritten meanwhile: on the way back stands what was read, and Done waits.
+    be.forYou = be.forYou.map((d) => ({ ...d, body: "another text", updated_at: "2026-12-21T13:00:00Z" }));
+    await act(async () => fire("session:doc_changed", { session_id: id, slug: "draft" }));
     fireEvent.click(await screen.findByRole("link", { name: id === "s-1" ? "Back to alpha" : "Back to the documents" }));
     expect(where(router)).toBe("/relay/projects/alpha/documents?show=foryou");
+    // What was open there is open, in both of its lists.
+    for (const list of ["For you", /^All/]) {
+      fireEvent.click(view().getByRole("button", { name: list }));
+      expect(await view().findByRole("button", { name: new RegExp(taken ? "^Taken off" : "^draft") })).toHaveAttribute("aria-expanded", "true");
+    }
+    if (taken) return;
+    expect(view().getByText("the whole of draft")).toBeInTheDocument();
+    await waitFor(() => expect(view().getByRole("button", { name: "Done: draft" })).toBeDisabled());
+    expect(calls("read_action_item")).toHaveLength(1);
+    // Closed and opened by hand it is read anew.
+    fireEvent.click(view().getByRole("button", { name: /^draft/ }));
+    fireEvent.click(view().getByRole("button", { name: /^draft/ }));
+    expect(await view().findByText("another text")).toBeInTheDocument();
+    await waitFor(() => expect(view().getByRole("button", { name: "Done: draft" })).toBeEnabled());
+  });
+
+  it("is where the user was in a text read in place, not at its row", async () => {
+    // A row stands 500 px down the pane: one that opens is brought to its top.
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return { top: this.tagName === "LI" ? 500 : 0, left: 0, width: 0, bottom: 0, height: 0 } as DOMRect;
+    });
+    try {
+      be.docs = [doc("draft", "the text of it")];
+      be.forYou = [forYouDoc(9, "s-drv", "draft")];
+      renderRelay("/relay/projects/alpha/documents");
+      const pane = () => document.querySelector<HTMLElement>(".rl-tuned .rl-rscroll")!;
+      fireEvent.click(await view().findByRole("button", { name: /^draft/ }));
+      await view().findByText("the whole of draft");
+      expect(pane().scrollTop).toBeGreaterThan(0);
+      pane().scrollTop = 1234;
+      fireEvent.scroll(pane());
+      fireEvent.click(view().getByRole("link", { name: "its session's page" }));
+      fireEvent.click(await view().findByRole("link", { name: "Back to the documents" }));
+      expect(await view().findByText("the whole of draft")).toBeInTheDocument();
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      expect(pane().scrollTop).toBe(1234);
+    } finally {
+      box.mockRestore();
+    }
+  });
+
+  it("opens the document an address asks for rather than the one that was open", async () => {
+    be.forYou = [forYouDoc(9, "s-1", "first"), forYouDoc(8, "s-1", "second")];
+    const router = renderRelay("/relay/projects/alpha/documents");
+    fireEvent.click(await view().findByRole("button", { name: /^first/ }));
+    await act(() => router.navigate("/relay/projects/alpha/queue"));
+    await act(() => router.navigate("/relay/projects/alpha/documents?doc=8"));
+    expect(await view().findByRole("button", { name: /^second/ })).toHaveAttribute("aria-expanded", "true");
+    expect(view().getByRole("button", { name: /^first/ })).toHaveAttribute("aria-expanded", "false");
+    await act(() => router.navigate("/relay/projects/alpha/queue"));
+    await act(() => router.navigate("/relay/projects/alpha/documents"));
+    expect(await view().findByRole("button", { name: /^second/ })).toHaveAttribute("aria-expanded", "true");
   });
 
   it("still has the older documents that were read, however long one of them was read", async () => {

@@ -11,6 +11,7 @@ import { once } from "./once";
 import { NEWEST_CHARS, RelayMarkdown } from "./RelayMarkdown";
 import { relayDocPath } from "./shellSetting";
 import { useAim } from "./useAim";
+import { useKept } from "./useKeptScroll";
 import { When } from "./When";
 
 /**
@@ -20,6 +21,7 @@ import { When } from "./When";
  * gone, where no list of the done ones stands below. `opened`: the document
  * the user picked to come here. `above`: what stands above the rows and moves
  * them when it changes. `list`: what a project's list they stand in is kept to.
+ * `keep`: the name under which the open one is found again, text and all.
  */
 export function DocRows({
   items,
@@ -28,6 +30,7 @@ export function DocRows({
   opened = null,
   above = "",
   list,
+  keep,
 }: {
   items: ActionItemView[];
   done: boolean;
@@ -35,9 +38,15 @@ export function DocRows({
   opened?: number | null;
   above?: string;
   list?: Record<string, string>;
+  keep?: string;
 }) {
   const client = useQueryClient();
-  const [openId, setOpenId] = useState(opened);
+  const [openId, setOpenId] = useKept<number | null>(keep, null, opened);
+  const toggle = (id: number) => {
+    // Closed by hand, a text is read anew when it is opened again.
+    if (keep && openId !== null) client.removeQueries({ queryKey: ["read_action_item", { id: openId }] });
+    setOpenId(id === openId ? null : id);
+  };
   const mark = useMutation({
     mutationFn: (m: { doc: ActionItemView; done: boolean; read?: string }) =>
       invoke("set_action_item_done", { id: m.doc.id, done: m.done, ...(m.done && { read: m.read }) }),
@@ -89,7 +98,7 @@ export function DocRows({
                 className="rl-arow rl-opens"
                 data-rl-item
                 aria-expanded={d.id === openId}
-                onClick={once(() => setOpenId(d.id === openId ? null : d.id))}
+                onClick={once(() => toggle(d.id))}
               >
                 <span className="rl-docname">
                   <span className="rl-atitle" title={d.slug}>{d.slug}</span>
@@ -112,7 +121,7 @@ export function DocRows({
             </li>
             {d.id === openId && (
               <li>
-                <DocText item={d} done={done} list={list} onShown={setShown} onRead={setText} />
+                <DocText item={d} done={done} list={list} keep={!!keep} onShown={setShown} onRead={setText} />
               </li>
             )}
           </Fragment>
@@ -129,12 +138,16 @@ function DocText({
   item,
   done,
   list,
+  keep,
   onShown,
   onRead,
 }: {
   item: ActionItemView;
   done: boolean;
   list?: Record<string, string>;
+  /** Its text stays while another page is open. On the way back it is there at
+   *  once, and the place the page was left at is found over it. */
+  keep: boolean;
   onShown: (what: string) => void;
   /** Which revision the text that stands here is; `null` while there is none. */
   onRead: (text: { id: number; at: string } | null) => void;
@@ -142,7 +155,7 @@ function DocText({
   const read = useTauriQuery<ActionItemBodyView | null>(
     "read_action_item",
     { id: item.id },
-    { staleTime: Infinity, gcTime: 0, refetchOnWindowFocus: false },
+    { staleTime: Infinity, gcTime: keep ? Infinity : 0, refetchOnWindowFocus: false },
   );
   const doc = read.data;
   const text = useRef<HTMLElement>(null);

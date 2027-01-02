@@ -11,9 +11,13 @@ export function forgetLists() {
 }
 
 /** A state of a list that is as it was left when the user comes back to it.
- *  `name`: whose list it is and what of it; without one it is the page's own. */
-export function useKept<T>(name: string | undefined, first: T): [T, (next: T) => void] {
-  const [value, setValue] = useState(() => (name !== undefined && stood.has(name) ? (stood.get(name) as T) : first));
+ *  `name`: whose list it is and what of it; without one it is the page's own.
+ *  `asked`: what an address asks for, which wins over what was kept. */
+export function useKept<T>(name: string | undefined, first: T, asked: T | null = null): [T, (next: T) => void] {
+  const [value, setValue] = useState(() => {
+    if (name !== undefined && asked !== null) stood.set(name, asked);
+    return asked ?? (name !== undefined && stood.has(name) ? (stood.get(name) as T) : first);
+  });
   return [
     value,
     (next) => {
