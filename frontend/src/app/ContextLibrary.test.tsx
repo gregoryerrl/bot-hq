@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -45,12 +45,13 @@ beforeEach(() => {
 
 function draw(at: string, only?: string) {
   const router = createMemoryRouter([{ path: "/cl", element: <ContextLibrary only={only} /> }], { initialEntries: [at] });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const drawn = render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <QueryClientProvider client={client}>
       <RouterProvider router={router} />
     </QueryClientProvider>,
   );
-  return { ...drawn, router };
+  return { ...drawn, router, client };
 }
 const address = (project: string, file: string) => `/cl?${new URLSearchParams({ project, file })}`;
 const text = () => screen.findByLabelText<HTMLTextAreaElement>("File content editor");
@@ -175,6 +176,28 @@ describe("the Library's page", () => {
     await waitFor(() => expect(calls.filter(([cmd]) => cmd === "cl_rescan").map(([, args]) => args))
       .toEqual([{ project: "alpha" }, { project: "beta" }, { project: "gamma" }]));
   });
+
+  it.each([["list_projects", "project list"], ["cl_index_search", "file index"]])(
+    "goes by no older answer once a refresh of %s failed",
+    async (command, words) => {
+      empty = [{ name: "gamma", display_name: "gamma", registered: true }];
+      const { client } = draw("/cl");
+      const rescan = screen.getByRole("button", { name: "Rescan all projects" });
+      await waitFor(() => expect(rescan).toBeEnabled());
+      const fails = async () => { throw new Error("no answer"); };
+      if (command === "list_projects") readRegistry = fails;
+      else readIndex = fails;
+      await act(() => client.refetchQueries({ queryKey: [command] }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(`The ${words} could not be loaded.`);
+      expect(rescan).toBeDisabled();
+      // The tree stands as it was read.
+      expect(screen.getAllByText("alpha").length).toBeGreaterThan(0);
+      readRegistry = readIndex = undefined;
+      fireEvent.click(screen.getByRole("button", { name: `Retry ${words}` }));
+      await waitFor(() => expect(rescan).toBeEnabled());
+      expect(screen.queryByRole("alert")).toBeNull();
+    },
+  );
 
   it("keeps single-project rescan available when the registry fails", async () => {
     const request = vi.fn(async () => { throw new Error("registry read failed"); });

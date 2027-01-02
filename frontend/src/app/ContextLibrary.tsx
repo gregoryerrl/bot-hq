@@ -153,7 +153,9 @@ function LibraryTree({ addressed, only }: { addressed: Addressed | null; only?: 
     { project: null, query: null },
     { enabled: only === undefined },
   );
-  const allRescanBlocked = only === undefined && (projectRegistry === undefined || wholeIndex === undefined);
+  // A read that failed blocks it also while an older answer of it stands.
+  const allRescanBlocked =
+    only === undefined && (!projectRegistry || !wholeIndex || projectRegistryError || wholeIndexError);
 
   // Folder descriptions feed both the tree (so a described-but-empty folder
   // still shows) and the folder-view editor (current description lookup).
