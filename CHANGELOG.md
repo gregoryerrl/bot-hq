@@ -39,7 +39,12 @@ leads to the project too.
 still stands open, at the same lines, when you come back to it. In Everything of
 a Driver's conversation, so do an opened group of tools and a raw text in it. In
 a project's documents, All and For you each keep their place also when a
-document above it was still being read as you switched.
+document above it was still being read as you switched. Where you were inside a
+document that you then closed in the other list, you stand at its row.
+
+**Messages in Everything no longer overlap.** After the way back from Lines, a
+scroll or a fold could draw the next rows over the message you had been reading,
+or leave a gap under it.
 
 **A chat that is at its newest line says so.** When you fold a group of tools at
 the end of a chat, it follows what comes next again. Before, "Jump to latest"
