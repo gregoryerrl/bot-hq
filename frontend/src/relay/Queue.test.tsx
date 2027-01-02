@@ -9,7 +9,8 @@ import type { StagedPick, StagedResponseView } from "../lib/bindings";
 import type { Card } from "./cards";
 import { useActivityStore } from "../stores/activity";
 import { useTrayStaging } from "../stores/trayStaging";
-import { LEDGER_STEP, Queue } from "./Queue";
+import { LEDGER_STEP, ProjectQueue } from "./Queue";
+import { useWorkspace, WorkspaceProvider } from "./workspace";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
@@ -89,9 +90,18 @@ beforeEach(() => {
       case "list_session_halts":
         return [];
       case "list_sessions":
-        return [{ id: "s-1", title: "fix the parser #7", closed_at: null, archived: false }];
+        return [
+          { id: "s-1", title: "fix the parser #7", closed_at: null, archived: false },
+          { id: "other", title: "another one", closed_at: null, archived: false },
+        ];
+      case "list_projects":
+        return [{ name: "alpha", display_name: "alpha", registered: true, driver_session_id: null, driver_worked: false }];
+      case "get_session_project_info":
+        return { project: "alpha", provenance: "explicit" };
+      case "list_action_items":
+        return { items: [], next: null, open_count: 0, done_count: 0 };
       case "list_session_tray":
-        return settled;
+        return a["sessionId"] === "s-1" ? settled : [];
       case "list_session_participants":
         return [{ id: 1, slug: "hands", role_display_name: "HANDS", model_display_name: "Model A", turn_position: 0, participation_mode: "active", enabled: true, color: null, label: null }];
       case "resolve_choice":
@@ -114,10 +124,17 @@ beforeEach(() => {
   });
 });
 
-function renderQueue(entry = "/relay/queue") {
+/** The one project's Queue, over the workspace that every page reads. */
+function Page() {
+  const w = useWorkspace();
+  return w.stood ? <ProjectQueue project="alpha" place={w.list[0]!.at} above="" /> : null;
+}
+
+/** Opened with the first card in place, as a link to that card does. */
+function renderQueue(entry = `/relay/queue${pending[0] ? `?card=${pending[0].choice_id}` : ""}`) {
   const router = createMemoryRouter(
     [
-      { path: "/relay/queue", element: <Queue /> },
+      { path: "/relay/queue", element: <WorkspaceProvider><Page /></WorkspaceProvider> },
       { path: "/relay/sessions/:id", element: <p>a session page</p> },
     ],
     { initialEntries: [entry] },
@@ -249,10 +266,10 @@ describe("the keys", () => {
     let at = top;
     const box = (y: number, height: number) => ({ top: y, bottom: y + height, left: 0, right: 300, width: 300, height, x: 0, y }) as DOMRect;
     const rects = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
-      return this.classList.contains("rl-scroll") ? box(0, 400) : this.tagName === "BUTTON" ? box(at, 40) : box(0, 0);
+      return this.classList.contains("rl-rscroll") ? box(0, 400) : this.tagName === "BUTTON" ? box(at, 40) : box(0, 0);
     });
     const style = document.createElement("style");
-    style.textContent = ".rl-scroll { overflow-y: auto; }";
+    style.textContent = ".rl-rscroll { overflow-y: auto; }";
     document.head.append(style);
     const scrollTo = vi.fn(() => {
       at = 300;
@@ -300,6 +317,7 @@ describe("the keys", () => {
     try {
       renderQueue();
       const cardEl = await screen.findByRole("region", { name: /Question from/ });
+      await waitFor(() => expect(within(cardEl).getByRole("button", { name: /next/ })).toBeEnabled());
       cardEl.focus();
       fireEvent.keyDown(cardEl, { key: "2" });
       fireEvent.keyDown(cardEl, { key: "2" });
@@ -436,13 +454,13 @@ describe("a question", () => {
     });
     renderQueue();
     await screen.findByRole("button", { name: "Open · 4 (3 staged)" });
-    const list = within(screen.getByRole("navigation", { name: "Open cards" }));
-    expect(list.getAllByText(/Staged · delivered when the turn ends/)).toHaveLength(3);
-    expect(list.getAllByRole("button")[3]).not.toHaveTextContent("Staged");
+    const rows = () => screen.getAllByRole("button", { name: /Which one\?/ });
+    const staged = () => rows().map((row) => /Staged · delivered when the turn ends/.test(row.textContent!));
+    expect(staged()).toEqual([true, true, true, false]);
     fail = true;
     await act(() => queryClient.invalidateQueries({ queryKey: ["get_staged_response", { sessionId: "other" }] }));
     expect(await screen.findByRole("button", { name: "Open · 4" })).toBeInTheDocument();
-    expect(list.getAllByText(/Staged · delivered when the turn ends/)).toHaveLength(3);
+    expect(staged()).toEqual([true, true, true, false]);
     expect(calls("send_user_response")).toHaveLength(0);
     expect(calls("stage_user_response")).toHaveLength(0);
   });
@@ -625,6 +643,7 @@ describe("a question", () => {
     expect(Array.from(button.querySelectorAll("code"), (c) => c.textContent)).toEqual(["feature-x", "main"]);
     // One item of the button's row, so that its words wrap as one sentence.
     expect(Array.from(button.children, (c) => c.tagName)).toEqual(["KBD", "SPAN"]);
+    await waitFor(() => expect(button).toBeEnabled());
     fireEvent.click(button);
     await waitFor(() => expect(calls("send_user_response")[0][1]).toMatchObject({ picks: [{ choice_id: "c-1", picked: option }] }));
   });
@@ -633,6 +652,7 @@ describe("a question", () => {
     pending = [card({ options: ["main", "next"] })];
     renderQueue();
     const cardEl = await screen.findByRole("region", { name: /Question from/ });
+    await waitFor(() => expect(within(cardEl).getByRole("button", { name: /next/ })).toBeEnabled());
     cardEl.focus();
     fireEvent.keyDown(cardEl, { key: "2" });
     await waitFor(() => expect(calls("send_user_response")[0][1]).toMatchObject({ picks: [{ choice_id: "c-1", picked: "next" }] }));
@@ -665,23 +685,25 @@ describe("Discard", () => {
     discarded = false;
     pending = [card()];
     renderQueue();
-    fireEvent.click(await screen.findByRole("button", { name: "Discard" }));
+    const discard = await screen.findByRole("button", { name: "Discard" });
+    await waitFor(() => expect(discard).toBeEnabled());
+    fireEvent.click(discard);
     fireEvent.click(screen.getByRole("button", { name: "Discard it" }));
     expect(await screen.findByText("Not discarded: the card is not open any more")).toBeInTheDocument();
   });
 });
 
 describe("the selection", () => {
-  it("pins the first card when opened with none named, keeping what was typed on it", async () => {
+  it("keeps the open card, and what was typed on it, when an urgent one comes ahead of it", async () => {
     pending = [gate({ prompt: "First gate?\n`git push`" })];
     const router = renderQueue();
     const reason = await screen.findByLabelText("Rejection reason");
     fireEvent.change(reason, { target: { value: "not yet" } });
-    await waitFor(() => expect(router.state.location.search).toBe("?card=c-1"));
     // An urgent card arrives ahead of it.
     pending = [gate({ choice_id: "c-u", urgent_reason: "prod is down", asked_at: "2026-12-21T09:00:00Z" }), ...pending];
     await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
     await screen.findByRole("button", { name: /Urgent approval/ });
+    expect(router.state.location.search).toBe("?card=c-1");
     expect(screen.getByLabelText("Rejection reason")).toHaveValue("not yet");
     expect(screen.queryByText("prod is down")).toBeNull();
   });
@@ -718,6 +740,7 @@ describe("the selection", () => {
     pending = [card({ options: ["", "second"] })];
     renderQueue();
     const question = await screen.findByRole("region", { name: /Question from/ });
+    await waitFor(() => expect(question.querySelector(".rl-opt")).toBeEnabled());
     fireEvent.click(question.querySelector(".rl-opt")!);
     const second = within(question).getByRole("button", { name: /second/ });
     expect(second).toBeDisabled();
@@ -739,19 +762,6 @@ describe("the selection", () => {
     await act(async () => settle({ kind: "resolved" }));
     expect(router.state.location.search).toBe("?card=c-2");
     expect(screen.getByRole("region", { name: /Approval from/ })).toHaveTextContent("Second gate?");
-  });
-
-  it("shows another card from its top, wherever the last one was scrolled to", async () => {
-    pending = [gate(), gate({ choice_id: "c-2", prompt: "Second gate?\n`git push`", asked_at: "2026-12-21T11:00:00Z" })];
-    renderQueue("/relay/queue?card=c-1");
-    await screen.findByRole("region", { name: /Approval from/ });
-    const scroll = () => document.querySelector(".rl-qscroll")!;
-    scroll().scrollTop = 500;
-    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
-    expect(scroll().scrollTop).toBe(500);
-    fireEvent.click(screen.getByRole("button", { name: /Second gate\?/ }));
-    await waitFor(() => expect(screen.getByRole("region", { name: /Approval from/ })).toHaveTextContent("Second gate?"));
-    expect(scroll().scrollTop).toBe(0);
   });
 
   it("stays on its card when a refetch brings a card ahead of it", async () => {
@@ -777,22 +787,16 @@ describe("the selection", () => {
     expect(calls("resolve_choice")).toHaveLength(1);
   });
 
-  it("says beside a card that is gone how many others wait and where, and picks none", async () => {
+  it("says that an open card is gone, and opens none of the others", async () => {
     const others = ["c-2", "c-3"].map((choice_id) => gate({ choice_id, asked_at: "2026-12-21T11:00:00Z" }));
     pending = [gate(), ...others];
     renderQueue("/relay/queue?card=c-1");
     await screen.findByRole("region", { name: /Approval from/ });
     pending = others;
     await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
-    const gone = (await screen.findByText("This card is not open any more.")).parentElement!;
-    expect(gone).toHaveTextContent(/2 cards wait in the list of open cards\.$/);
+    expect(await screen.findByText("This card is not open any more.")).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: /Approval from/ })).toBeNull();
-    pending = others.slice(1);
-    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
-    await waitFor(() => expect(gone).toHaveTextContent(/1 card waits in the list of open cards\.$/));
-    pending = [];
-    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
-    await waitFor(() => expect(gone).not.toHaveTextContent(/list of open cards/));
+    expect(screen.getAllByRole("button", { expanded: false })).toHaveLength(2);
   });
 });
 
@@ -804,9 +808,8 @@ describe("a card only the user may answer", () => {
     const answered = { status: "answered", picked_option: "Yes", decided_by: "the user", answered_at: "2026-12-21T10:00:00Z" };
     settled = [card({ choice_id: "a", prompt: "Mine?", ...answered, ...marked }), card({ choice_id: "b", prompt: "Any?", ...answered })];
     renderQueue();
-    const rows = within(await screen.findByRole("navigation", { name: "Open cards" })).getAllByRole("button");
-    expect(rows[0]).toHaveTextContent(/^Approval · \d/);
-    expect(rows[1]).toHaveTextContent(/^Approval · only you · /);
+    const rows = await screen.findAllByRole("button", { name: /^Approval.*Run: git push/ });
+    expect(rows.map((row) => /^Approval · only you/.test(row.textContent!))).toEqual([false, true]);
     fireEvent.click(screen.getByRole("button", { name: "Answered" }));
     expect(await screen.findByRole("article", { name: "Mine?" })).toHaveTextContent("Question, marked only you · ");
     expect(screen.getByRole("article", { name: "Any?" })).not.toHaveTextContent("only you");
@@ -814,11 +817,13 @@ describe("a card only the user may answer", () => {
 });
 
 describe("the queue's reads", () => {
-  it("shows no cards from a failed tray read", async () => {
-    trayFails = true;
+  it("calls the Queue empty by no failed tray read", async () => {
     renderQueue();
-    expect(await screen.findByText(/the queue is not shown/)).toBeInTheDocument();
-    expect(screen.queryByRole("navigation", { name: "Open cards" })).toBeNull();
+    expect(await screen.findByText("No open cards.")).toBeInTheDocument();
+    trayFails = true;
+    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
+    expect(await screen.findByText("Not fully read: there can be cards that are not shown.")).toBeInTheDocument();
+    expect(screen.queryByText("No open cards.")).toBeNull();
   });
 
   it("lists answered cards with who decided them", async () => {
@@ -978,14 +983,13 @@ describe("the queue's reads", () => {
     expect(screen.getByText(/answered: Reject — fix it/)).toBeInTheDocument();
   });
 
-  it("gives an answered row its command, its session's link and a time, and no key hint", async () => {
+  it("gives an answered row its command, its session's link and a time", async () => {
     settled = [
       gate({ choice_id: "g", status: "answered", picked_option: "Approve", exit_code: 1, decided_by: "driver of s-1 (delegated controller)", answered_at: "2026-12-21T10:00:00Z" }),
       card({ choice_id: "w", prompt: "Which key?", status: "withdrawn", picked_option: "withdrawn", answered_at: null }),
     ];
     renderQueue();
-    expect(await screen.findByText(/A and X act on a focused gate/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Answered" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
     const run = within(await screen.findByRole("article", { name: "Run: git push origin feature" }));
     expect(run.getByRole("link", { name: "fix the parser #7" })).toHaveAttribute("href", "/relay/sessions/s-1");
     expect(run.getByText("The Driver “fix the parser #7” answered: Approve")).toBeInTheDocument();
@@ -1003,6 +1007,5 @@ describe("the queue's reads", () => {
     const gone = within(screen.getByRole("article", { name: "Which key?" }));
     expect(gone.getByText(/^Question ·/)).toHaveTextContent(/· asked \S/);
     expect(gone.getByText(/^Withdrawn — nobody/)).toBeInTheDocument();
-    expect(screen.queryByText(/A and X act/)).toBeNull();
   });
 });

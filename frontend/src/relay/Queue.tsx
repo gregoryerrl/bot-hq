@@ -1,14 +1,13 @@
 import { useQueries } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
-import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, SessionTrayView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { answerReason } from "../lib/cardNotes";
 import { useStagedCards } from "./useStaged";
-import { CardWhat, OnlyYouMark, StagedMark } from "./CardRow";
+import { OnlyYouMark } from "./CardRow";
 import {
   KIND_LABEL,
   askedWithoutRead,
@@ -19,28 +18,18 @@ import {
   isCanonicalMenu,
   ledger,
   ledgerWords,
-  queueOrder,
   runFacts,
   type Card,
-  type Outcome,
 } from "./cards";
 import { InlineCode } from "./InlineCode";
 import { once } from "./once";
-import { CardAfter, QueueCard, useCardDeparture } from "./QueueCard";
 import { OpenCards } from "./OpenCards";
 import { projectPath, relaySessionPath } from "./shellSetting";
 import type { Station, Undriven } from "./stations";
 import { isWhole, useWorkspace } from "./workspace";
 import { CodeText } from "../components/CodeText";
-import { FileViewerDialog } from "../components/FileViewerDialog";
-import { readState, useNeeds } from "./useRelayData";
+import { readState } from "./useRelayData";
 import { When } from "./When";
-
-/** The open cards, in queue order, and whether the reads behind them answered. */
-export function useQueue() {
-  const needs = useNeeds();
-  return { cards: queueOrder(needs.pending), reads: readState(needs.reads) };
-}
 
 /** Settled rows of every open session (`list_session_tray`, one read each). */
 function useLedger(sessions: SessionInfo[]) {
@@ -176,142 +165,6 @@ function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: stri
       {read && <p className="rl-rr">{read}</p>}
       {ended && <p className={cn("rl-rr", failed ? "rl-no" : "rl-ok")}>{ended}</p>}
     </article>
-  );
-}
-
-/**
- * The Queue: every open card, one at a time, answered on the spot; and the
- * Answered ledger with who decided each. A card stays selected by its id —
- * a refetch never moves the selection to another card, and after an answer
- * nothing else is focused or acts until the user picks the next card.
- */
-export function Queue() {
-  const { cards, reads } = useQueue();
-  const { marked, count } = useStagedCards(cards);
-  const subtotal = reads.state === "ready" && count ? ` (${count} staged)` : "";
-  const { data: sessions } = useTauriQuery<SessionInfo[]>("list_sessions");
-  const open = (sessions ?? []).filter((s) => !s.closed_at && !s.archived);
-  // A decider's session can have closed since; its id is all that is left of
-  // one the list no longer holds.
-  const titleOf = (id: string) => sessions?.find((s) => s.id === id)?.title || id;
-  const [params, setParams] = useSearchParams();
-  const [tab, setTab] = useState<"open" | "answered">("open");
-  const [settled, setSettled] = useState<Record<string, Outcome>>({});
-  const after = useRef<HTMLDivElement>(null);
-  const page = useRef<HTMLDivElement>(null);
-  // The file a gate's command names, read before Approve (as the classic gate).
-  const [viewFile, setViewFile] = useState<{ sessionId: string; path: string } | null>(null);
-
-  const wanted = params.get("card");
-  const wantedNow = useRef(wanted);
-  wantedNow.current = wanted;
-  const selectedId = wanted ?? cards[0]?.choice_id ?? null;
-  const selected = cards.find((c) => c.choice_id === selectedId) ?? null;
-  // Picking a card from the list (a click, or Enter on it) hands it the
-  // focus, so its keys act on the card the user just chose — and only then.
-  const focusPicked = useRef(false);
-  const select = (id: string) => {
-    focusPicked.current = true;
-    setParams({ card: id }, { replace: true });
-  };
-  useEffect(() => {
-    if (!focusPicked.current || !selected) return;
-    focusPicked.current = false;
-    // This page's own: the Driver radio beside it can have a card open too.
-    page.current?.querySelector<HTMLElement>(".rl-qcard")?.focus();
-  }, [selected]);
-
-  // Opened with no card named (the top bar's link): pin the first card the
-  // user sees, so a refetch that puts a card ahead of it cannot swap it out
-  // under a typed reason or a stale confirmation.
-  const first = cards[0]?.choice_id;
-  useEffect(() => {
-    if (!wanted && first && reads.state === "ready") setParams({ card: first }, { replace: true });
-  }, [wanted, first, reads.state, setParams]);
-
-  const onAnswered = (id: string, outcome: Outcome) => {
-    setSettled((s) => ({ ...s, [id]: outcome }));
-    // The answered card stays the selection (pinned above), so the next card
-    // is never selected for the user. An answer that settles after the user
-    // picked another card leaves that newer selection alone.
-    // (A ref, not `setParams`' function form: that reads the params of the
-    // render the answer started in, which still name the answered card.)
-    if (!wantedNow.current) setParams({ card: id }, { replace: true });
-  };
-  const departure = useCardDeparture(selectedId, selected, selectedId ? settled[selectedId] : undefined);
-  const justAnswered = selectedId !== null && !selected && selectedId in settled;
-  useEffect(() => {
-    if (justAnswered) after.current?.focus();
-  }, [justAnswered]);
-
-  return (
-    <div className="rl-queue" ref={page}>
-      <div className="rl-inbar">
-        <h1>Queue</h1>
-        <button type="button" aria-pressed={tab === "open"} onClick={() => setTab("open")}>
-          Open · {reads.state === "ready" ? cards.length : "…"}{subtotal}
-        </button>
-        <button type="button" aria-pressed={tab === "answered"} onClick={() => setTab("answered")}>
-          Answered
-        </button>
-        {tab === "open" && <span>A and X act on a focused gate; 1–9 pick a focused question's option; each once its button is in view.</span>}
-      </div>
-      {tab === "answered" ? (
-        <div className="rl-scroll rl-qscroll">
-          <Ledger sessions={open} titleOf={titleOf} />
-        </div>
-      ) : reads.state !== "ready" ? (
-        <p className="rl-empty" role={reads.state === "failed" ? "alert" : undefined}>
-          {reads.state === "loading"
-            ? "Reading the queue…"
-            : `No answer from ${reads.what.join(", ")}: the queue is not shown. The classic interface (Settings, Interface) reads the same records.`}
-        </p>
-      ) : (
-        <div className="rl-inbox">
-          {/* An empty list keeps its place: the page beside it says there is no card. */}
-          <nav className="rl-inlist" aria-label="Open cards">
-            {cards.map((c) => (
-              <button
-                key={c.choice_id}
-                type="button"
-                data-rl-item
-                aria-pressed={c.choice_id === selectedId}
-                onClick={() => select(c.choice_id)}
-              >
-                <small>
-                  <CardWhat card={c} /> · <When at={c.asked_at} age />
-                </small>
-                {marked.has(c) && <StagedMark />}
-                <strong title={cardLine(c)}>{cardLine(c)}</strong>
-                <small>{titleOf(c.session_id)}</small>
-              </button>
-            ))}
-          </nav>
-          {/* Keyed: another card is shown from its top, not where the last one was scrolled to. */}
-          <div key={selectedId} className="rl-scroll rl-qscroll">
-            {selected ? (
-              <QueueCard
-                key={selected.choice_id}
-                card={selected}
-                beside={subtotal}
-                sessionTitle={titleOf(selected.session_id)}
-                onAnswered={onAnswered}
-                onViewFile={(path) => setViewFile({ sessionId: selected.session_id, path })}
-              />
-            ) : selectedId ? (
-              <CardAfter ref={after} outcome={settled[selectedId]} waiting={cards.length} departure={departure} />
-            ) : (
-              <div className="rl-after">
-                <strong>No card to answer.</strong>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-      <div className="rl-skin rl-over">
-        <FileViewerDialog target={viewFile} onClose={() => setViewFile(null)} />
-      </div>
-    </div>
   );
 }
 

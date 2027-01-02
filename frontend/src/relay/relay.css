@@ -151,44 +151,11 @@
 
 /* ---- what every page draws ---- */
 .relay .rl-clamp2,
-.relay .rl-rcard .rl-clamp2,
-.relay .rl-inlist strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.relay .rl-rcard .rl-clamp2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .relay .rl-clamp4 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; overflow-wrap: anywhere; }
 .relay .rl-empty { color: var(--dim); padding: 24px 4px; }
 
 /* ---- the queue ---- */
-.relay .rl-queue { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.relay .rl-inbar { display: flex; align-items: center; gap: 10px; padding: 17px 22px; background: var(--bg2); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
-.relay .rl-inbar h1 { font-size: 22px; letter-spacing: -0.75px; margin: 0 10px 0 0; font-weight: 700; }
-.relay .rl-inbar > span { font-size: 12px; color: var(--dim); margin-left: auto; }
-.relay .rl-inbar button { padding: 7px 11px; background: var(--bg); border-radius: 9px; font-weight: 600; border: 0; color: inherit; cursor: pointer; }
-.relay .rl-inbar button:hover,
-.relay .rl-inbar button[aria-pressed="true"] { background: var(--selected); color: var(--ink); box-shadow: inset 0 0 0 1px var(--accent-line); }
-.relay .rl-inbox { display: flex; flex: 1; min-height: 0; align-items: stretch; }
-.relay .rl-inlist {
-  flex: 0 0 clamp(240px, 21vw, 355px);
-  background: var(--bg2);
-  border-right: 1px solid var(--line);
-  padding: 12px;
-  overflow-y: auto;
-  overflow-x: hidden;
-}
-.relay .rl-inlist button {
-  display: block;
-  text-align: left;
-  width: 100%;
-  padding: 12px;
-  border: 1px solid var(--clear);
-  border-radius: 12px;
-  background: none;
-  color: inherit;
-  cursor: pointer;
-}
-.relay .rl-inlist button:hover { background: var(--bg); }
-.relay .rl-inlist button[aria-pressed="true"] { background: var(--selected); border-color: var(--accent-line); }
-.relay .rl-inlist strong { font-weight: 640; font-size: 14px; margin: 5px 0; letter-spacing: -0.2px; overflow-wrap: anywhere; }
-.relay .rl-inlist small { display: block; font-size: 12px; color: var(--dim); }
-.relay .rl-qscroll { padding: 20px 26px 36px; overflow-wrap: anywhere; }
 .relay .rl-qcard {
   border: 1px solid var(--line);
   border-radius: 16px;
@@ -420,8 +387,7 @@
 .relay .rl-cardmeta > :first-child, .relay .rl-cardmeta time { flex: none; }
 .relay .rl-cardmeta .rl-cardowner { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .relay .rl-rcard strong { font-weight: inherit; }
-.relay .rl-rcard .rl-stagedmark,
-.relay .rl-inlist .rl-stagedmark { color: var(--driver); font-weight: 600; }
+.relay .rl-rcard .rl-stagedmark { color: var(--driver); font-weight: 600; }
 .relay .rl-rcard span { display: block; margin-top: 6px; font-size: 12px; color: var(--mute); white-space: pre-line; overflow-wrap: anywhere; }
 /* The colour of what is being worked; what waits or rests does not wear it. */
 .relay .rl-rcard .rl-live { color: var(--driver); }

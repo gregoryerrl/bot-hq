@@ -22,7 +22,7 @@ export function OnlyYouOf({ rows, sessionId }: { rows: readonly Card[]; sessionI
 }
 
 /** What a card is, as every row of it says it, its mark included. */
-export function CardWhat({ card }: { card: Card }) {
+function CardWhat({ card }: { card: Card }) {
   return (
     <>
       {cardRow(card).what}
@@ -36,7 +36,7 @@ export function CardWhat({ card }: { card: Card }) {
   );
 }
 
-export function StagedMark() {
+function StagedMark() {
   return <small className="rl-stagedmark">Staged · delivered when the turn ends</small>;
 }
 

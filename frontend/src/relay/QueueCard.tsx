@@ -490,13 +490,12 @@ export function useCardDeparture(id: string | null, open: Card | null | undefine
 }
 
 /** What stands where an open card stood once it is gone: how the user settled
- *  it, or that it left by another hand (`outcome` undefined); and, beside a list
- *  of them, how many others wait there (`waiting`). None is picked for the user. */
+ *  it, or that it left by another hand (`outcome` undefined). No other card is
+ *  picked for the user. */
 export const CardAfter = forwardRef<HTMLDivElement, {
   outcome: Outcome | undefined;
-  waiting?: number;
   departure?: string;
-}>(({ outcome, waiting = 0, departure }, ref) => (
+}>(({ outcome, departure }, ref) => (
   <div className="rl-after" ref={ref} tabIndex={-1}>
     <strong>{outcome === "sent" ? "Sent." : outcome ? "Discarded." : departure ?? "This card is not open any more."}</strong>
     <span>
@@ -504,7 +503,6 @@ export const CardAfter = forwardRef<HTMLDivElement, {
         ? "See Answered in the Queue for open sessions. For closed sessions, use Find in record."
         : `${outcome === "sent" ? "" : "Nothing was sent to the agent. "}Nothing else acts until you pick the next card.`}
     </span>
-    {waiting > 0 && <span>{waiting === 1 ? "1 card waits" : `${waiting} cards wait`} in the list of open cards.</span>}
   </div>
 ));
 CardAfter.displayName = "CardAfter";

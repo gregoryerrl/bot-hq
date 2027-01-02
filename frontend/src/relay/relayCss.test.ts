@@ -90,12 +90,10 @@ describe("relay.css", () => {
     expect(missing).toEqual([]);
   });
 
-  it("gives hosted pages and the Queue a height to scroll inside, not a minimum that grows with them", () => {
-    for (const selector of [".relay .rl-hosted", ".relay .rl-queue"]) {
-      const body = rules.find((r) => r.prelude === selector)?.body ?? "";
-      expect(body, selector).toMatch(/(?<!-)height: 100%/);
-      expect(body, selector).not.toMatch(/min-height: 100%/);
-    }
+  it("gives hosted pages a height to scroll inside, not a minimum that grows with them", () => {
+    const body = rules.find((r) => r.prelude === ".relay .rl-hosted")?.body ?? "";
+    expect(body).toMatch(/(?<!-)height: 100%/);
+    expect(body).not.toMatch(/min-height: 100%/);
   });
 
   it("scrolls nothing sideways", () => {
