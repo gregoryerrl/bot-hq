@@ -179,6 +179,8 @@ export function ChatPane({
   // After it, so that an earlier answer taken above counts as held.
   useEffect(() => {
     opened(sessionId);
+    setLoadingOlder(false);
+    setOlderFailed(false);
     return () => {
       visit.current += 1;
       leftIt(sessionId);
@@ -209,9 +211,9 @@ export function ChatPane({
       prependOlder(sessionId, more ? page.slice(1) : page, more);
     } catch {
       // Leave the button; the next click retries.
-      setOlderFailed(true);
+      if (visit.current === asked) setOlderFailed(true);
     } finally {
-      setLoadingOlder(false);
+      if (visit.current === asked) setLoadingOlder(false);
     }
   }, [sessionId, loadingOlder, prependOlder]);
 

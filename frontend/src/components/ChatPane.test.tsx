@@ -1554,6 +1554,37 @@ describe("ChatPane", () => {
       }
     });
 
+    it("says of an older page of an earlier visit neither that it comes nor that it failed", async () => {
+      const t = browser(lines(1, 700));
+      try {
+        const pane = t.drawOnly();
+        await t.settle();
+        await t.scroll(3000);
+        let fails = () => {};
+        t.asked.mockImplementation(() => new Promise((_, no) => void (fails = () => no(new Error("no answer")))));
+        fireEvent.click(screen.getByRole("button", { name: /older$/ }));
+        expect(await screen.findByRole("button", { name: "Loading older…" })).toBeDisabled();
+        const late = fails;
+        t.asked.mockImplementation(() => Promise.resolve());
+        for (const id of ["s2", "s1"]) pane.show(id);
+        expect(screen.getByRole("button", { name: /older$/ })).toBeEnabled();
+        // Nor does its end end the wait for a page of this visit.
+        t.asked.mockImplementation(() => new Promise((_, no) => void (fails = () => no(new Error("no answer")))));
+        fireEvent.click(screen.getByRole("button", { name: /older$/ }));
+        late();
+        await act(() => new Promise((done) => setTimeout(done, 20)));
+        expect(screen.queryByRole("alert")).toBeNull();
+        expect(screen.getByRole("button", { name: "Loading older…" })).toBeDisabled();
+        fails();
+        expect(await screen.findByRole("alert")).toBeInTheDocument();
+        t.asked.mockImplementation(() => Promise.resolve());
+        for (const id of ["s2", "s1"]) pane.show(id);
+        expect(screen.queryByRole("alert")).toBeNull();
+      } finally {
+        t.restore();
+      }
+    });
+
     it("joins nothing over what nobody heard, also when a read failed meanwhile", async () => {
       const stored = lines(1, 400);
       const t = browser(stored);
