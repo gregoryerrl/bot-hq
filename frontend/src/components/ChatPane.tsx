@@ -174,13 +174,13 @@ export function ChatPane({
     const more = initialMsgs.length > CHAT_PAGE;
     setMessages(sessionId, more ? initialMsgs.slice(1) : initialMsgs, more, !!place?.at);
   }, [initialMsgs, answered, sessionId, setMessages, place]);
-  const drawn = useRef<string | null>(null);
+  // Which visit to a chat this is: the same one can be drawn here twice.
+  const visit = useRef(0);
   // After it, so that an earlier answer taken above counts as held.
   useEffect(() => {
-    drawn.current = sessionId;
     opened(sessionId);
     return () => {
-      drawn.current = null;
+      visit.current += 1;
       leftIt(sessionId);
     };
   }, [opened, leftIt, sessionId]);
@@ -188,6 +188,7 @@ export function ChatPane({
   const loadOlder = useCallback(async () => {
     const first = useChatStore.getState().messages[sessionId]?.[0];
     if (!first || loadingOlder) return;
+    const asked = visit.current;
     setLoadingOlder(true);
     setOlderFailed(false);
     try {
@@ -198,7 +199,7 @@ export function ChatPane({
         limit: CHAT_PAGE + 1,
       });
       // The chat was left, and what stays of it is settled.
-      if (drawn.current !== sessionId) return;
+      if (visit.current !== asked) return;
       // A newer first page took the place of the one this was asked before:
       // the rows between the two would be in neither.
       if (useChatStore.getState().messages[sessionId]?.[0]?.id !== first.id) return;

@@ -1366,8 +1366,11 @@ describe("ChatPane", () => {
       ];
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       const place: ReadingPlace = { at: null };
-      const drawOnly = () =>
-        void render(<QueryClientProvider client={client}><ChatPane sessionId="s1" place={place} /></QueryClientProvider>);
+      const drawOnly = () => {
+        const of = (id: string) => <QueryClientProvider client={client}><ChatPane sessionId={id} place={place} /></QueryClientProvider>;
+        const drawn = render(of("s1"));
+        return { show: (id: string) => drawn.rerender(of(id)) };
+      };
       const pane = () => document.querySelector<HTMLElement>(".overflow-y-auto")!;
       /** Until nothing is asked and nothing moves: each row's height is told. */
       const settle = async () => {
@@ -1529,17 +1532,21 @@ describe("ChatPane", () => {
       }
     });
 
-    it("takes no older page that comes after the chat was left", async () => {
+    it.each(["closed", "changed for another and back"])("takes no older page that comes after the chat was left, %s", async (how) => {
       const t = browser(lines(1, 700));
       try {
-        await t.draw();
+        const pane = t.drawOnly();
+        await t.settle();
         await t.scroll(3000);
         let answer = () => {};
         t.asked.mockImplementation(() => new Promise((done) => void (answer = done)));
         fireEvent.click(screen.getByRole("button", { name: /older$/ }));
         await waitFor(() => expect(t.asked.mock.calls.flat()).toEqual([undefined, 401]));
-        t.leave();
-        answer();
+        const late = answer;
+        t.asked.mockImplementation(() => Promise.resolve());
+        if (how === "closed") t.leave();
+        else for (const id of ["s2", "s1"]) pane.show(id);
+        late();
         await act(() => new Promise((done) => setTimeout(done, 20)));
         expect(t.ids()).toEqual(Array.from({ length: 300 }, (_, i) => 401 + i));
       } finally {
