@@ -219,15 +219,18 @@ describe("a document opened at the part that matched (openDocPlace)", () => {
     expect(scroller.scrollTop).toBe(600);
   });
 
-  it("places the exact hit after an earlier sibling fails", async () => {
+  it.each([
+    ["at once where the document asked for stands first", true, 600],
+    ["after an earlier sibling fails where it keeps its place", false, 0],
+  ])("places the exact hit %s", async (_, openNewest, before) => {
     let reject!: (error: Error) => void;
     const earlier = new Promise((_, fail) => { reject = fail; });
     const rows = [doc("apply-eyes", "apply", "review", 10), ...DOCS];
-    open({ openDoc: "apply", openDocAt: "hit", openDocPlace: { heading: "The `gate`", part: 1, parts: 2 } }, rows);
+    open({ openNewest, openDoc: "apply", openDocAt: "hit", openDocPlace: { heading: "The `gate`", part: 1, parts: 2 } }, rows);
     mockInvoke.mockImplementation(async (cmd, args) =>
       cmd === "session_doc_read" && (args as { slug: string }).slug === "apply-eyes" ? earlier : reply(rows, cmd, args));
     const pane = paneOf(await screen.findByText("two"));
-    expect(pane.scrollTop).toBe(0);
+    expect(pane.scrollTop).toBe(before);
     await act(async () => reject(new Error("read failed")));
     expect(pane.scrollTop).toBe(600);
     expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "session_doc_read")).toHaveLength(2);
@@ -387,6 +390,55 @@ describe("opening on the newest document (openNewest)", () => {
     open(DOCS, [trayRow()]);
     expect(await screen.findByText("body of plan")).toBeInTheDocument();
     expect(await screen.findByRole("tab", { name: /Tray.*1/ })).toHaveAttribute("aria-selected", "false");
+  });
+
+  it("shows a document asked for first in its phase, from its top, until a tab is picked", async () => {
+    const VERIFY = [doc("verify", "verify", 9), doc("verify-eyes", "verify", 8), doc("plan", "plan", 7)];
+    const slots = () => [...document.querySelectorAll<HTMLElement>("[data-doc-slot]")].map((el) => el.dataset["docSlot"]);
+    const scroller = () => document.querySelector("[data-doc-scroller]")!;
+    const pane = open(VERIFY, [], { openDoc: "verify-eyes", openDocAt: "a" });
+    expect(await screen.findByText("body of verify")).toBeInTheDocument();
+    expect(slots()).toEqual(["verify-eyes", "verify"]);
+    // Another one of the phase is asked for while this one is read.
+    scroller().scrollTop = 300;
+    pane.set({ openDoc: "verify", openDocAt: "b" });
+    await waitFor(() => expect(slots()).toEqual(["verify", "verify-eyes"]));
+    expect(scroller().scrollTop).toBe(0);
+    pane.set({ openDoc: "verify-eyes", openDocAt: "c" });
+    await waitFor(() => expect(slots()).toEqual(["verify-eyes", "verify"]));
+    fireEvent.click(screen.getByRole("tab", { name: "V" }));
+    expect(slots()).toEqual(["verify", "verify-eyes"]);
+    // A question that names one leads to it the same way.
+    cleanup();
+    open(VERIFY, [trayRow({ prompt: "Read `verify-eyes` first?" })]);
+    fireEvent.click(await screen.findByRole("tab", { name: /Tray/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "verify-eyes" }));
+    await screen.findByText("body of verify");
+    expect(slots()).toEqual(["verify-eyes", "verify"]);
+    // The classic pane keeps the order of the list.
+    cleanup();
+    open(VERIFY, [], { openNewest: false, openDoc: "verify-eyes", openDocAt: "a" });
+    await screen.findByText("body of verify");
+    expect(slots()).toEqual(["verify", "verify-eyes"]);
+  });
+
+  it("finds the place of a hit in a document that is asked for after another of its phase", async () => {
+    // The heading stands 250 px down its document.
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const pane = this.closest("[data-doc-scroller]");
+      const down = this.tagName === "H2" ? 250 : 0;
+      return { top: this === pane ? 0 : down - (pane?.scrollTop ?? 0), height: 1000 } as DOMRect;
+    });
+    try {
+      const notes = { ...doc("verify-eyes", "verify", 8), body: "First.\n\n## The finding\n\nIt fails." };
+      const pane = open([doc("verify", "verify", 9), notes], [], { openDoc: "verify", openDocAt: "a" });
+      await screen.findByText("It fails.");
+      pane.set({ openDoc: "verify-eyes", openDocAt: "b", openDocPlace: { heading: "The finding", part: 1, parts: 2 } });
+      await waitFor(() => expect(document.querySelector<HTMLElement>("[data-doc-slot]")!.dataset["docSlot"]).toBe("verify-eyes"));
+      await waitFor(() => expect(document.querySelector("[data-doc-scroller]")!.scrollTop).toBe(250));
+    } finally {
+      box.mockRestore();
+    }
   });
 
   it("leaves first place to a document asked for, and follows the phase when there is none", async () => {

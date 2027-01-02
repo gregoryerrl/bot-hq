@@ -174,10 +174,16 @@ export const DocumentPane = memo(function DocumentPane({
   );
   // Stable ref across unrelated re-renders (the Tray toggle) so the
   // memoized <Markdown> children below aren't needlessly reconciled (O7).
-  const activeDocs = useMemo(
-    () => allDocs.filter((d) => d.phase === activePhase),
-    [allDocs, activePhase],
-  );
+  const request = JSON.stringify([sessionId, openDoc, openDocAt]);
+  // `openNewest`: the document asked for stands first in its phase, where the
+  // others would push a reviewer's notes out of sight, until the user picks a
+  // tab. Judged while drawing: Find's place is sought in the same drawing.
+  const [named, setNamed] = useState<{ during: string; slug: string | null } | null>(null);
+  const firstDoc = !openNewest ? null : named?.during === request ? named.slug : openDoc;
+  const activeDocs = useMemo(() => {
+    const docs = allDocs.filter((d) => d.phase === activePhase);
+    return firstDoc === null ? docs : docs.sort((a, b) => Number(b.slug === firstDoc) - Number(a.slug === firstDoc));
+  }, [allDocs, activePhase, firstDoc]);
 
   // The user's own hand on CUSTOM documents (round 12 — the user's ideas.md:
   // custom session documents are editable, deletable and creatable by the
@@ -274,7 +280,6 @@ export const DocumentPane = memo(function DocumentPane({
   }, [openNewest, placed, docsFetching, docsRead, allDocs]);
   const scroller = useRef<HTMLDivElement>(null);
   const soughtAt = useRef<string | null>(null);
-  const request = JSON.stringify([sessionId, openDoc, openDocAt]);
   const target = openDoc && customSlug === openDoc ? docTabTarget(openDoc, allDocs) : null;
   const linkedPhase = target && "phase" in target ? target.phase as Phase : null;
   useLayoutEffect(() => {
@@ -349,6 +354,7 @@ export const DocumentPane = memo(function DocumentPane({
         <PhasePillRow
           selected={showTray || customDoc || archive ? null : activePhase}
           onSelect={(p) => {
+            setNamed({ during: request, slug: null });
             setShowTray(false);
             setCustomSlug(null);
             setActivePhase(p);
@@ -473,9 +479,9 @@ export const DocumentPane = memo(function DocumentPane({
           below its content, so a long gated command pushes the pane wider than
           its parent and overflow-x-hidden clips it out of reach.
           key: another tab starts at its own top, not as far down as the one
-          left was read. */}
+          left was read, and so does another document asked for in one phase. */}
       <div
-        key={showTray ? "tray" : archive ?? (customDoc ? `doc:${customDoc.slug}` : activePhase)}
+        key={showTray ? "tray" : archive ?? (customDoc ? `doc:${customDoc.slug}` : `${activePhase} ${firstDoc ?? ""}`)}
         ref={scroller}
         data-doc-scroller
         className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3"
@@ -492,6 +498,7 @@ export const DocumentPane = memo(function DocumentPane({
               // (EYES 13f5caad: `plan-eyes` sent to the custom tab was blank).
               const target = docTabTarget(slug, allDocs);
               if (!target) return;
+              setNamed({ during: request, slug });
               setShowTray(false);
               if ("phase" in target) {
                 setCustomSlug(null);

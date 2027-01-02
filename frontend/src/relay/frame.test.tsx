@@ -363,6 +363,13 @@ describe("a document's own page", () => {
     expect(text()).toHaveTextContent("the text of plan");
   });
 
+  it("shows a reviewer's notes first when they are what was chosen", async () => {
+    be.workerDocs = ["verify", "verify-eyes"].map((of, i) => ({ ...doc(of, `the text of ${of}`), id: i + 1, session_id: "s-1", phase: "verify" }) as never);
+    renderRelay(page("alpha", "s-1").replace("slug=plan", "slug=verify-eyes"));
+    await screen.findByText("the text of verify");
+    expect(screen.getAllByText(/^the text of/).map((el) => el.textContent)).toEqual(["the text of verify-eyes", "the text of verify"]);
+  });
+
   it("asks whose a closed session is, and says when that could not be read", async () => {
     be.workerDocs = [{ ...doc("plan", "the text of a worker's"), session_id: "s-old" }];
     be.ownersFail = ["s-old"];
