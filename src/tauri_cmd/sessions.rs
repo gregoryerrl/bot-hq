@@ -1736,6 +1736,16 @@ mod tests {
             ("dispatch_session_inner", &["seed_dispatch_roster("][..]),
         ] {
             let body = body_of(name);
+            let body = if name == "create_session_record" {
+                let (driver, ordinary) = body.split_once("return Ok(session.into());")
+                    .expect("Driver creation returns after reading its atomic record");
+                let seed = driver.find("create_project_driver_record(").unwrap();
+                let re_read = driver.find(".get_session(&id)").unwrap();
+                assert!(seed < re_read, "the Driver re-read must follow its atomic record creation");
+                ordinary
+            } else {
+                body.as_str()
+            };
             let last_seed = seeds
                 .iter()
                 .filter_map(|s| body.rfind(s))

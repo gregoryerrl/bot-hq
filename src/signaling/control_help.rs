@@ -482,11 +482,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn the_original_reference_survives_the_move_word_for_word() {
+    fn the_control_reference_preserves_its_published_text() {
         use sha2::{Digest, Sha256};
         let original = REFERENCE.iter().map(|(_, text)| text.replace('\n', " ")).collect::<Vec<_>>().join(" ");
-        // app_control in 73866e60, without the generated capability prefix.
-        assert_eq!(format!("{:x}", Sha256::digest(original)), "bcd8f49b1a728fca2e99d8202d71258767bc3ac1426a0ec603e6c206fdd75b5d");
+        // Original reference without the capability prefix, with the project
+        // Driver scope as the one intentional watch help change.
+        assert_eq!(format!("{:x}", Sha256::digest(original)), "69a2982c01a7a7137fa75d39679ea6be9a641f8f9a58d5922b6faad02a88c987");
     }
 
     #[test]

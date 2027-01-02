@@ -839,13 +839,10 @@ impl Storage {
         if phase {
             sql.push_str(" AND phase = ?");
         }
-        sql.push_str(" ORDER BY updated_at DESC");
-        if !include_archives {
-            // The inclusive read visits (session_id, phase, rowid) in that
-            // order. Preserve its ties when changing indexes: order decides
-            // which bodies fit in an agent's reply.
-            sql.push_str(", phase, id");
-        }
+        // Both reads used the phase index's tie order before the project
+        // inventory added another index. Order decides which bodies fit in
+        // an agent's reply, so make that order explicit on both paths.
+        sql.push_str(" ORDER BY updated_at DESC, phase, id");
         sql
     }
 
