@@ -1,5 +1,5 @@
 import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, afterAll, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { ChatPane, type ReadingPlace } from "./ChatPane";
@@ -126,6 +126,12 @@ function renderPane(props: Partial<Parameters<typeof ChatPane>[0]> = {}) {
     </QueryClientProvider>,
   );
 }
+
+// The virtualizer answers a scroll with a timer of 150 ms, and a pane that goes
+// does not clear it. What it then tells React needs a `window`, so none may be
+// left when this file's goes. This timer is asked for later and for longer: it
+// fires after every one of them, however slow the machine is.
+afterAll(() => new Promise<void>((done) => void setTimeout(done, 151)));
 
 describe("ChatPane", () => {
   beforeEach(() => {
