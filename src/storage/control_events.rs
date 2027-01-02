@@ -467,12 +467,7 @@ impl Storage {
     pub async fn purge_control_events(&self, cutoff: &str, max_rows: i64) -> Result<u64> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let origin_keys = format!("{ATTENTION_ORIGIN_PREFIX}*");
-        sqlx::query(&format!(
-            "WITH standing AS ({STANDING_ATTENTION})
-             DELETE FROM app_settings WHERE key GLOB ?1 AND key NOT IN (
-                 SELECT ?2 || json_array(kind, session_id, ref_id) FROM standing
-             )",
-        )).bind(&origin_keys).bind(ATTENTION_ORIGIN_PREFIX).execute(&mut *tx).await?;
+        Self::prune_control_attention_origins_on(&mut tx, None).await?;
         sqlx::query(&format!(
             "WITH standing AS ({STANDING_ATTENTION}), known AS (
                  SELECT ?1 || json_array(s.kind, s.session_id, s.ref_id) AS key, MIN(e.id) AS original
@@ -500,18 +495,41 @@ impl Storage {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        Self::prune_control_attention_origins_on(&mut tx, None).await?;
         tx.commit().await?;
         Ok(aged + over)
     }
 
-    pub(super) async fn clear_control_attention_origins_on(
-        conn: &mut sqlx::SqliteConnection, session_id: &str,
+    /// Keep exact evidence while the action stands or a re-list is still
+    /// readable. The original row alone does not qualify as a re-list.
+    pub(super) async fn prune_control_attention_origins_on(
+        conn: &mut sqlx::SqliteConnection, session_id: Option<&str>,
     ) -> Result<()> {
-        sqlx::query(
-            "DELETE FROM app_settings WHERE key GLOB ?1
-             AND CASE WHEN json_valid(substr(key, length(?2) + 1))
-                 THEN json_extract(substr(key, length(?2) + 1), '$[1]') END = ?3",
-        ).bind(format!("{ATTENTION_ORIGIN_PREFIX}*")).bind(ATTENTION_ORIGIN_PREFIX).bind(session_id)
+        sqlx::query(&format!(
+            "WITH standing AS ({STANDING_ATTENTION}),
+                  receipts AS (
+                      SELECT key, value, CAST(value AS INTEGER) AS original,
+                             CASE WHEN json_valid(substr(key, length(?2) + 1))
+                                  THEN substr(key, length(?2) + 1) ELSE '[]' END AS identity
+                      FROM app_settings WHERE key GLOB ?1
+                  ),
+                  decoded AS (
+                      SELECT key, value, original, json_extract(identity, '$[0]') AS kind,
+                             json_extract(identity, '$[1]') AS session_id,
+                             json_extract(identity, '$[2]') AS ref_id
+                      FROM receipts
+                  )
+             DELETE FROM app_settings WHERE key IN (
+                 SELECT r.key FROM decoded r WHERE (?3 IS NULL OR r.session_id = ?3)
+                 AND (r.original <= 0 OR CAST(r.original AS TEXT) <> r.value OR (
+                     NOT EXISTS (SELECT 1 FROM standing s
+                         WHERE s.session_id = r.session_id AND s.kind = r.kind AND s.ref_id = r.ref_id)
+                     AND NOT EXISTS (SELECT 1 FROM control_events e
+                         WHERE e.session_id = r.session_id AND e.id > r.original
+                           AND e.kind = r.kind AND e.ref_id = r.ref_id)
+                 ))
+             )",
+        )).bind(format!("{ATTENTION_ORIGIN_PREFIX}*")).bind(ATTENTION_ORIGIN_PREFIX).bind(session_id)
             .execute(conn).await?;
         Ok(())
     }
@@ -534,7 +552,7 @@ impl Storage {
         ).bind(ATTENTION_ORIGIN_PREFIX).bind(serde_json::to_string(&ids)?).fetch_all(&self.pool).await?;
         Ok(rows.into_iter().filter_map(|(event, receipt)| {
             let original = receipt.parse::<i64>().ok()?;
-            (original > 0 && original < event).then_some((event, original))
+            (original > 0 && original < event && original.to_string() == receipt).then_some((event, original))
         }).collect())
     }
 
@@ -851,6 +869,20 @@ mod tests {
         assert!(s.purge_control_events("2999-01-01", 0).await.is_err());
         assert!(s.control_event_by_id(row).await.unwrap().is_some());
         assert_eq!(s.get_setting(&key).await.unwrap().as_deref(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn a_sweep_removes_an_invalid_origin_key_without_erasing_a_valid_one() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("t", "Target", None).await.unwrap();
+        let id = s.declare_session_halt_stamped("t", "hands", "Waiting").await.unwrap().unwrap();
+        let valid = format!("{ATTENTION_ORIGIN_PREFIX}{}", serde_json::json!(["halt_declared", "t", id]));
+        let invalid = format!("{ATTENTION_ORIGIN_PREFIX}[invalid JSON");
+        s.set_setting(&valid, "1").await.unwrap();
+        s.set_setting(&invalid, "2").await.unwrap();
+        s.purge_control_events("2999-01-01", 0).await.unwrap();
+        assert_eq!(s.get_setting(&invalid).await.unwrap(), None);
+        assert_eq!(s.get_setting(&valid).await.unwrap().as_deref(), Some("1"));
     }
 
     /// The reconciliation queries: pending decisions and standing halts

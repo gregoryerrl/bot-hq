@@ -17,7 +17,7 @@
 //! lies above it; one pass over the journal serves every watch.
 use super::application_control::condition_row_visible;
 use super::control_since::{line, longest};
-use super::control_watches::{card_stands, WatchScope, QUEUED_REVIEW};
+use super::control_watches::{acknowledged_echo, attention_origins, card_stands, WatchScope, QUEUED_REVIEW};
 use super::*;
 use crate::storage::{condition_event_session, ControlActor, ControlEvent, ControlWatch, SessionTrayEntry, ANSWERED_KIND, EVENT_DETAIL_BYTES, FOR_DRIVER_KIND, JOURNAL_SESSION};
 use anyhow::Context;
@@ -184,8 +184,10 @@ impl SignalingBridge {
             let page = storage.control_events_after(at, PAGE).await?;
             let Some(last) = page.last().map(|e| e.id) else { break };
             rows += page.len();
+            let origins = attention_origins(storage, &page).await;
             for event in page.into_iter().filter(|e| e.id <= frontier) {
-                let takes = |w: &ControlWatch| event.id > w.cursor && scope.matches(w, &event);
+                let unread = |w: &ControlWatch| event.id > w.cursor && !acknowledged_echo(w, event.id, &origins);
+                let takes = |w: &ControlWatch| unread(w) && scope.matches(w, &event);
                 if event.session_id == JOURNAL_SESSION {
                     scan.markers.record(&event);
                     continue;
@@ -208,7 +210,7 @@ impl SignalingBridge {
                 } else if !by.is_empty()
                     || asked(&event.session_id)
                         && event.kind != "watch_wake"
-                        && watches.iter().any(|w| event.id > w.cursor && scope.covers(w, &event.session_id))
+                        && watches.iter().any(|w| unread(w) && scope.covers(w, &event.session_id))
                 {
                     *scan.counts.entry(event.session_id).or_default().entry(event.kind).or_default() += 1;
                 }
@@ -644,6 +646,53 @@ mod tests {
     async fn watch(r: &Rig, id: &str, sessions: Option<&[&str]>, kinds: Option<&[&str]>) {
         let list = |l: Option<&[&str]>| l.map(|l| l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         r.bridge.control_watch_upsert(&r.storage, &r.actor, id, list(sessions), list(kinds), false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inbox_replay_acknowledgment_is_per_watch_and_does_not_hold_its_mark() {
+        for kind in ["halt_declared", "decision_pending"] {
+            let r = rig().await;
+            r.storage.create_session("elsewhere", "Other", None).await.unwrap();
+            watch(&r, "seen", None, None).await;
+            watch(&r, "unseen", None, None).await;
+            let first = if kind == "halt_declared" {
+                let halt = r.storage.declare_session_halt_stamped("t", "hands", "Waiting").await.unwrap().unwrap();
+                journal(&r, "t", kind, Some(&halt), "Waiting").await
+            } else {
+                card(&r, "t", "card", "check").await
+            };
+            r.bridge.control_watch_ack(&r.storage, &r.actor, "seen", first).await.unwrap();
+            r.storage.purge_control_events("2999-01-01", 25_000).await.unwrap();
+            r.bridge.control_event_journal_for_tests().start().await;
+            let echo = r.storage.max_control_event_id().await.unwrap();
+            let mixed = inbox(&r, None).await;
+            assert_eq!(mixed["events"].as_array().unwrap().len(), 1, "{kind}: {mixed}");
+            assert_eq!(mixed["events"][0]["kind"], kind);
+
+            let other = ["elsewhere".to_string()];
+            let filtered = inbox(&r, Some(&other)).await;
+            assert_eq!(filtered["events_elsewhere"], 1);
+            assert_eq!(filtered["marks"]["seen"], echo, "{kind}: {filtered}");
+            assert_eq!(filtered["marks"]["unseen"], echo - 1);
+
+            r.bridge.control_watch_ack(&r.storage, &r.actor, "unseen", first).await.unwrap();
+            r.storage.purge_control_events("2999-01-01", 25_000).await.unwrap();
+            r.bridge.control_event_journal_for_tests().start().await;
+            let echo = r.storage.max_control_event_id().await.unwrap();
+            let acknowledged = inbox(&r, None).await;
+            assert_eq!(
+                (&acknowledged["events"], &acknowledged["counts"], &acknowledged["marks"]["seen"], &acknowledged["marks"]["unseen"]),
+                (&json!([]), &json!({}), &json!(echo), &json!(echo)),
+                "{kind}: acknowledged replay must not be listed, counted or hold either mark",
+            );
+            if kind == "decision_pending" {
+                assert_eq!(acknowledged["cards"].as_array().unwrap().len(), 1, "the tray still has an open card");
+            }
+            let filtered = inbox(&r, Some(&other)).await;
+            assert_eq!(filtered["events_elsewhere"], 0);
+            assert_eq!(filtered["marks"]["seen"], echo);
+            assert_eq!(filtered["marks"]["unseen"], echo);
+        }
     }
 
     /// A card is on the page once: by its own event, or among the cards beside

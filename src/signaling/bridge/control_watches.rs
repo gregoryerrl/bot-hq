@@ -1803,6 +1803,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retained_restart_echo_stays_acknowledged_after_halt_clear_or_close() {
+        let mut outcomes = Vec::new();
+        for close in [false, true] {
+            let r = rig().await;
+            let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+            let watch = r.bridge.control_watch_upsert(&r.storage, &actor, "passive", None, None, false).await.unwrap();
+            let identity = r.storage.declare_session_halt_stamped("t", "eyes", "Waiting").await.unwrap().unwrap();
+            let first = r.storage.insert_control_event(&NewControlEvent {
+                kind: "halt_declared".into(), session_id: "t".into(), agent: Some("eyes".into()),
+                ref_id: Some(identity.clone()), ..Default::default()
+            }).await.unwrap();
+            r.bridge.control_watch_ack(&r.storage, &actor, "passive", first).await.unwrap();
+            r.storage.purge_control_events("2999-01-01", 25_000).await.unwrap();
+            r.journal.start().await;
+            let echo = r.storage.control_events_after(first, 20).await.unwrap().into_iter()
+                .find(|event| event.ref_id.as_deref() == Some(identity.as_str())).unwrap();
+            if close {
+                r.storage.close_session("t", true).await.unwrap();
+            } else {
+                r.storage.clear_session_halt("t").await.unwrap();
+            }
+            r.storage.purge_control_events("2000-01-01", 25_000).await.unwrap();
+            let pending = WatchEngine::new().rearm_from_cursor(&r.bridge, &r.storage, watch.id)
+                .await.unwrap().unwrap().pending_since;
+            let inbox = r.bridge.control_inbox(&r.storage, &actor, None, false).await.unwrap();
+            let retained = r.storage.control_attention_origins(std::slice::from_ref(&echo))
+                .await.unwrap().get(&echo.id) == Some(&first);
+            r.storage.purge_control_events("2999-01-01", 25_000).await.unwrap();
+            let key = format!("internal.control_attention_origin:{}", json!(["halt_declared", "t", identity]));
+            outcomes.push((close, pending, inbox["events"].clone(), inbox["counts"].clone(),
+                retained, r.storage.get_setting(&key).await.unwrap()));
+        }
+        assert_eq!(outcomes, [
+            (false, None, json!([]), json!({}), true, None),
+            (true, None, json!([]), json!({}), true, None),
+        ], "clear and close must preserve acknowledged echoes until their rows are swept");
+    }
+
+    #[tokio::test]
     async fn countdowns_stay_visible_but_only_a_standing_overdue_one_wakes() {
         let mut r = rig().await;
         let actor = r.storage.controller_actor("c", "hands").await.unwrap();

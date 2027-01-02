@@ -1980,12 +1980,13 @@ while some enabled participant of an open session holds `control_bot_hq`
 
 Before age and count retention, a single transaction saves the earliest known
 journal ID for each still-standing halt or pending decision. These private,
-bounded receipts survive normal retention and are removed when the attention
-no longer stands or its session closes. Restart reconciliation can still
-re-list a swept action for history. A watch whose cursor already covered the
-original ID sees no pending event, running-turn news, or wake from that
-re-list. An unknown original follows ordinary wake rules. New watches still
-start at the journal frontier.
+bounded receipts survive normal retention while the attention stands or a
+re-listed row remains in the journal. Clearing the action or closing its
+session does not erase the receipt while a re-list remains. The journal still
+exposes re-lists in events and since. A watch whose cursor covered the original
+ID does not see the echo as an inbox event, a pending event, running-turn news,
+or a wake. Open cards remain visible in the inbox tray summary. An unknown
+original follows ordinary wake rules. New watches start at the journal frontier.
 
 **Ten minutes without visible work** (#241). Each dealt turn has a clock
 from the deal or its latest stored text, `say` line, tool call or tool
