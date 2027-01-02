@@ -772,6 +772,33 @@ describe("ChatPane", () => {
     }
   });
 
+  it("keeps a raw text's line where it was clicked, opened in a chat that follows", async () => {
+    const t = await folding(300);
+    try {
+      t.arrives();
+      t.click(100);
+      expect(t.pill()).toBeNull();
+      const clicked = t.pane.scrollTop;
+      t.click(900, /^raw$/);
+      expect(t.pane.scrollTop).toBe(clicked);
+      expect(t.pill()).toBeInTheDocument();
+      expect(t.place.at).not.toBeNull();
+      t.click(100, /^raw$/);
+      expect(t.pill()).toBeNull();
+      expect(t.place.at).toBeNull();
+      // And it is found again there, with no scroll between.
+      t.click(900, /^raw$/);
+      const read = { ...t.place.at! };
+      cleanup();
+      renderPane({ place: t.place });
+      expect(await screen.findByRole("button", { name: "raw" })).toHaveAttribute("aria-expanded", "true");
+      expect(t.place.at).toEqual(read);
+      expect(t.pill()).toBeInTheDocument();
+    } finally {
+      t.restore();
+    }
+  });
+
   it("follows again once a call's raw text was folded at its end", async () => {
     const t = await folding(400);
     try {

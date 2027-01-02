@@ -189,32 +189,31 @@ export function ChatPane({
     [sessionId, applyBatch],
   );
 
-  // The burst the user just opened or closed, and when: its own growth must
-  // not scroll the chat (see the virtualizer's size-change rule below).
+  // The row in which the user just opened or closed something, and when: its own
+  // growth must not scroll the chat (see the virtualizer's size-change rule below).
   const toggled = useRef<{ key: number; at: number } | null>(null);
   // The row in which the user opened or folded something, until its new height
   // is known.
   const changed = useRef<{ row: number; size: number | undefined; open: boolean } | null>(null);
   const change = (row: number, open: boolean) => {
+    // Opening something is the user reading it: the chat stops following the
+    // bottom, so the line stays where it was clicked and what it holds opens
+    // below it. Pinned, the growth scrolled it up and out of view (seen in the
+    // rig).
+    setStuck(false);
+    toggled.current = { key: row, at: Date.now() };
     changed.current = { row, size: sizeOf(row), open };
+    // No scroll tells of this place.
+    keepPlace();
   };
   // Lifted tool-burst expand state (see doc comment).
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<number>>(() => new Set(place?.open));
   const onToggleExpand = (id: number) => {
-    // Opening a burst is the user reading it: the chat stops following the
-    // bottom, so the burst's line stays where it was clicked and its calls
-    // open below it. Pinned, the growth scrolled the opened list up and out
-    // of view (seen in the rig).
-    setStuck(false);
-    toggled.current = { key: id, at: Date.now() };
     const next = new Set(expandedIds);
     if (!next.delete(id)) next.add(id);
     change(id, next.has(id));
     setExpandedIds(next);
-    if (!place) return;
-    place.open = next;
-    // No scroll tells of this place.
-    keepPlace();
+    if (place) place.open = next;
   };
   const onRaw = (row: number, call: string, open: boolean) => {
     change(row, open);
